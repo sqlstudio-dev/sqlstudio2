@@ -1,11 +1,31 @@
 #requires -Version 7.0
+# Copyright (c) 2026 dev4fun. All rights reserved.
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License, version 2.0,
+# as published by the Free Software Foundation.
+#
+# This program is designed to work with certain software (including
+# but not limited to OpenSSL) that is licensed under separate terms, as
+# designated in a particular file or component or in included license
+# documentation.  The authors of MySQL hereby grant you an additional
+# permission to link the program and your derivative works with the
+# separately licensed software that they have either included with
+# the program or referenced in the documentation.
+# This program is distributed in the hope that it will be useful,  but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See
+# the GNU General Public License, version 2.0, for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software Foundation, Inc.,
+# 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
+
 <#
 .SYNOPSIS
-Build the web frontend and/or the native host on Windows, macOS, or Linux.
+Build Endless Control: the React frontend, the Python backend environment and the native host.
 .EXAMPLE
 pwsh ./build.ps1 -Help
-.EXAMPLE
-pwsh ./build.ps1 -Target Web
 .EXAMPLE
 pwsh ./build.ps1
 .EXAMPLE
@@ -13,7 +33,9 @@ pwsh ./build.ps1 -Target React
 .EXAMPLE
 pwsh ./build.ps1 -Target Native -Configuration Debug
 .EXAMPLE
-pwsh ./build.ps1 -Platform Windows -InstallDependencies
+pwsh ./build.ps1 -Target Backend
+.EXAMPLE
+pwsh ./build.ps1 -Target Test
 .EXAMPLE
 pwsh ./build.ps1 -Start
 .EXAMPLE
@@ -21,7 +43,7 @@ pwsh ./build.ps1 -Stop
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('All', 'Web', 'React', 'Desktop', 'Native', 'Go', 'GoFormat', 'Coverage', 'Stop')]
+    [ValidateSet('All', 'React', 'Web', 'Native', 'Backend', 'Test', 'Stop')]
     [string] $Target = 'All',
 
     [ValidateSet('Auto', 'Windows', 'macOS', 'Linux')]
@@ -32,19 +54,9 @@ param(
 
     [switch] $InstallDependencies,
 
-    # Licensing configuration embedded in the native helper (mstitch-native). Release builds need all three for
-    # licensing to work; without them the helper fails closed (machine-file export is refused). Debug builds default
-    # to the local development licensing server and its development key. Never pass a private key here.
-    [string] $LicensePublicKey = $env:MSTITCH_LICENSE_PUBLIC_KEY,
-    [string] $LicenseServerUrl = $env:MSTITCH_LICENSE_SERVER_URL,
-    [string] $LicensePortalUrl = $env:MSTITCH_LICENSE_PORTAL_URL,
-
     [switch] $Start,
 
     [switch] $Stop,
-
-    # Coverage: open the HTML overview when it is written.
-    [switch] $Open,
 
     [Alias('h')]
     [switch] $Help
@@ -54,48 +66,38 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 function Show-Usage {
-    Write-Host 'mStitch build' -ForegroundColor Cyan
+    Write-Host 'Endless Control build' -ForegroundColor Cyan
     Write-Host 'Usage:' -ForegroundColor Yellow
-    Write-Host '  pwsh ./build.ps1 [-Target All|Web|React|Native|Go|GoFormat|Coverage|Stop] [-Platform Auto|Windows|macOS|Linux]'
-    Write-Host '                   [-Configuration Debug|Release] [-InstallDependencies] [-Start] [-Open]'
+    Write-Host '  pwsh ./build.ps1 [-Target All|React|Native|Backend|Test|Stop] [-Platform Auto|Windows|macOS|Linux]'
+    Write-Host '                   [-Configuration Debug|Release] [-InstallDependencies] [-Start]'
     Write-Host '  pwsh ./build.ps1 -Help'
     Write-Host '  pwsh ./build.ps1 -Stop'
     Write-Host ''
     Write-Host 'Options:' -ForegroundColor Yellow
-    Write-Host '  -Target               All (default): desktop bundle + native; Web: browser frontend + Go WASM only.'
-    Write-Host '                        React is an alias for Web; Desktop: the desktop bundle (no in-browser export);'
-    Write-Host '                        Native: licensing helper + host, using an existing desktop web/dist.'
-    Write-Host '  -LicensePublicKey     Base64 Ed25519 public key(s), comma-separated, embedded in the helper.'
-    Write-Host '  -LicenseServerUrl     Licensing API base URL (HTTPS), e.g. https://licenses.example.com/api.'
-    Write-Host '  -LicensePortalUrl     Customer portal URL (HTTPS). Debug builds default to the local dev servers.'
-    Write-Host '                        Go: format check, lint, vet, race tests; GoFormat: apply formatting.'
-    Write-Host '                        Coverage: unit tests of web, licensing/client, backend and licensing/server'
-    Write-Host '                        (not page) with HTML coverage reports in build/coverage (index.html).'
-    Write-Host '  -Open                 Coverage: open build/coverage/index.html when done.'
+    Write-Host '  -Target               All (default): React bundle + native host for this OS.'
+    Write-Host '                        React (alias Web): web/dist only. Native: the host, using an existing web/dist.'
+    Write-Host '                        Backend: create backend/.venv and install backend/requirements*.txt.'
+    Write-Host '                        Test: web typecheck and tests, backend unit tests, Windows host tests.'
+    Write-Host '                        Stop: same as -Stop.'
     Write-Host '  -Platform             Native host OS; Auto (default) selects this machine.'
     Write-Host '  -Configuration        Native build configuration: Release (default) or Debug.'
-    Write-Host '  -InstallDependencies  Run npm ci even when web/node_modules exists.'
-    Write-Host '  -Start                Start the development server after building; launch native'
-    Write-Host '                        app too for All/Native. Server stays running after exit.'
-    Write-Host '  -Stop                 On Windows, kill this workspace''s web/app process trees, including'
-    Write-Host '                        WebView2, backend helpers and Delve. Also available as -Target Stop.'
-    Write-Host '                        Stops all configurations without building. Unsaved app changes are lost.'
+    Write-Host '  -InstallDependencies  Run npm ci / pip install even when web/node_modules or backend/.venv exists.'
+    Write-Host '  -Start                After building, start the backend (port 8000) and Vite (port 5173);'
+    Write-Host '                        with All/Native also open the native app against Vite. Servers keep running.'
+    Write-Host '  -Stop                 Stop this workspace''s native app, Vite and backend processes. Unsaved work is lost.'
     Write-Host '  -Help, -h             Show this help without building or installing anything.'
     Write-Host ''
     Write-Host 'Examples:' -ForegroundColor Yellow
-    Write-Host '  pwsh ./build.ps1 -Target Web' -ForegroundColor Green
-    Write-Host '  pwsh ./build.ps1 -Target Web -InstallDependencies -Start' -ForegroundColor Green
+    Write-Host '  pwsh ./build.ps1 -Target React' -ForegroundColor Green
     Write-Host '  pwsh ./build.ps1 -Target Native -Configuration Debug' -ForegroundColor Green
+    Write-Host '  pwsh ./build.ps1 -Target Backend -InstallDependencies' -ForegroundColor Green
+    Write-Host '  pwsh ./build.ps1 -Target Test' -ForegroundColor Green
     Write-Host '  pwsh ./build.ps1 -Start' -ForegroundColor Green
     Write-Host '  pwsh ./build.ps1 -Stop' -ForegroundColor Green
-    Write-Host '  pwsh ./build.ps1 -Target Go' -ForegroundColor Green
-    Write-Host '  pwsh ./build.ps1 -Target GoFormat' -ForegroundColor Green
-    Write-Host '  pwsh ./build.ps1 -Target Coverage -Open' -ForegroundColor Green
     Write-Host ''
     Write-Host 'Requirements:' -ForegroundColor Yellow
-    Write-Host '  Web: Node.js/npm and Go 1.26.2+. Output: web/dist (serve with a static web server).'
+    Write-Host '  React: Node.js 20.19+ or 22.12+ with npm. Backend: Python 3.10+.'
     Write-Host '  Native: Windows .NET 10 SDK; macOS Swift 5.9+; Linux Meson/Ninja, GTK 4/WebKitGTK 6.'
-    Write-Host '  Go checks: golangci-lint v2.11.3; race tests also need CGO_ENABLED=1 and a C compiler.'
 }
 
 if ($Help) {
@@ -104,7 +106,7 @@ if ($Help) {
 }
 
 if ($Stop -or $Target -eq 'Stop') {
-    if ($Start -or $Open -or $InstallDependencies) { throw '-Stop cannot be combined with -Start, -Open or -InstallDependencies.' }
+    if ($Start -or $InstallDependencies) { throw '-Stop cannot be combined with -Start or -InstallDependencies.' }
     try { & (Join-Path $PSScriptRoot 'scripts/stop-dev.ps1') }
     catch {
         Write-Error $_ -ErrorAction Continue
@@ -112,25 +114,6 @@ if ($Stop -or $Target -eq 'Stop') {
     }
     return
 }
-
-if ($Target -in 'Go', 'GoFormat') {
-    if ($Start) { throw '-Start is only supported for application build targets.' }
-    & (Join-Path $PSScriptRoot 'scripts/check-go.ps1') -Format:($Target -eq 'GoFormat')
-    return
-}
-
-if ($Target -eq 'Coverage') {
-    if ($Start) { throw '-Start is only supported for application build targets.' }
-    try {
-        & (Join-Path $PSScriptRoot 'scripts/coverage.ps1') -InstallDependencies:$InstallDependencies -Open:$Open
-    }
-    catch {
-        Write-Error $_ -ErrorAction Continue
-        exit 1
-    }
-    return
-}
-if ($Open) { throw '-Open is only supported with -Target Coverage.' }
 
 function Require-Tool([string] $Name, [string] $Instructions) {
     if (-not (Get-Command $Name -ErrorAction SilentlyContinue)) {
@@ -148,67 +131,113 @@ function Invoke-BuildTool([string] $Name, [string[]] $Arguments) {
 
 $hostPlatform = if ($IsWindows) { 'Windows' } elseif ($IsMacOS) { 'macOS' } elseif ($IsLinux) { 'Linux' } else { throw 'Unsupported operating system.' }
 $selectedPlatform = if ($Platform -eq 'Auto') { $hostPlatform } else { $Platform }
-$buildReact = $Target -in 'All', 'Web', 'React', 'Desktop'
-# The desktop hosts ship the desktop bundle, whose engine cannot export machine files by itself.
-$desktopBundle = $Target -in 'All', 'Desktop'
+$buildReact = $Target -in 'All', 'React', 'Web'
 $buildNative = $Target -in 'All', 'Native'
+$npm = if ($IsWindows) { 'npm.cmd' } else { 'npm' }
+$venvPython = if ($IsWindows) { 'backend/.venv/Scripts/python.exe' } else { 'backend/.venv/bin/python' }
 
-# Builds backend/cmd/mstitch-native with the licensing settings embedded, into build/native.
-function Build-LicensingHelper([string] $Platform, [string] $Configuration) {
-    $development = $Configuration -eq 'Debug'
-    $key, $server, $portal = $LicensePublicKey, $LicenseServerUrl, $LicensePortalUrl
-    if ($development) {
-        if (-not $server) { $server = 'http://localhost:8080/api' }
-        if (-not $portal) { $portal = 'http://127.0.0.1:5174' }
-        if (-not $key -and (Test-Path -LiteralPath 'licensing/server/license.key')) {
-            # Only the public half is read, through the server's own tool.
-            Push-Location 'licensing/server'
-            try { $key = (& go run ./cmd/keygen -show-public | Select-String 'Public key \(base64\): (.+)').Matches[0].Groups[1].Value }
-            finally { Pop-Location }
-        }
+function Install-WebDependencies {
+    Require-Tool 'node' 'Install Node.js 20.19+ or 22.12+.'
+    Require-Tool $npm 'Install Node.js with npm.'
+    if ($InstallDependencies -or -not (Test-Path -LiteralPath 'web/node_modules')) {
+        Invoke-BuildTool $npm @('--prefix', 'web', 'ci')
     }
-    if (-not ($key -and $server -and $portal)) {
-        Write-Warning ('Building the licensing helper WITHOUT a complete licensing configuration (-LicensePublicKey, ' +
-            '-LicenseServerUrl, -LicensePortalUrl). It will refuse machine-file export until rebuilt with them.')
-    }
-    foreach ($url in @($server, $portal)) {
-        if ($url -and -not $development -and -not $url.StartsWith('https://')) { throw "Release licensing URLs must use HTTPS: $url" }
-    }
-    $package = 'mstitch/backend/desktop/licensing'
-    $mode = if ($development) { 'development' } else { 'production' }
-    $flags = @("-X $package.buildMode=$mode")
-    if ($key) { $flags += "-X $package.trustedKeys=$key" }
-    if ($server) { $flags += "-X $package.serverURL=$server" }
-    if ($portal) { $flags += "-X $package.portalURL=$portal" }
-    if (-not $development) { $flags += '-s -w' }
-    $name = if ($Platform -eq 'Windows') { 'mstitch-native.exe' } else { 'mstitch-native' }
-    $output = Join-Path $PSScriptRoot "build/native/$name"
-    New-Item -ItemType Directory -Force -Path (Split-Path $output) | Out-Null
-    Push-Location 'backend'
-    try {
-        # macOS needs cgo for the Keychain; elsewhere the helper is pure Go.
-        if ($Platform -eq 'macOS') { $env:CGO_ENABLED = '1' }
-        # Keep local source paths and disable optimization/inlining for Delve in Debug.
-        $debugFlags = if ($development) { @('-gcflags', 'all=-N -l') } else { @('-trimpath') }
-        Invoke-BuildTool 'go' (@('build') + $debugFlags + @('-ldflags', ($flags -join ' '), '-o', $output, './cmd/mstitch-native')) | Out-Host
-    }
-    finally { Pop-Location }
-    Write-Host "Licensing helper ($mode): $output" -ForegroundColor Green
-    return $output
 }
 
-# The native hosts refuse a browser bundle; say so before building them.
-function Assert-DesktopBundle {
-    $marker = 'web/dist/mstitch-build.json'
-    $target = if (Test-Path -LiteralPath $marker) { (Get-Content -Raw -LiteralPath $marker | ConvertFrom-Json).target } else { $null }
-    if ($target -ne 'desktop') {
-        throw 'web/dist is not the desktop bundle. Run ./build.ps1 -Target Desktop (or -Target All) first.'
+# backend/.venv with the runtime (and, for tests, development) requirements.
+function Install-Backend([switch] $Development) {
+    $created = $false
+    if (-not (Test-Path -LiteralPath $venvPython)) {
+        $python = @('python3', 'python', 'py') | Where-Object { Get-Command $_ -ErrorAction SilentlyContinue } | Select-Object -First 1
+        if (-not $python) { throw 'Python 3.10+ was not found. Install it and make sure python is on PATH.' }
+        Invoke-BuildTool $python @('-m', 'venv', 'backend/.venv')
+        $created = $true
     }
+    $marker = 'backend/.venv/.endless-dev-requirements'
+    $needsDevelopment = $Development -and -not (Test-Path -LiteralPath $marker)
+    if ($created -or $InstallDependencies -or $needsDevelopment) {
+        $requirements = if ($Development) { 'backend/requirements-dev.txt' } else { 'backend/requirements.txt' }
+        Invoke-BuildTool $venvPython @('-m', 'pip', 'install', '--disable-pip-version-check', '-r', $requirements)
+        if ($Development) { New-Item -ItemType File -Force -Path $marker | Out-Null }
+    }
+    Write-Host "Backend environment: $(Join-Path $PSScriptRoot 'backend/.venv')" -ForegroundColor Green
+}
+
+function Test-BackendHealth([string] $Url) {
+    try { $response = Invoke-WebRequest -Uri "$Url/api/health" -TimeoutSec 2 }
+    catch { return $false }
+    if ($response.Content -notmatch '"status"\s*:\s*"ok"') {
+        throw 'Port 8000 is serving an unexpected application. Stop that server before starting this backend.'
+    }
+    return $true
+}
+
+function Start-Backend {
+    $apiUrl = 'http://127.0.0.1:8000'
+    if (Test-BackendHealth $apiUrl) {
+        Write-Host "Using running backend: $apiUrl" -ForegroundColor Green
+        return
+    }
+    if (-not (Test-Path -LiteralPath $venvPython)) { Install-Backend }
+
+    $logDirectory = Join-Path $PSScriptRoot 'build/logs'
+    New-Item -ItemType Directory -Path $logDirectory -Force | Out-Null
+    $processOptions = @{
+        FilePath = Join-Path $PSScriptRoot $venvPython
+        ArgumentList = @('-m', 'uvicorn', 'app.main:app', '--app-dir', '.', '--host', '127.0.0.1', '--port', '8000')
+        WorkingDirectory = Join-Path $PSScriptRoot 'backend'
+        RedirectStandardOutput = Join-Path $logDirectory 'backend.log'
+        RedirectStandardError = Join-Path $logDirectory 'backend-error.log'
+        PassThru = $true
+    }
+    if ($IsWindows) { $processOptions.WindowStyle = 'Hidden' }
+    $backendProcess = Start-Process @processOptions
+    $deadline = [DateTime]::UtcNow.AddSeconds(30)
+    try {
+        while (-not (Test-BackendHealth $apiUrl)) {
+            if ($backendProcess.HasExited) { throw "Backend exited. See $logDirectory/backend-error.log." }
+            if ([DateTime]::UtcNow -ge $deadline) { throw "Backend did not become ready in 30 seconds. See $logDirectory/backend-error.log." }
+            Start-Sleep -Milliseconds 250
+        }
+        Write-Host "Backend ready: $apiUrl (PID $($backendProcess.Id))" -ForegroundColor Green
+    }
+    catch {
+        if (-not $backendProcess.HasExited) { Stop-Process -Id $backendProcess.Id -ErrorAction SilentlyContinue }
+        throw
+    }
+}
+
+function Invoke-Tests {
+    Install-WebDependencies
+    Invoke-BuildTool $npm @('--prefix', 'web', 'run', 'typecheck')
+    Invoke-BuildTool $npm @('--prefix', 'web', 'test')
+    Install-Backend -Development
+    Push-Location 'backend'
+    try {
+        # Live-database tests skip themselves unless their server settings are present.
+        Invoke-BuildTool (Join-Path $PSScriptRoot $venvPython) @('-m', 'unittest', 'discover', '-s', 'tests', '-v')
+    }
+    finally { Pop-Location }
+    if ($hostPlatform -eq 'Windows' -and (Get-Command 'dotnet' -ErrorAction SilentlyContinue)) {
+        Invoke-BuildTool 'dotnet' @('run', '--project', 'hosts/windows.tests/HostTests.csproj', '--nologo')
+    }
+    Write-Host 'All tests passed.' -ForegroundColor Green
 }
 
 # Resolve every project path relative to this script, regardless of caller cwd.
 Push-Location -LiteralPath $PSScriptRoot
 try {
+    if ($Target -eq 'Test') {
+        if ($Start) { throw '-Start is only supported for application build targets.' }
+        Invoke-Tests
+        return
+    }
+    if ($Target -eq 'Backend') {
+        Install-Backend
+        if ($Start) { Start-Backend }
+        return
+    }
+
     if ($buildNative) {
         if ($selectedPlatform -ne $hostPlatform) {
             throw "Build the $selectedPlatform host on $selectedPlatform. This machine runs $hostPlatform; native cross-compilation is not configured. Use -Target React to build only the shared frontend."
@@ -224,28 +253,18 @@ try {
     }
 
     if ($buildReact -or $Start) {
-        if ($buildReact) { Require-Tool 'go' 'Install Go 1.26.2 or newer to compile the WebAssembly engine.' }
-        Require-Tool 'node' 'Install a Node.js version supported by web/package.json and Vite.'
-        $npm = if ($IsWindows) { 'npm.cmd' } else { 'npm' }
-        Require-Tool $npm 'Install Node.js with npm.'
-        if ($InstallDependencies -or -not (Test-Path -LiteralPath 'web/node_modules')) {
-            Invoke-BuildTool $npm @('--prefix', 'web', 'ci')
-        }
+        Install-WebDependencies
         if ($buildReact) {
-            $script = if ($desktopBundle) { 'build:desktop' } else { 'build' }
-            Invoke-BuildTool $npm @('--prefix', 'web', 'run', $script)
-            $kind = if ($desktopBundle) { 'desktop' } else { 'browser' }
-            Write-Host "React output ($kind bundle): $(Join-Path $PSScriptRoot 'web/dist')" -ForegroundColor Green
+            Invoke-BuildTool $npm @('--prefix', 'web', 'run', 'build')
+            Write-Host "React output: $(Join-Path $PSScriptRoot 'web/dist')" -ForegroundColor Green
         }
     }
 
     if ($buildNative) {
+        # With -Start the host loads the Vite server, so the static bundle is optional.
         if (-not $Start -and -not (Test-Path -LiteralPath 'web/dist/index.html')) {
-            throw 'React output is missing. Run ./build.ps1 -Target Desktop first, or use -Target All.'
+            throw 'React output is missing. Run ./build.ps1 -Target React first, or use -Target All.'
         }
-        if (-not $Start) { Assert-DesktopBundle }
-        Require-Tool 'go' 'Install Go 1.26.2 or newer to build the licensing helper.'
-        $helper = Build-LicensingHelper $selectedPlatform $Configuration
         $nativeConfig = $Configuration.ToLowerInvariant()
         switch ($selectedPlatform) {
             'Windows' {
@@ -255,7 +274,6 @@ try {
             'macOS' {
                 Invoke-BuildTool 'swift' @('build', '--package-path', 'hosts/macos', '--configuration', $nativeConfig)
                 $output = "hosts/macos/.build/$nativeConfig/endless-control-mac"
-                Copy-Item -LiteralPath $helper -Destination "hosts/macos/.build/$nativeConfig/" -Force
             }
             'Linux' {
                 $buildDirectory = "build/linux/$nativeConfig"
@@ -266,7 +284,6 @@ try {
                 Invoke-BuildTool 'meson' $setup
                 Invoke-BuildTool 'meson' @('compile', '-C', $buildDirectory)
                 $output = "$buildDirectory/endless-control"
-                Copy-Item -LiteralPath $helper -Destination "$buildDirectory/" -Force
             }
         }
         Write-Host "Native output: $(Join-Path $PSScriptRoot $output)" -ForegroundColor Green
@@ -276,6 +293,7 @@ try {
     }
 
     if ($Start) {
+        Start-Backend
         $launchArguments = @{}
         if ($buildNative) { $launchArguments.NativeExecutable = Join-Path $PSScriptRoot $output }
         & (Join-Path $PSScriptRoot 'scripts/start-dev.ps1') @launchArguments

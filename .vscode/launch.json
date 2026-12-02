@@ -1,0 +1,73 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Backend: FastAPI (debugpy)",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "uvicorn",
+      "args": ["app.main:app", "--app-dir", ".", "--host", "127.0.0.1", "--port", "8000"],
+      "cwd": "${workspaceFolder}/backend",
+      "python": "${workspaceFolder}/backend/.venv/bin/python",
+      "windows": { "python": "${workspaceFolder}/backend/.venv/Scripts/python.exe" },
+      "console": "internalConsole",
+      "justMyCode": true,
+      "presentation": { "group": "parts", "order": 1 }
+    },
+    {
+      "name": "Web: Vite server",
+      "type": "node",
+      "request": "launch",
+      "program": "${workspaceFolder}/web/node_modules/vite/bin/vite.js",
+      "args": ["--host", "127.0.0.1", "--port", "5173", "--strictPort"],
+      "cwd": "${workspaceFolder}/web",
+      "console": "internalConsole",
+      "skipFiles": ["<node_internals>/**"],
+      "presentation": { "group": "parts", "order": 2 }
+    },
+    {
+      "name": "Desktop: native host",
+      "type": "coreclr",
+      "request": "launch",
+      "program": "${workspaceFolder}/hosts/windows/bin/Debug/net10.0-windows/WindowsHost.dll",
+      "cwd": "${workspaceFolder}",
+      "console": "internalConsole",
+      "justMyCode": true,
+      "preLaunchTask": "desktop: wait for Vite and backend",
+      "env": {
+        "ENDLESS_CONTROL_WEB_URL": "http://127.0.0.1:5173",
+        "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS": "--remote-debugging-port=9222",
+        "WEBVIEW2_USER_DATA_FOLDER": "${workspaceFolder}/build/debug/webview-profile"
+      },
+      "presentation": { "hidden": true }
+    },
+    {
+      "name": "Desktop: web (embedded WebView2)",
+      "type": "msedge",
+      "request": "attach",
+      "address": "127.0.0.1",
+      "port": 9222,
+      "useWebView": true,
+      "urlFilter": "http://127.0.0.1:5173/*",
+      "webRoot": "${workspaceFolder}/web",
+      "sourceMaps": true,
+      "timeout": 60000,
+      "preLaunchTask": "desktop: wait for WebView2",
+      "presentation": { "hidden": true }
+    }
+  ],
+  "compounds": [
+    {
+      "name": "Endless Control: debug desktop (native + web + backend)",
+      "configurations": [
+        "Backend: FastAPI (debugpy)",
+        "Web: Vite server",
+        "Desktop: native host",
+        "Desktop: web (embedded WebView2)"
+      ],
+      "preLaunchTask": "desktop: prepare debug",
+      "stopAll": true,
+      "presentation": { "order": 1 }
+    }
+  ]
+}

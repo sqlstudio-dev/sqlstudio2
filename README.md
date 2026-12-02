@@ -135,6 +135,17 @@ All three hosts behave the same way:
 
 ## Development
 
+### Debug the desktop app in VS Code (Windows)
+
+Open `ext/endless.editor` as the VS Code folder, install the recommended extensions (C#, Python, Python Debugger), and start **Endless Control: debug desktop (native + web + backend)** from Run and Debug (F5). It creates `backend/.venv` if needed, builds the Windows host in Debug, then starts and attaches to:
+
+- the FastAPI backend under debugpy (port 8000),
+- the Vite dev server (port 5173),
+- the native host (C#), loading Vite through `ENDLESS_CONTROL_WEB_URL`,
+- the page inside WebView2 (TypeScript breakpoints, through remote debugging port 9222).
+
+Stopping the session stops all four. If a port is still taken by an earlier run, `pwsh ./build.ps1 -Stop` stops this workspace's app, Vite and backend; add `-WhatIf` to `scripts/stop-dev.ps1` to only list them. `Backend: FastAPI (debugpy)` and `Web: Vite server` can also be launched on their own. `pwsh ./build.ps1 -Help` lists the build targets, including `Backend` (venv) and `Test` (web, backend and host tests).
+
 To work on the React page in a browser with hot reload:
 
 ```sh

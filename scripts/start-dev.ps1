@@ -27,7 +27,8 @@ param([string] $NativeExecutable)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $workspacePath = Split-Path -Parent $PSScriptRoot
-$devUrl = 'http://127.0.0.1:5174'
+$devPort = 5173
+$devUrl = "http://127.0.0.1:$devPort"
 $server = $null
 $previousUrl = $env:ENDLESS_CONTROL_WEB_URL
 
@@ -37,7 +38,7 @@ function Test-DevServer {
     }
     catch { return $false }
     if ($response.Content -notmatch '/@vite/client' -or $response.Content -notmatch 'SQL Notebook \| Endless Control') {
-        throw "Port 5173 is serving another application. Stop that server before starting this notebook."
+        throw "Port $devPort is serving another application. Stop that server before starting this notebook."
     }
     return $true
 }
@@ -48,10 +49,10 @@ try {
         New-Item -ItemType Directory -Path $logDirectory -Force | Out-Null
         $nodePath = (Get-Command node -ErrorAction Stop).Source
         $vitePath = Join-Path $workspacePath 'web/node_modules/vite/bin/vite.js'
-        if (-not (Test-Path -LiteralPath $vitePath)) { throw 'Vite is missing. Run ./scripts/build.ps1 -InstallDependencies -Start.' }
+        if (-not (Test-Path -LiteralPath $vitePath)) { throw 'Vite is missing. Run ./build.ps1 -InstallDependencies -Start.' }
         $processOptions = @{
             FilePath = $nodePath
-            ArgumentList = @('"' + $vitePath + '"', '--host', '127.0.0.1', '--port', '5173', '--strictPort')
+            ArgumentList = @('"' + $vitePath + '"', '--host', '127.0.0.1', '--port', "$devPort", '--strictPort')
             WorkingDirectory = Join-Path $workspacePath 'web'
             RedirectStandardOutput = Join-Path $logDirectory 'vite.log'
             RedirectStandardError = Join-Path $logDirectory 'vite-error.log'
