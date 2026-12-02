@@ -1,0 +1,95 @@
+/*
+ * Copyright (c) 2026 dev4fun. All rights reserved.
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License, version 2.0,
+ * as published by the Free Software Foundation.
+ *
+ * This program is designed to work with certain software (including
+ * but not limited to OpenSSL) that is licensed under separate terms, as
+ * designated in a particular file or component or in included license
+ * documentation.  The authors of MySQL hereby grant you an additional
+ * permission to link the program and your derivative works with the
+ * separately licensed software that they have either included with
+ * the program or referenced in the documentation.
+ * This program is distributed in the hope that it will be useful,  but
+ * WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See
+ * the GNU General Public License, version 2.0, for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program; if not, write to the Free Software Foundation, Inc.,
+ * 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+using EndlessControl.Windows;
+using System.Text.Json.Nodes;
+
+internal static class Program
+{
+    private static int _failures;
+
+    private static void Check(bool condition, string message)
+    {
+        if (condition) return;
+        _failures++;
+        Console.Error.WriteLine("FAIL: " + message);
+    }
+
+    private static int Main()
+    {
+        GeometryTests();
+        WorkspaceTests();
+        if (_failures > 0) return 1;
+        Console.WriteLine("PASS: window geometry, disconnected displays and workspace.json.");
+        return 0;
+    }
+
+    // The main window's remembered geometry, on displays that come and go.
+    private static void GeometryTests()
+    {
+        var laptop = new Rectangle(0, 0, 1536, 824);
+        var external = new Rectangle(1536, -200, 2560, 1400);
+        var saved = new WindowGeometry(new Rectangle(1800, 50, 1600, 950), true);
+        Check(WindowGeometry.Parse(JsonNode.Parse(saved.ToJson("DISPLAY2").ToJsonString())) == saved, "Geometry survives saving and loading.");
+        foreach (var bad in new[] { "{}", "{\"x\":1,\"y\":1,\"width\":5,\"height\":900}", "{\"x\":\"1\",\"y\":1,\"width\":500,\"height\":900}", "{\"x\":1e9,\"y\":1,\"width\":500,\"height\":900}", "[]" })
+            Check(WindowGeometry.Parse(JsonNode.Parse(bad)) is null, "Implausible geometry is ignored: " + bad);
+        Check(WindowGeometry.Parse(null) is null, "Missing geometry is ignored.");
+
+        Check(WindowGeometry.Fit(saved.Bounds, [laptop, external]) == saved.Bounds, "A window on a connected display stays.");
+        Check(laptop.Contains(WindowGeometry.Fit(saved.Bounds, [laptop])), "A window of a disconnected display moves into the remaining one and fits it.");
+        Check(laptop.Contains(WindowGeometry.Fit(new Rectangle(100, -500, 800, 600), [laptop])), "A title bar above the display is brought back.");
+        var straddling = new Rectangle(1300, 100, 900, 600);
+        Check(WindowGeometry.Fit(straddling, [laptop, external]) == straddling, "A window across two displays stays.");
+        Check(WindowGeometry.Fit(new Rectangle(0, 0, 5000, 5000), [laptop]).Size == laptop.Size, "A window never exceeds its display.");
+    }
+
+    private static void WorkspaceTests()
+    {
+        var folder = Path.Combine(Path.GetTempPath(), "endless-control-host-tests-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var store = new WorkspaceStore(Path.Combine(folder, "nested", "workspace.json"));
+            Check(store.Load().Count == 0, "A missing workspace reads as empty.");
+
+            Check(store.Save("other", new JsonObject { ["kept"] = true }), "A section is written, creating the folder.");
+            var geometry = new WindowGeometry(new Rectangle(10, 20, 900, 700), false);
+            Check(store.Save("mainWindow", geometry.ToJson("DISPLAY1")), "The main window is written.");
+            var loaded = store.Load();
+            Check(WindowGeometry.Parse(loaded["mainWindow"]) == geometry, "The main window survives a round trip.");
+            Check(loaded["other"]?["kept"]?.GetValue<bool>() == true, "Writing one section keeps the others.");
+            Check(!File.Exists(store.FilePath + ".tmp"), "No temporary file is left behind.");
+
+            File.WriteAllText(store.FilePath, "{ not json");
+            Check(store.Load().Count == 0, "A damaged workspace reads as empty.");
+            File.WriteAllText(store.FilePath, "[1, 2]");
+            Check(store.Load().Count == 0, "A workspace that is not an object reads as empty.");
+            Check(store.Save("mainWindow", geometry.ToJson("DISPLAY1")) && WindowGeometry.Parse(store.Load()["mainWindow"]) == geometry,
+                "A damaged workspace is replaced on the next save.");
+        }
+        finally
+        {
+            if (Directory.Exists(folder)) Directory.Delete(folder, recursive: true);
+        }
+    }
+}

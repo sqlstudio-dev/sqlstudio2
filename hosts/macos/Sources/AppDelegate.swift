@@ -26,8 +26,12 @@ import AppKit
 import WebKit
 
 @main
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate {
     private var window: NSWindow?
+    private var webView: WKWebView?
+    private let settings = HostSettings()
+    // The page the window shows. Only it (or files beside it) may be shown; anything else goes to the browser or nowhere.
+    private var trustedPage: URL?
 
     static func main() {
         let app = NSApplication.shared
@@ -41,40 +45,84 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let pageURL = resolvePageURL() else {
             let alert = NSAlert()
             alert.messageText = "React app not found"
-            alert.informativeText = "Build it with `npm --prefix web run build` from the project root."
+            alert.informativeText = "Build it with `npm --prefix web run build` from the project root. "
+                + "ENDLESS_CONTROL_WEB_URL, when set, must be an HTTP or HTTPS URL on this computer (localhost)."
             alert.runModal()
             NSApp.terminate(nil)
             return
         }
+        trustedPage = pageURL
+        // The web app is always dark (web/src/console.css); the window and the page background match it.
+        NSApp.appearance = NSAppearance(named: .darkAqua)
 
         let webView = WKWebView(frame: .zero)
-        if pageURL.isFileURL {
-            webView.loadFileURL(pageURL, allowingReadAccessTo: pageURL.deletingLastPathComponent())
-        } else {
-            webView.load(URLRequest(url: pageURL))
-        }
+        webView.navigationDelegate = self
+        webView.uiDelegate = self
+        webView.underPageBackgroundColor = HostSettings.surface
+        self.webView = webView
 
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1120, height: 760),
+            contentRect: NSRect(origin: .zero, size: HostSettings.defaultSize),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
         )
         window.title = "Endless Control"
         window.minSize = NSSize(width: 720, height: 520)
+        window.backgroundColor = HostSettings.surface
+        window.isReleasedWhenClosed = false
         window.center()
         window.contentView = webView
-        window.makeKeyAndOrderFront(nil)
         self.window = window
+        // Shown in its saved place, so it never jumps after appearing.
+        settings.restore(window)
+
+        if pageURL.isFileURL {
+            webView.loadFileURL(pageURL, allowingReadAccessTo: pageURL.deletingLastPathComponent())
+        } else {
+            webView.load(URLRequest(url: pageURL))
+        }
+        window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func applicationWillTerminate(_ notification: Notification) { settings.flush() }
+
+    // --- trusted page and navigation ---
+
+    private func isTrusted(_ url: URL?) -> Bool {
+        guard let url = url, let page = trustedPage else { return false }
+        if page.isFileURL {
+            return url.isFileURL && url.standardizedFileURL.path.hasPrefix(page.deletingLastPathComponent().standardizedFileURL.path + "/")
+        }
+        return url.scheme == page.scheme && url.host == page.host && url.port == page.port
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        let url = navigationAction.request.url
+        if isTrusted(url) || url?.absoluteString == "about:blank" || url?.absoluteString == "about:srcdoc" {
+            decisionHandler(.allow)
+            return
+        }
+        decisionHandler(.cancel)
+        if let url = url, url.scheme == "https" { NSWorkspace.shared.open(url) }
+    }
+
+    // Links that would open a new window go to the system browser instead.
+    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+                 for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        if let url = navigationAction.request.url, url.scheme == "https" { NSWorkspace.shared.open(url) }
+        return nil
     }
 
     private func resolvePageURL() -> URL? {
         if let developmentURL = ProcessInfo.processInfo.environment["ENDLESS_CONTROL_WEB_URL"],
            !developmentURL.isEmpty {
+            // A development server runs on this computer; the host never shows a remote page as the app.
             guard let url = URL(string: developmentURL),
                   ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
-                  url.host != nil else { return nil }
+                  ["localhost", "127.0.0.1", "::1"].contains(url.host ?? "") else { return nil }
             return url
         }
         let fileManager = FileManager.default

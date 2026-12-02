@@ -96,6 +96,12 @@ dotnet run --project hosts/windows/WindowsHost.csproj
 
 The project copies `web/dist` into the app output directory. WebView2 NuGet references provide the host SDK; the Evergreen WebView2 Runtime must be installed on the machine running the app.
 
+Host unit tests (window geometry on changing displays and `workspace.json` handling):
+
+```powershell
+dotnet run --project hosts/windows.tests/HostTests.csproj
+```
+
 ### macOS
 
 Requires Xcode Command Line Tools and Swift 5.9 or newer. The app uses Apple's built-in WKWebView.
@@ -115,6 +121,17 @@ meson compile -C build/linux
 ```
 
 If the bundle lives elsewhere, set `ENDLESS_CONTROL_WEB_ROOT` to the directory containing `index.html` before launching the macOS or Linux host. Windows loads the bundle copied beside its executable.
+
+### Host behavior
+
+All three hosts behave the same way:
+
+- **Trusted page only.** The web view shows the packaged app, or the development server named by `ENDLESS_CONTROL_WEB_URL`, which must be an HTTP(S) URL on this computer (`localhost`, `127.0.0.1` or `::1`). Navigation to any other page is blocked; `https` links and links that would open a new window go to the system browser.
+- **Remembered window.** The main window's place, size and maximized/full-screen state are saved to the `mainWindow` section of `workspace.json` and restored on the next launch. A window saved on a display that is no longer connected moves onto a remaining one. Linux keeps only size and state, because GTK 4 does not let applications position windows.
+  - Windows: `%APPDATA%\EndlessControl\workspace.json`
+  - macOS: `~/Library/Application Support/EndlessControl/workspace.json`
+  - Linux: `$XDG_CONFIG_HOME/endless-control/workspace.json` (usually `~/.config`)
+- **Dark chrome.** The title bar and the web view background match the app's dark theme, so the window does not flash white while it loads.
 
 ## Development
 

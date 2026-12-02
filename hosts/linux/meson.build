@@ -24,10 +24,12 @@ project('endless-control-linux', 'c', version: '1.0.0', default_options: ['c_std
 
 gtk = dependency('gtk4')
 webkit = dependency('webkitgtk-6.0')
+math = meson.get_compiler('c').find_library('m', required: false)
 
 executable(
   'endless-control',
   'main.c',
-  dependencies: [gtk, webkit],
+  'settings.c',
+  dependencies: [gtk, webkit, math],
   install: false,
 )
