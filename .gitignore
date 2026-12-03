@@ -32,6 +32,9 @@ hosts/macos/.build/
 backend/.venv/
 backend/connection.json
 backend/connection.json.tmp
+backend/modeling.json
+backend/modeling.json.tmp
+backend/model-recovery/
 __pycache__/
 *.pyc
 .env

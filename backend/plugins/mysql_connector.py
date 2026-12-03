@@ -226,6 +226,11 @@ class MySqlConnector(ConnectorPlugin):
     def table_designer(self) -> MySqlDesigner | None:
         return self._designer
 
+    def modeling_versions(self) -> tuple[dict[str, str], ...]:
+        return tuple({"id": version, "label": label} for version, label in (
+            ("mysql-8.4", "MySQL 8.4 LTS"), ("mysql-8.0", "MySQL 8.0"), ("mysql-5.7", "MySQL 5.7"),
+            ("mariadb-11.4", "MariaDB 11.4"), ("mariadb-10.11", "MariaDB 10.11"), ("mariadb-10.6", "MariaDB 10.6")))
+
     def metadata_failure(self, error: BaseException) -> str:
         code = error.args[0] if pymysql is not None and isinstance(error, pymysql.Error) and error.args else None
         if code in ACCESS_DENIED:

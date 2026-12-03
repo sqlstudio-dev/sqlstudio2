@@ -353,6 +353,39 @@ Passwords are never part of a design.
 - **UNIQUE constraints and unique indexes are told apart in the metadata.** Drop uses `ALTER TABLE … DROP CONSTRAINT` or `DROP INDEX` accordingly.
 - **Live time-series queries** use the shared plugin interface: windowed `TOP (n)` queries and `DATEDIFF_BIG` buckets (SQL Server 2016+). Averages are computed as float.
 
+### Database Modeling
+
+The **Database Modeling** activity (the connected-tables icon in the rail) is a workspace of its own. It needs no
+connection, and switching between it and Connections keeps each workspace's tabs.
+
+**Home**
+- **New Model:** asks for a name, description, author, target engine and version, default schema, and folder.
+  - Engines and versions come from installed plugins that declare `modeling_versions()` and a table designer: today MySQL/MariaDB and SQL Server.
+- **Open Model:** lists the models folder, or takes a typed path.
+- **Import:** reads a `.sqlmodel` file and saves a copy in the models folder.
+- **Recent models:** shown as cards with engine, version, counts, modification date and path. Each card can Open, Rename, Duplicate, Export, Reveal in File Manager, Remove from Recents (the file stays) and Delete File (after confirmation).
+- **Unreadable models:** a missing or damaged recent model stays listed with the reason.
+
+**Files**
+- Models are versioned JSON `.sqlmodel` files (version 1): model metadata, target engine and version, schemas with tables (in the table designer's draft format), and diagrams. Every object has a stable id.
+- Files never contain connection details or passwords.
+- Writes are atomic: a synced temporary file replaces the target.
+- A save based on an older revision than the file's is refused, so another window's save is never overwritten; Save As keeps both.
+- Unsaved changes are autosaved as recovery copies and offered when the model opens again.
+- The models folder defaults to `Documents/Endless Models`; `ENDLESS_MODELS_DIR` overrides it.
+- Recents are kept in `backend/modeling.json` (`ENDLESS_MODELING_FILE`) and recovery copies in `backend/model-recovery/`.
+- The desktop hosts have no native file dialog bridge yet, so paths are typed or chosen from the models folder.
+
+**Model tabs**
+- Each open model shows its properties, schemas (add, rename, remove when empty, set default) and diagrams (add, rename, remove).
+- Save is Ctrl/Cmd+S and Save As is Ctrl/Cmd+Shift+S; Export downloads the model, including unsaved changes.
+- Closing a model with unsaved changes asks Save, Discard or Cancel.
+- Open models are reopened at start; reopening never runs anything.
+- The diagram canvas, table editing in models, relationships and reverse and forward engineering are later milestones of [the modeling task](doc/sql_editor_task/database_modeling_tasks.md).
+
+API: `GET /api/models` (home: folder, recents, engines), `GET /api/models/files`, `POST /api/models` (create), and
+`POST /api/models/{open,read,save,save-as,rename,duplicate,import,delete,reveal,recents/remove,recovery/discard}`, `PUT /api/models/recovery`.
+
 ### Time series, statistics, and live queries
 
 Every result set is shown inside a tab strip: **Data Grid** (the unchanged table), **Time Series**, **Statistics**, and **Visualize**. The grid is never replaced automatically; the other tabs light up when the result looks like time-series data and otherwise offer a manual column mapping.

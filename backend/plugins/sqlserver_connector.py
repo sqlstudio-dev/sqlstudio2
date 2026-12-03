@@ -244,6 +244,11 @@ class SqlServerConnector(ConnectorPlugin):
     def table_designer(self) -> SqlServerDesigner | None:
         return self._designer
 
+    def modeling_versions(self) -> tuple[dict[str, str], ...]:
+        return tuple({"id": version, "label": label} for version, label in (
+            ("2022", "SQL Server 2022 (16.x)"), ("2019", "SQL Server 2019 (15.x)"), ("2017", "SQL Server 2017 (14.x)"),
+            ("2016", "SQL Server 2016 (13.x)")))
+
     def metadata(self, connection: Any, request: MetadataRequest) -> MetadataPage:
         pattern = like_pattern(request.filter)
         if request.kind in _LIST_QUERIES:

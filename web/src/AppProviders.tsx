@@ -25,8 +25,9 @@
 import type { ReactNode } from 'react';
 import { ConnectionsProvider } from './context/ConnectionsContext';
 import { WorkspacesProvider } from './context/WorkspacesContext';
+import { ModelingProvider } from './modeling/ModelingContext';
 
-/** Shared connections first; every tool's workspace builds on them. */
+/** Shared connections first; every tool's workspace builds on them. Modeling needs no connection and sits beside them. */
 export function AppProviders({ children }: { children: ReactNode }) {
-  return <ConnectionsProvider><WorkspacesProvider>{children}</WorkspacesProvider></ConnectionsProvider>;
+  return <ConnectionsProvider><WorkspacesProvider><ModelingProvider>{children}</ModelingProvider></WorkspacesProvider></ConnectionsProvider>;
 }

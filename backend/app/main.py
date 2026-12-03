@@ -27,11 +27,13 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.connections import create_connections_router
+from app.api.models import create_models_router
 from app.api.sql import create_sql_router
 from app.database.config import DatabaseConnectionConfig
 from app.database.connection_import import discover_connections_xml, parse_connections_xml
 from app.database.connection_store import ConnectionStore, default_connections_file
 from app.database.session_manager import SessionManager
+from app.modeling.model_library import ModelLibrary, default_models_dir, default_state_file
 from app.plugins.loader import load_plugins
 
 log = logging.getLogger("endless.startup")
@@ -71,9 +73,10 @@ async def lifespan(_: FastAPI):
 app = FastAPI(title="Endless Control SQL API", version="1.0.0", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173",
                                                 "http://localhost:5174", "http://127.0.0.1:5174", "https://appassets.example"],
-                   allow_methods=["GET", "POST", "DELETE", "OPTIONS"], allow_headers=["Content-Type"])
+                   allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"], allow_headers=["Content-Type"])
 app.include_router(create_connections_router(store, plugins))
 app.include_router(create_sql_router(session_manager))
+app.include_router(create_models_router(ModelLibrary(default_state_file(), default_models_dir()), plugins))
 
 
 @app.get("/api/health")

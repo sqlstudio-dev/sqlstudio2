@@ -190,9 +190,19 @@ class ConnectorPlugin(ABC):
         """The Create Table support of this engine (see app/plugins/table_designer.py), or ``None`` without it."""
         return None
 
+    # -- optional offline modeling ----------------------------------------------------------------------------------
+
+    def modeling_versions(self) -> tuple[dict[str, str], ...]:
+        """Target versions an offline model can declare for this engine (``{"id", "label"}``), newest first; empty without modeling.
+
+        Offline capabilities for a version are resolved without a server; live discovery stays authoritative when connected.
+        """
+        return ()
+
     def to_json(self) -> dict[str, Any]:
         reason = self.availability()
         return {"id": self.id, "name": self.name, "defaultPort": self.default_port, "watermark": self.watermark,
                 "driver": self.driver, "aliases": list(self.aliases), "available": reason is None, "unavailableReason": reason,
                 "capabilities": self.visualization_capabilities(), "schemaBrowser": self.schema_browser(),
-                "tableDesigner": self.table_designer() is not None, "sqlDialect": self.sql_dialect}
+                "tableDesigner": self.table_designer() is not None, "sqlDialect": self.sql_dialect,
+                "modelingVersions": list(self.modeling_versions())}
