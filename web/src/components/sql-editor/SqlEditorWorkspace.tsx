@@ -22,18 +22,22 @@
  * 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
-import { useId, useReducer, useRef, useState, type KeyboardEvent } from 'react';
-import { Database, FileCode2, Plus, Settings2, X } from 'lucide-react';
+import { lazy, Suspense, useId, useReducer, useRef, useState, type KeyboardEvent } from 'react';
+import { Database, FileCode2, Plus, Settings2, Table2, X } from 'lucide-react';
 import { useConnections } from '../../hooks/useConnections';
 import { useSqlWorkspace } from '../../hooks/useWorkspaces';
 import { pluginFor } from '../../reducers/connectionsReducer';
-import type { SqlDocument } from '../../reducers/sqlWorkspaceReducer';
-import { parseScript } from '../../sql/statements';
-import { SchemaExplorer, type ExplorerActions } from '../schema/SchemaExplorer';
+import { activeDocument, activeQueryDocument, hasUnsavedWork, type SqlDocument } from '../../reducers/sqlWorkspaceReducer';
+import { sqlApi } from '../../api/sqlApi';
+import { dialectFor } from '../../sql/dialects';
+import { SchemaExplorer, type ExplorerActions, type RevealRequest } from '../schema/SchemaExplorer';
 import { Modal } from '../ui/Modal';
 import { SqlEditor } from './SqlEditor';
 import type { CodeEditorHandle } from './CodeEditor';
 import { WorkspaceToolbar } from '../workspace/WorkspaceToolbar';
+
+// The designer is loaded the first time a table design is shown.
+const TableDesigner = lazy(() => import('../table-designer/TableDesigner').then((module) => ({ default: module.TableDesigner })));
 
 type NavigatorTab = 'schemas' | 'administration';
 interface EditorLayout {
@@ -91,36 +95,68 @@ export function SqlEditorWorkspace() {
   const workspace = useSqlWorkspace();
   const { state, metadata } = workspace;
   const { state: { plugins } } = useConnections();
-  const schemaBrowser = pluginFor(plugins, state.connection)?.schemaBrowser === true;
+  const plugin = pluginFor(plugins, state.connection);
+  const schemaBrowser = plugin?.schemaBrowser === true;
+  const dialect = dialectFor(plugin);
+  const [reveal, setReveal] = useState<RevealRequest | null>(null);
+  const active = activeDocument(state);
   const editorRef = useRef<CodeEditorHandle>(null);
   const [closing, setClosing] = useState<SqlDocument | null>(null);
   const [layout, dispatch] = useReducer(layoutReducer, { navigator: 'schemas', width: 260, administration: null, view: 'query' });
   const containerRef = useRef<HTMLDivElement>(null);
   const queryTabRef = useRef<HTMLButtonElement>(null);
   const showQuery = () => { if (layout.view !== 'query') dispatch({ type: 'show-query' }); };
+  const designerActions = (sessionId: string): Partial<ExplorerActions> => ({
+    designTable: (schema) => { workspace.openTableDesign(schema); showQuery(); },
+    alterTable: async (schema, table) => {
+      try {
+        const response = await sqlApi.tableDefinition(sessionId, schema, table);
+        if (response.type === 'error') return response.error.message;
+        workspace.openTableDesign(schema, response.definition);
+        showQuery();
+        return null;
+      } catch (error) { return error instanceof Error ? error.message : 'The table could not be read.'; }
+    },
+    tableDdl: async (schema, table) => {
+      try {
+        const response = await sqlApi.tableDdl(sessionId, schema, table);
+        return response.type === 'error' ? { error: response.error.message } : { script: response.script };
+      } catch (error) { return { error: error instanceof Error ? error.message : 'The DDL could not be read.' }; }
+    },
+    renameTable: async (schema, table, newName) => {
+      try {
+        const response = await sqlApi.renameTable(sessionId, schema, table, newName);
+        return response.type === 'error' ? { error: response.error.message }
+          : { script: response.script ?? response.statements.join('\n\n'), issues: response.issues.map((issue) => issue.message),
+            warnings: (response.warnings ?? []).map((warning) => warning.message) };
+      } catch (error) { return { error: error instanceof Error ? error.message : 'The rename could not be planned.' }; }
+    },
+  });
   const explorerActions: ExplorerActions = {
     // A new document each time, so explorer actions never overwrite SQL the user wrote.
     openQuery: (sql, run) => {
       const documentId = workspace.openDocument(sql);
       showQuery();
       if (!run) return Promise.resolve();
-      const statements = parseScript(sql).statements;
-      if (!statements.length || statements.some((statement) => statement.problem)) return Promise.resolve();
-      return workspace.run({ documentId, statements: statements.map((statement) => statement.text), sql });
+      const script = dialect.script(sql);
+      if ('error' in script || !script.statements.length) return Promise.resolve();
+      return workspace.run({ documentId, statements: script.statements, sql }).then(() => undefined);
     },
+    // Only plugins that declare a table designer get it; others keep the CREATE TABLE template and SHOW CREATE.
+    ...(plugin?.tableDesigner && state.session ? designerActions(state.session.sessionId) : {}),
     insert: (text) => {
       showQuery();
       // The active document's editor inserts at its caret, which it keeps while focus is in the explorer.
+      const query = activeQueryDocument(state);
+      if (!query) return;
+      if (query.id !== state.activeDocumentId) workspace.activateDocument(query.id);
       if (editorRef.current) editorRef.current.insert(text);
-      else {
-        const active = state.documents.find((document) => document.id === state.activeDocumentId);
-        workspace.setSql(`${active?.sql ?? ''}${active?.sql && !/\s$/.test(active.sql) ? ' ' : ''}${text}`);
-      }
+      else workspace.setSql(`${query.sql}${query.sql && !/\s$/.test(query.sql) ? ' ' : ''}${text}`, query.id);
     },
   };
   const requestClose = (document: SqlDocument) => {
     if (document.executions.some((execution) => execution.status === 'pending')) return;
-    if (document.sql.trim()) setClosing(document);
+    if (hasUnsavedWork(document)) setClosing(document);
     else workspace.closeDocument(document.id);
   };
   const id = useId();
@@ -136,7 +172,7 @@ export function SqlEditorWorkspace() {
       <section className={`navigator-content${schemaBrowser && metadata ? ' navigator-fill' : ''}`} role="tabpanel" id={`${id}-schemas-panel`} aria-labelledby={`${id}-schemas-tab`} hidden={layout.navigator !== 'schemas'}>
         <h2><Database size={14} /> Schemas</h2>
         {schemaBrowser && metadata
-          ? <SchemaExplorer workspace={workspace} store={metadata} actions={explorerActions} />
+          ? <SchemaExplorer workspace={workspace} store={metadata} actions={explorerActions} dialect={dialect} reveal={reveal} />
           : <>
             {connection?.database && <div className="configured-schema"><Database size={14} /><span>{connection.database}</span><small>configured</small></div>}
             <div className="navigator-empty">
@@ -194,7 +230,8 @@ export function SqlEditorWorkspace() {
             <button ref={document.id === state.activeDocumentId ? queryTabRef : undefined} type="button" role="tab" id={`${id}-query-tab-${document.id}`}
               aria-controls={`${id}-query-panel`} aria-selected={selected} tabIndex={selected || (layout.view !== 'query' && document.id === state.activeDocumentId) ? 0 : -1}
               onClick={() => { workspace.activateDocument(document.id); dispatch({ type: 'show-query' }); }}>
-              <FileCode2 size={14} /> {document.title}{running ? ' (running)' : ''}
+              {document.kind === 'table' ? <Table2 size={14} /> : <FileCode2 size={14} />} {document.title}{running ? ' (running)' : ''}
+              {document.kind === 'table' && hasUnsavedWork(document) && <span className="unsaved-marker" aria-label="unsaved changes" title="Unsaved changes">•</span>}
             </button>
             <button type="button" className="editor-tab-close" aria-label={`Close ${document.title}`} tabIndex={-1} disabled={running}
               title={running ? 'A query is running in this document.' : `Close ${document.title}`} onClick={() => requestClose(document)}><X size={12} /></button>
@@ -213,7 +250,14 @@ export function SqlEditorWorkspace() {
       <button type="button" className="icon-button" aria-label="New query" title="New query" onClick={() => { workspace.openDocument(); showQuery(); }}><Plus size={14} /></button>
       </div>
       {layout.view === 'query'
-        ? <div className="editor-document-panel" role="tabpanel" id={`${id}-query-panel`} aria-labelledby={`${id}-query-tab-${state.activeDocumentId}`}><SqlEditor editorRef={editorRef} /></div>
+        ? <div className="editor-document-panel" role="tabpanel" id={`${id}-query-panel`} aria-labelledby={`${id}-query-tab-${state.activeDocumentId}`}>
+          {/* The query editor stays mounted behind a design so every query document keeps its undo history. */}
+          <div className="editor-document-view" hidden={active.kind !== 'query'}><SqlEditor editorRef={editorRef} /></div>
+          {active.kind === 'table' && <Suspense fallback={<p className="sql-editor-empty" role="status">Loading the table designer…</p>}>
+            <TableDesigner key={active.id} document={active}
+              onApplied={(schema, table) => setReveal((previous) => ({ schema, table, token: (previous?.token ?? 0) + 1 }))} />
+          </Suspense>}
+        </div>
         : <div className="editor-document-panel" role="tabpanel" id={`${id}-admin-document-panel`} aria-labelledby={`${id}-admin-document-tab`}>
           <WorkspaceToolbar>{null}</WorkspaceToolbar>
           <main className="administration-page">
@@ -236,7 +280,9 @@ export function SqlEditorWorkspace() {
         </div>}
     </div>
     {closing && <Modal title={`Close ${closing.title}?`} onClose={() => setClosing(null)}
-      description="This query document has SQL text. Closing it discards the text and its results; the database session stays open.">
+      description={closing.kind === 'table'
+        ? 'This table design has changes that were not applied. Closing it discards them; nothing is changed on the server.'
+        : 'This query document has SQL text. Closing it discards the text and its results; the database session stays open.'}>
       <div className="dialog-actions">
         <button type="button" className="secondary-button" onClick={() => setClosing(null)}>Keep editing</button>
         <button type="button" className="run-button" onClick={() => { const document = closing; setClosing(null); workspace.closeDocument(document.id); }}>Discard and close</button>

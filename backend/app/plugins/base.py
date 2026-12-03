@@ -30,7 +30,10 @@ startup; the frontend lists loaded plugins as selectable database engines.
 import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
+
+if TYPE_CHECKING:
+    from app.plugins.table_designer import TableDesigner
 
 #: Normalised column kinds used by the frontend for time-series detection.
 COLUMN_KINDS = ("timestamp", "date", "time", "number", "boolean", "string", "binary", "other")
@@ -116,6 +119,8 @@ class ConnectorPlugin(ABC):
     driver: str = ""
     #: Additional connection ``type`` values served by this plugin.
     aliases: tuple[str, ...] = ()
+    #: SQL dialect the editor uses for quoting and generated statements (``mysql``, ``tsql``); ``None`` when it has none.
+    sql_dialect: str | None = None
 
     def availability(self) -> str | None:
         """Return ``None`` when the driver can be used, otherwise a reason."""
@@ -179,8 +184,15 @@ class ConnectorPlugin(ABC):
         """Classify a driver error raised by :meth:`metadata` as one of ``METADATA_FAILURES``."""
         return "failed"
 
+    # -- optional table designer ---------------------------------------------------------------------------------
+
+    def table_designer(self) -> "TableDesigner | None":
+        """The Create Table support of this engine (see app/plugins/table_designer.py), or ``None`` without it."""
+        return None
+
     def to_json(self) -> dict[str, Any]:
         reason = self.availability()
         return {"id": self.id, "name": self.name, "defaultPort": self.default_port, "watermark": self.watermark,
                 "driver": self.driver, "aliases": list(self.aliases), "available": reason is None, "unavailableReason": reason,
-                "capabilities": self.visualization_capabilities(), "schemaBrowser": self.schema_browser()}
+                "capabilities": self.visualization_capabilities(), "schemaBrowser": self.schema_browser(),
+                "tableDesigner": self.table_designer() is not None, "sqlDialect": self.sql_dialect}

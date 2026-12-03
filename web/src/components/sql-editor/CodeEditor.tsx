@@ -56,22 +56,25 @@ interface CodeEditorProps {
   onRun: (scope: RunScope) => void;
   onFormat: () => void;
   onCursor: (position: { line: number; column: number }) => void;
+  /** Fixed for the editor's life: highlighting and keywords of the connection's dialect. */
+  language?: 'mysql' | 'mssql';
 }
 
 /** CodeMirror 6 SQL editor (see doc/sql_editor_task/implementation-plan.md for why not Monaco). */
-export function CodeEditor({ ref, documentId, documentIds, value, label, settings, readOnly, completion, onChange, onRun, onFormat, onCursor }: CodeEditorProps) {
+export function CodeEditor({ ref, documentId, documentIds, value, label, settings, readOnly, completion, onChange, onRun, onFormat, onCursor,
+  language = 'mysql' }: CodeEditorProps) {
   const host = useRef<HTMLDivElement>(null);
   const view = useRef<EditorView | null>(null);
   const states = useRef(new Map<string, EditorState>());
   const shownDocument = useRef(documentId);
   const compartments = useRef(createCompartments());
   // Extensions are built once per state; they reach the latest props through this ref, updated after each render.
-  const latest = useRef({ onChange, onRun, onFormat, onCursor, completion, settings, readOnly, label });
-  useLayoutEffect(() => { latest.current = { onChange, onRun, onFormat, onCursor, completion, settings, readOnly, label }; });
+  const latest = useRef({ onChange, onRun, onFormat, onCursor, completion, settings, readOnly, label, language });
+  useLayoutEffect(() => { latest.current = { onChange, onRun, onFormat, onCursor, completion, settings, readOnly, label, language }; });
   const initialValue = useRef(value);
 
   const createState = useCallback((doc: string) => EditorState.create({ doc, extensions: editorExtensions({
-    label: latest.current.label, compartments: compartments.current, settings: latest.current.settings, readOnly: latest.current.readOnly,
+    label: latest.current.label, language: latest.current.language, compartments: compartments.current, settings: latest.current.settings, readOnly: latest.current.readOnly,
     completion: (context) => latest.current.completion(context),
     keys: [
       { key: 'Mod-Enter', preventDefault: true, run: () => { latest.current.onRun('current'); return true; } },

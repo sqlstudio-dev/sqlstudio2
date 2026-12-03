@@ -24,10 +24,12 @@ from fastapi import APIRouter, HTTPException, Response
 from starlette.concurrency import run_in_threadpool
 
 from app.database.session_manager import SessionManager, UnknownConnectionError, UnsupportedEngineError
-from app.models.responses import MetadataRequestModel, SessionCreateRequest, SqlExecuteRequest, SqlSessionResponse, TimeSeriesQueryRequest
+from app.models.responses import (DesignerCapabilitiesRequest, DesignerPlanRequest, DesignerRenameRequest, DesignerTableRequest, MetadataRequestModel,
+                                  SessionCreateRequest, SqlExecuteRequest, SqlSessionResponse, TimeSeriesQueryRequest)
 from app.plugins.base import MetadataRequest, TimeSeriesQuerySpec, UnsupportedCapabilityError
 from app.services.metadata_service import fetch_metadata
 from app.services.sql_executor import execute_sql
+from app.services.table_designer_service import designer_capabilities, designer_ddl, designer_definition, designer_plan, designer_rename
 
 
 def create_sql_router(session_manager: SessionManager) -> APIRouter:
@@ -106,5 +108,43 @@ def create_sql_router(session_manager: SessionManager) -> APIRouter:
         spec = MetadataRequest(kind=request.kind, schema=request.schema_name, table=request.table, filter=request.filter or None,
                                offset=request.offset, limit=request.limit)
         return await run_in_threadpool(fetch_metadata, session, spec)
+
+    @router.post("/{session_id}/table-designer/capabilities")
+    async def table_designer_capabilities(session_id: str, request: DesignerCapabilitiesRequest) -> dict[str, object]:
+        """Data types, column attributes and table options the session's server supports for Create Table."""
+        session = session_manager.get(session_id)
+        if session is None:
+            raise HTTPException(status_code=404, detail="SQL session not found. Reconnect to create tables.")
+        return await run_in_threadpool(designer_capabilities, session, request.refresh)
+
+    @router.post("/{session_id}/table-designer/plan")
+    async def table_designer_plan(session_id: str, request: DesignerPlanRequest) -> dict[str, object]:
+        """Validates a Create Table draft and, when it has no issues, returns the statements that create it. Runs nothing."""
+        session = session_manager.get(session_id)
+        if session is None:
+            raise HTTPException(status_code=404, detail="SQL session not found. Reconnect to create tables.")
+        original = request.original.to_draft() if request.original else None
+        return await run_in_threadpool(designer_plan, session, request.draft.to_draft(), original)
+
+    def designer_session(session_id: str):
+        session = session_manager.get(session_id)
+        if session is None:
+            raise HTTPException(status_code=404, detail="SQL session not found. Reconnect to design tables.")
+        return session
+
+    @router.post("/{session_id}/table-designer/definition")
+    async def table_designer_definition(session_id: str, request: DesignerTableRequest) -> dict[str, object]:
+        """An existing table's definition as a draft, for Alter Table."""
+        return await run_in_threadpool(designer_definition, designer_session(session_id), request.schema_name, request.table)
+
+    @router.post("/{session_id}/table-designer/ddl")
+    async def table_designer_ddl(session_id: str, request: DesignerTableRequest) -> dict[str, object]:
+        """The CREATE statements of an existing table, for Show Create Statement and Copy DDL."""
+        return await run_in_threadpool(designer_ddl, designer_session(session_id), request.schema_name, request.table)
+
+    @router.post("/{session_id}/table-designer/rename")
+    async def table_designer_rename(session_id: str, request: DesignerRenameRequest) -> dict[str, object]:
+        """The statements that rename a table. Runs nothing."""
+        return await run_in_threadpool(designer_rename, designer_session(session_id), request.schema_name, request.table, request.newName)
 
     return router

@@ -99,7 +99,8 @@ export function alterColumnTemplate(schema: string, table: string, column: Colum
 export type DropTarget =
   | { kind: 'schema'; schema: string }
   | { kind: 'table' | 'view' | 'procedure' | 'function' | 'trigger'; schema: string; name: string }
-  | { kind: 'column' | 'index' | 'foreignKey'; schema: string; table: string; name: string; primary?: boolean };
+  | { kind: 'column' | 'index' | 'foreignKey'; schema: string; table: string; name: string; primary?: boolean;
+    /** A UNIQUE constraint rather than a unique index, where the engine distinguishes them. */ constraint?: boolean };
 
 export function dropSql(target: DropTarget): string {
   switch (target.kind) {

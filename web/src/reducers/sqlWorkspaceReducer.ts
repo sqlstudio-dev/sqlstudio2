@@ -23,6 +23,7 @@
  */
 
 import type { ConnectionProfile, SqlExecution, SqlSession } from '../models/sql';
+import { designTitle, isDirty, tableDesignReducer, type TableDesign, type TableDesignAction } from '../tableDesigner/design';
 
 /**
  * How a workspace treats submitted SQL. A notebook (Endless Console) has one document that appends each run to its
@@ -31,8 +32,13 @@ import type { ConnectionProfile, SqlExecution, SqlSession } from '../models/sql'
 export type SqlWorkspaceKind = 'notebook' | 'editor';
 export type SessionStatus = 'idle' | 'connecting' | 'ready' | 'error';
 
-/** One query document: its SQL text and the runs shown for it. Documents of a workspace share its session. */
-export interface SqlDocument { id: string; title: string; sql: string; executions: SqlExecution[] }
+interface DocumentBase { id: string; title: string; executions: SqlExecution[] }
+/** A query document: its SQL text and the runs shown for it. */
+export interface QueryDocument extends DocumentBase { kind: 'query'; sql: string }
+/** A Create Table design; its runs are the statements that created the table. */
+export interface TableDesignDocument extends DocumentBase { kind: 'table'; design: TableDesign }
+/** A document of a workspace. All documents of a workspace share its session. */
+export type SqlDocument = QueryDocument | TableDesignDocument;
 
 /** One tool's connection, database session, documents and results. Never holds the password. */
 export interface SqlWorkspaceState {
@@ -54,12 +60,15 @@ export type SqlWorkspaceAction =
   /** `replacement` becomes the only document when the last one closes, so an editor always has one. */
   | { type: 'DOCUMENT_CLOSED'; documentId: string; replacement: SqlDocument }
   | { type: 'SQL_INPUT_CHANGED'; documentId: string; sql: string }
+  | { type: 'TABLE_DESIGN_CHANGED'; documentId: string; action: TableDesignAction }
   | { type: 'EXECUTE_SQL_REQUEST'; documentId: string; execution: SqlExecution }
   | { type: 'EXECUTE_SQL_SUCCESS' | 'EXECUTE_SQL_FAILURE'; documentId: string; id: string; execution: SqlExecution }
   | { type: 'CLEAR_EXECUTIONS'; documentId: string }
   | { type: 'DEFAULT_SCHEMA_CHANGED'; schema: string | null };
 
-export const emptyDocument = (id: string, title: string, sql = ''): SqlDocument => ({ id, title, sql, executions: [] });
+export const emptyDocument = (id: string, title: string, sql = ''): QueryDocument => ({ kind: 'query', id, title, sql, executions: [] });
+export const tableDesignDocument = (id: string, design: TableDesign): TableDesignDocument =>
+  ({ kind: 'table', id, title: designTitle(design), design, executions: [] });
 
 export const initialSqlWorkspaceState = (kind: SqlWorkspaceKind): SqlWorkspaceState => ({
   kind, connection: null, session: null, sessionStatus: 'idle', sessionError: null,
@@ -68,6 +77,13 @@ export const initialSqlWorkspaceState = (kind: SqlWorkspaceKind): SqlWorkspaceSt
 
 export const activeDocument = (state: SqlWorkspaceState): SqlDocument =>
   state.documents.find((document) => document.id === state.activeDocumentId) ?? state.documents[0];
+/** The query document the SQL editor shows: the active one, else the first; null when only designs are open. */
+export const activeQueryDocument = (state: SqlWorkspaceState): QueryDocument | null => {
+  const active = activeDocument(state);
+  return active.kind === 'query' ? active : state.documents.find((document): document is QueryDocument => document.kind === 'query') ?? null;
+};
+/** Closing this document would lose work: query text, or a design changed since it opened. */
+export const hasUnsavedWork = (document: SqlDocument) => document.kind === 'query' ? Boolean(document.sql.trim()) : isDirty(document.design);
 /** A query is running somewhere in the workspace: its session runs one statement at a time. */
 export const isBusy = (state: SqlWorkspaceState) => state.documents.some((document) => document.executions.some((item) => item.status === 'pending'));
 
@@ -115,9 +131,16 @@ export function sqlWorkspaceReducer(state: SqlWorkspaceState, action: SqlWorkspa
       return { ...state, documents, activeDocumentId };
     }
     case 'SQL_INPUT_CHANGED':
-      return updateDocument(state, action.documentId, (document) => document.sql === action.sql ? document : { ...document, sql: action.sql });
+      return updateDocument(state, action.documentId, (document) =>
+        document.kind !== 'query' || document.sql === action.sql ? document : { ...document, sql: action.sql });
+    case 'TABLE_DESIGN_CHANGED':
+      return updateDocument(state, action.documentId, (document) => {
+        if (document.kind !== 'table') return document;
+        const design = tableDesignReducer(document.design, action.action);
+        return design === document.design ? document : { ...document, design, title: designTitle(design) };
+      });
     case 'EXECUTE_SQL_REQUEST':
-      return updateDocument(state, action.documentId, (document) => state.kind === 'notebook'
+      return updateDocument(state, action.documentId, (document) => state.kind === 'notebook' && document.kind === 'query'
         ? { ...document, sql: '', executions: [...document.executions, action.execution] }
         : { ...document, executions: [action.execution] });
     case 'EXECUTE_SQL_SUCCESS':
@@ -126,7 +149,7 @@ export function sqlWorkspaceReducer(state: SqlWorkspaceState, action: SqlWorkspa
         ? { ...document, executions: document.executions.map((item) => item.id === action.id ? action.execution : item) } : document);
     case 'CLEAR_EXECUTIONS':
       return updateDocument(state, action.documentId, (document) => document.executions.some((item) => item.status === 'pending')
-        ? document : { ...document, executions: [], sql: state.kind === 'notebook' ? '' : document.sql });
+        ? document : { ...document, executions: [], ...(state.kind === 'notebook' && document.kind === 'query' ? { sql: '' } : {}) });
     case 'DEFAULT_SCHEMA_CHANGED':
       return state.defaultSchema === action.schema ? state : { ...state, defaultSchema: action.schema };
     default: return assertNever(action);

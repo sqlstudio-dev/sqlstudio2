@@ -26,14 +26,20 @@ import { sqlApi } from '../api/sqlApi';
 import { closeSqlSession, executeStatements } from '../actions/sqlWorkspaceActions';
 import type { ConnectionProfile, SqlSession } from '../models/sql';
 import {
-  activeDocument, emptyDocument, initialSqlWorkspaceState, isBusy, sqlWorkspaceReducer,
+  activeQueryDocument, emptyDocument, initialSqlWorkspaceState, isBusy, sqlWorkspaceReducer, tableDesignDocument,
   type SqlDocument, type SqlWorkspaceAction, type SqlWorkspaceKind, type SqlWorkspaceState,
 } from '../reducers/sqlWorkspaceReducer';
 import { SchemaMetadataStore } from '../schema/SchemaMetadataStore';
 import { useSchemaSql } from '../sql/identifiers';
+import { TableDesignerCatalog } from '../tableDesigner/catalog';
+import { alterTableDesign, newTableDesign, type TableDesignAction } from '../tableDesigner/design';
+import type { StoredDocument } from '../editor/persistence';
+import type { TableDraft } from '../models/tableDesigner';
 
 /** What to run: statements sent in order, shown as `sql` in the document's results. */
 export interface RunRequest { documentId?: string; statements: string[]; sql: string }
+/** How a run ended: `completed` of `total` statements succeeded; a run that never started completes none. */
+export interface RunOutcome { completed: number; total: number }
 
 /** `USE name` / `` USE `na``me` `` as a whole statement: the schema it selects, else null. */
 export function schemaSelectedBy(statement: string): string | null {
@@ -64,15 +70,23 @@ export class SqlWorkspaceSession {
   #documentNumber: number;
   /** Schema metadata of this session; null for workspaces without a schema browser (the console). */
   readonly metadata: SchemaMetadataStore | null;
+  /** Table designer capabilities of this session; null in the console. */
+  readonly designer: TableDesignerCatalog | null;
 
   constructor(kind: SqlWorkspaceKind, connection: ConnectionProfile, password: string, onSessionOpened: (connectionId: string) => void,
-    documents: { title: string; sql: string }[] = []) {
+    documents: StoredDocument[] = []) {
     this.#connection = connection;
     this.#password = password;
     this.#onSessionOpened = onSessionOpened;
     this.metadata = kind === 'editor' ? new SchemaMetadataStore() : null;
-    const restored = documents.map((document) => emptyDocument(crypto.randomUUID(), document.title, document.sql));
-    this.#documentNumber = Math.max(restored.length, ...restored.map((document) => Number(/^Query (\d+)$/.exec(document.title)?.[1] ?? 0)));
+    this.designer = kind === 'editor' ? new TableDesignerCatalog() : null;
+    // Restored designs only reappear: nothing runs, and an altered table is checked against the server before applying.
+    const restored: SqlDocument[] = documents.map((document) => document.kind === 'table'
+      ? tableDesignDocument(crypto.randomUUID(), { ...document.design, restored: document.design.original !== null,
+        target: { ...document.design.target, connectionId: connection.id, connectionName: connection.name } })
+      : emptyDocument(crypto.randomUUID(), document.title, document.sql));
+    const queries = restored.filter((document) => document.kind === 'query');
+    this.#documentNumber = Math.max(queries.length, ...queries.map((document) => Number(/^Query (\d+)$/.exec(document.title)?.[1] ?? 0)));
     this.#state = sqlWorkspaceReducer(initialSqlWorkspaceState(kind), { type: 'WORKSPACE_OPENED', connection, documents: restored });
     if (!restored.length) this.#documentNumber = 1;
   }
@@ -110,6 +124,7 @@ export class SqlWorkspaceSession {
         }
         this.#connecting = false;
         this.metadata?.setSession(created.sessionId);
+        this.designer?.setSession(created.sessionId);
         this.#dispatch({ type: 'SESSION_CREATE_SUCCESS', session: created });
         this.#onSessionOpened(this.#connection.id);
         return created;
@@ -118,6 +133,7 @@ export class SqlWorkspaceSession {
         if (current === this.#generation) {
           this.#connecting = false;
           this.metadata?.setSession(null);
+          this.designer?.setSession(null);
           this.#dispatch({ type: 'SESSION_CREATE_FAILURE', message: error instanceof Error ? error.message : 'Could not connect.' });
         }
         return null;
@@ -129,10 +145,11 @@ export class SqlWorkspaceSession {
    * Runs statements in a document (the active one by default) on this workspace's session. One run at a time per
    * session; a call while another runs is ignored.
    */
-  readonly run = async (request: RunRequest): Promise<void> => {
+  readonly run = async (request: RunRequest): Promise<RunOutcome> => {
     const session = this.#state.session;
+    const total = request.statements.filter((statement) => statement.trim()).length;
     // Guards calls made before React has rendered the pending execution.
-    if (this.#executing || this.#disposed || !session || isBusy(this.#state)) return;
+    if (this.#executing || this.#disposed || !session || isBusy(this.#state)) return { completed: 0, total };
     const documentId = request.documentId ?? this.#state.activeDocumentId;
     this.#executing = true;
     this.#cancelRequested = false;
@@ -143,13 +160,15 @@ export class SqlWorkspaceSession {
         const schema = schemaSelectedBy(statement);
         if (schema !== null) this.#dispatch({ type: 'DEFAULT_SCHEMA_CHANGED', schema });
       }
+      return { completed: succeeded.length, total };
     } finally { this.#executing = false; }
   };
 
   /** Runs the active document's whole text as one statement: the Endless Console prompt. */
   readonly execute = async (): Promise<void> => {
-    const sql = activeDocument(this.#state).sql.trim();
-    if (sql) await this.run({ statements: [sql], sql });
+    const document = activeQueryDocument(this.#state);
+    const sql = document?.sql.trim();
+    if (document && sql) await this.run({ documentId: document.id, statements: [sql], sql });
   };
 
   /** Asks the server to stop the running statement (where the engine supports it) and skips the statements after it. */
@@ -186,6 +205,20 @@ export class SqlWorkspaceSession {
     this.#dispatch({ type: 'DOCUMENT_OPENED', document });
     return document.id;
   };
+  /** Opens a Create Table design bound to this workspace's connection and `schema`; returns its document id. */
+  readonly openTableDesign = (schema: string, definition?: TableDraft): string => {
+    const target = { connectionId: this.#connection.id, connectionName: this.#connection.name, schema };
+    const design = definition ? alterTableDesign(target, definition, crypto.randomUUID(), crypto.randomUUID())
+      : newTableDesign(target, crypto.randomUUID(), crypto.randomUUID());
+    // One design per existing table: altering it again shows the open one.
+    const open = definition && this.#state.documents.find((document) => document.kind === 'table' && document.design.original
+      && document.design.target.schema === schema && document.design.original.name === definition.name);
+    if (open) { this.activateDocument(open.id); return open.id; }
+    const document = tableDesignDocument(crypto.randomUUID(), design);
+    this.#dispatch({ type: 'DOCUMENT_OPENED', document });
+    return document.id;
+  };
+  readonly changeDesign = (documentId: string, action: TableDesignAction): void => this.#dispatch({ type: 'TABLE_DESIGN_CHANGED', documentId, action });
   readonly activateDocument = (documentId: string): void => this.#dispatch({ type: 'DOCUMENT_ACTIVATED', documentId });
   readonly closeDocument = (documentId: string): void => {
     const replacement = emptyDocument(crypto.randomUUID(), `Query ${this.#documentNumber + 1}`);

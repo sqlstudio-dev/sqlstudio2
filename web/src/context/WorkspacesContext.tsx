@@ -26,11 +26,14 @@ import { createContext, useEffect, useMemo, useReducer, useRef, type ReactNode }
 import { useConnections } from '../hooks/useConnections';
 import type { ConnectionProfile } from '../models/sql';
 import { newWorkspaceId, type WorkspaceId, type WorkspaceTool } from '../models/workspace';
-import { forgetDocuments, loadDocuments, saveDocuments } from '../editor/persistence';
+import { forgetDocuments, loadDocuments, saveDocuments, type StoredDocument } from '../editor/persistence';
 import type { SqlWorkspaceState } from '../reducers/sqlWorkspaceReducer';
 import type { SchemaMetadataStore } from '../schema/SchemaMetadataStore';
 import { initialWorkspaceTabsState, workspaceTabsReducer, type WorkspaceTabsState } from '../reducers/workspaceTabsReducer';
-import { SqlWorkspaceSession, type RunRequest } from '../workspaces/SqlWorkspaceSession';
+import type { TableDesignerCatalog } from '../tableDesigner/catalog';
+import type { TableDesignAction } from '../tableDesigner/design';
+import type { TableDraft } from '../models/tableDesigner';
+import { SqlWorkspaceSession, type RunOutcome, type RunRequest } from '../workspaces/SqlWorkspaceSession';
 
 export interface WorkspaceActions {
   /** Opens a new tab with its own session and shows it. The password stays inside that tab's session. */
@@ -53,7 +56,8 @@ export interface SqlWorkspace {
   retry: () => void;
   /** Runs the active document's whole text as one statement (Endless Console). */
   execute: () => Promise<void>;
-  run: (request: RunRequest) => Promise<void>;
+  /** Resolves with how many statements completed, so callers can tell a full success from a partial one. */
+  run: (request: RunRequest) => Promise<RunOutcome>;
   cancel: () => Promise<void>;
   useSchema: (schema: string) => Promise<string | null>;
   setSql: (sql: string, documentId?: string) => void;
@@ -61,6 +65,11 @@ export interface SqlWorkspace {
   openDocument: (sql?: string, title?: string) => string;
   activateDocument: (documentId: string) => void;
   closeDocument: (documentId: string) => void;
+  /** Opens a table design for `schema` and shows it: a new table, or `definition` (an existing table) to alter. */
+  openTableDesign: (schema: string, definition?: TableDraft) => string;
+  changeDesign: (documentId: string, action: TableDesignAction) => void;
+  /** The session's table designer capabilities, read once per session (null in the console). */
+  designer: TableDesignerCatalog | null;
 }
 
 export const WorkspaceTabsContext = createContext<WorkspaceTabsState | null>(null);
@@ -72,7 +81,13 @@ export const SqlWorkspaceContext = createContext<SqlWorkspace | null>(null);
 function persistDocuments(session: SqlWorkspaceSession, connectionId: string): () => void {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let documents = session.getState().documents;
-  const save = () => { timer = undefined; saveDocuments(connectionId, documents.map(({ title, sql }) => ({ title, sql }))); };
+  // Query text and unfinished table designs are saved; a design whose table was created is finished.
+  const save = () => {
+    timer = undefined;
+    saveDocuments(connectionId, documents.flatMap((document): StoredDocument[] => document.kind === 'query'
+      ? [{ kind: 'query', title: document.title, sql: document.sql }]
+      : document.design.created ? [] : [{ kind: 'table', title: document.title, design: document.design }]));
+  };
   const unsubscribe = session.subscribe(() => {
     const next = session.getState().documents;
     if (next === documents) return;

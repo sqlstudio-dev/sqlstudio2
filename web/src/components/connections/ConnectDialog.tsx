@@ -47,7 +47,7 @@ export function ConnectDialog({ connection, destinations, onConnect, onClose }: 
       <dl className="connect-summary">
         <dt>Server</dt><dd>{connection.host}:{connection.port}</dd>
         <dt>User</dt><dd>{connection.username || '—'}</dd>
-        <dt>{connection.type === 'postgresql' ? 'Database' : 'Schema'}</dt><dd>{connection.database || '—'}</dd>
+        <dt>{['postgresql', 'sqlserver', 'mssql'].includes(connection.type) ? 'Database' : 'Schema'}</dt><dd>{connection.database || '—'}</dd>
       </dl>
       <label>Password<input type="password" value={password} autoComplete="current-password" onChange={(event) => setPassword(event.target.value)} /></label>
       <div className="dialog-actions">

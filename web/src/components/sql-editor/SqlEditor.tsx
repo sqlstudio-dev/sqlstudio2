@@ -29,21 +29,28 @@ import { formatSql, schemaCompletionSource } from '../../editor/sqlEditorExtensi
 import { useConnections } from '../../hooks/useConnections';
 import { useSqlWorkspace } from '../../hooks/useWorkspaces';
 import { pluginFor } from '../../reducers/connectionsReducer';
-import { activeDocument, isBusy } from '../../reducers/sqlWorkspaceReducer';
-import { runTarget, type RunScope } from '../../sql/statements';
+import { activeQueryDocument, isBusy, type QueryDocument } from '../../reducers/sqlWorkspaceReducer';
+import { dialectFor } from '../../sql/dialects';
+import type { RunScope } from '../../sql/statements';
 import { SqlExecutionResult } from '../results/SqlExecutionResult';
 import { ResultTableSkeleton } from '../results/ResultTableSkeleton';
 import { WorkspaceToolbar } from '../workspace/WorkspaceToolbar';
 import { CodeEditor, type CodeEditorHandle } from './CodeEditor';
 
 /**
- * The active query document of a SQL Editor tab: a CodeMirror editor, Run (selection or current statement), Run All,
+ * The query documents of a SQL Editor tab: a CodeMirror editor, Run (selection or current statement), Run All,
  * Cancel and Format, and the document's latest result. Runs use the tab's own session and the shared result components.
+ * While a table design is shown it stays mounted (hidden) on the first query document, so every document keeps its undo
+ * history; with no query document open it renders nothing.
  */
 export function SqlEditor({ editorRef }: { editorRef: RefObject<CodeEditorHandle | null> }) {
+  const document = activeQueryDocument(useSqlWorkspace().state);
+  return document ? <QueryEditor editorRef={editorRef} document={document} /> : null;
+}
+
+function QueryEditor({ editorRef, document }: { editorRef: RefObject<CodeEditorHandle | null>; document: QueryDocument }) {
   const workspace = useSqlWorkspace();
   const { state, metadata } = workspace;
-  const document = activeDocument(state);
   const settings = useEditorSettings();
   const { state: { plugins } } = useConnections();
   const canCancel = pluginFor(plugins, state.connection)?.capabilities?.queryCancellation ?? false;
@@ -54,12 +61,13 @@ export function SqlEditor({ editorRef }: { editorRef: RefObject<CodeEditorHandle
   const busy = isBusy(state);
   const ready = state.sessionStatus === 'ready';
   const canRun = ready && !busy && Boolean(document.sql.trim());
-  const documentIds = useMemo(() => state.documents.map((item) => item.id), [state.documents]);
+  const documentIds = useMemo(() => state.documents.filter((item) => item.kind === 'query').map((item) => item.id), [state.documents]);
 
   // Completion reads the default schema when it runs, not when the editor was created.
   const defaultSchema = useRef(state.defaultSchema);
   useEffect(() => { defaultSchema.current = state.defaultSchema; }, [state.defaultSchema]);
-  const completion = useMemo(() => schemaCompletionSource(() => metadata, () => defaultSchema.current), [metadata]);
+  const dialect = dialectFor(pluginFor(plugins, state.connection));
+  const completion = useMemo(() => schemaCompletionSource(() => metadata, () => defaultSchema.current, dialect.forEditor), [metadata, dialect]);
 
   // Focus the editor when its session becomes ready, not merely because this tab was shown.
   const seenStatus = useRef(state.sessionStatus);
@@ -73,7 +81,7 @@ export function SqlEditor({ editorRef }: { editorRef: RefObject<CodeEditorHandle
   const run = (scope: RunScope) => {
     const editor = editorRef.current;
     if (!editor || !ready || busy) return;
-    const target = runTarget(editor.text(), editor.selection(), scope);
+    const target = dialect.runTarget(editor.text(), editor.selection(), scope);
     if (target === null) { say('There is no statement to run.'); return; }
     if ('error' in target) { say(target.error); return; }
     setNotice(null);
@@ -115,7 +123,7 @@ export function SqlEditor({ editorRef }: { editorRef: RefObject<CodeEditorHandle
     </WorkspaceToolbar>
     <div className="sql-editor-pane">
       <CodeEditor ref={editorRef} documentId={document.id} documentIds={documentIds} value={document.sql} label={`SQL editor, ${document.title}`}
-        settings={settings} readOnly={false} completion={completion}
+        settings={settings} readOnly={false} completion={completion} language={dialect.language}
         onChange={(sql) => workspace.setSql(sql, document.id)} onRun={run} onFormat={() => void format()} onCursor={setCursor} />
     </div>
     <section className="sql-editor-results console-scroll" aria-label="Results" aria-busy={pending || state.sessionStatus === 'connecting'}>

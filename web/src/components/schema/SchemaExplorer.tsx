@@ -31,12 +31,10 @@ import type { ColumnItem } from '../../models/metadata';
 import { isBusy } from '../../reducers/sqlWorkspaceReducer';
 import type { SchemaMetadataStore } from '../../schema/SchemaMetadataStore';
 import {
-  buildRows, childSource, DROP_LABELS, dropScope, dropTargetFor, menuFor, type SchemaAction, type SchemaNode, type SchemaRow,
+  buildRows, childSource, DROP_LABELS, dropScope, dropTargetFor, menuFor, pathKey, type SchemaAction, type SchemaNode, type SchemaRow,
 } from '../../schema/schemaTree';
-import {
-  alterColumnTemplate, alterTableTemplate, createObjectTemplate, dropSql, identifierForEditor, plainQualifiedName, qualifiedName, quoteIdentifier,
-  routineTemplateSql, selectRowsSql, showCreateSql, type DropTarget,
-} from '../../sql/identifiers';
+import { mysqlDialect, type SqlDialect } from '../../sql/dialects';
+import { plainQualifiedName, type DropTarget } from '../../sql/identifiers';
 import { ContextMenu } from '../ui/ContextMenu';
 import { Modal } from '../ui/Modal';
 import { SchemaIcon } from './SchemaIcon';
@@ -49,7 +47,18 @@ export interface ExplorerActions {
   openQuery: (sql: string, run: boolean) => Promise<void>;
   /** Inserts at the caret of the active query document. */
   insert: (text: string) => void;
+  /** Opens the Create Table designer for a schema; absent when the connection's plugin has none (a template opens instead). */
+  designTable?: (schema: string) => void;
+  /** Opens an existing table in the designer; resolves with an error message, or null. Absent without a plugin designer. */
+  alterTable?: (schema: string, table: string) => Promise<string | null>;
+  /** The plugin's CREATE statements for an existing table. */
+  tableDdl?: (schema: string, table: string) => Promise<{ script: string } | { error: string }>;
+  /** The plugin's statements renaming a table (nothing runs). */
+  renameTable?: (schema: string, table: string, newName: string) => Promise<{ script: string; issues: string[]; warnings: string[] } | { error: string }>;
 }
+
+/** Asks the explorer to show a table, e.g. one the designer just created: its schema and Tables folder open, the row selected. */
+export interface RevealRequest { schema: string; table: string; token: number }
 
 /** Tables with more estimated rows than this ask before Select All Rows. */
 const LARGE_TABLE_ROWS = 10_000;
@@ -69,7 +78,9 @@ const KIND_LABELS: Record<SchemaNode['type'], string> = {
  * The SCHEMAS tree of a SQL Editor tab, for its own session: schemas → Tables, Views, Stored Procedures, Functions →
  * objects → Columns, Indexes, Foreign Keys, Triggers. Levels load when expanded and stay cached until refreshed.
  */
-export function SchemaExplorer({ workspace, store, actions }: { workspace: SqlWorkspace; store: SchemaMetadataStore; actions: ExplorerActions }) {
+export function SchemaExplorer({ workspace, store, actions, dialect = mysqlDialect, reveal = null }: {
+  workspace: SqlWorkspace; store: SchemaMetadataStore; actions: ExplorerActions; dialect?: SqlDialect; reveal?: RevealRequest | null;
+}) {
   const { state } = workspace;
   const connectionId = state.connection?.id ?? '';
   const settings = useEditorSettings();
@@ -83,6 +94,18 @@ export function SchemaExplorer({ workspace, store, actions }: { workspace: SqlWo
   const [confirmAll, setConfirmAll] = useState<Extract<SchemaNode, { type: 'table' | 'view' }> | null>(null);
   const [notice, setNotice] = useState<{ kind: 'info' | 'error'; text: string } | null>(null);
   const [dropping, setDropping] = useState<{ target: DropTarget; name: string } | null>(null);
+  const [renaming, setRenaming] = useState<{ schema: string; table: string } | null>(null);
+  // A reveal request opens its schema and Tables folder and selects the table once its row exists.
+  const [revealed, setRevealed] = useState<number | null>(null);
+  const [revealKey, setRevealKey] = useState<string | null>(null);
+  if (reveal && reveal.token !== revealed) {
+    setRevealed(reveal.token);
+    const open = [pathKey('s', reveal.schema), pathKey('s', reveal.schema, 'c', 'tables')];
+    setExpanded((current) => open.every((key) => current.has(key)) ? current : new Set([...current, ...open]));
+    const key = pathKey('s', reveal.schema, 'c', 'tables', 'o', reveal.table);
+    setSelectedKey(key);
+    setRevealKey(key);
+  }
   const items = useRef(new Map<string, HTMLLIElement>());
   const treeRef = useRef<HTMLUListElement>(null);
   const pendingFocus = useRef<string | null>(null);
@@ -90,6 +113,7 @@ export function SchemaExplorer({ workspace, store, actions }: { workspace: SqlWo
   const [viewport, setViewport] = useState(FALLBACK_VIEWPORT);
   const busy = isBusy(state);
   const ready = state.sessionStatus === 'ready' && store.sessionId !== null;
+  const definition = dialect.definition;
 
   const rows = useMemo(
     () => buildRows({ get: (kind, owner) => store.get(kind, owner), expanded, filter, defaultSchema: state.defaultSchema }),
@@ -150,6 +174,17 @@ export function SchemaExplorer({ workspace, store, actions }: { workspace: SqlWo
     if (treeRef.current) treeRef.current.scrollTop = offset;
   };
   useLayoutEffect(() => {
+    if (!revealKey) return;
+    const element = items.current.get(revealKey);
+    if (element) { element.scrollIntoView?.({ block: 'nearest' }); setRevealKey(null); return; }
+    const index = rows.findIndex((row) => row.key === revealKey);
+    if (index >= 0 && (index < start || index >= end)) {
+      const offset = Math.max(0, index * ROW_HEIGHT - viewport / 2);
+      setScrollTop(offset);
+      if (treeRef.current) treeRef.current.scrollTop = offset;
+    }
+  }, [revealKey, rows, start, end, viewport]);
+  useLayoutEffect(() => {
     const key = pendingFocus.current;
     const element = key ? items.current.get(key) : undefined;
     if (element) { pendingFocus.current = null; element.focus(); }
@@ -182,10 +217,10 @@ export function SchemaExplorer({ workspace, store, actions }: { workspace: SqlWo
     }
     if (node.type === 'table' || node.type === 'view') {
       if (busy) announce('error', 'A query is running in this tab. Try again when it finishes.');
-      else void actions.openQuery(selectRowsSql(node.schema, node.name, settings.previewLimit), true);
+      else void actions.openQuery(dialect.selectRows(node.schema, node.name, settings.previewLimit), true);
     } else if (node.type === 'procedure' || node.type === 'function') {
       if (busy) announce('error', 'A query is running in this tab. Try again when it finishes.');
-      else void actions.openQuery(showCreateSql(node.type, node.schema, node.name), true);
+      else if (definition(node.type, node.schema, node.name)) void actions.openQuery(definition(node.type, node.schema, node.name)!, true);
     } else if (row.expandable) setOpen(row, !row.expanded);
   };
 
@@ -209,41 +244,63 @@ export function SchemaExplorer({ workspace, store, actions }: { workspace: SqlWo
         break;
       case 'copy-name': await copy(name, 'the name'); break;
       case 'copy-qualified': {
-        const qualified = node.type === 'schema' ? quoteIdentifier(node.schema)
-          : node.type === 'column' ? `${qualifiedName(node.schema, node.table)}.${quoteIdentifier(node.item.name)}`
-          : node.type === 'index' || node.type === 'foreignKey' || node.type === 'trigger' ? qualifiedName(node.schema, node.item.name)
-          : qualifiedName(node.schema, name);
+        const qualified = node.type === 'schema' ? dialect.quote(node.schema)
+          : node.type === 'column' ? `${dialect.qualified(node.schema, node.table)}.${dialect.quote(node.item.name)}`
+          : node.type === 'index' || node.type === 'foreignKey' || node.type === 'trigger' ? dialect.qualified(node.schema, node.item.name)
+          : dialect.qualified(node.schema, name);
         await copy(qualified, 'the qualified name');
         break;
       }
       case 'create-table': case 'create-view': case 'create-procedure': case 'create-function':
-        if ('schema' in node) void actions.openQuery(createObjectTemplate(action.slice('create-'.length) as 'table' | 'view' | 'procedure' | 'function', node.schema), false);
+        if (!('schema' in node)) break;
+        if (action === 'create-table' && actions.designTable) actions.designTable(node.schema);
+        else void actions.openQuery(dialect.createTemplate(action.slice('create-'.length) as 'table' | 'view' | 'procedure' | 'function', node.schema), false);
         break;
       case 'select-rows':
-        if (node.type === 'table' || node.type === 'view') void actions.openQuery(selectRowsSql(node.schema, node.name, settings.previewLimit), true);
+        if (node.type === 'table' || node.type === 'view') void actions.openQuery(dialect.selectRows(node.schema, node.name, settings.previewLimit), true);
         break;
       case 'select-all':
         if (node.type === 'view' || (node.type === 'table' && (node.item.estimatedRows ?? Infinity) > LARGE_TABLE_ROWS)) setConfirmAll(node);
-        else if (node.type === 'table') void actions.openQuery(selectRowsSql(node.schema, node.name, null), true);
+        else if (node.type === 'table') void actions.openQuery(dialect.selectRows(node.schema, node.name, null), true);
         break;
       case 'show-ddl':
-        if (node.type === 'table' || node.type === 'view') void actions.openQuery(showCreateSql(node.type, node.schema, node.name), true);
+        if ((node.type === 'table' || node.type === 'view') && definition(node.type, node.schema, node.name)) {
+          void actions.openQuery(definition(node.type, node.schema, node.name)!, true);
+        }
         break;
       case 'copy-select':
-        if (node.type === 'table' || node.type === 'view') await copy(selectRowsSql(node.schema, node.name, settings.previewLimit), 'the SELECT statement');
+        if (node.type === 'table' || node.type === 'view') await copy(dialect.selectRows(node.schema, node.name, settings.previewLimit), 'the SELECT statement');
         break;
-      case 'insert-name': actions.insert(identifierForEditor(name)); break;
+      case 'insert-name': actions.insert(dialect.forEditor(name)); break;
       case 'column-details': if (node.type === 'column') setDetails({ table: plainQualifiedName(node.schema, node.table), column: node.item }); break;
       case 'show-definition':
-        if (node.type === 'procedure' || node.type === 'function') void actions.openQuery(showCreateSql(node.type, node.schema, node.name), true);
-        else if (node.type === 'trigger') void actions.openQuery(showCreateSql('trigger', node.schema, node.item.name), true);
+        if ((node.type === 'procedure' || node.type === 'function') && definition(node.type, node.schema, node.name)) {
+          void actions.openQuery(definition(node.type, node.schema, node.name)!, true);
+        } else if (node.type === 'trigger' && definition('trigger', node.schema, node.item.name)) {
+          void actions.openQuery(definition('trigger', node.schema, node.item.name)!, true);
+        }
         break;
       case 'insert-template':
-        if (node.type === 'procedure' || node.type === 'function') actions.insert(routineTemplateSql(node.type, node.schema, node.name));
+        if (node.type === 'procedure' || node.type === 'function') actions.insert(dialect.routineTemplate(node.type, node.schema, node.name));
         break;
-      case 'alter-table': if (node.type === 'table') void actions.openQuery(alterTableTemplate(node.schema, node.name), false); break;
+      case 'alter-table':
+        if (node.type !== 'table') break;
+        if (actions.alterTable) {
+          const error = await actions.alterTable(node.schema, node.name);
+          if (error) announce('error', error);
+        } else void actions.openQuery(dialect.alterTable(node.schema, node.name), false);
+        break;
+      case 'show-create': case 'copy-ddl': {
+        if (node.type !== 'table' || !actions.tableDdl) break;
+        const result = await actions.tableDdl(node.schema, node.name);
+        if ('error' in result) announce('error', result.error);
+        else if (action === 'copy-ddl') await copy(result.script, 'the DDL');
+        else void actions.openQuery(result.script, false);
+        break;
+      }
+      case 'rename-table': if (node.type === 'table') setRenaming({ schema: node.schema, table: node.name }); break;
       case 'alter-column':
-        if (node.type === 'column') void actions.openQuery(alterColumnTemplate(node.schema, node.table, node.item), false);
+        if (node.type === 'column') void actions.openQuery(dialect.alterColumn(node.schema, node.table, node.item), false);
         break;
       case 'drop': {
         const target = dropTargetFor(node);
@@ -258,7 +315,7 @@ export function SchemaExplorer({ workspace, store, actions }: { workspace: SqlWo
   const drop = async (target: DropTarget) => {
     setDropping(null);
     if (busy) { announce('error', 'A query is running in this tab. Try again when it finishes.'); return; }
-    await actions.openQuery(dropSql(target), true);
+    await actions.openQuery(dialect.drop(target), true);
     store.invalidate(dropScope(target));
   };
 
@@ -342,7 +399,8 @@ export function SchemaExplorer({ workspace, store, actions }: { workspace: SqlWo
         })}
       </ul>}
     {menu && <ContextMenu label={`${menu.row.label} actions`}
-      items={menuFor(menu.row.node, { previewLimit: settings.previewLimit, busy, isDefaultSchema: menu.row.node.type === 'schema' && menu.row.node.schema === state.defaultSchema })
+      items={menuFor(menu.row.node, { previewLimit: settings.previewLimit, busy, dialect, designer: Boolean(actions.alterTable),
+        isDefaultSchema: menu.row.node.type === 'schema' && menu.row.node.schema === state.defaultSchema })
         .map((entry) => ({ id: entry.action, label: entry.label, disabled: entry.disabled, separatorBefore: entry.separatorBefore }))}
       x={menu.x} y={menu.y}
       onChoose={(action) => { const { row } = menu; setMenu(null); focus(row.key); void perform(row, action); }}
@@ -358,9 +416,17 @@ export function SchemaExplorer({ workspace, store, actions }: { workspace: SqlWo
       </dl>
       <div className="dialog-actions"><button type="button" className="secondary-button" onClick={() => setDetails(null)}>Close</button></div>
     </Modal>}
-    {dropping && <DropDialog key={JSON.stringify(dropping.target)} target={dropping.target} name={dropping.name} busy={busy}
+    {renaming && actions.renameTable && <RenameDialog key={`${renaming.schema}.${renaming.table}`} table={renaming.table} busy={busy}
+      plan={(newName) => actions.renameTable!(renaming.schema, renaming.table, newName)} onCancel={() => setRenaming(null)}
+      onRename={async (script) => {
+        const { schema } = renaming;
+        setRenaming(null);
+        await actions.openQuery(script, true);
+        store.invalidate({ schema, kind: 'tables' });
+      }} />}
+    {dropping && <DropDialog key={JSON.stringify(dropping.target)} target={dropping.target} name={dropping.name} busy={busy} statement={dialect.drop(dropping.target)}
       onCancel={() => setDropping(null)}
-      onReview={() => { const { target } = dropping; setDropping(null); void actions.openQuery(dropSql(target), false); }}
+      onReview={() => { const { target } = dropping; setDropping(null); void actions.openQuery(dialect.drop(target), false); }}
       onDrop={() => void drop(dropping.target)} />}
     {confirmAll && <Modal title={`Select all rows of ${confirmAll.name}?`} onClose={() => setConfirmAll(null)}
       description={confirmAll.type === 'table' && confirmAll.item.estimatedRows != null
@@ -368,7 +434,7 @@ export function SchemaExplorer({ workspace, store, actions }: { workspace: SqlWo
         : `${confirmAll.name} may return many rows. The server reads all of them; the result shows the total and the first rows up to the result limit.`}>
       <div className="dialog-actions">
         <button type="button" className="secondary-button" onClick={() => setConfirmAll(null)}>Cancel</button>
-        <button type="button" className="run-button" onClick={() => { const node = confirmAll; setConfirmAll(null); actions.openQuery(selectRowsSql(node.schema, node.name, null), true); }}>Select all rows</button>
+        <button type="button" className="run-button" onClick={() => { const node = confirmAll; setConfirmAll(null); void actions.openQuery(dialect.selectRows(node.schema, node.name, null), true); }}>Select all rows</button>
       </div>
     </Modal>}
   </div>;
@@ -378,8 +444,8 @@ export function SchemaExplorer({ workspace, store, actions }: { workspace: SqlWo
  * Confirms a Drop. It shows the exact statement, which can also be opened unrun for review; a schema must be confirmed by
  * typing its name, because dropping it removes every object in it.
  */
-function DropDialog({ target, name, busy, onCancel, onReview, onDrop }: {
-  target: DropTarget; name: string; busy: boolean; onCancel: () => void; onReview: () => void; onDrop: () => void;
+function DropDialog({ target, name, busy, statement, onCancel, onReview, onDrop }: {
+  target: DropTarget; name: string; busy: boolean; statement: string; onCancel: () => void; onReview: () => void; onDrop: () => void;
 }) {
   const [typed, setTyped] = useState('');
   const kind = DROP_LABELS[target.kind].toLowerCase();
@@ -387,7 +453,7 @@ function DropDialog({ target, name, busy, onCancel, onReview, onDrop }: {
   const confirmed = !needsName || typed === target.schema;
   return <Modal title={`Drop ${kind} ${name}?`} onClose={onCancel}
     description={needsName ? 'This removes the schema and every object in it. It cannot be undone.' : 'This cannot be undone.'}>
-    <pre className="drop-statement" aria-label="Statement to run">{dropSql(target)}</pre>
+    <pre className="drop-statement" aria-label="Statement to run">{statement}</pre>
     {needsName && <label className="drop-confirm">Type <strong>{target.schema}</strong> to confirm
       <input value={typed} onChange={(event) => setTyped(event.target.value)} autoComplete="off" spellCheck={false} /></label>}
     <div className="dialog-actions">
@@ -395,6 +461,39 @@ function DropDialog({ target, name, busy, onCancel, onReview, onDrop }: {
       <button type="button" className="secondary-button" onClick={onReview}>Open in Editor</button>
       <button type="button" className="run-button danger-button" disabled={!confirmed || busy}
         title={busy ? 'A query is running in this tab.' : undefined} onClick={onDrop}>Drop {kind}</button>
+    </div>
+  </Modal>;
+}
+
+/** Rename Table: the new name, then the plugin's statements and their consequence, before anything runs. */
+function RenameDialog({ table, busy, plan, onCancel, onRename }: {
+  table: string; busy: boolean; onCancel: () => void; onRename: (script: string) => Promise<void>;
+  plan: (newName: string) => Promise<{ script: string; issues: string[]; warnings: string[] } | { error: string }>;
+}) {
+  const [name, setName] = useState(table);
+  const [reviewed, setReviewed] = useState<{ name: string; script: string; warnings: string[] } | null>(null);
+  const [problem, setProblem] = useState<string | null>(null);
+  const review = async () => {
+    setProblem(null);
+    const result = await plan(name);
+    if ('error' in result) setProblem(result.error);
+    else if (result.issues.length) setProblem(result.issues.join(' '));
+    else setReviewed({ name, script: result.script, warnings: result.warnings });
+  };
+  const current = reviewed?.name === name ? reviewed : null;
+  return <Modal title={`Rename table ${table}`} onClose={onCancel}>
+    <label className="drop-confirm">New name
+      <input value={name} autoComplete="off" spellCheck={false} onChange={(event) => setName(event.target.value)} /></label>
+    {problem && <p className="field-error" role="alert">{problem}</p>}
+    {current && <>
+      <pre className="drop-statement" aria-label="Statements to run">{current.script}</pre>
+      {current.warnings.map((warning) => <p key={warning} className="designer-warning">{warning}</p>)}
+    </>}
+    <div className="dialog-actions">
+      <button type="button" className="secondary-button" onClick={onCancel}>Cancel</button>
+      {current
+        ? <button type="button" className="run-button" disabled={busy} onClick={() => void onRename(current.script)}>Rename</button>
+        : <button type="button" className="run-button" disabled={!name.trim() || name === table} onClick={() => void review()}>Review</button>}
     </div>
   </Modal>;
 }

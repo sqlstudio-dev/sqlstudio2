@@ -27,6 +27,7 @@ from typing import Any
 
 from app.plugins.base import (ConnectorPlugin, MetadataPage, MetadataRequest, TimeSeriesQuerySpec, is_read_only_statement, like_pattern,
                               strip_statement)
+from app.plugins.mysql_designer import MySqlDesigner
 
 try:
     import pymysql
@@ -103,6 +104,12 @@ def _fetch(connection: Any, sql: str, params: tuple[Any, ...]) -> list[dict[str,
         return [{name: _text(value) for name, value in zip(names, row)} for row in cursor.fetchall()]
 
 
+def _rows(connection: Any, sql: str, params: tuple[Any, ...]) -> list[tuple[Any, ...]]:
+    with connection.cursor(Cursor) as cursor:
+        cursor.execute(sql, params)
+        return [tuple(_text(value) for value in row) for row in cursor.fetchall()]
+
+
 def _grouped(rows: list[dict[str, Any]], keep: tuple[str, ...], many: tuple[str, ...]) -> list[dict[str, Any]]:
     """Merge consecutive rows of one index or key: ``keep`` fields from the first row, ``many`` fields collected in lists."""
     items: dict[str, dict[str, Any]] = {}
@@ -133,6 +140,10 @@ class MySqlConnector(ConnectorPlugin):
     watermark = "mysql"
     driver = "PyMySQL"
     aliases = ("mariadb",)
+    sql_dialect = "mysql"
+
+    def __init__(self) -> None:
+        self._designer = MySqlDesigner(_rows, pymysql.Error) if pymysql else None
 
     def availability(self) -> str | None:
         return None if pymysql else f"Install PyMySQL to use MySQL connections ({DRIVER_ERROR})."
@@ -197,6 +208,8 @@ class MySqlConnector(ConnectorPlugin):
             for item in items:
                 item["unique"] = not int(item.pop("nonUnique"))
                 item["primary"] = item["name"] == "PRIMARY"
+                # MySQL's UNIQUE constraints are unique indexes; both are dropped with DROP INDEX.
+                item["constraint"] = False
                 item["columns"] = item.pop("columnNames")
         elif request.kind == "foreignKeys":
             items = _grouped(_fetch(connection, _FOREIGN_KEY_QUERY, owner), ("referencedSchema", "referencedTable", "onUpdate", "onDelete"),
@@ -209,6 +222,9 @@ class MySqlConnector(ConnectorPlugin):
             return super().metadata(connection, request)
         filtered = [item for item in items if (request.filter or "").lower() in item["name"].lower()]
         return _page(filtered[request.offset:], request)
+
+    def table_designer(self) -> MySqlDesigner | None:
+        return self._designer
 
     def metadata_failure(self, error: BaseException) -> str:
         code = error.args[0] if pymysql is not None and isinstance(error, pymysql.Error) and error.args else None

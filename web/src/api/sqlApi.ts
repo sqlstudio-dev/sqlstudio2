@@ -24,6 +24,7 @@
 
 import { ApiError } from './apiError';
 import type { MetadataKind, MetadataRequestBody, MetadataResponse } from '../models/metadata';
+import type { CapabilitiesResponse, DdlResponse, DefinitionResponse, PlanResponse, TableDraft } from '../models/tableDesigner';
 import type { ConnectionImportResult, ConnectionInput, ConnectionProfile, ConnectorPlugin, SqlExecutionResponse, SqlSession, TimeSeriesQueryRequest, TimeSeriesQueryResponse } from '../models/sql';
 
 const apiBase = (import.meta.env.VITE_API_URL ?? 'http://127.0.0.1:8000').replace(/\/$/, '');
@@ -58,5 +59,24 @@ export const sqlApi = {
   ),
   timeSeries: (sessionId: string, body: TimeSeriesQueryRequest, signal?: AbortSignal) => request<TimeSeriesQueryResponse>(
     '/api/sessions/' + encodeURIComponent(sessionId) + '/time-series', { method: 'POST', body: JSON.stringify(body), signal },
+  ),
+  designerCapabilities: (sessionId: string, refresh = false) => request<CapabilitiesResponse>(
+    '/api/sessions/' + encodeURIComponent(sessionId) + '/table-designer/capabilities', { method: 'POST', body: JSON.stringify({ refresh }) },
+  ),
+  /** Validates a draft and returns the statements that would create it. Runs nothing. */
+  planTable: (sessionId: string, draft: TableDraft, signal?: AbortSignal, original?: TableDraft | null) => request<PlanResponse>(
+    '/api/sessions/' + encodeURIComponent(sessionId) + '/table-designer/plan',
+    { method: 'POST', body: JSON.stringify(original ? { draft, original } : { draft }), signal },
+  ),
+  /** An existing table as the designer edits it. */
+  tableDefinition: (sessionId: string, schema: string, table: string) => request<DefinitionResponse>(
+    '/api/sessions/' + encodeURIComponent(sessionId) + '/table-designer/definition', { method: 'POST', body: JSON.stringify({ schema, table }) },
+  ),
+  tableDdl: (sessionId: string, schema: string, table: string) => request<DdlResponse>(
+    '/api/sessions/' + encodeURIComponent(sessionId) + '/table-designer/ddl', { method: 'POST', body: JSON.stringify({ schema, table }) },
+  ),
+  /** The statements that rename a table. Runs nothing. */
+  renameTable: (sessionId: string, schema: string, table: string, newName: string) => request<PlanResponse>(
+    '/api/sessions/' + encodeURIComponent(sessionId) + '/table-designer/rename', { method: 'POST', body: JSON.stringify({ schema, table, newName }) },
   ),
 };

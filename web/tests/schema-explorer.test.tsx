@@ -365,7 +365,7 @@ describe('SQL editor', () => {
     await typeInEditor('SELECT saved');
     view.unmount();
     await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(JSON.parse(localStorage.getItem('endless.editor.documents:c1')!)).toEqual({ version: 1, documents: [{ title: 'Query 1', sql: 'SELECT saved' }] });
+    expect(JSON.parse(localStorage.getItem('endless.editor.documents:c1')!)).toEqual({ version: 2, documents: [{ kind: 'query', title: 'Query 1', sql: 'SELECT saved' }] });
 
     reloadEditorSettings();
     mount();

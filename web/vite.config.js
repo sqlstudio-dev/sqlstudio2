@@ -29,5 +29,9 @@ import tailwindcss from '@tailwindcss/vite';
 export default defineConfig({
   base: './',
   plugins: [react(), tailwindcss()],
-  build: { target: 'es2022' },
+  build: {
+    target: 'es2022',
+    // CodeMirror is shared by the SQL editor and the table designer: one vendor chunk, loaded with the first SQL Editor tab.
+    rolldownOptions: { output: { codeSplitting: { groups: [{ name: 'codemirror', test: /node_modules[\\/](@codemirror|@lezer|crelt|style-mod|w3c-keyname)[\\/]/ }] } } },
+  },
 });

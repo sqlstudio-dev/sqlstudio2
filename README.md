@@ -171,14 +171,14 @@ The active frontend is now a SQL-only React/TypeScript notebook. Executed statem
 
 ### Connections, plugins, and connection.json
 
-- **Connector plugins** live in `backend/plugins/`. Every `*_connector.py` file there is imported at backend startup; it must define a module-level `plugin` instance of `app.plugins.base.ConnectorPlugin` (id, display name, default port, watermark, driver package, `connect`, `describe_columns`, `error_details`). Shipped plugins: `mysql_connector.py` (PyMySQL; also serves `mariadb`), `postgresql_connector.py`, and `questdb_connector.py` (both use psycopg 3 through the shared PGWire adapter). A plugin whose driver is not installed still appears in the Add dialog, disabled, with the install hint. Broken plugin files are logged and skipped. `ENDLESS_PLUGINS_DIR` overrides the folder.
+- **Connector plugins** live in `backend/plugins/`. Every `*_connector.py` file there is imported at backend startup; it must define a module-level `plugin` instance of `app.plugins.base.ConnectorPlugin` (id, display name, default port, watermark, driver package, `connect`, `describe_columns`, `error_details`). Shipped plugins: `mysql_connector.py` (PyMySQL; also serves `mariadb`), `postgresql_connector.py`, and `questdb_connector.py` (both use psycopg 3 through the shared PGWire adapter), and `sqlserver_connector.py` (pymssql/FreeTDS; also serves `mssql`). A plugin whose driver is not installed still appears in the Add dialog, disabled, with the install hint. Broken plugin files are logged and skipped. `ENDLESS_PLUGINS_DIR` overrides the folder.
 - **connection.json** (default `backend/connection.json`, override with `ENDLESS_CONNECTIONS_FILE`; gitignored) stores `{ "version": 1, "connections": [...] }` with id, name, type, host, port, username, database, default flag, lastConnected, and non-secret options such as serverVersion/useSSL. **Passwords are never written**; they are requested when a tile is opened and held in memory only for that session's reconnects.
 - **First start**: when connection.json does not exist the backend imports SqlStudio's `connections.xml` from `%APPDATA%\MySQL\SqlStudio` (Windows), `~/Library/Application Support/MySQL/SqlStudio` (macOS) or `~/.config/MySQL/SqlStudio` (Linux), or the path in `SQLSTUDIO_CONNECTIONS_XML`. If nothing is found it seeds one "Local development" entry from the DB_* environment variables below. Imports keep the GRT connection id, so re-importing the same file never duplicates entries; `password` parameters are dropped and unknown drivers are skipped.
 - API: `GET /api/plugins`, `GET/POST /api/connections`, `DELETE /api/connections/{id}`, `POST /api/connections/import` (`{ "xml": "..." }`), and `POST /api/sessions` now takes `{ "connectionId", "password" }`. Connection failures return 503 with the driver's message (for example *Access denied*), unknown ids 404, unsupported engines 400.
 
 ### Start the app (PowerShell, from the repository root)
 
-Requires Python 3.10+ and an existing MySQL, MariaDB, PostgreSQL, or QuestDB server.
+Requires Python 3.10+ and an existing MySQL, MariaDB, PostgreSQL, QuestDB, or Microsoft SQL Server server.
 
 ~~~powershell
 python -m venv backend/.venv
@@ -192,7 +192,7 @@ $env:DB_DATABASE = 'sakila'
 ./scripts/build.ps1 -Target React -Start
 ~~~
 
-For API-only startup, run `backend/.venv/Scripts/python -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000` from the repository root. Python packages: FastAPI, Uvicorn (standard extras), PyMySQL (RSA authentication extras), and psycopg (binary). MySQL and MariaDB share the PyMySQL plugin; PostgreSQL and QuestDB share the psycopg transport but generate engine-specific time-series SQL. The backend is a separate process; native hosts do not launch it automatically.
+For API-only startup, run `backend/.venv/Scripts/python -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000` from the repository root. Python packages: FastAPI, Uvicorn (standard extras), PyMySQL (RSA authentication extras), psycopg (binary), and pymssql (its wheels bundle FreeTDS, so no ODBC driver is needed). MySQL and MariaDB share the PyMySQL plugin; PostgreSQL and QuestDB share the psycopg transport but generate engine-specific time-series SQL. The backend is a separate process; native hosts do not launch it automatically.
 
 Environment overrides are DB_TYPE, DB_HOST, DB_PORT, DB_USERNAME, DB_DATABASE, DB_RESULT_LIMIT (default 1000 rows per result set), and DB_TIMESERIES_LIMIT (default 100000 rows per time-series fetch); they only shape the seed connection and the row limits — day-to-day connections come from connection.json. DB_PASSWORD is used by the opt-in live test only.
 
@@ -285,8 +285,73 @@ reports the total. The result then says, for example, "52,341 rows returned · s
 
 `POST /api/sessions/{id}/metadata` (`{kind, schema?, table?, filter?, offset?, limit?}`) reads one level on the session's own
 connection with driver parameters only (names are never interpolated), waits at most two seconds for a running query (then
-answers `busy`), and reports failures as `unauthorized`, `disconnected`, `busy`, `unsupported` or `failed`. Engines without a
-schema browser keep the "Schema browser unavailable" notice.
+answers `busy`), and reports failures as `unauthorized`, `disconnected`, `busy`, `unsupported` or `failed`. MySQL/MariaDB and
+SQL Server browse schemas; other engines keep the "Schema browser unavailable" notice. For SQL Server the tree shows the schemas
+of the connection's current database. The explorer writes its SQL in the dialect the plugin declares (`sqlDialect`): on SQL Server,
+previews use `TOP (n)`, definitions use `sp_helptext`, and names use brackets. Actions the dialect cannot express are not offered:
+SQL Server has no Set as Default Schema and no Show DDL for tables.
+
+### Table designer
+
+The table designer creates and alters tables. Everything engine-specific comes from the connection's plugin; see
+[doc/table-designer-plugins.md](doc/table-designer-plugins.md).
+
+**Opening it**
+- **New table:** right-click a schema or its **Tables** folder and choose **Create Table…**. A `new_table — Table` document opens next to the query documents, on the tab's session.
+- **Existing table:** right-click it and choose **Alter Table…**. The designer opens `people — Alter Table` with the definition the plugin read from the server. It keeps two models: the original and the edited definition.
+- **Other table actions:** Show Create Statement (opens the plugin's DDL unrun), Copy DDL, Rename Table… (shows the statements and their consequence first) and Drop Table….
+- **Fallback:** engines without a designer keep the CREATE TABLE template and SHOW CREATE.
+
+**Sections**
+
+Only the sections the plugin declares are shown, as tabs with problem counts. Basic properties (name, schema, comment) stay in the header.
+
+| Section | What it edits |
+| --- | --- |
+| Columns | Spreadsheet grid with one empty insertion row, details below a resizable splitter, resizable columns. UQ is a one-column unique index. |
+| Indexes | Insertion row; type, unique, UNIQUE constraint vs. index (SQL Server), ordered columns with ASC/DESC and prefix lengths, included columns, filters, comments. |
+| Foreign Keys | Referenced schema, table and columns picked from the server's metadata; composite keys; the plugin's ON DELETE/UPDATE actions. Column types are checked against the referenced table. |
+| Triggers | Timing, events, and a body in the SQL editor. |
+| Partitioning | The plugin's methods and their settings: MySQL RANGE/LIST/HASH/KEY (and COLUMNS/LINEAR); SQL Server RANGE LEFT/RIGHT with a partition function and scheme, for new tables. |
+| Options | Engine, character set, collation, row format and AUTO_INCREMENT on MySQL. Filegroup, compression, system versioning and memory optimization on SQL Server, as the server supports them. |
+
+Collations are searchable lists from the server, filtered by the chosen character set. When the server's catalogs cannot be
+read (permissions), names are typed and checked against a safe pattern, and the designer says so.
+
+**Applying**
+
+The plugin validates the draft and writes the SQL: CREATE for a new table, or a migration from the schema difference for an
+existing one. **Apply** opens a review showing:
+- the target connection, server and schema;
+- the consequences, where data loss must be acknowledged;
+- the SQL in an editable, highlighted editor.
+
+Edited SQL runs exactly as written, split by the dialect (DELIMITER for MySQL, GO for SQL Server). Statements run one by one;
+the output reports what completed. Afterwards the explorer refreshes and an altered table is read again as the new baseline.
+**Revert** returns to the baseline.
+
+**Saving and restoring**
+
+Unfinished designs are saved with the query documents of the connection: local storage version 2, which still reads version 1.
+A design saves:
+- the original and edited definitions;
+- the selected section;
+- the column widths and splitter position.
+
+Restoring never runs anything. A restored Alter Table design is compared with the table on the server first. If the table
+changed, the designer offers to reload it or to keep the edits against the new definition. Apply stays disabled until then.
+Passwords are never part of a design.
+
+### SQL Server specifics
+
+- **Batches.** Scripts are split at `GO` lines, as sqlcmd and SSMS split them:
+  - any case, `GO n` repeats the batch, and a comment may follow;
+  - GO inside strings, bracketed or quoted identifiers and comments (including nested block comments) is text.
+  - Each batch is sent whole, so procedure and trigger bodies keep their `;`.
+  - Run sends the batch at the cursor or the selection; Run All sends every batch in order on the same session.
+- **Cancel** sends a TDS attention on the session's connection. The batch stops and the connection stays usable; the rest of the script is skipped.
+- **UNIQUE constraints and unique indexes are told apart in the metadata.** Drop uses `ALTER TABLE … DROP CONSTRAINT` or `DROP INDEX` accordingly.
+- **Live time-series queries** use the shared plugin interface: windowed `TOP (n)` queries and `DATEDIFF_BIG` buckets (SQL Server 2016+). Averages are computed as float.
 
 ### Time series, statistics, and live queries
 
@@ -317,7 +382,7 @@ Every result set is shown inside a tab strip: **Data Grid** (the unchanged table
   "incrementalQueries": true, "latestValueQueries": false, "queryCancellation": true }
 ~~~
 
-Plugins that do not override it get `supportedLiveModes: []` and `false` for every optional feature: results still render as charts, polling re-runs the plain statement, aggregation happens in the browser, and cancellation/server-side options are disabled in the UI. Shipped values: MySQL/MariaDB, PostgreSQL, and QuestDB support polling, bucketing, incremental queries, and cancellation; none offers native streaming (MySQL has no push protocol for arbitrary queries and PostgreSQL LISTEN/NOTIFY is not a query stream).
+Plugins that do not override it get `supportedLiveModes: []` and `false` for every optional feature: results still render as charts, polling re-runs the plain statement, aggregation happens in the browser, and cancellation/server-side options are disabled in the UI. Shipped values: MySQL/MariaDB, PostgreSQL, QuestDB and SQL Server support polling, bucketing, incremental queries, and cancellation; none offers native streaming (MySQL has no push protocol for arbitrary queries and PostgreSQL LISTEN/NOTIFY is not a query stream).
 
 #### Adding time-series support to a connector plugin
 
@@ -352,6 +417,19 @@ Push-Location backend
 $env:SQL_LIVE_TEST = '1'
 # DB_DATABASE names a database where the schema browser check may create and drop its own objects.
 .venv/Scripts/python -m unittest discover -s tests -p test_live_database.py -v
+# Disposable servers for the live checks (Docker; SQL Server requires accepting its EULA). Use throwaway passwords.
+#   docker run -d --name endless-live-mysql -e MYSQL_ROOT_PASSWORD=<pw> -e MYSQL_DATABASE=endless_live -p 127.0.0.1:33306:3306 mysql:8.4
+#   docker run -d --name endless-live-mssql -e ACCEPT_EULA=Y -e MSSQL_SA_PASSWORD=<Strong_pw1> -p 127.0.0.1:14333:1433 mcr.microsoft.com/mssql/server:2022-latest
+#   (then CREATE DATABASE endless_live in SQL Server; optionally a MySQL account with only SELECT on endless_live for the permission check:
+#    DB_RESTRICTED_USERNAME / DB_RESTRICTED_PASSWORD)
+# Optional: SQL Server checks; MSSQL_DATABASE names a database where a table may be created in dbo and dropped.
+$env:MSSQL_LIVE_TEST = '1'
+$env:MSSQL_HOST = '127.0.0.1'
+$env:MSSQL_PORT = '1433'
+$env:MSSQL_USERNAME = '<login>'
+$env:MSSQL_PASSWORD = '<password>'
+$env:MSSQL_DATABASE = '<database>'
+.venv/Scripts/python -m unittest discover -s tests -p test_live_database.py -v
 # Optional: read-only QuestDB integration checks (use your configured credentials).
 $env:QUESTDB_LIVE_TEST = '1'
 $env:QUESTDB_HOST = '127.0.0.1'
@@ -362,7 +440,13 @@ $env:QUESTDB_PASSWORD = '<PGWire password>'
 Pop-Location
 ~~~
 
-The live check uses temporary tables and connection-local variables against a connection seeded from the DB_* variables (DB_PASSWORD supplies the password). It checks USE, variable persistence, UPDATE, rollback, inline errors, truncation, and a subsequent query; it does not modify the sakila.actor table. The schema browser check creates two tables (with quoted names containing backticks), a view, a procedure, a function and a trigger in DB_DATABASE, browses them through the metadata API, runs SHOW CREATE TABLE, and drops them again. Run it once with each MySQL/MariaDB configuration to verify both servers.
+The live check uses temporary tables and connection-local variables against a connection seeded from the DB_* variables (DB_PASSWORD supplies the password). It checks USE, variable persistence, UPDATE, rollback, inline errors, truncation, and a subsequent query; it does not modify the sakila.actor table. The schema browser check creates two tables (with quoted names containing backticks), a view, a procedure, a function and a trigger in DB_DATABASE, browses them through the metadata API, runs SHOW CREATE TABLE, and drops them again. The table designer checks plan a table whose names contain reserved words, backticks and brackets,
+run the plan, read the table back through the metadata API, and drop only that table. On MySQL/MariaDB they use DB_DATABASE; on
+SQL Server they use dbo in MSSQL_DATABASE, together with the SQL Server schema browser. The alter checks create uniquely named tables, read them back, add and remove a column, an index and a foreign key, compare
+a read definition with itself (no statements), rename the table, read DDL and catalogs, run invalid SQL, and cancel a long
+statement; on SQL Server they also drop a UNIQUE constraint and a unique index. They drop only the tables they created. These
+live checks passed against MySQL 8.4.11 and SQL Server 2022 (16.0.4325, Developer) containers. Run them once with each server
+configuration.
 
 QuestDB tests include plugin discovery, PGWire connection options and missing-driver handling, SQL quoting and validation, and frontend engine selection. Opt-in live tests use only `long_sequence` and read-only statements, with a temporary profile store: they verify UTC/text/binary timestamps, column kinds, all five grouped aggregations, incremental bounds, truncation, error recovery, cancellation, and session teardown. These live checks passed against QuestDB 10.1.0.
 
@@ -370,7 +454,7 @@ Implementation verification: production build passed, sixteen backend unit/API t
 
 ### Current scope
 
-The Endless Console sends one SQL statement per execution; the SQL Editor runs scripts statement by statement, including client DELIMITER commands. Stored procedures may return multiple results. The display limit bounds row count, not individual cell size or database execution cost; draining a huge result can still take time. Time-series fetches are capped by DB_TIMESERIES_LIMIT and the retained-sample setting, so the browser never holds unbounded history. Deferred visualizations: heatmaps, state timelines, event markers/annotations, gauges, and a virtualized data grid. Paging, durable history, session expiration, schema browsing for engines other than MySQL/MariaDB, data editing, editing saved connections, SSL options, OS credential storage, and native streaming transports remain future work. The API is a local developer service without authentication; run it on loopback.
+The Endless Console sends one SQL statement per execution; the SQL Editor runs scripts statement by statement, including client DELIMITER commands. Stored procedures may return multiple results. The display limit bounds row count, not individual cell size or database execution cost; draining a huge result can still take time. Time-series fetches are capped by DB_TIMESERIES_LIMIT and the retained-sample setting, so the browser never holds unbounded history. Deferred visualizations: heatmaps, state timelines, event markers/annotations, gauges, and a virtualized data grid. Paging, durable history, session expiration, schema browsing for engines other than MySQL/MariaDB and SQL Server, altering existing tables in the designer, data editing, editing saved connections, SSL options, OS credential storage, and native streaming transports remain future work. The API is a local developer service without authentication; run it on loopback.
 
 Driver behavior reference: https://pymysql.readthedocs.io/en/latest/modules/cursors.html
 Tailwind integration reference: https://tailwindcss.com/docs/installation/using-vite

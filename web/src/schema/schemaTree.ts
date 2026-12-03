@@ -26,6 +26,7 @@ import type {
   ColumnItem, ForeignKeyItem, IndexItem, MetadataFailure, MetadataKind, MetadataOwner, RoutineItem, TableItem, TriggerItem, ViewItem,
 } from '../models/metadata';
 import type { SchemaIconKind } from '../components/schema/SchemaIcon';
+import { mysqlDialect, type SqlDialect } from '../sql/dialects';
 import type { DropTarget } from '../sql/identifiers';
 import type { MetadataEntry } from './SchemaMetadataStore';
 
@@ -214,7 +215,7 @@ function segment(node: SchemaNode): string[] {
 export type SchemaAction =
   | 'set-default' | 'refresh' | 'copy-name' | 'copy-qualified' | 'create-table' | 'create-view' | 'create-procedure' | 'create-function'
   | 'select-rows' | 'select-all' | 'edit-data' | 'show-ddl' | 'copy-select' | 'insert-name' | 'column-details'
-  | 'show-definition' | 'insert-template' | 'alter-table' | 'alter-column' | 'drop';
+  | 'show-definition' | 'insert-template' | 'alter-table' | 'alter-column' | 'drop' | 'show-create' | 'copy-ddl' | 'rename-table';
 
 export interface MenuEntry { action: SchemaAction; label: string; disabled?: string; separatorBefore?: boolean }
 
@@ -226,7 +227,8 @@ export function dropTargetFor(node: SchemaNode): DropTarget | null {
     case 'trigger': return { kind: 'trigger', schema: node.schema, name: node.item.name };
     case 'column': return node.inView ? null : { kind: 'column', schema: node.schema, table: node.table, name: node.item.name };
     case 'foreignKey': return { kind: 'foreignKey', schema: node.schema, table: node.table, name: node.item.name };
-    case 'index': return { kind: 'index', schema: node.schema, table: node.table, name: node.item.name, primary: node.item.primary };
+    case 'index': return { kind: 'index', schema: node.schema, table: node.table, name: node.item.name, primary: node.item.primary,
+      ...(node.item.constraint ? { constraint: true } : {}) };
     default: return null;
   }
 }
@@ -251,14 +253,29 @@ export const DROP_LABELS: Record<DropTarget['kind'], string> = {
 };
 
 /** The context menu of a node, scoped by its type. `disabled` explains why an entry cannot be used. */
-export function menuFor(node: SchemaNode, options: { previewLimit: number; isDefaultSchema: boolean; busy: boolean }): MenuEntry[] {
+export interface MenuOptions {
+  previewLimit: number; isDefaultSchema: boolean; busy: boolean; dialect?: SqlDialect;
+  /** The plugin has a table designer: tables are altered in it, and their DDL and renames come from the plugin. */
+  designer?: boolean;
+}
+
+export function menuFor(node: SchemaNode, options: MenuOptions): MenuEntry[] {
   const busy = options.busy ? 'A query is running in this tab.' : undefined;
   const target = dropTargetFor(node);
   const drop: MenuEntry[] = target ? [{ action: 'drop', label: `Drop ${DROP_LABELS[target.kind]}…`, disabled: busy, separatorBefore: true }] : [];
   return [...entriesFor(node, options, busy), ...drop];
 }
 
-function entriesFor(node: SchemaNode, options: { previewLimit: number; isDefaultSchema: boolean }, busy: string | undefined): MenuEntry[] {
+function entriesFor(node: SchemaNode, options: MenuOptions, busy: string | undefined): MenuEntry[] {
+  const dialect = options.dialect ?? mysqlDialect;
+  // Entries whose SQL the dialect cannot write are left out rather than shown and failing.
+  const expressible = (entry: MenuEntry) =>
+    (entry.action !== 'set-default' || dialect.useSchema !== null)
+    && (entry.action !== 'show-ddl' || (node.type !== 'table' && node.type !== 'view') || dialect.definition(node.type, 's', 'n') !== null);
+  return entriesForNode(node, options, busy).filter(expressible);
+}
+
+function entriesForNode(node: SchemaNode, options: MenuOptions, busy: string | undefined): MenuEntry[] {
   switch (node.type) {
     case 'schema': return [
       { action: 'set-default', label: 'Set as Default Schema', disabled: options.isDefaultSchema ? 'Already the default schema.' : busy },
@@ -277,8 +294,15 @@ function entriesFor(node: SchemaNode, options: { previewLimit: number; isDefault
       { action: 'select-rows', label: `Select Rows (LIMIT ${options.previewLimit})`, disabled: busy },
       { action: 'select-all', label: 'Select All Rows', disabled: busy },
       { action: 'edit-data', label: 'View/Edit Data', disabled: 'Editing table data is not available yet.' },
-      { action: 'show-ddl', label: 'Show DDL', disabled: busy, separatorBefore: true },
-      ...(node.type === 'table' ? [{ action: 'alter-table', label: 'Alter Table…' } as const] : []),
+      ...(node.type === 'table' && options.designer ? [
+        { action: 'alter-table', label: 'Alter Table…', disabled: busy, separatorBefore: true },
+        { action: 'show-create', label: 'Show Create Statement', disabled: busy },
+        { action: 'copy-ddl', label: 'Copy DDL', disabled: busy },
+        { action: 'rename-table', label: 'Rename Table…', disabled: busy },
+      ] as const : [
+        { action: 'show-ddl', label: 'Show DDL', disabled: busy, separatorBefore: true } as const,
+        ...(node.type === 'table' ? [{ action: 'alter-table', label: 'Alter Table…' } as const] : []),
+      ]),
       { action: 'copy-select', label: 'Copy SELECT Statement', separatorBefore: true },
       { action: 'copy-name', label: 'Copy Name' }, { action: 'copy-qualified', label: 'Copy Qualified Name' },
       { action: 'insert-name', label: 'Insert Name into Editor' },

@@ -23,9 +23,12 @@
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from math import isfinite
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from app.plugins.table_designer import (ColumnDraft, Computed, DefaultValue, ForeignKeyColumn, ForeignKeyDraft, IndexColumn, IndexDraft,
+                                        PartitionDefinition, PartitioningDraft, TableDraft, TriggerDraft)
 
 
 class SqlExecuteRequest(BaseModel):
@@ -116,3 +119,199 @@ def cell_to_json(value: Any) -> Any:
         # MySQL TIME also represents durations outside the 24-hour clock.
         return str(value)
     return str(value)
+
+
+# --- table designer -------------------------------------------------------------------------------------------------
+
+Text = Annotated[str, Field(max_length=1024)]
+LongText = Annotated[str, Field(max_length=65536)]
+Id = Annotated[str, Field(min_length=1, max_length=64)]
+ParamValueModel = int | Text | Annotated[list[Text], Field(max_length=65535)]
+AttributeValueModel = bool | int | Text
+#: Facts a designer read from the server (constraint names …), returned unchanged; small JSON values only.
+OriginModel = Annotated[dict[str, Any], Field(max_length=16)]
+
+
+class DefaultValueModel(BaseModel):
+    kind: Literal["none", "null", "literal", "expression"] = "none"
+    value: str = Field(default="", max_length=8000)
+
+
+class ComputedModel(BaseModel):
+    expression: str = Field(max_length=8000)
+    persisted: bool = False
+
+
+class ColumnDraftModel(BaseModel):
+    id: Id
+    name: str = Field(max_length=512)
+    typeId: str | None = Field(default=None, max_length=512)
+    params: dict[str, ParamValueModel] = Field(default_factory=dict, max_length=16)
+    primaryKey: bool = False
+    notNull: bool = False
+    unique: bool = False
+    default: DefaultValueModel = Field(default_factory=DefaultValueModel)
+    comment: str = Field(default="", max_length=8000)
+    attributes: dict[str, AttributeValueModel] = Field(default_factory=dict, max_length=32)
+    computed: ComputedModel | None = None
+    origin: OriginModel = Field(default_factory=dict)
+
+
+class IndexColumnModel(BaseModel):
+    columnId: Id
+    descending: bool = False
+    length: int | None = Field(default=None, ge=0, le=65535)
+
+
+class IndexDraftModel(BaseModel):
+    id: Id
+    name: str = Field(max_length=512)
+    typeId: str = Field(max_length=64)
+    columns: list[IndexColumnModel] = Field(default_factory=list, max_length=64)
+    unique: bool = False
+    constraint: bool = False
+    included: list[Id] = Field(default_factory=list, max_length=1024)
+    filter: str = Field(default="", max_length=8000)
+    comment: str = Field(default="", max_length=2048)
+    origin: OriginModel = Field(default_factory=dict)
+
+
+class ForeignKeyColumnModel(BaseModel):
+    columnId: Id
+    referencedColumn: str = Field(default="", max_length=512)
+
+
+class ForeignKeyDraftModel(BaseModel):
+    id: Id
+    name: str = Field(max_length=512)
+    referencedSchema: str = Field(default="", max_length=512)
+    referencedTable: str = Field(default="", max_length=512)
+    columns: list[ForeignKeyColumnModel] = Field(default_factory=list, max_length=64)
+    onDelete: str = Field(default="", max_length=32)
+    onUpdate: str = Field(default="", max_length=32)
+    origin: OriginModel = Field(default_factory=dict)
+
+
+class TriggerDraftModel(BaseModel):
+    id: Id
+    name: str = Field(max_length=512)
+    timing: str = Field(max_length=32)
+    events: list[Annotated[str, Field(max_length=32)]] = Field(default_factory=list, max_length=8)
+    body: str = Field(default="", max_length=1_000_000)
+    origin: OriginModel = Field(default_factory=dict)
+
+
+class PartitionDefinitionModel(BaseModel):
+    id: Id
+    name: str = Field(default="", max_length=512)
+    values: str = Field(default="", max_length=8000)
+
+
+class PartitioningDraftModel(BaseModel):
+    strategy: str = Field(max_length=64)
+    expression: str = Field(default="", max_length=8000)
+    columns: list[Id] = Field(default_factory=list, max_length=16)
+    count: int | None = Field(default=None, ge=0, le=1_000_000)
+    partitions: list[PartitionDefinitionModel] = Field(default_factory=list, max_length=15000)
+    settings: dict[str, AttributeValueModel] = Field(default_factory=dict, max_length=16)
+
+
+def _unique(items: list, what: str) -> None:
+    if len({item.id for item in items}) != len(items):
+        raise ValueError(f"{what} ids must be unique.")
+
+
+class TableDraftModel(BaseModel):
+    """A table definition: a new table's draft, or an existing table as read and as edited. Names are checked by the designer."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    schema_name: str = Field(alias="schema", max_length=512)
+    name: str = Field(max_length=512)
+    comment: str = Field(default="", max_length=8000)
+    options: dict[str, AttributeValueModel] = Field(default_factory=dict, max_length=32)
+    columns: list[ColumnDraftModel] = Field(default_factory=list, max_length=4096)
+    indexes: list[IndexDraftModel] = Field(default_factory=list, max_length=1000)
+    foreignKeys: list[ForeignKeyDraftModel] = Field(default_factory=list, max_length=1000)
+    triggers: list[TriggerDraftModel] = Field(default_factory=list, max_length=200)
+    partitioning: PartitioningDraftModel | None = None
+    origin: OriginModel = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def ids_unique(self) -> "TableDraftModel":
+        for items, what in ((self.columns, "Column"), (self.indexes, "Index"), (self.foreignKeys, "Foreign key"), (self.triggers, "Trigger")):
+            _unique(items, what)
+        return self
+
+    def to_draft(self) -> TableDraft:
+        partitioning = self.partitioning
+        return TableDraft(
+            schema=self.schema_name, name=self.name, comment=self.comment, options=dict(self.options), origin=dict(self.origin),
+            columns=tuple(ColumnDraft(
+                id=column.id, name=column.name, type_id=column.typeId, params=dict(column.params), primary_key=column.primaryKey,
+                not_null=column.notNull, unique=column.unique, default=DefaultValue(column.default.kind, column.default.value),
+                comment=column.comment, attributes=dict(column.attributes), origin=dict(column.origin),
+                computed=Computed(column.computed.expression, column.computed.persisted) if column.computed else None)
+                for column in self.columns),
+            indexes=tuple(IndexDraft(id=index.id, name=index.name, type_id=index.typeId, unique=index.unique, constraint=index.constraint,
+                                     columns=tuple(IndexColumn(part.columnId, part.descending, part.length) for part in index.columns),
+                                     included=tuple(index.included), filter=index.filter, comment=index.comment, origin=dict(index.origin))
+                          for index in self.indexes),
+            foreign_keys=tuple(ForeignKeyDraft(id=key.id, name=key.name, referenced_schema=key.referencedSchema, referenced_table=key.referencedTable,
+                                               columns=tuple(ForeignKeyColumn(pair.columnId, pair.referencedColumn) for pair in key.columns),
+                                               on_delete=key.onDelete, on_update=key.onUpdate, origin=dict(key.origin))
+                               for key in self.foreignKeys),
+            triggers=tuple(TriggerDraft(id=trigger.id, name=trigger.name, timing=trigger.timing, events=tuple(trigger.events), body=trigger.body,
+                                        origin=dict(trigger.origin)) for trigger in self.triggers),
+            partitioning=None if partitioning is None else PartitioningDraft(
+                strategy=partitioning.strategy, expression=partitioning.expression, columns=tuple(partitioning.columns), count=partitioning.count,
+                partitions=tuple(PartitionDefinition(item.id, item.name, item.values) for item in partitioning.partitions),
+                settings=dict(partitioning.settings)))
+
+
+def draft_to_json(draft: TableDraft) -> dict[str, Any]:
+    """A designer's draft in the API's JSON shape (the inverse of :meth:`TableDraftModel.to_draft`)."""
+    partitioning = draft.partitioning
+    return {
+        "schema": draft.schema, "name": draft.name, "comment": draft.comment, "options": dict(draft.options), "origin": dict(draft.origin),
+        "columns": [{"id": c.id, "name": c.name, "typeId": c.type_id, "params": dict(c.params), "primaryKey": c.primary_key, "notNull": c.not_null,
+                     "unique": c.unique, "default": {"kind": c.default.kind, "value": c.default.value}, "comment": c.comment,
+                     "attributes": dict(c.attributes), "origin": dict(c.origin),
+                     "computed": {"expression": c.computed.expression, "persisted": c.computed.persisted} if c.computed else None}
+                    for c in draft.columns],
+        "indexes": [{"id": i.id, "name": i.name, "typeId": i.type_id, "unique": i.unique, "constraint": i.constraint,
+                     "columns": [{"columnId": p.column_id, "descending": p.descending, "length": p.length} for p in i.columns],
+                     "included": list(i.included), "filter": i.filter, "comment": i.comment, "origin": dict(i.origin)} for i in draft.indexes],
+        "foreignKeys": [{"id": k.id, "name": k.name, "referencedSchema": k.referenced_schema, "referencedTable": k.referenced_table,
+                         "columns": [{"columnId": p.column_id, "referencedColumn": p.referenced_column} for p in k.columns],
+                         "onDelete": k.on_delete, "onUpdate": k.on_update, "origin": dict(k.origin)} for k in draft.foreign_keys],
+        "triggers": [{"id": t.id, "name": t.name, "timing": t.timing, "events": list(t.events), "body": t.body, "origin": dict(t.origin)}
+                     for t in draft.triggers],
+        "partitioning": None if partitioning is None else {
+            "strategy": partitioning.strategy, "expression": partitioning.expression, "columns": list(partitioning.columns),
+            "count": partitioning.count, "settings": dict(partitioning.settings),
+            "partitions": [{"id": d.id, "name": d.name, "values": d.values} for d in partitioning.partitions]},
+    }
+
+
+class DesignerCapabilitiesRequest(BaseModel):
+    refresh: bool = False
+
+
+class DesignerPlanRequest(BaseModel):
+    draft: TableDraftModel
+    #: The table as read from the server; present when altering an existing table.
+    original: TableDraftModel | None = None
+
+
+class DesignerTableRequest(BaseModel):
+    """An existing table, for reading its definition or DDL."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    schema_name: str = Field(alias="schema", min_length=1, max_length=512)
+    table: str = Field(min_length=1, max_length=512)
+
+
+class DesignerRenameRequest(DesignerTableRequest):
+    newName: str = Field(max_length=512)

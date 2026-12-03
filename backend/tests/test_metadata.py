@@ -119,9 +119,9 @@ class MetadataQueryTests(unittest.TestCase):
         rows = [("PRIMARY", 0, "BTREE", "film_id"), ("idx_title", 1, "BTREE", "title"), ("idx_title", 1, "BTREE", "year"), ("fx", 1, "BTREE", None)]
         page, _ = self.run_request(["name", "nonUnique", "indexType", "columnName"], rows, kind="indexes", schema="s", table="t")
         self.assertEqual(page.items, [
-            {"name": "PRIMARY", "indexType": "BTREE", "unique": True, "primary": True, "columns": ["film_id"]},
-            {"name": "idx_title", "indexType": "BTREE", "unique": False, "primary": False, "columns": ["title", "year"]},
-            {"name": "fx", "indexType": "BTREE", "unique": False, "primary": False, "columns": []},
+            {"name": "PRIMARY", "indexType": "BTREE", "unique": True, "primary": True, "constraint": False, "columns": ["film_id"]},
+            {"name": "idx_title", "indexType": "BTREE", "unique": False, "primary": False, "constraint": False, "columns": ["title", "year"]},
+            {"name": "fx", "indexType": "BTREE", "unique": False, "primary": False, "constraint": False, "columns": []},
         ])
 
     def test_foreign_keys_group_columns_and_references(self):

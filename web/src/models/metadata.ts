@@ -33,7 +33,11 @@ export interface RoutineItem { name: string; returns?: string | null; comment?: 
 export interface ColumnItem {
   name: string; type: string; nullable: 'YES' | 'NO'; columnKey: string; defaultValue: string | null; extra: string; comment: string;
 }
-export interface IndexItem { name: string; indexType: string; unique: boolean; primary: boolean; columns: string[] }
+export interface IndexItem {
+  name: string; indexType: string; unique: boolean; primary: boolean; columns: string[];
+  /** A UNIQUE constraint (dropped as a constraint) rather than a standalone unique index. */
+  constraint?: boolean;
+}
 export interface ForeignKeyItem {
   name: string; columns: string[]; referencedSchema: string; referencedTable: string; referencedColumns: string[]; onUpdate: string; onDelete: string;
 }

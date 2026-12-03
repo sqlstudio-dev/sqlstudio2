@@ -26,6 +26,7 @@ import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNod
 import { FileCode2, Infinity as InfinityIcon, LayoutGrid, X } from 'lucide-react';
 import { useWorkspaceActions, useWorkspaceTabs } from '../../hooks/useWorkspaces';
 import { tabLabels, type WorkspaceId, type WorkspaceTab } from '../../models/workspace';
+import { hasUnsavedWork } from '../../reducers/sqlWorkspaceReducer';
 import { Modal } from '../ui/Modal';
 
 /** The management page's tab, always first and never closed. */
@@ -58,7 +59,7 @@ export function WorkspaceTabs() {
   const show = (key: TabKey) => key === MANAGEMENT_TAB ? actions.showManagement() : actions.activate(key);
   const close = (tab: WorkspaceTab) => { focusSelected.current = true; actions.close(tab.id); };
   const requestClose = (tab: WorkspaceTab) => {
-    const text = actions.session(tab.id)?.getState().documents.some((document) => document.sql.trim());
+    const text = actions.session(tab.id)?.getState().documents.some(hasUnsavedWork);
     if (tab.tool === 'sql-editor' && text) setConfirming(tab);
     else close(tab);
   };

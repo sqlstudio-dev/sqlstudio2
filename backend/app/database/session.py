@@ -43,6 +43,8 @@ class SqlSession:
     password: str = field(default="", repr=False)
     lock: RLock = field(default_factory=RLock)
     closed: bool = False
+    #: What the table designer discovered about this session's server; read once, under ``lock``.
+    designer_context: Any = field(default=None, repr=False)
 
     @classmethod
     def connect(cls, session_id: str, profile: ConnectionProfile, plugin: ConnectorPlugin, password: str,

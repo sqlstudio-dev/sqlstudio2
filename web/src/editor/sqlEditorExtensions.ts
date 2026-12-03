@@ -25,7 +25,7 @@
 import { autocompletion, closeBrackets, closeBracketsKeymap, completionKeymap, type Completion, type CompletionContext, type CompletionResult, type CompletionSource } from '@codemirror/autocomplete';
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
 import { bracketMatching, HighlightStyle, indentOnInput, syntaxHighlighting } from '@codemirror/language';
-import { MySQL, sql } from '@codemirror/lang-sql';
+import { MSSQL, MySQL, sql } from '@codemirror/lang-sql';
 import { linter, lintGutter, lintKeymap, type Diagnostic } from '@codemirror/lint';
 import { highlightSelectionMatches, searchKeymap } from '@codemirror/search';
 import { Compartment, EditorState, type Extension } from '@codemirror/state';
@@ -37,6 +37,7 @@ import { tags } from '@lezer/highlight';
 import type { EditorSettings } from './persistence';
 import type { SchemaMetadataStore } from '../schema/SchemaMetadataStore';
 import { identifierForEditor } from '../sql/identifiers';
+import { splitBatches } from '../sql/batches';
 import { parseScript } from '../sql/statements';
 
 // --- look -------------------------------------------------------------------------------------------------------
@@ -83,8 +84,9 @@ const highlightStyle = HighlightStyle.define([
 // --- diagnostics ------------------------------------------------------------------------------------------------
 
 /** Problems detectable without a server: unterminated literals and comments, parentheses, split routines. */
-export const sqlDiagnostics = (text: string): Diagnostic[] =>
-  parseScript(text).problems.map((problem) => ({ from: problem.from, to: Math.max(problem.to, problem.from + 1), severity: problem.severity, message: problem.message, source: 'SQL' }))
+/** Problems found without a server: MySQL statement boundaries, or SQL Server batches (GO) for T-SQL. */
+export const sqlDiagnostics = (text: string, language: 'mysql' | 'mssql' = 'mysql'): Diagnostic[] =>
+  (language === 'mssql' ? splitBatches(text).problems : parseScript(text).problems).map((problem) => ({ from: problem.from, to: Math.max(problem.to, problem.from + 1), severity: problem.severity, message: problem.message, source: 'SQL' }))
     .map((diagnostic) => ({ ...diagnostic, to: Math.min(diagnostic.to, text.length) }));
 
 // --- completion -------------------------------------------------------------------------------------------------
@@ -104,14 +106,16 @@ export function referencedTables(text: string, defaultSchema: string | null): { 
   return [...tables.values()];
 }
 
-const option = (name: string, type: string, detail: string, boost = 0): Completion => ({ label: name, apply: identifierForEditor(name), type, detail, boost });
 
 /**
  * Schema-aware completion from this session's metadata cache: schemas, the default schema's tables and views,
  * `schema.` objects, `table.` columns, and columns of tables the statement mentions. Each level is fetched at most
  * once (then cached), never per keystroke.
  */
-export function schemaCompletionSource(metadata: () => SchemaMetadataStore | null, defaultSchema: () => string | null): CompletionSource {
+export function schemaCompletionSource(metadata: () => SchemaMetadataStore | null, defaultSchema: () => string | null,
+  forEditor: (name: string) => string = identifierForEditor): CompletionSource {
+  // Names are inserted the way the session's dialect writes them.
+  const option = (name: string, type: string, detail: string, boost = 0): Completion => ({ label: name, apply: forEditor(name), type, detail, boost });
   return async (context: CompletionContext): Promise<CompletionResult | null> => {
     const store = metadata();
     if (!store?.sessionId) return null;
@@ -183,6 +187,8 @@ export function settingsEffects(compartments: EditorCompartments, settings: Edit
 
 export interface EditorSetup {
   label: string;
+  /** Highlighting and keyword completion; MySQL unless the connection's dialect is T-SQL. */
+  language?: 'mysql' | 'mssql';
   compartments: EditorCompartments;
   settings: EditorSettings;
   readOnly: boolean;
@@ -198,10 +204,10 @@ export function editorExtensions(setup: EditorSetup): Extension[] {
     lineNumbers(), highlightActiveLineGutter(), highlightSpecialChars(), history(), drawSelection(), dropCursor(),
     EditorState.allowMultipleSelections.of(true), indentOnInput(), bracketMatching(), closeBrackets(),
     rectangularSelection(), crosshairCursor(), highlightActiveLine(), highlightSelectionMatches(),
-    sql({ dialect: MySQL, upperCaseKeywords: true }),
-    MySQL.language.data.of({ autocomplete: setup.completion }),
+    sql({ dialect: setup.language === 'mssql' ? MSSQL : MySQL, upperCaseKeywords: true }),
+    (setup.language === 'mssql' ? MSSQL : MySQL).language.data.of({ autocomplete: setup.completion }),
     autocompletion({ activateOnTypingDelay: 150 }),
-    linter((view) => sqlDiagnostics(view.state.doc.toString()), { delay: 400 }), lintGutter(),
+    linter((view) => sqlDiagnostics(view.state.doc.toString(), setup.language), { delay: 400 }), lintGutter(),
     syntaxHighlighting(highlightStyle), theme,
     keymap.of([...setup.keys, ...closeBracketsKeymap, ...defaultKeymap, ...searchKeymap, ...historyKeymap, ...completionKeymap, ...lintKeymap, indentWithTab]),
     EditorView.contentAttributes.of({

@@ -23,6 +23,7 @@
  */
 
 import { useSyncExternalStore } from 'react';
+import type { TableDesign } from '../tableDesigner/design';
 import { DEFAULT_PREVIEW_LIMIT } from '../sql/identifiers';
 
 /*
@@ -86,21 +87,38 @@ export const useEditorSettings = (): EditorSettings => useSyncExternalStore(subs
 
 // --- query documents, per saved connection ------------------------------------------------------------------------
 
-export interface StoredDocument { title: string; sql: string }
+/**
+ * A document saved for its connection: query text, or an unfinished table design (version 2). Designs hold structure only:
+ * never a password, and nothing that would run by itself; restoring one only shows it.
+ */
+export type StoredDocument = { kind: 'query'; title: string; sql: string } | { kind: 'table'; title: string; design: TableDesign };
 const documentsKey = (connectionId: string) => `endless.editor.documents:${connectionId}`;
 const MAX_STORED_SQL = 1_000_000;
+const MAX_STORED_DESIGN = 2_000_000;
+
+const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null;
+function isDesign(value: unknown): value is TableDesign {
+  if (!isRecord(value) || !isRecord(value.target) || !isRecord(value.draft) || !isRecord(value.initial)) return false;
+  return typeof value.target.schema === 'string' && typeof value.draft.name === 'string' && Array.isArray(value.draft.columns)
+    && typeof value.insertionId === 'string';
+}
 
 export function loadDocuments(connectionId: string): StoredDocument[] {
   const value = read<{ version?: number; documents?: unknown }>(documentsKey(connectionId));
-  if (value?.version !== 1 || !Array.isArray(value.documents)) return [];
-  return value.documents.filter((item): item is StoredDocument =>
-    typeof item === 'object' && item !== null && typeof (item as StoredDocument).title === 'string' && typeof (item as StoredDocument).sql === 'string')
-    .slice(0, 50);
+  if ((value?.version !== 1 && value?.version !== 2) || !Array.isArray(value.documents)) return [];
+  const documents: StoredDocument[] = [];
+  for (const item of value.documents.slice(0, 50)) {
+    if (!isRecord(item) || typeof item.title !== 'string') continue;
+    if (item.kind === 'table' && isDesign(item.design)) documents.push({ kind: 'table', title: item.title, design: item.design });
+    else if ((item.kind === undefined || item.kind === 'query') && typeof item.sql === 'string') documents.push({ kind: 'query', title: item.title, sql: item.sql });
+  }
+  return documents;
 }
 export function saveDocuments(connectionId: string, documents: StoredDocument[]): void {
-  const kept = documents.filter((document) => document.sql.length <= MAX_STORED_SQL);
-  if (kept.every((document) => !document.sql.trim())) remove(documentsKey(connectionId));
-  else write(documentsKey(connectionId), { version: 1, documents: kept });
+  const kept = documents.filter((document) => document.kind === 'query'
+    ? document.sql.length <= MAX_STORED_SQL : JSON.stringify(document.design).length <= MAX_STORED_DESIGN);
+  if (kept.every((document) => document.kind === 'query' && !document.sql.trim())) remove(documentsKey(connectionId));
+  else write(documentsKey(connectionId), { version: 2, documents: kept });
 }
 export const forgetDocuments = (connectionId: string) => remove(documentsKey(connectionId));
 

@@ -25,7 +25,7 @@
 import { useCallback, useEffect, useRef } from 'react';
 import { ArrowDownToLine, Eraser, Play } from 'lucide-react';
 import { useSqlWorkspace } from '../../hooks/useWorkspaces';
-import { activeDocument } from '../../reducers/sqlWorkspaceReducer';
+import { activeQueryDocument } from '../../reducers/sqlWorkspaceReducer';
 import { useSqlKeyboardShortcuts } from '../../hooks/useSqlKeyboardShortcuts';
 import { SqlExecutionHistory } from './SqlExecutionHistory';
 import { SqlPrompt, type SqlPromptHandle } from './SqlPrompt';
@@ -35,8 +35,8 @@ import { WorkspaceToolbar } from '../workspace/WorkspaceToolbar';
 /** Endless Console: a notebook of statements and results on the workspace's own session. */
 export function SqlConsole() {
   const { state, execute, setSql, clearExecutions } = useSqlWorkspace();
-  // The console has a single document: its prompt and history.
-  const { sql: currentSql, executions } = activeDocument(state);
+  // The console has a single query document: its prompt and history.
+  const { sql: currentSql, executions } = activeQueryDocument(state) ?? { sql: '', executions: [] };
   const promptRef = useRef<SqlPromptHandle>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const pending = executions.some((execution) => execution.status === 'pending');
