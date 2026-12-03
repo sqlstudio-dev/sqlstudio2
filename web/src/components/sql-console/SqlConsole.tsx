@@ -53,7 +53,7 @@ export function SqlConsole() {
     if (changed && state.sessionStatus === 'ready') promptRef.current?.focus();
   }, [executions, state.sessionStatus]);
 
-  return <main className="console-main">
+  return <main className="console-main sql-console">
     <WorkspaceToolbar>
       <button type="button" className="icon-button" aria-label="Clear console" title="Clear history (keeps database session)" disabled={pending} onClick={() => clearExecutions()}><Eraser size={15} /></button>
       <button type="button" className="run-button" disabled={!canExecute} onClick={runQuery} title="Run SQL (Ctrl+Enter)"><Play size={13} fill="currentColor" /> Run <kbd>Ctrl ↵</kbd></button>
