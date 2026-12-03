@@ -24,8 +24,9 @@ from fastapi import APIRouter, HTTPException, Response
 from starlette.concurrency import run_in_threadpool
 
 from app.database.session_manager import SessionManager, UnknownConnectionError, UnsupportedEngineError
-from app.models.responses import SessionCreateRequest, SqlExecuteRequest, SqlSessionResponse, TimeSeriesQueryRequest
-from app.plugins.base import TimeSeriesQuerySpec, UnsupportedCapabilityError
+from app.models.responses import MetadataRequestModel, SessionCreateRequest, SqlExecuteRequest, SqlSessionResponse, TimeSeriesQueryRequest
+from app.plugins.base import MetadataRequest, TimeSeriesQuerySpec, UnsupportedCapabilityError
+from app.services.metadata_service import fetch_metadata
 from app.services.sql_executor import execute_sql
 
 
@@ -95,5 +96,15 @@ def create_sql_router(session_manager: SessionManager) -> APIRouter:
         except ValueError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
         return {"sql": sql, "result": await run_in_threadpool(execute_sql, session, sql, spec.limit)}
+
+    @router.post("/{session_id}/metadata")
+    async def metadata(session_id: str, request: MetadataRequestModel) -> dict[str, object]:
+        """One lazily loaded level of the schema browser, read on this session's connection."""
+        session = session_manager.get(session_id)
+        if session is None:
+            raise HTTPException(status_code=404, detail="SQL session not found. Reconnect to browse schemas.")
+        spec = MetadataRequest(kind=request.kind, schema=request.schema_name, table=request.table, filter=request.filter or None,
+                               offset=request.offset, limit=request.limit)
+        return await run_in_threadpool(fetch_metadata, session, spec)
 
     return router

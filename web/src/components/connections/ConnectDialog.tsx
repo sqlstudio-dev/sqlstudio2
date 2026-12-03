@@ -22,16 +22,26 @@
  * 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
-import { useState, type FormEvent } from 'react';
+import { useRef, useState, type FormEvent } from 'react';
 import { KeyRound } from 'lucide-react';
 import type { ConnectionProfile } from '../../models/sql';
+import { toolLabels, type WorkspaceTool } from '../../models/workspace';
 import { Modal } from '../ui/Modal';
 
-interface ConnectDialogProps { connection: ConnectionProfile; onConnect: (password: string) => void; onClose: () => void }
+interface ConnectDialogProps {
+  connection: ConnectionProfile;
+  /** The tools the connection may open in. One: a plain Connect button. Several: one button per tool, the first by default. */
+  destinations: readonly [WorkspaceTool, ...WorkspaceTool[]];
+  onConnect: (password: string, destination: WorkspaceTool) => void;
+  onClose: () => void;
+}
 
-export function ConnectDialog({ connection, onConnect, onClose }: ConnectDialogProps) {
+export function ConnectDialog({ connection, destinations, onConnect, onClose }: ConnectDialogProps) {
   const [password, setPassword] = useState('');
-  const submit = (event: FormEvent) => { event.preventDefault(); onConnect(password); };
+  // The button that submitted the form; Enter submits with the first (default) one.
+  const chosen = useRef<WorkspaceTool>(destinations[0]);
+  const submit = (event: FormEvent) => { event.preventDefault(); onConnect(password, chosen.current); };
+  const single = destinations.length === 1;
   return <Modal title={`Connect to ${connection.name}`} description="The password is used for this session only and is never written to disk." onClose={onClose}>
     <form className="dialog-form" onSubmit={submit}>
       <dl className="connect-summary">
@@ -42,7 +52,10 @@ export function ConnectDialog({ connection, onConnect, onClose }: ConnectDialogP
       <label>Password<input type="password" value={password} autoComplete="current-password" onChange={(event) => setPassword(event.target.value)} /></label>
       <div className="dialog-actions">
         <button type="button" className="secondary-button" onClick={onClose}>Cancel</button>
-        <button type="submit" className="run-button"><KeyRound size={13} /> Connect</button>
+        {destinations.map((destination, index) => <button key={destination} type="submit"
+          className={index === 0 ? 'run-button' : 'secondary-button'} onClick={() => { chosen.current = destination; }}>
+          {index === 0 && <KeyRound size={13} />} {single ? 'Connect' : `Open in ${toolLabels[destination]}`}
+        </button>)}
       </div>
     </form>
   </Modal>;

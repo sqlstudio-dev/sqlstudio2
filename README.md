@@ -159,7 +159,11 @@ The native hosts load the production bundle, so rebuild it after frontend change
 
 The left activity rail uses an infinity mark for the Endless Editor brand and SQL notebook entry; the notebook entry is highlighted while a connection is open.
 
-The app opens on a **Connections** home: saved connections are shown as tiles grouped by database engine, each with an engine logo watermark from `web/src/assets/watermarks/` (MySQL, PostgreSQL, SQL Server, QuestDB, InfluxDB, TimescaleDB, ClickHouse, and a generic database icon for engines without a dedicated logo). A plugin selects its logo through its `watermark` name; connections whose engine has no plugin fall back to their `type`, so an `mssql` entry already shows the SQL Server mark. The time-series engine watermark names are `questdb` (alias `quest`), `influxdb` (alias `influx`), `timescaledb` (alias `timescale`), and `clickhouse`; matching is case-insensitive. Logos do not add connector support: an engine still needs its own backend plugin to connect. Clicking a tile asks for the password and opens the SQL notebook for that connection; the toolbar's back arrow or the rail's Connections button closes the session and returns home. **Add connection** opens a dialog listing every loaded connector plugin; **Import XML** reads a SqlStudio / MySQL Workbench `connections.xml` (GRT `db.mgmt.Connection` entries).
+The app opens on a **Connections** home: saved connections are shown as tiles grouped by database engine, each with an engine logo watermark from `web/src/assets/watermarks/` (MySQL, PostgreSQL, SQL Server, QuestDB, InfluxDB, TimescaleDB, ClickHouse, and a generic database icon for engines without a dedicated logo). A plugin selects its logo through its `watermark` name; connections whose engine has no plugin fall back to their `type`, so an `mssql` entry already shows the SQL Server mark. The time-series engine watermark names are `questdb` (alias `quest`), `influxdb` (alias `influx`), `timescaledb` (alias `timescale`), and `clickhouse`; matching is case-insensitive. Logos do not add connector support: an engine still needs its own backend plugin to connect. Clicking a tile opens a popup menu with **Open in Endless Console** (the existing SQL notebook) and **Open in SQL Editor**. Choosing the tool then asks for the password; opening or dismissing the menu does not create a session.
+
+The **Connections** button in the activity rail opens the shared panel of saved connection tiles. Each tool opens in its own workspace tab, such as `SQL: test` or `Console: test`; repeats are numbered. SQL Editor has a resizable left Navigator with adjacent **Schemas** and **Administration** tabs at the bottom, above connection information. Schemas reserves space for the active connection's schema browser; the backend currently has no metadata API, so browsing is explicitly marked unavailable. Administration offers engine-specific navigation inspired by Workbench and opens a separate document view beside Query 1. Administrative operations and server metrics are not implemented and are clearly marked unavailable; profile details are displayed without implying live server status. Endless Console retains its existing notebook layout.
+
+Every tab has its own database session, SQL and results, even when several tabs use the same saved connection, so their transactions are independent. Switching tabs (click, or the arrow keys, Home and End in the tab strip) or returning to Connections never closes a session or discards SQL. Closing a tab (its close button, or Delete on the focused tab) ends that tab's session only and stops its live updates; a SQL Editor with text asks before discarding it. Cancelling the password dialog or a failed connection leaves other tabs untouched. Removing a saved connection that open tabs use asks first; those tabs keep their session and SQL, are marked PROFILE REMOVED, and cannot reconnect. **Add connection** opens a dialog listing every loaded connector plugin; **Import XML** reads a SqlStudio / MySQL Workbench `connections.xml` (GRT `db.mgmt.Connection` entries).
 
 The prompt supports command recall with Up on the first line and Down on the last line. Down past the newest command restores the unfinished draft. Editing a recalled command creates a draft without changing the executed history. Modified arrows and selections keep their normal editing behavior. SQL syntax highlighting is shown both while typing and in executed statements (keywords, quoted text, comments, numbers, identifiers, and variables). This is highlighting, not SQL validation or schema autocomplete.
 
@@ -222,15 +226,67 @@ Open http://127.0.0.1:5173. Backend CORS permits localhost and 127.0.0.1 on port
 
 ### Architecture and important files
 
-- web/src/context/SqlConsoleContext.tsx owns reducer state, the connection list, session lifecycle (open/close/retry with the in-memory password), and the synchronous duplicate-execution guard. React StrictMode reuses the pending requests.
-- web/src/actions/sqlConsoleActions.ts performs async work through web/src/api/sqlApi.ts and dispatches explicit actions.
-- web/src/reducers/sqlConsoleReducer.ts updates immutable execution entries; clearing history does not reset the database session.
+- web/src/context/ConnectionsContext.tsx (`ConnectionsProvider`, `useConnections`) owns the saved profiles, engine plugins, their loading/error state and add/remove/import/reload, through web/src/reducers/connectionsReducer.ts and web/src/actions/connectionsActions.ts. It holds no session or editor state.
+- web/src/context/WorkspacesContext.tsx (`WorkspacesProvider`) owns the open tabs (web/src/reducers/workspaceTabsReducer.ts: stable workspace IDs, tool, saved connection ID, active tab) and one web/src/workspaces/SqlWorkspaceSession.ts per tab. A session is an external store read with `useSyncExternalStore`: its own backend session (open/retry with the in-memory password, never in state or persisted), stale-response guards, duplicate-execution guard, and cleanup when its tab closes, the page hides or the app unmounts. Its state lives in web/src/reducers/sqlWorkspaceReducer.ts. `SqlWorkspaceContext` gives shared result components the workspace of the tab they render in. web/src/AppProviders.tsx mounts the providers for the app and tests.
+- web/src/actions/sqlWorkspaceActions.ts performs execution through web/src/api/sqlApi.ts and dispatches explicit actions; clearing history does not reset the database session.
 - web/src/models/sql.ts defines connection, plugin, session, execution, result, and error contracts.
-- web/src/components/connections/ holds the connections home (engine groups, tiles, watermarks), the add-connection and password dialogs; web/src/components/ui/Modal.tsx is the shared dialog shell. web/src/components/sql-console/ contains the console, immutable history blocks, and replaceable textarea prompt. web/src/components/results/ renders dynamic tables, command summaries, errors, and skeletons.
-- backend/app/api/connections.py exposes the plugin list and connection CRUD/import; backend/app/api/sql.py exposes POST /api/sessions, POST /api/sessions/{id}/execute, and DELETE /api/sessions/{id}. GET /api/health reports API availability, not database connectivity.
+- web/src/components/connections/ holds the connections home (engine groups, tiles, watermarks), the tile popup menu, the add-connection and password dialogs; web/src/components/ui/Modal.tsx is the shared dialog shell. web/src/components/sql-console/ contains the console, immutable history blocks, and replaceable textarea prompt; web/src/components/sql-editor/ the SQL Editor (query documents in a CodeMirror editor with the latest result each, and a Schemas/Administration navigator); web/src/components/schema/ the schema explorer, its icons (web/src/assets/schema-icons/) and context menus; web/src/components/workspace/ the tab strip, the tab view and the toolbar both tools share. web/src/components/results/ renders dynamic tables, command summaries, errors, and skeletons.
+- backend/app/api/connections.py exposes the plugin list and connection CRUD/import; backend/app/api/sql.py exposes POST /api/sessions, POST /api/sessions/{id}/execute, POST /api/sessions/{id}/metadata (schema browser, see below), and DELETE /api/sessions/{id}. GET /api/health reports API availability, not database connectivity.
 - backend/app/plugins/ defines the ConnectorPlugin contract and the loader; backend/plugins/ contains the engine plugins. backend/app/database/ holds the connection store, the connections.xml importer, one physical connection per session, its execution lock, and the session registry.
 - backend/app/services/sql_executor.py executes SQL in a worker thread, consumes every result, caps retained rows, and normalizes errors through the session's plugin. backend/app/models/responses.py handles request models and JSON-safe cell values.
 - web/src/timeseries/ is the framework-free time-series core: detection, timestamp parsing, dataset building/merging, downsampling, statistics, preference persistence, and the `useLiveQuery` controller. web/src/components/timeseries/ renders the result tabs, uPlot chart, live toolbar, series configuration, and statistics panel.
+
+### SQL Editor and schema explorer
+
+A SQL Editor tab holds query documents (`Query 1`, `Query 2`, …) that share the tab's own database session. The editor is
+**CodeMirror 6**; Monaco was evaluated first and rejected because it relies on web workers (which WebKit may refuse for pages
+loaded from `file://`, as the macOS and Linux hosts do), is several MB larger, and cannot run in the jsdom test environment. The
+reasoning is recorded in doc/sql_editor_task/implementation-plan.md.
+
+- **Dependencies** (pinned in web/package.json): `@codemirror/state`, `view`, `commands`, `language`, `lang-sql` (MySQL dialect
+  highlighting and keyword/built-in completion), `autocomplete`, `search` (find/replace), `lint`, `@lezer/highlight`,
+  `@replit/codemirror-minimap` and `sql-formatter` (MySQL dialect). **No web workers and no CDN**: everything is bundled by Vite
+  into web/dist. The SQL Editor (with CodeMirror) is a separate chunk loaded when a SQL Editor tab is first shown, and the
+  formatter and minimap are loaded on first use, so the app's entry bundle stays small.
+- **Running**: Ctrl/Cmd+Enter runs the selection, or the statement at the cursor; Ctrl/Cmd+Shift+Enter (Run All) runs every
+  statement. Statements are found like the mysql client does: semicolons inside strings, quoted identifiers and comments do not
+  split, and `DELIMITER` lines change the delimiter (they are not sent). Each statement is sent separately on the tab's session and
+  the run stops at the first error. A stored program whose body is split by `;` (no `DELIMITER`) is refused with an explanation
+  instead of being sent in fragments. Cancel stops the running statement where the engine supports it and skips the rest.
+- **Editing**: MySQL highlighting, line numbers, active line, bracket matching, auto-indentation, multiple cursors (Alt+click,
+  Alt+drag for rectangles), find/replace (Ctrl/Cmd+F), undo/redo per document, gutter diagnostics for problems detectable without a
+  server (unterminated strings, identifiers and comments, unbalanced parentheses, split stored programs), Format (Shift+Alt+F;
+  scripts with `DELIMITER` are not formatted). Tab indents; press Escape, then Tab, to move focus out of the editor.
+- **Completion**: keywords and built-ins, plus schemas, the default schema's tables and views, `schema.` objects, `table.`
+  columns and the columns of tables the statement mentions, from the tab's metadata cache: each level is fetched once, never per
+  keystroke. Names that need it are inserted with backticks.
+- **Preferences** (word wrap, minimap — off by default, font size, whitespace, preview row limit) are stored in localStorage
+  (`endless.editor.settings`), like the visualization preferences. The documents of the first SQL Editor tab opened for a saved
+  connection are saved per connection (`endless.editor.documents:<id>`) and restored next time; closing that tab discards them
+  after confirmation.
+
+The **Schemas** navigator lists, for MySQL and MariaDB connections (plugins whose `schemaBrowser` is true), every schema the
+session may see (`INFORMATION_SCHEMA` applies privileges; nothing is hidden or hard-coded): Tables, Views, Stored Procedures and
+Functions, then a table's Columns, Indexes, Foreign Keys and Triggers. Levels load when expanded (with loading, empty, failed
+— including access denied — and Load more rows) and stay cached for the tab's session until Refresh; collapsing a loading level
+abandons it. Expanded nodes are remembered per connection (`endless.schemaTree:<id>`). The tree supports the WAI-ARIA keyboard
+pattern, a name filter over loaded objects, the default schema indicator, double click (tables and views open
+`SELECT * … LIMIT <preview limit>` in a new document and run it; routines open `SHOW CREATE …`) and context menus: Set as Default
+Schema, Refresh, Copy Name / Qualified Name, Create … templates, Select Rows, Select All Rows (asks for large tables), Show DDL,
+Copy SELECT Statement, Insert into Editor, Show Column Details, Show Definition, CALL/SELECT templates, Alter Table… and Alter
+Column… (templates opened unrun; the column template is pre-filled with its type and nullability) and Drop… for schemas, tables,
+views, routines, triggers, table columns, indexes and foreign keys. Drop asks for confirmation and shows the exact statement, which
+can instead be opened unrun; a schema must be confirmed by typing its name. A confirmed drop runs in a new query document and
+reloads the affected tree levels. View/Edit Data is shown disabled: the result grid is read-only. Trees longer than 200 rows render
+only the rows in view, so large schemas stay responsive; keyboard navigation still covers every row.
+
+When a result set exceeds the row limit (`DB_RESULT_LIMIT`), the server still reads every row, so the connection stays usable, and
+reports the total. The result then says, for example, "52,341 rows returned · showing the first 1,000".
+
+`POST /api/sessions/{id}/metadata` (`{kind, schema?, table?, filter?, offset?, limit?}`) reads one level on the session's own
+connection with driver parameters only (names are never interpolated), waits at most two seconds for a running query (then
+answers `busy`), and reports failures as `unauthorized`, `disconnected`, `busy`, `unsupported` or `failed`. Engines without a
+schema browser keep the "Schema browser unavailable" notice.
 
 ### Time series, statistics, and live queries
 
@@ -294,6 +350,7 @@ Push-Location backend
 .venv/Scripts/python -m unittest discover -s tests -v
 # Optional: run against the configured real server.
 $env:SQL_LIVE_TEST = '1'
+# DB_DATABASE names a database where the schema browser check may create and drop its own objects.
 .venv/Scripts/python -m unittest discover -s tests -p test_live_database.py -v
 # Optional: read-only QuestDB integration checks (use your configured credentials).
 $env:QUESTDB_LIVE_TEST = '1'
@@ -305,7 +362,7 @@ $env:QUESTDB_PASSWORD = '<PGWire password>'
 Pop-Location
 ~~~
 
-The live check uses temporary tables and connection-local variables against a connection seeded from the DB_* variables (DB_PASSWORD supplies the password). It checks USE, variable persistence, UPDATE, rollback, inline errors, truncation, and a subsequent query; it does not modify the sakila.actor table. Run it once with each MySQL/MariaDB configuration to verify both servers.
+The live check uses temporary tables and connection-local variables against a connection seeded from the DB_* variables (DB_PASSWORD supplies the password). It checks USE, variable persistence, UPDATE, rollback, inline errors, truncation, and a subsequent query; it does not modify the sakila.actor table. The schema browser check creates two tables (with quoted names containing backticks), a view, a procedure, a function and a trigger in DB_DATABASE, browses them through the metadata API, runs SHOW CREATE TABLE, and drops them again. Run it once with each MySQL/MariaDB configuration to verify both servers.
 
 QuestDB tests include plugin discovery, PGWire connection options and missing-driver handling, SQL quoting and validation, and frontend engine selection. Opt-in live tests use only `long_sequence` and read-only statements, with a temporary profile store: they verify UTC/text/binary timestamps, column kinds, all five grouped aggregations, incremental bounds, truncation, error recovery, cancellation, and session teardown. These live checks passed against QuestDB 10.1.0.
 
@@ -313,7 +370,7 @@ Implementation verification: production build passed, sixteen backend unit/API t
 
 ### Current scope
 
-One SQL statement per execution; semicolon-separated scripts and client DELIMITER commands are not implemented. Stored procedures may return multiple results. The display limit bounds row count, not individual cell size or database execution cost; draining a huge result can still take time. Time-series fetches are capped by DB_TIMESERIES_LIMIT and the retained-sample setting, so the browser never holds unbounded history. Deferred visualizations: heatmaps, state timelines, event markers/annotations, gauges, and a virtualized data grid. Paging, durable history, session expiration, schema browsing, editing saved connections, SSL options, OS credential storage, native streaming transports, and multiple tabs remain future work. The API is a local developer service without authentication; run it on loopback.
+The Endless Console sends one SQL statement per execution; the SQL Editor runs scripts statement by statement, including client DELIMITER commands. Stored procedures may return multiple results. The display limit bounds row count, not individual cell size or database execution cost; draining a huge result can still take time. Time-series fetches are capped by DB_TIMESERIES_LIMIT and the retained-sample setting, so the browser never holds unbounded history. Deferred visualizations: heatmaps, state timelines, event markers/annotations, gauges, and a virtualized data grid. Paging, durable history, session expiration, schema browsing for engines other than MySQL/MariaDB, data editing, editing saved connections, SSL options, OS credential storage, and native streaming transports remain future work. The API is a local developer service without authentication; run it on loopback.
 
 Driver behavior reference: https://pymysql.readthedocs.io/en/latest/modules/cursors.html
 Tailwind integration reference: https://tailwindcss.com/docs/installation/using-vite

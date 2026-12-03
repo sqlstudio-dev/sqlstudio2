@@ -23,17 +23,18 @@
  */
 
 import { Trash2 } from 'lucide-react';
+import type { MouseEvent } from 'react';
 import type { ConnectionProfile, ConnectorPlugin } from '../../models/sql';
 import { Watermark } from './Watermark';
 
-interface ConnectionTileProps { connection: ConnectionProfile; plugin?: ConnectorPlugin; onOpen: () => void; onRemove: () => void }
+interface ConnectionTileProps { connection: ConnectionProfile; plugin?: ConnectorPlugin; onOpen: (event: MouseEvent<HTMLButtonElement>) => void; onRemove: () => void; menuOpen?: boolean }
 
 const lastUsed = (seconds: number | null) => seconds ? new Date(seconds * 1000).toLocaleDateString() : 'never';
 
-export function ConnectionTile({ connection, plugin, onOpen, onRemove }: ConnectionTileProps) {
+export function ConnectionTile({ connection, plugin, onOpen, onRemove, menuOpen = false }: ConnectionTileProps) {
   const version = typeof connection.options.serverVersion === 'string' ? connection.options.serverVersion : '';
   return <article className={`connection-tile${plugin && !plugin.available ? ' unavailable' : ''}`}>
-    <button type="button" className="tile-open" onClick={onOpen} aria-label={`Open ${connection.name}`} title={plugin?.unavailableReason ?? `Connect to ${connection.name}`}>
+    <button type="button" className="tile-open" onClick={onOpen} aria-haspopup="menu" aria-expanded={menuOpen} aria-label={`Open ${connection.name}`} title={plugin?.unavailableReason ?? `Open ${connection.name}`}>
       <Watermark kind={plugin?.watermark ?? connection.type} />
       <header><strong>{connection.name}</strong>{connection.default && <em>default</em>}</header>
       <span className="tile-endpoint">{connection.username ? `${connection.username}@` : ''}{connection.host}:{connection.port}</span>

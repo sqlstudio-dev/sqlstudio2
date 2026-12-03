@@ -1,0 +1,133 @@
+/*
+ * Copyright (c) 2026 dev4fun. All rights reserved.
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License, version 2.0,
+ * as published by the Free Software Foundation.
+ *
+ * This program is designed to work with certain software (including
+ * but not limited to OpenSSL) that is licensed under separate terms, as
+ * designated in a particular file or component or in included license
+ * documentation.  The authors of MySQL hereby grant you an additional
+ * permission to link the program and your derivative works with the
+ * separately licensed software that they have either included with
+ * the program or referenced in the documentation.
+ * This program is distributed in the hope that it will be useful,  but
+ * WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See
+ * the GNU General Public License, version 2.0, for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program; if not, write to the Free Software Foundation, Inc.,
+ * 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+import { useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
+import { AArrowDown, AArrowUp, AlignLeft, FastForward, Map as MapIcon, Pilcrow, Play, Square, WrapText } from 'lucide-react';
+import { FONT_SIZES, updateEditorSettings, useEditorSettings } from '../../editor/persistence';
+import { formatSql, schemaCompletionSource } from '../../editor/sqlEditorExtensions';
+import { useConnections } from '../../hooks/useConnections';
+import { useSqlWorkspace } from '../../hooks/useWorkspaces';
+import { pluginFor } from '../../reducers/connectionsReducer';
+import { activeDocument, isBusy } from '../../reducers/sqlWorkspaceReducer';
+import { runTarget, type RunScope } from '../../sql/statements';
+import { SqlExecutionResult } from '../results/SqlExecutionResult';
+import { ResultTableSkeleton } from '../results/ResultTableSkeleton';
+import { WorkspaceToolbar } from '../workspace/WorkspaceToolbar';
+import { CodeEditor, type CodeEditorHandle } from './CodeEditor';
+
+/**
+ * The active query document of a SQL Editor tab: a CodeMirror editor, Run (selection or current statement), Run All,
+ * Cancel and Format, and the document's latest result. Runs use the tab's own session and the shared result components.
+ */
+export function SqlEditor({ editorRef }: { editorRef: RefObject<CodeEditorHandle | null> }) {
+  const workspace = useSqlWorkspace();
+  const { state, metadata } = workspace;
+  const document = activeDocument(state);
+  const settings = useEditorSettings();
+  const { state: { plugins } } = useConnections();
+  const canCancel = pluginFor(plugins, state.connection)?.capabilities?.queryCancellation ?? false;
+  const [notice, setNotice] = useState<{ documentId: string; text: string } | null>(null);
+  const [cursor, setCursor] = useState({ line: 1, column: 1 });
+  const latest = document.executions.at(-1);
+  const pending = latest?.status === 'pending';
+  const busy = isBusy(state);
+  const ready = state.sessionStatus === 'ready';
+  const canRun = ready && !busy && Boolean(document.sql.trim());
+  const documentIds = useMemo(() => state.documents.map((item) => item.id), [state.documents]);
+
+  // Completion reads the default schema when it runs, not when the editor was created.
+  const defaultSchema = useRef(state.defaultSchema);
+  useEffect(() => { defaultSchema.current = state.defaultSchema; }, [state.defaultSchema]);
+  const completion = useMemo(() => schemaCompletionSource(() => metadata, () => defaultSchema.current), [metadata]);
+
+  // Focus the editor when its session becomes ready, not merely because this tab was shown.
+  const seenStatus = useRef(state.sessionStatus);
+  useEffect(() => {
+    const changed = seenStatus.current !== state.sessionStatus;
+    seenStatus.current = state.sessionStatus;
+    if (changed && ready) editorRef.current?.focus();
+  }, [state.sessionStatus, ready, editorRef]);
+
+  const say = (text: string) => setNotice({ documentId: document.id, text });
+  const run = (scope: RunScope) => {
+    const editor = editorRef.current;
+    if (!editor || !ready || busy) return;
+    const target = runTarget(editor.text(), editor.selection(), scope);
+    if (target === null) { say('There is no statement to run.'); return; }
+    if ('error' in target) { say(target.error); return; }
+    setNotice(null);
+    void workspace.run({ documentId: document.id, statements: target.statements, sql: target.sql });
+  };
+  const format = async () => {
+    const editor = editorRef.current;
+    if (!editor) return;
+    const { from, to } = editor.selection();
+    const whole = from === to;
+    const result = await formatSql(whole ? editor.text() : editor.text().slice(from, to));
+    if ('error' in result) say(result.error);
+    else { setNotice(null); editor.replace(result.text, whole); }
+  };
+
+  const status = pending ? 'Executing statement' : ready ? 'Ready' : state.sessionStatus === 'connecting' ? 'Opening database session' : 'Connection unavailable';
+  const toggle = (label: string, pressed: boolean, onClick: () => void, icon: ReactNode) =>
+    <button type="button" className={`icon-button${pressed ? ' pressed' : ''}`} aria-label={label} title={label} aria-pressed={pressed} onClick={onClick}>{icon}</button>;
+
+  return <main className="console-main sql-editor">
+    <WorkspaceToolbar>
+      <div className="editor-view-options" role="group" aria-label="Editor view options">
+        {toggle('Word wrap', settings.wordWrap, () => updateEditorSettings({ wordWrap: !settings.wordWrap }), <WrapText size={15} />)}
+        {toggle('Minimap', settings.minimap, () => updateEditorSettings({ minimap: !settings.minimap }), <MapIcon size={15} />)}
+        {toggle('Show whitespace', settings.showWhitespace, () => updateEditorSettings({ showWhitespace: !settings.showWhitespace }), <Pilcrow size={15} />)}
+        <button type="button" className="icon-button" aria-label="Smaller font" title={`Smaller font (${settings.fontSize}px)`}
+          disabled={settings.fontSize <= FONT_SIZES.min} onClick={() => updateEditorSettings({ fontSize: settings.fontSize - 1 })}><AArrowDown size={15} /></button>
+        <button type="button" className="icon-button" aria-label="Larger font" title={`Larger font (${settings.fontSize}px)`}
+          disabled={settings.fontSize >= FONT_SIZES.max} onClick={() => updateEditorSettings({ fontSize: settings.fontSize + 1 })}><AArrowUp size={15} /></button>
+      </div>
+      <button type="button" className="icon-button" aria-label="Format SQL" title="Format SQL (Shift+Alt+F)" onClick={() => void format()}><AlignLeft size={15} /></button>
+      {pending && <button type="button" className="secondary-button" disabled={!canCancel}
+        title={canCancel ? 'Cancel the running statement' : 'This engine does not support cancelling a running statement.'}
+        onClick={() => void workspace.cancel()}><Square size={12} fill="currentColor" /> Cancel</button>}
+      <button type="button" className="secondary-button" disabled={!canRun} onClick={() => run('all')} title="Run all statements (Ctrl+Shift+Enter)">
+        <FastForward size={13} /> Run All</button>
+      <button type="button" className="run-button" disabled={!canRun} onClick={() => run('current')} title="Run the selection or the statement at the cursor (Ctrl+Enter)">
+        <Play size={13} fill="currentColor" /> Run <kbd>Ctrl ↵</kbd></button>
+    </WorkspaceToolbar>
+    <div className="sql-editor-pane">
+      <CodeEditor ref={editorRef} documentId={document.id} documentIds={documentIds} value={document.sql} label={`SQL editor, ${document.title}`}
+        settings={settings} readOnly={false} completion={completion}
+        onChange={(sql) => workspace.setSql(sql, document.id)} onRun={run} onFormat={() => void format()} onCursor={setCursor} />
+    </div>
+    <section className="sql-editor-results console-scroll" aria-label="Results" aria-busy={pending || state.sessionStatus === 'connecting'}>
+      <div className="notebook-content">
+        {notice?.documentId === document.id && <div className="connection-error" role="alert">{notice.text}</div>}
+        {state.sessionStatus === 'error' && <div className="connection-error" role="alert">{state.sessionError}</div>}
+        {state.sessionStatus === 'connecting' && <div className="session-loading" aria-busy="true"><ResultTableSkeleton label="Opening database session" /></div>}
+        {ready && !latest && <p className="sql-editor-empty">Run a query to see its results here.</p>}
+        {latest && <SqlExecutionResult key={latest.id} execution={latest} />}
+      </div>
+    </section>
+    <footer className="console-statusbar"><span><i /> {status}</span>
+      <span>Ln {cursor.line}, Col {cursor.column}{state.defaultSchema ? ` · ${state.defaultSchema}` : ''} · {latest?.finishedAt ? `Last run ${new Date(latest.finishedAt).toLocaleTimeString()}` : 'Not run yet'}</span></footer>
+  </main>;
+}

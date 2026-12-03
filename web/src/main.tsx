@@ -25,9 +25,9 @@
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import App from './App';
-import { SqlConsoleProvider } from './context/SqlConsoleContext';
+import { AppProviders } from './AppProviders';
 import './console.css';
 
 createRoot(document.getElementById('root')!).render(
-  <StrictMode><SqlConsoleProvider><App /></SqlConsoleProvider></StrictMode>,
+  <StrictMode><AppProviders><App /></AppProviders></StrictMode>,
 );

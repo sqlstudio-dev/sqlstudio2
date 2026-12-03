@@ -23,54 +23,54 @@
  */
 
 import { useCallback, useEffect, useRef } from 'react';
-import { ArrowDownToLine, ArrowLeft, Eraser, Play, RotateCw } from 'lucide-react';
-import { useSqlConsole } from '../../hooks/useSqlConsole';
+import { ArrowDownToLine, Eraser, Play } from 'lucide-react';
+import { useSqlWorkspace } from '../../hooks/useWorkspaces';
+import { activeDocument } from '../../reducers/sqlWorkspaceReducer';
 import { useSqlKeyboardShortcuts } from '../../hooks/useSqlKeyboardShortcuts';
 import { SqlExecutionHistory } from './SqlExecutionHistory';
 import { SqlPrompt, type SqlPromptHandle } from './SqlPrompt';
 import { ResultTableSkeleton } from '../results/ResultTableSkeleton';
+import { WorkspaceToolbar } from '../workspace/WorkspaceToolbar';
 
+/** Endless Console: a notebook of statements and results on the workspace's own session. */
 export function SqlConsole() {
-  const { state, dispatch, execute, retryConnection, closeConnection } = useSqlConsole();
+  const { state, execute, setSql, clearExecutions } = useSqlWorkspace();
+  // The console has a single document: its prompt and history.
+  const { sql: currentSql, executions } = activeDocument(state);
   const promptRef = useRef<SqlPromptHandle>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
-  const pending = state.executions.some((execution) => execution.status === 'pending');
-  const canExecute = Boolean(state.currentSql.trim() && state.session && !pending);
+  const pending = executions.some((execution) => execution.status === 'pending');
+  const canExecute = Boolean(currentSql.trim() && state.session && !pending);
   const runQuery = useCallback(() => { if (canExecute) void execute(); }, [canExecute, execute]);
   useSqlKeyboardShortcuts(runQuery);
+  useEffect(() => { bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' }); }, [executions]);
+  // Focus the prompt when the session becomes ready or a run finishes here, not merely because this tab was shown:
+  // that would pull keyboard focus out of the tab strip.
+  const seen = useRef({ status: state.sessionStatus, executions: executions });
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-    if (state.sessionStatus === 'ready') promptRef.current?.focus();
-  }, [state.executions, state.sessionStatus]);
-  const connection = state.activeConnection;
-  const engine = state.plugins.find((plugin) => connection && (plugin.id === connection.type || plugin.aliases.includes(connection.type)))?.name ?? connection?.type ?? 'Database';
+    const changed = seen.current.status !== state.sessionStatus || seen.current.executions !== executions;
+    seen.current = { status: state.sessionStatus, executions: executions };
+    if (changed && state.sessionStatus === 'ready') promptRef.current?.focus();
+  }, [executions, state.sessionStatus]);
 
   return <main className="console-main">
-    <header className="console-toolbar"><div className="toolbar-left">
-      <button type="button" className="icon-button" aria-label="Back to connections" title="Back to connections" onClick={closeConnection}><ArrowLeft size={15} /></button>
-      <span className={`connection-led ${state.sessionStatus}`} />
-      <div className="connection-label"><strong>{connection?.name ?? 'SQL session'}</strong>
-        <span>{connection ? `${connection.username ? connection.username + '@' : ''}${connection.host}:${connection.port} · ${engine}` : 'Database session'}</span></div>
-      <span className={`session-chip ${state.sessionStatus}`}>{state.sessionStatus === 'ready' ? 'CONNECTED' : state.sessionStatus === 'connecting' ? 'CONNECTING' : 'OFFLINE'}</span>
-    </div><div className="toolbar-actions">
-      <button className="icon-button" aria-label="Clear console" title="Clear history (keeps database session)" disabled={pending} onClick={() => dispatch({ type: 'CLEAR_CONSOLE' })}><Eraser size={15} /></button>
-      {state.sessionStatus === 'error' && <button className="icon-button" aria-label="Reconnect" title="Reconnect" onClick={retryConnection}><RotateCw size={15} /></button>}
-      <button className="run-button" disabled={!canExecute} onClick={runQuery} title="Run SQL (Ctrl+Enter)"><Play size={13} fill="currentColor" /> Run <kbd>Ctrl ↵</kbd></button>
-    </div></header>
-    <div className="console-scroll">{state.sessionStatus === 'error' && <div className="connection-error">{state.sessionError}</div>}
+    <WorkspaceToolbar>
+      <button type="button" className="icon-button" aria-label="Clear console" title="Clear history (keeps database session)" disabled={pending} onClick={() => clearExecutions()}><Eraser size={15} /></button>
+      <button type="button" className="run-button" disabled={!canExecute} onClick={runQuery} title="Run SQL (Ctrl+Enter)"><Play size={13} fill="currentColor" /> Run <kbd>Ctrl ↵</kbd></button>
+    </WorkspaceToolbar>
+    <div className="console-scroll">{state.sessionStatus === 'error' && <div className="connection-error" role="alert">{state.sessionError}</div>}
       <div className="notebook-content">
         {state.sessionStatus === 'connecting' && <div className="session-loading" aria-busy="true"><ResultTableSkeleton label="Opening database session" /></div>}
-        {state.executions.length === 0 && state.sessionStatus === 'ready' && <div className="notebook-welcome"><span className="welcome-index">01</span>
+        {executions.length === 0 && state.sessionStatus === 'ready' && <div className="notebook-welcome"><span className="welcome-index">01</span>
           <div><strong>SQL notebook</strong><span>Session ready. Write a query below to begin.</span></div></div>}
-        <SqlExecutionHistory executions={state.executions} />
-        <div className="active-cell" ref={bottomRef}><SqlPrompt ref={promptRef} value={state.currentSql} disabled={false}
-          history={state.executions.map((execution) => execution.sql)}
-          onChange={(sql) => dispatch({ type: 'SQL_INPUT_CHANGED', sql })} />
-          {!state.currentSql && !pending && <div className="prompt-hint"><ArrowDownToLine size={12} /> Ctrl/Cmd + Enter to execute · ↑ / ↓ command history · One statement per run</div>}
+        <SqlExecutionHistory executions={executions} />
+        <div className="active-cell" ref={bottomRef}><SqlPrompt ref={promptRef} value={currentSql} disabled={false}
+          history={executions.map((execution) => execution.sql)} onChange={(sql) => setSql(sql)} />
+          {!currentSql && !pending && <div className="prompt-hint"><ArrowDownToLine size={12} /> Ctrl/Cmd + Enter to execute · ↑ / ↓ command history · One statement per run</div>}
         </div>
       </div>
     </div>
     <footer className="console-statusbar"><span><i /> {pending ? 'Executing statement' : state.sessionStatus === 'ready' ? 'Ready' : state.sessionStatus === 'connecting' ? 'Opening database session' : 'Connection unavailable'}</span>
-      <span>{state.executions.length} {state.executions.length === 1 ? 'execution' : 'executions'}</span></footer>
+      <span>{executions.length} {executions.length === 1 ? 'execution' : 'executions'}</span></footer>
   </main>;
 }

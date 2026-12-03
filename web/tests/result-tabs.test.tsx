@@ -26,7 +26,7 @@ import { StrictMode } from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '../src/App';
-import { SqlConsoleProvider } from '../src/context/SqlConsoleContext';
+import { AppProviders } from '../src/AppProviders';
 import { sqlApi } from '../src/api/sqlApi';
 import type { ConnectionProfile, ConnectorPlugin, SqlExecutionResponse, SqlResultSet } from '../src/models/sql';
 
@@ -45,9 +45,10 @@ const timeSeriesResult: SqlExecutionResponse = {
 };
 const plainResult: SqlExecutionResponse = { type: 'resultset', columns: [{ name: 'name', kind: 'string' }, { name: 'city', kind: 'string' }], rows: [['a', 'x'], ['b', 'y']], returnedRows: 2, truncated: false, warningCount: 0, executionTimeMs: 1 };
 
-const mount = () => render(<StrictMode><SqlConsoleProvider><App /></SqlConsoleProvider></StrictMode>);
+const mount = () => render(<StrictMode><AppProviders><App /></AppProviders></StrictMode>);
 const openNotebook = async () => {
   fireEvent.click(await screen.findByRole('button', { name: 'Open test' }));
+  fireEvent.click(screen.getByRole('menuitem', { name: 'Open in Endless Console' }));
   fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'pw' } });
   fireEvent.click(screen.getByRole('button', { name: 'Connect' }));
   await screen.findByText('CONNECTED');
@@ -68,7 +69,8 @@ beforeEach(() => {
   vi.mocked(sqlApi.closeSession).mockResolvedValue(undefined);
   Element.prototype.scrollIntoView = vi.fn();
 });
-afterEach(cleanup);
+// Unmounting closes sessions on a timer; let that finish before the next test resets the mocks.
+afterEach(async () => { cleanup(); await new Promise((resolve) => setTimeout(resolve, 0)); });
 
 describe('result tabs', () => {
   it.each(['success', 'failure'])('keeps the existing chart visible while a refresh finishes with %s', async (outcome) => {
@@ -168,10 +170,15 @@ describe('result tabs', () => {
       await act(async () => { await vi.advanceTimersByTimeAsync(1100); });
       expect(vi.mocked(sqlApi.timeSeries).mock.calls.length).toBeGreaterThanOrEqual(2);
       const calls = vi.mocked(sqlApi.timeSeries).mock.calls.length;
-      fireEvent.click(screen.getByRole('button', { name: 'Back to connections' }));
+      // Leaving the tool stops the live loop but keeps the session for when the user comes back.
+      // (Counted, not asserted absent: the previous test's unmount closes its own session asynchronously.)
+      const closed = vi.mocked(sqlApi.closeSession).mock.calls.length;
+      fireEvent.click(screen.getByRole('tab', { name: 'Connections' }));
       await screen.findByRole('button', { name: 'Open test' });
       await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
       expect(vi.mocked(sqlApi.timeSeries).mock.calls.length).toBe(calls);
+      expect(vi.mocked(sqlApi.closeSession).mock.calls.length).toBe(closed);
+      fireEvent.click(screen.getByRole('button', { name: 'Close Console: test' }));
       await waitFor(() => expect(sqlApi.closeSession).toHaveBeenCalledWith('one'));
     } finally { vi.useRealTimers(); }
   });

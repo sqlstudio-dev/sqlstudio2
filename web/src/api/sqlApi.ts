@@ -22,6 +22,8 @@
  * 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
+import { ApiError } from './apiError';
+import type { MetadataKind, MetadataRequestBody, MetadataResponse } from '../models/metadata';
 import type { ConnectionImportResult, ConnectionInput, ConnectionProfile, ConnectorPlugin, SqlExecutionResponse, SqlSession, TimeSeriesQueryRequest, TimeSeriesQueryResponse } from '../models/sql';
 
 const apiBase = (import.meta.env.VITE_API_URL ?? 'http://127.0.0.1:8000').replace(/\/$/, '');
@@ -33,7 +35,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   if (response.status === 204) return undefined as T;
   const body = await response.json().catch(() => null);
   if (!response.ok) {
-    throw new Error(typeof body?.detail === 'string' ? body.detail : 'Backend request failed (' + response.status + ')');
+    throw new ApiError(typeof body?.detail === 'string' ? body.detail : 'Backend request failed (' + response.status + ')', response.status);
   }
   if (!body) throw new Error('The backend returned an invalid response.');
   return body as T;
@@ -51,6 +53,9 @@ export const sqlApi = {
     '/api/sessions/' + encodeURIComponent(sessionId) + '/execute', { method: 'POST', body: JSON.stringify({ sql }), signal },
   ),
   cancel: (sessionId: string) => request<{ cancelled: boolean }>('/api/sessions/' + encodeURIComponent(sessionId) + '/cancel', { method: 'POST' }),
+  metadata: <K extends MetadataKind>(sessionId: string, body: MetadataRequestBody & { kind: K }, signal?: AbortSignal) => request<MetadataResponse<K>>(
+    '/api/sessions/' + encodeURIComponent(sessionId) + '/metadata', { method: 'POST', body: JSON.stringify(body), signal },
+  ),
   timeSeries: (sessionId: string, body: TimeSeriesQueryRequest, signal?: AbortSignal) => request<TimeSeriesQueryResponse>(
     '/api/sessions/' + encodeURIComponent(sessionId) + '/time-series', { method: 'POST', body: JSON.stringify(body), signal },
   ),

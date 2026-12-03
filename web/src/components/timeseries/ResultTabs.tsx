@@ -25,7 +25,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AreaChart, BarChart3, ChartLine, ChartScatter, CircleAlert, Table2, Sigma, BarChartHorizontal } from 'lucide-react';
 import { noVisualizationCapabilities, type SqlResultSet, type VisualizationCapabilities } from '../../models/sql';
-import { useSqlConsole } from '../../hooks/useSqlConsole';
+import { useConnections } from '../../hooks/useConnections';
+import { useSqlWorkspace } from '../../hooks/useWorkspaces';
+import { pluginFor } from '../../reducers/connectionsReducer';
 import { aggregateDataset, sliceDataset, totalPoints } from '../../timeseries/dataset';
 import { detectTimeSeries, validateMapping } from '../../timeseries/detect';
 import { downsampleDataset } from '../../timeseries/downsample';
@@ -49,12 +51,11 @@ interface ResultTabsProps { executionId: string; sql: string; result: SqlResultS
 
 /** Query result panel: the existing grid plus time-series, statistics, and visualisation tabs. */
 export function ResultTabs({ executionId, sql, result, children }: ResultTabsProps) {
-  const { state } = useSqlConsole();
-  const connection = state.activeConnection;
-  const capabilities = useMemo<VisualizationCapabilities>(() => {
-    const plugin = state.plugins.find((item) => connection && (item.id === connection.type || item.aliases.includes(connection.type)));
-    return plugin?.capabilities ?? noVisualizationCapabilities;
-  }, [state.plugins, connection]);
+  const { state } = useSqlWorkspace();
+  const { state: { plugins } } = useConnections();
+  const connection = state.connection;
+  const capabilities = useMemo<VisualizationCapabilities>(
+    () => pluginFor(plugins, connection)?.capabilities ?? noVisualizationCapabilities, [plugins, connection]);
   // Sessions are bound to a connection; a different connection must not reuse this result's live loop.
   const sessionId = state.session && connection && state.session.connectionId === connection.id ? state.session.sessionId : null;
   const key = useMemo(() => configKey(connection?.id ?? 'local', sql), [connection?.id, sql]);

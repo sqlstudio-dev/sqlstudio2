@@ -35,8 +35,10 @@ function Result({ execution, result }: { execution: SqlExecution; result: SqlSin
     {result.type === 'resultset' ? <>
       <ResultTabs executionId={execution.id} sql={execution.sql} result={result}><SqlResultTable result={result} /></ResultTabs>
       <div className="output-status"><CircleCheck size={14} />
-        {result.returnedRows} {result.returnedRows === 1 ? 'row' : 'rows'} returned
-        {result.truncated && <span className="warning-text"> · result limited to {result.rows.length} rows</span>}
+        {result.truncated && result.totalRows !== undefined
+          ? <>{result.totalRows.toLocaleString()} rows returned<span className="warning-text"> · showing the first {result.rows.length.toLocaleString()}</span></>
+          : <>{result.returnedRows} {result.returnedRows === 1 ? 'row' : 'rows'} returned
+            {result.truncated && <span className="warning-text"> · result limited to {result.rows.length} rows</span>}</>}
         <span className="status-duration">{duration(result.executionTimeMs)}</span>
       </div>
     </> : <div className="command-result"><CircleCheck size={15} />

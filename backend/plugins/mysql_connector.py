@@ -19,17 +19,19 @@
 # You should have received a copy of the GNU General Public License
 # along with this program; if not, write to the Free Software Foundation, Inc.,
 # 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
-
+
+
 """MySQL / MariaDB connector plugin backed by PyMySQL."""
 
 from typing import Any
 
-from app.plugins.base import ConnectorPlugin, TimeSeriesQuerySpec, is_read_only_statement, strip_statement
+from app.plugins.base import (ConnectorPlugin, MetadataPage, MetadataRequest, TimeSeriesQuerySpec, is_read_only_statement, like_pattern,
+                              strip_statement)
 
 try:
     import pymysql
     from pymysql.constants import FIELD_TYPE
-    from pymysql.cursors import SSCursor
+    from pymysql.cursors import Cursor, SSCursor
 except ImportError as error:  # pragma: no cover - depends on the environment
     pymysql = None
     DRIVER_ERROR = str(error)
@@ -45,6 +47,75 @@ KINDS = {
     "VAR_STRING": "string", "STRING": "string", "ENUM": "string", "SET": "string", "JSON": "string", "BLOB": "string",
     "TINY_BLOB": "string", "MEDIUM_BLOB": "string", "LONG_BLOB": "string", "GEOMETRY": "other", "NULL": "other",
 }
+
+
+#: Privilege errors: database, table, column, global privilege and routine access denied.
+ACCESS_DENIED = {1044, 1045, 1142, 1143, 1227, 1370}
+#: The server went away or the connection broke.
+CONNECTION_LOST = {2006, 2013, 2055}
+
+# INFORMATION_SCHEMA filters by privilege on its own, so nothing here hides system schemas. Every value is a driver
+# parameter; LIKE patterns escape their wildcards (see like_pattern). Paged levels fetch one extra row to detect more.
+_LIST_QUERIES: dict[str, str] = {
+    "schemas": "SELECT SCHEMA_NAME AS name, DEFAULT_CHARACTER_SET_NAME AS charset, DEFAULT_COLLATION_NAME AS collation "
+               "FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME LIKE %s ESCAPE '!' ORDER BY SCHEMA_NAME LIMIT %s OFFSET %s",
+    # MariaDB reports system-versioned tables with their own type.
+    "tables": "SELECT TABLE_NAME AS name, ENGINE AS engine, TABLE_ROWS AS estimatedRows, TABLE_COMMENT AS comment "
+              "FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = %s AND TABLE_TYPE IN ('BASE TABLE', 'SYSTEM VERSIONED') "
+              "AND TABLE_NAME LIKE %s ESCAPE '!' ORDER BY TABLE_NAME LIMIT %s OFFSET %s",
+    "views": "SELECT TABLE_NAME AS name, TABLE_COMMENT AS comment FROM INFORMATION_SCHEMA.TABLES "
+             "WHERE TABLE_SCHEMA = %s AND TABLE_TYPE = 'VIEW' AND TABLE_NAME LIKE %s ESCAPE '!' ORDER BY TABLE_NAME LIMIT %s OFFSET %s",
+    "procedures": "SELECT ROUTINE_NAME AS name, ROUTINE_COMMENT AS comment FROM INFORMATION_SCHEMA.ROUTINES "
+                  "WHERE ROUTINE_SCHEMA = %s AND ROUTINE_TYPE = 'PROCEDURE' AND ROUTINE_NAME LIKE %s ESCAPE '!' "
+                  "ORDER BY ROUTINE_NAME LIMIT %s OFFSET %s",
+    "functions": "SELECT ROUTINE_NAME AS name, DTD_IDENTIFIER AS returns, ROUTINE_COMMENT AS comment FROM INFORMATION_SCHEMA.ROUTINES "
+                 "WHERE ROUTINE_SCHEMA = %s AND ROUTINE_TYPE = 'FUNCTION' AND ROUTINE_NAME LIKE %s ESCAPE '!' "
+                 "ORDER BY ROUTINE_NAME LIMIT %s OFFSET %s",
+    "columns": "SELECT COLUMN_NAME AS name, COLUMN_TYPE AS type, IS_NULLABLE AS nullable, COLUMN_KEY AS columnKey, "
+               "COLUMN_DEFAULT AS defaultValue, EXTRA AS extra, COLUMN_COMMENT AS comment FROM INFORMATION_SCHEMA.COLUMNS "
+               "WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s AND COLUMN_NAME LIKE %s ESCAPE '!' "
+               "ORDER BY ORDINAL_POSITION LIMIT %s OFFSET %s",
+}
+# Table children that need several rows per item are read whole (a table has few) and grouped here.
+_INDEX_QUERY = ("SELECT INDEX_NAME AS name, NON_UNIQUE AS nonUnique, INDEX_TYPE AS indexType, COLUMN_NAME AS columnName "
+                "FROM INFORMATION_SCHEMA.STATISTICS WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s ORDER BY INDEX_NAME, SEQ_IN_INDEX")
+_FOREIGN_KEY_QUERY = ("SELECT k.CONSTRAINT_NAME AS name, k.COLUMN_NAME AS columnName, k.REFERENCED_TABLE_SCHEMA AS referencedSchema, "
+                      "k.REFERENCED_TABLE_NAME AS referencedTable, k.REFERENCED_COLUMN_NAME AS referencedColumn, "
+                      "r.UPDATE_RULE AS onUpdate, r.DELETE_RULE AS onDelete "
+                      "FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE k JOIN INFORMATION_SCHEMA.REFERENTIAL_CONSTRAINTS r "
+                      "ON r.CONSTRAINT_SCHEMA = k.CONSTRAINT_SCHEMA AND r.CONSTRAINT_NAME = k.CONSTRAINT_NAME AND r.TABLE_NAME = k.TABLE_NAME "
+                      "WHERE k.TABLE_SCHEMA = %s AND k.TABLE_NAME = %s AND k.REFERENCED_TABLE_NAME IS NOT NULL "
+                      "ORDER BY k.CONSTRAINT_NAME, k.ORDINAL_POSITION")
+_TRIGGER_QUERY = ("SELECT TRIGGER_NAME AS name, ACTION_TIMING AS timing, EVENT_MANIPULATION AS event "
+                  "FROM INFORMATION_SCHEMA.TRIGGERS WHERE EVENT_OBJECT_SCHEMA = %s AND EVENT_OBJECT_TABLE = %s ORDER BY TRIGGER_NAME")
+
+
+def _text(value: Any) -> Any:
+    # Some servers return INFORMATION_SCHEMA text as bytes.
+    return value.decode("utf-8", "replace") if isinstance(value, (bytes, bytearray)) else value
+
+
+def _fetch(connection: Any, sql: str, params: tuple[Any, ...]) -> list[dict[str, Any]]:
+    # A buffered cursor: the session's default streaming cursor would leave unread rows on a shared connection.
+    with connection.cursor(Cursor) as cursor:
+        cursor.execute(sql, params)
+        names = [column[0] for column in cursor.description or ()]
+        return [{name: _text(value) for name, value in zip(names, row)} for row in cursor.fetchall()]
+
+
+def _grouped(rows: list[dict[str, Any]], keep: tuple[str, ...], many: tuple[str, ...]) -> list[dict[str, Any]]:
+    """Merge consecutive rows of one index or key: ``keep`` fields from the first row, ``many`` fields collected in lists."""
+    items: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        item = items.setdefault(row["name"], {"name": row["name"], **{key: row[key] for key in keep}, **{key + "s": [] for key in many}})
+        for key in many:
+            if row[key] is not None:
+                item[key + "s"].append(row[key])
+    return list(items.values())
+
+
+def _page(items: list[dict[str, Any]], request: MetadataRequest) -> MetadataPage:
+    return MetadataPage(items=items[:request.limit], has_more=len(items) > request.limit)
 
 
 def quote(identifier: str) -> str:
@@ -105,6 +176,47 @@ class MySqlConnector(ConnectorPlugin):
             return True
         finally:
             killer.close()
+
+    def schema_browser(self) -> bool:
+        return True
+
+    def metadata(self, connection: Any, request: MetadataRequest) -> MetadataPage:
+        pattern = like_pattern(request.filter)
+        if request.kind in _LIST_QUERIES:
+            owner: tuple[Any, ...] = () if request.kind == "schemas" else (request.schema,)
+            if request.kind == "columns":
+                owner += (request.table,)
+            rows = _fetch(connection, _LIST_QUERIES[request.kind], (*owner, pattern, request.limit + 1, request.offset))
+            if request.kind == "tables":
+                for row in rows:
+                    row["estimatedRows"] = None if row["estimatedRows"] is None else int(row["estimatedRows"])
+            return _page(rows, request)
+        owner = (request.schema, request.table)
+        if request.kind == "indexes":
+            items = _grouped(_fetch(connection, _INDEX_QUERY, owner), ("nonUnique", "indexType"), ("columnName",))
+            for item in items:
+                item["unique"] = not int(item.pop("nonUnique"))
+                item["primary"] = item["name"] == "PRIMARY"
+                item["columns"] = item.pop("columnNames")
+        elif request.kind == "foreignKeys":
+            items = _grouped(_fetch(connection, _FOREIGN_KEY_QUERY, owner), ("referencedSchema", "referencedTable", "onUpdate", "onDelete"),
+                             ("columnName", "referencedColumn"))
+            for item in items:
+                item["columns"] = item.pop("columnNames")
+        elif request.kind == "triggers":
+            items = _fetch(connection, _TRIGGER_QUERY, owner)
+        else:
+            return super().metadata(connection, request)
+        filtered = [item for item in items if (request.filter or "").lower() in item["name"].lower()]
+        return _page(filtered[request.offset:], request)
+
+    def metadata_failure(self, error: BaseException) -> str:
+        code = error.args[0] if pymysql is not None and isinstance(error, pymysql.Error) and error.args else None
+        if code in ACCESS_DENIED:
+            return "unauthorized"
+        if code in CONNECTION_LOST or (pymysql is not None and isinstance(error, pymysql.err.InterfaceError)):
+            return "disconnected"
+        return "failed"
 
     def time_series_query(self, spec: TimeSeriesQuerySpec) -> str:
         source = strip_statement(spec.sql)

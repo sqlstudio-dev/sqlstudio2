@@ -42,3 +42,13 @@ if (typeof window !== 'undefined') {
     (globalThis as unknown as { Path2D: unknown }).Path2D = (window as unknown as { Path2D: unknown }).Path2D;
   }
 }
+
+// CodeMirror measures text with Range geometry, which jsdom does not implement.
+if (typeof window !== 'undefined' && typeof Range !== 'undefined') {
+  const emptyRect = () => ({ x: 0, y: 0, top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0, toJSON: () => ({}) }) as DOMRect;
+  if (!Range.prototype.getBoundingClientRect) Range.prototype.getBoundingClientRect = emptyRect;
+  if (!Range.prototype.getClientRects) {
+    Range.prototype.getClientRects = () => Object.assign([], { item: () => null }) as unknown as DOMRectList;
+  }
+  if (!document.elementFromPoint) document.elementFromPoint = () => null;
+}

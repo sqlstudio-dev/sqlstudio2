@@ -265,3 +265,163 @@
 .ts-swatch { display:inline-block; width:9px; height:9px; margin-right:4px; border-radius:2px; vertical-align:middle; }
 .ts-footnote { margin:0; color:#858585; font:10px 'IBM Plex Mono',monospace; }
 @media (max-width:640px) { .ts-panel { padding:8px; } .ts-actions-right { margin-left:0; } .tab-button { padding:0 9px; } }
+
+/* Workspace tabs: Connections plus one tab per open tool; inactive tabs keep their session. */
+.editor-tabs { overflow-x:auto; }
+button.editor-tab,.editor-tab-open { font:inherit; font-size:11px; cursor:pointer; }
+button.editor-tab { border-top:0; border-bottom:0; border-left:0; }
+.editor-tab { min-width:0; padding:0 4px 0 14px; color:#9d9d9d; background:#252526; }
+button.editor-tab { padding-right:14px; }
+.editor-tab.active { color:#fff; background:#1e1e1e; box-shadow:inset 0 -1px #007acc; }
+.editor-tab svg { color:#4fc1ff; flex:0 0 auto; }
+.editor-tab-open { display:flex; min-width:0; align-items:center; gap:9px; padding:0; border:0; color:inherit; background:transparent; }
+.editor-tab-open span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.editor-tab-close { display:grid; width:22px; height:22px; place-items:center; border:0; border-radius:3px; color:#9d9d9d; background:transparent; cursor:pointer; }
+.editor-tab-close:hover { color:#fff; background:#3a3d41; }
+.editor-tab button:focus-visible,button.editor-tab:focus-visible { outline:1px solid #007acc; outline-offset:-1px; }
+
+/* SQL Editor: the SQL buffer above the latest result. */
+.sql-editor-pane { display:flex; flex:0 0 clamp(140px,34%,360px); min-height:120px; border-bottom:1px solid #333337; background:#1e1e1e; }
+.sql-editor-input { flex:1; padding:14px 22px; resize:none; border:0; outline:0; color:#e1e9e4; background:transparent; font:12px/1.7 'IBM Plex Mono',Consolas,monospace; tab-size:2; white-space:pre; }
+.sql-editor-input::placeholder { color:#6a6a6a; }
+.sql-editor-input:focus-visible { box-shadow:inset 0 0 0 1px #007acc; }
+.sql-editor-results .notebook-content { padding-top:14px; }
+.sql-editor-empty { margin:6px 0; color:#858585; font:11px 'IBM Plex Mono',monospace; }
+
+/* Tab panels fill the space under the tabs. */
+.workspace-panel { display:flex; flex:1; min-height:0; flex-direction:column; }
+.editor-tab.orphaned .editor-tab-open span { font-style:italic; }
+.editor-tab-open:focus-visible { outline:1px solid #007acc; outline-offset:-2px; }
+
+/* Connections sidebar: saved profiles as a tree; hiding it never touches the open tabs. */
+.connections-sidebar { display:flex; flex:0 0 260px; min-width:0; min-height:0; flex-direction:column; border-right:1px solid #333337; background:#252526; color:#cccccc; }
+.connections-sidebar[hidden] { display:none; }
+.sidebar-header { display:flex; flex:0 0 43px; align-items:center; justify-content:space-between; padding:0 8px 0 16px; border-bottom:1px solid #333337; }
+.sidebar-header h2 { margin:0; color:#bbbbbb; font:600 10px 'IBM Plex Sans',sans-serif; letter-spacing:.8px; text-transform:uppercase; }
+.sidebar-body { flex:1; min-height:0; overflow:auto; padding:6px 0; }
+.sidebar-message { display:flex; flex-direction:column; align-items:flex-start; gap:10px; padding:10px 16px; color:#9d9d9d; font-size:11px; }
+.sidebar-body .loading-progress { padding:8px 16px; }
+.connection-tree,.connection-tree ul { margin:0; padding:0; list-style:none; }
+.connection-tree [role="treeitem"] { outline:none; }
+.tree-row { display:flex; min-width:0; align-items:center; gap:6px; height:24px; padding:0 10px; font-size:12px; cursor:pointer; user-select:none; }
+.tree-row span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.tree-row small { margin-left:auto; overflow:hidden; color:#858585; font:10px 'IBM Plex Mono',monospace; text-overflow:ellipsis; white-space:nowrap; }
+.tree-group { color:#bbbbbb; font-weight:600; }
+.tree-connection { padding-left:28px; }
+.tree-connection svg,.tree-group svg { flex:0 0 auto; color:#4fc1ff; }
+.tree-row:hover { background:#2a2d2e; }
+.tree-connection.selected { color:#fff; background:#37373d; }
+.connection-tree [role="treeitem"]:focus-visible > .tree-row { box-shadow:inset 0 0 0 1px #007acc; }
+.connection-tree [role="treeitem"]:focus-visible > .tree-connection.selected { background:#094771; }
+.sidebar-actions { display:flex; flex-direction:column; gap:6px; padding:10px 12px; border-top:1px solid #333337; }
+.sidebar-actions .secondary-button { justify-content:flex-start; }
+.sidebar-actions .secondary-button:disabled { opacity:.5; cursor:not-allowed; }
+.tree-menu { position:fixed; z-index:40; min-width:180px; margin:0; padding:4px 0; border:1px solid #454545; border-radius:4px; list-style:none; background:#252526; box-shadow:0 6px 18px #0008; }
+.tree-menu [role="menuitem"] { padding:6px 14px; color:#cccccc; font-size:12px; cursor:pointer; outline:none; }
+.tree-menu [role="menuitem"]:hover,.tree-menu [role="menuitem"]:focus { color:#fff; background:#094771; }
+@media (max-width:640px) { .connections-sidebar { flex-basis:200px; } }
+
+/* SQL Editor navigator: schemas and administration for this workspace's connection. */
+.sql-editor-workspace { display:flex; flex:1; min-height:0; min-width:0; }
+.editor-navigator { display:flex; flex:none; flex-direction:column; min-width:180px; max-width:45%; min-height:0; background:#252526; color:#ccc; }
+.navigator-heading { display:flex; flex:none; align-items:center; justify-content:space-between; gap:10px; height:36px; padding:0 12px; border-bottom:1px solid #3c3c40; font-size:12px; }
+.navigator-heading span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:#999; font-size:11px; }
+.navigator-content { flex:1; min-height:0; overflow:auto; padding:12px 0; }
+.navigator-content[hidden] { display:none; }
+.navigator-content h2,.navigator-information h2 { display:flex; align-items:center; gap:7px; margin:0 12px 10px; color:#bbb; font-size:11px; font-weight:600; text-transform:uppercase; letter-spacing:.4px; }
+.configured-schema { display:flex; align-items:center; gap:7px; margin:0 12px; padding:8px 0; color:#dcdcaa; font-size:12px; }
+.configured-schema span { overflow-wrap:anywhere; }
+.configured-schema small { margin-left:auto; color:#999; font-size:10px; }
+.navigator-empty { margin:12px; padding:12px; border:1px dashed #454545; border-radius:4px; font-size:12px; line-height:1.6; }
+.navigator-empty strong { color:#ccc; font-weight:500; }
+.navigator-empty p { margin:8px 0 0; color:#999; }
+.navigator-tabs { display:flex; flex:none; border-top:1px solid #3c3c40; border-bottom:1px solid #3c3c40; }
+.navigator-tabs button { flex:1; min-width:0; padding:9px 5px; border:0; color:#aaa; background:transparent; font:12px 'Segoe UI',sans-serif; cursor:pointer; }
+.navigator-tabs button[aria-selected="true"] { color:#4fc1ff; background:#1e1e1e; box-shadow:inset 0 -2px #007acc; }
+.navigator-tabs button:focus-visible,.administration-group button:focus-visible { outline:1px solid #007acc; outline-offset:-2px; }
+.navigator-information { display:flex; flex:none; flex-direction:column; gap:6px; min-height:128px; padding:12px; font-size:11px; overflow-wrap:anywhere; }
+.navigator-information h2 { margin:0 0 6px; }
+.navigator-information span { color:#999; }
+.navigator-resizer { flex:0 0 5px; background:#333337; cursor:col-resize; touch-action:none; }
+.navigator-resizer:hover,.navigator-resizer:focus-visible { background:#007acc; outline:none; }
+.editor-work-area { display:flex; flex:1; flex-direction:column; min-height:0; min-width:0; }
+.editor-document-tabs { display:flex; flex:0 0 36px; overflow-x:auto; background:#2d2d30; border-bottom:1px solid #333337; }
+.editor-document-tabs [role="tab"] { display:flex; flex:none; align-items:center; gap:8px; padding:0 14px; border:0; border-right:1px solid #3c3c40; background:#252526; color:#aaa; font:12px 'Segoe UI',sans-serif; white-space:nowrap; cursor:pointer; }
+.editor-document-tabs [role="tab"][aria-selected="true"] { color:#fff; background:#1e1e1e; box-shadow:inset 0 2px #007acc; }
+.editor-document-tabs [role="tab"]:focus-visible { outline:1px solid #007acc; outline-offset:-2px; }
+.administration-document-tab { display:flex; align-items:stretch; }
+.administration-document-tab .editor-tab-close { align-self:center; margin:0 5px; }
+.editor-document-panel { display:flex; flex:1; flex-direction:column; min-width:0; min-height:0; }
+.sql-editor-input { min-width:0; }
+.administration-group { margin-bottom:22px; }
+.administration-group button { display:flex; align-items:center; gap:8px; width:100%; min-height:32px; padding:6px 12px; border:0; background:transparent; color:#ccc; text-align:left; font:12px 'Segoe UI',sans-serif; cursor:pointer; }
+.administration-group button svg { flex:none; color:#999; }
+.administration-group button small { margin-left:auto; color:#858585; font-size:9px; }
+.administration-group button:hover { background:#2a2d2e; }
+.administration-group button.selected { background:#094771; color:#fff; }
+.administration-group button.selected small { color:#b9d9ed; }
+.administration-page { flex:1; min-height:0; overflow:auto; padding:32px clamp(18px,4vw,56px); color:#ccc; }
+.administration-eyebrow { color:#999; font-size:11px; }
+.administration-page h1 { margin:10px 0 26px; font-size:23px; font-weight:500; }
+.administration-page h2 { margin:30px 0 18px; padding-bottom:10px; border-bottom:1px solid #3c3c40; font-size:14px; }
+.administration-unavailable { display:flex; align-items:flex-start; gap:16px; max-width:760px; padding:20px; border:1px solid #454545; border-radius:4px; background:#252526; font-size:13px; }
+.administration-unavailable svg { flex:none; color:#999; }
+.administration-unavailable p { margin:8px 0 0; color:#aaa; line-height:1.6; }
+.administration-details { display:grid; grid-template-columns:130px minmax(0,1fr); gap:12px; font-size:12px; }
+.administration-details dt { color:#999; }
+.administration-details dd { margin:0; overflow-wrap:anywhere; }
+.administration-note { margin-top:22px; color:#999; font-size:11px; }
+.tree-menu { max-width:calc(100vw - 16px); max-height:calc(100vh - 16px); overflow:auto; }
+
+/* SQL Editor: CodeMirror editor, document bar and view options. */
+.code-editor { display:flex; flex:1; min-width:0; min-height:0; }
+.code-editor .cm-editor { flex:1; min-width:0; }
+.code-editor .cm-editor.cm-focused { box-shadow:inset 0 0 0 1px #007acc; }
+.editor-document-bar { display:flex; flex:0 0 36px; align-items:center; min-width:0; background:#2d2d30; border-bottom:1px solid #333337; }
+.editor-document-bar .editor-document-tabs { flex:1 1 auto; min-width:0; border-bottom:0; }
+.editor-document-bar > .icon-button { flex:none; margin:0 6px; }
+.editor-document-tabs .administration-document-tab { display:flex; flex:none; align-items:center; }
+.editor-view-options { display:flex; align-items:center; gap:2px; margin-right:6px; padding-right:8px; border-right:1px solid #3f3f46; }
+.icon-button.pressed { color:#fff; background:#094771; border-color:#007acc; }
+.icon-button:disabled { opacity:.45; cursor:not-allowed; }
+
+/* Schema explorer: lazy tree of the tab's own session; rows match the 16px icons. */
+/* The schema tree scrolls by itself so it can render only the rows in view. */
+.navigator-content.navigator-fill:not([hidden]) { display:flex; flex-direction:column; overflow:hidden; padding-bottom:0; }
+.navigator-fill > h2 { flex:none; }
+.schema-explorer { display:flex; flex:1; flex-direction:column; min-height:0; }
+.schema-toolbar { display:flex; align-items:center; gap:4px; margin:0 8px 6px 12px; }
+.schema-filter { display:flex; flex:1; min-width:0; align-items:center; gap:6px; height:26px; padding:0 8px; border:1px solid #3f3f46; border-radius:3px; color:#858585; background:#3c3c3c; }
+.schema-filter:focus-within { border-color:#007acc; }
+.schema-filter input { flex:1; min-width:0; border:0; outline:0; color:#ccc; background:transparent; font:12px 'IBM Plex Sans',sans-serif; }
+.schema-notice { margin:0 12px 6px; padding:5px 8px; border-radius:3px; font-size:11px; }
+.schema-notice.info { color:#9cdcfe; background:#1b2a36; }
+.schema-notice.error { color:#f48771; background:#3a1d1d; }
+.schema-message { margin:8px 12px; color:#999; font-size:12px; }
+.schema-tree { flex:1; min-height:0; margin:0; padding:0 0 8px; overflow:auto; list-style:none; }
+.schema-row { display:flex; min-width:0; align-items:center; gap:5px; height:22px; padding-right:8px; color:#ccc; font-size:12px; line-height:22px; cursor:default; user-select:none; outline:none; }
+.schema-row:hover { background:#2a2d2e; }
+.schema-row.selected { color:#fff; background:#37373d; }
+.schema-row:focus-visible { box-shadow:inset 0 0 0 1px #007acc; }
+.schema-row.selected:focus-visible { background:#094771; }
+.schema-chevron { display:grid; flex:0 0 12px; place-items:center; color:#c5c5c5; cursor:pointer; }
+.schema-icon { flex:0 0 16px; width:16px; height:16px; image-rendering:auto; }
+.schema-label { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.schema-row small { margin-left:auto; padding-left:8px; overflow:hidden; color:#858585; font:10px 'IBM Plex Mono',monospace; text-overflow:ellipsis; white-space:nowrap; }
+.schema-row small.schema-default { color:#dcdcaa; }
+.schema-row.status { color:#999; font-style:italic; }
+.schema-row.status.error { color:#f48771; font-style:normal; cursor:pointer; }
+.schema-row.status.more { color:#4fc1ff; font-style:normal; cursor:pointer; }
+.schema-status-icon { display:grid; flex:0 0 16px; place-items:center; }
+.schema-retry { margin-left:auto; color:#4fc1ff; font-size:11px; }
+.tree-menu [role="menuitem"][aria-disabled="true"] { color:#6a6a6a; cursor:not-allowed; }
+.tree-menu [role="menuitem"][aria-disabled="true"]:focus { color:#8a8a8a; background:#2a2d2e; }
+.tree-menu-separator { height:1px; margin:4px 0; background:#454545; }
+.column-details dd { font-family:'IBM Plex Mono',monospace; }
+
+.drop-statement { margin:0 0 12px; padding:8px 10px; overflow-x:auto; border:1px solid #3f3f46; border-radius:4px; color:#d4d4d4; background:#1e1e1e; font:12px 'IBM Plex Mono',monospace; white-space:pre-wrap; word-break:break-all; }
+.drop-confirm { display:grid; gap:6px; margin-bottom:12px; color:#ccc; font-size:12px; }
+.drop-confirm input { height:28px; padding:0 8px; border:1px solid #3f3f46; border-radius:4px; color:#d4d4d4; background:#1e1e1e; font:12px 'IBM Plex Mono',monospace; }
+.run-button.danger-button { border-color:#c74e39; color:#fff; background:#a1260d; }
+.run-button.danger-button:hover:not(:disabled) { background:#c72e0f; }
+.run-button.danger-button:disabled { border-color:#475044; color:#87927e; background:#343d32; }

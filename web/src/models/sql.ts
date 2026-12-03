@@ -30,6 +30,8 @@ export interface SqlColumn { name: string; type?: string; kind?: SqlColumnKind }
 export interface SqlResultSet {
   type: 'resultset'; columns: SqlColumn[]; rows: SqlCell[][]; returnedRows: number;
   truncated: boolean; executionTimeMs: number; warningCount: number;
+  /** Rows the statement produced, including those beyond the row limit that were read but not sent. */
+  totalRows?: number;
 }
 export interface SqlCommandResult {
   type: 'command'; affectedRows: number; executionTimeMs: number; warningCount: number; message?: string;
@@ -60,6 +62,8 @@ export const noVisualizationCapabilities: VisualizationCapabilities = {
 export interface ConnectorPlugin {
   id: string; name: string; defaultPort: number; watermark: string; driver: string; aliases: string[]; available: boolean;
   unavailableReason: string | null; capabilities?: VisualizationCapabilities;
+  /** The backend can list schemas and objects for this engine (POST /api/sessions/{id}/metadata). */
+  schemaBrowser?: boolean;
 }
 export type TimeSeriesAggregation = 'avg' | 'sum' | 'min' | 'max' | 'count';
 export interface TimeSeriesQueryRequest {

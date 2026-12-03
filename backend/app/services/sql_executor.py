@@ -45,15 +45,16 @@ def execute_sql(session: SqlSession, sql: str, row_limit: int | None = None) -> 
                 if cursor.description:
                     columns = plugin.describe_columns(cursor.description)
                     rows = []
-                    truncated = False
+                    total = 0
                     # Drain every row without retaining it: an unread result would
                     # poison the next command on this same physical connection.
+                    # Counting the drained rows tells the client how many it was not sent.
                     while batch := cursor.fetchmany(256):
                         available = max(0, limit - len(rows))
                         rows.extend([[cell_to_json(v) for v in row] for row in batch[:available]])
-                        truncated = truncated or len(batch) > available
+                        total += len(batch)
                     result = {"type": "resultset", "columns": columns, "rows": rows,
-                              "returnedRows": len(rows), "truncated": truncated}
+                              "returnedRows": len(rows), "truncated": total > len(rows), "totalRows": total}
                 else:
                     result = {"type": "command", "affectedRows": max(0, cursor.rowcount),
                               "message": "Query OK"}

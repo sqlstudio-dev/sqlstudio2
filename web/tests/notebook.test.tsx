@@ -26,7 +26,7 @@ import { StrictMode } from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '../src/App';
-import { SqlConsoleProvider } from '../src/context/SqlConsoleContext';
+import { AppProviders } from '../src/AppProviders';
 import { sqlApi } from '../src/api/sqlApi';
 import type { ConnectionProfile, ConnectorPlugin, SqlExecutionResponse } from '../src/models/sql';
 
@@ -44,10 +44,11 @@ const profile = (over: Partial<ConnectionProfile>): ConnectionProfile => ({
 const connections = [profile({}), profile({ id: 'c2', name: 'analytics', type: 'postgresql', port: 5432, default: false }), profile({ id: 'c3', name: 'legacy', type: 'mariadb', port: 3307, default: false })];
 const session = { sessionId: 'one', connectionId: 'c1', name: 'test', database: 'sakila', host: 'localhost', port: 3306, username: 'root', type: 'mysql' };
 const result: SqlExecutionResponse = { type: 'resultset', columns: [{ name: 'value' }], rows: [[null], [42]], returnedRows: 2, truncated: false, warningCount: 0, executionTimeMs: 12 };
-const mount = () => render(<StrictMode><SqlConsoleProvider><App /></SqlConsoleProvider></StrictMode>);
+const mount = () => render(<StrictMode><AppProviders><App /></AppProviders></StrictMode>);
 const historyHas = (sql: string) => Array.from(document.querySelectorAll('.executed-prompt pre')).some((entry) => entry.textContent === sql);
 const openTile = async (name = 'test', password = 'pw') => {
   fireEvent.click(await screen.findByRole('button', { name: `Open ${name}` }));
+  fireEvent.click(screen.getByRole('menuitem', { name: 'Open in Endless Console' }));
   fireEvent.change(screen.getByLabelText('Password'), { target: { value: password } });
   fireEvent.click(screen.getByRole('button', { name: 'Connect' }));
 };
@@ -60,7 +61,8 @@ beforeEach(() => {
   vi.mocked(sqlApi.closeSession).mockResolvedValue(undefined);
   Element.prototype.scrollIntoView = vi.fn();
 });
-afterEach(cleanup);
+// Unmounting closes sessions on a timer; let that finish before the next test resets the mocks.
+afterEach(async () => { cleanup(); await new Promise((resolve) => setTimeout(resolve, 0)); });
 
 describe('Connections home', () => {
   it.each(['success', 'failure'])('shows connection placeholders until loading finishes with %s', async (outcome) => {
@@ -80,19 +82,18 @@ describe('Connections home', () => {
     else expect(screen.getByRole('alert').textContent).toContain('Backend offline');
   });
 
-  it('uses the infinity mark for the Endless Editor brand and notebook entry', async () => {
+  it('keeps the Endless mark as branding and opens the Connections panel from the rail', async () => {
     mount();
     await screen.findByRole('button', { name: 'Open test' });
     const rail = screen.getByRole('complementary', { name: 'Workspace' });
     const brand = within(rail).getByRole('img', { name: 'Endless Editor' });
     expect(brand.querySelector('svg.lucide-infinity')).toBeTruthy();
-    const notebook = within(rail).getByLabelText('SQL notebook');
-    expect(notebook.getAttribute('title')).toBe('Endless Editor - SQL notebook');
-    expect(notebook.querySelector('svg.lucide-infinity')).toBeTruthy();
-    expect(notebook.classList.contains('active')).toBe(false);
+    expect(within(rail).getAllByRole('button')).toHaveLength(1);
+    const toggle = within(rail).getByRole('button', { name: 'Connections' });
+    expect(toggle.getAttribute('aria-pressed')).toBe('true');
     await openTile();
     await screen.findByText('CONNECTED');
-    expect(within(rail).getByLabelText('SQL notebook').classList.contains('active')).toBe(true);
+    expect(screen.getByRole('tab', { name: 'Console: test' }).getAttribute('aria-selected')).toBe('true');
   });
 
   it('groups tiles by engine with watermarks, adds a connection, imports XML, and removes tiles', async () => {
@@ -195,13 +196,16 @@ describe('SQL notebook', () => {
     await waitFor(() => expect(sqlApi.closeSession).toHaveBeenCalledWith('one'));
   });
 
-  it('returns to the connections home and closes the session', async () => {
+  it('returns to the connections home without closing the session, and closes it from its tab', async () => {
     mount();
     await openTile();
     await screen.findByText('CONNECTED');
-    fireEvent.click(screen.getByRole('button', { name: 'Back to connections' }));
+    fireEvent.click(screen.getByRole('tab', { name: 'Connections' }));
     await screen.findByRole('button', { name: 'Open test' });
+    expect(sqlApi.closeSession).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Close Console: test' }));
     await waitFor(() => expect(sqlApi.closeSession).toHaveBeenCalledWith('one'));
+    expect(screen.queryByRole('tab', { name: 'Console: test' })).toBeNull();
   });
 
   it('preserves history, shows a skeleton, blocks duplicates, and permits drafting the next query', async () => {

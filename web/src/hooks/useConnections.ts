@@ -23,10 +23,10 @@
  */
 
 import { useContext } from 'react';
-import { SqlConsoleContext } from '../context/SqlConsoleContext';
+import { ConnectionsContext, type ConnectionsContextValue } from '../context/ConnectionsContext';
 
-export function useSqlConsole() {
-  const context = useContext(SqlConsoleContext);
-  if (!context) throw new Error('useSqlConsole must be used within SqlConsoleProvider.');
+export function useConnections(): ConnectionsContextValue {
+  const context = useContext(ConnectionsContext);
+  if (!context) throw new Error('useConnections must be used within ConnectionsProvider.');
   return context;
 }

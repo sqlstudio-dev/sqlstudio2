@@ -22,36 +22,40 @@
  * 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
-import { Braces, Database, Infinity as InfinityIcon, LayoutGrid } from 'lucide-react';
+import { useMemo } from 'react';
+import { Braces, Infinity as InfinityIcon, LayoutGrid } from 'lucide-react';
 import { ConnectionsHome } from './components/connections/ConnectionsHome';
-import { SqlConsole } from './components/sql-console/SqlConsole';
-import { useSqlConsole } from './hooks/useSqlConsole';
+import { WorkspaceTabs, MANAGEMENT_TAB, panelElementId, tabElementId } from './components/workspace/WorkspaceTabs';
+import { WorkspaceView } from './components/workspace/WorkspaceView';
+import { useWorkspaceActions, useWorkspaceTabs } from './hooks/useWorkspaces';
+import { tabLabels } from './models/workspace';
 
 export default function App() {
-  const { state, closeConnection } = useSqlConsole();
-  const active = state.activeConnection;
+  const { tabs, activeId } = useWorkspaceTabs();
+  const workspaces = useWorkspaceActions();
+  const active = tabs.find((tab) => tab.id === activeId) ?? null;
+  const session = active ? workspaces.session(active.id) : undefined;
+  const label = useMemo(() => active ? tabLabels(tabs).get(active.id) : undefined, [tabs, active]);
+
   return <div className="app-shell">
     <aside className="activity-rail" aria-label="Workspace">
       <div className="app-brand" role="img" aria-label="Endless Editor" title="Endless Editor"><InfinityIcon size={24} strokeWidth={2.25} aria-hidden="true" /></div>
       <div className="rail-divider" />
-      <button type="button" className={`rail-action${active ? '' : ' active'}`} aria-label="Connections" title="Connections" onClick={closeConnection}><LayoutGrid size={19} /></button>
-      <div className={`rail-action${active ? ' active' : ''}`} aria-label="SQL notebook" title="Endless Editor - SQL notebook"><InfinityIcon size={21} aria-hidden="true" /></div>
-      <div className="rail-spacer" /><div className="user-mark">EC</div>
+      <button type="button" className={`rail-action${active ? '' : ' active'}`} aria-label="Connections" title="Connections"
+        aria-pressed={!active} onClick={workspaces.showManagement}><LayoutGrid size={19} aria-hidden="true" /></button>
+      <div className="rail-spacer" /><div className="user-mark" aria-hidden="true">EC</div>
     </aside>
     <section className="workspace-shell">
       <header className="window-bar">
         <div className="breadcrumbs"><span>WORKSPACE</span><b>/</b>{active
-          ? <><button type="button" className="breadcrumb-link" onClick={closeConnection}>Connections</button><b>/</b><strong>{active.name}</strong></>
+          ? <><button type="button" className="breadcrumb-link" onClick={workspaces.showManagement}>Connections</button><b>/</b><strong>{label}</strong></>
           : <strong>Connections</strong>}</div>
-        <div className="window-meta"><Braces size={14} /><span>SQL</span><i />{active ? `${active.host}:${active.port}` : 'Local development'}</div>
+        <div className="window-meta"><Braces size={14} /><span>SQL</span><i />{active ? `${active.connection.host}:${active.connection.port}` : 'Local development'}</div>
       </header>
-      <div className="editor-tabs">
-        {active
-          ? <div className="editor-tab"><Database size={14} /><span>{active.name}</span><i /></div>
-          : <div className="editor-tab"><LayoutGrid size={14} /><span>Connections</span><i /></div>}
-        <div className="tab-context">{active ? 'SQL notebook' : 'Endless console'}</div>
-      </div>
-      {active ? <SqlConsole /> : <ConnectionsHome />}
+      <WorkspaceTabs />
+      {active && session
+        ? <WorkspaceView key={active.id} tab={active} session={session} labelledBy={tabElementId(active.id)} />
+        : <div className="workspace-panel" role="tabpanel" id={panelElementId(MANAGEMENT_TAB)} aria-labelledby={tabElementId(MANAGEMENT_TAB)}><ConnectionsHome /></div>}
     </section>
   </div>;
 }

@@ -125,12 +125,15 @@ class SqlTests(unittest.TestCase):
         result = execute_sql(self.session, "LARGE")
         self.assertEqual(result["returnedRows"], 10)
         self.assertTrue(result["truncated"])
+        self.assertEqual(result["totalRows"], 1001)
         self.assertEqual(self.cursor.position, 1001)
         self.assertEqual(execute_sql(self.session, "SMALL")["rows"], [[0]])
 
     def test_exact_limit_is_not_truncated(self):
         self.session.result_limit = 1
-        self.assertFalse(execute_sql(self.session, "SMALL")["truncated"])
+        result = execute_sql(self.session, "SMALL")
+        self.assertFalse(result["truncated"])
+        self.assertEqual(result["totalRows"], 1)
 
     def test_sql_error_preserves_connection(self):
         result = execute_sql(self.session, "INVALID")

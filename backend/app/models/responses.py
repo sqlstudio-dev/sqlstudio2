@@ -25,7 +25,7 @@ from decimal import Decimal
 from math import isfinite
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class SqlExecuteRequest(BaseModel):
@@ -59,6 +59,28 @@ class ConnectionCreateRequest(BaseModel):
 
 class ConnectionImportRequest(BaseModel):
     xml: str = Field(min_length=1, max_length=5_000_000)
+
+
+class MetadataRequestModel(BaseModel):
+    """One level of the schema tree. Names are passed to the driver as parameters, never interpolated."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    kind: Literal["schemas", "tables", "views", "procedures", "functions", "columns", "indexes", "foreignKeys", "triggers"]
+    # ``schema`` would shadow a BaseModel attribute, hence the alias.
+    schema_name: str | None = Field(default=None, alias="schema", min_length=1, max_length=256)
+    table: str | None = Field(default=None, min_length=1, max_length=256)
+    filter: str | None = Field(default=None, max_length=256)
+    offset: int = Field(default=0, ge=0, le=10_000_000)
+    limit: int = Field(default=500, ge=1, le=1000)
+
+    @model_validator(mode="after")
+    def owners_present(self) -> "MetadataRequestModel":
+        if self.kind != "schemas" and not self.schema_name:
+            raise ValueError(f"Listing {self.kind} needs a schema.")
+        if self.kind in ("columns", "indexes", "foreignKeys", "triggers") and not self.table:
+            raise ValueError(f"Listing {self.kind} needs a table.")
+        return self
 
 
 class TimeSeriesQueryRequest(BaseModel):

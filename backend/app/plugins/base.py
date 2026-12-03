@@ -44,6 +44,38 @@ class UnsupportedCapabilityError(RuntimeError):
     pass
 
 
+#: Node kinds the schema browser can list; every kind but ``schemas`` needs a schema, table children need a table.
+METADATA_KINDS = ("schemas", "tables", "views", "procedures", "functions", "columns", "indexes", "foreignKeys", "triggers")
+TABLE_METADATA_KINDS = ("columns", "indexes", "foreignKeys", "triggers")
+#: Why a metadata request failed, so the browser can show a fitting state instead of a generic error.
+METADATA_FAILURES = ("unauthorized", "disconnected", "busy", "unsupported", "failed")
+
+
+@dataclass(frozen=True)
+class MetadataRequest:
+    """One lazily loaded level of the schema tree."""
+
+    kind: str
+    schema: str | None = None
+    table: str | None = None
+    #: Case-insensitive substring of object names; matched with ``LIKE``, never interpolated.
+    filter: str | None = None
+    offset: int = 0
+    limit: int = 500
+
+
+@dataclass(frozen=True)
+class MetadataPage:
+    items: list[dict[str, Any]]
+    has_more: bool
+
+
+def like_pattern(text: str | None) -> str:
+    """A ``LIKE ... ESCAPE '!'`` pattern matching ``text`` anywhere, with wildcards in ``text`` taken literally."""
+    escaped = (text or "").replace("!", "!!").replace("%", "!%").replace("_", "!_")
+    return f"%{escaped}%"
+
+
 @dataclass(frozen=True)
 class TimeSeriesQuerySpec:
     """Server-side window/aggregation request over a user-authored read-only query."""
@@ -133,8 +165,22 @@ class ConnectorPlugin(ABC):
         """
         raise UnsupportedCapabilityError(f"{self.name} connections do not support streaming queries.")
 
+    # -- optional schema browser ---------------------------------------------------------
+
+    def schema_browser(self) -> bool:
+        """Whether :meth:`metadata` is implemented; the frontend shows the schema tree only then."""
+        return False
+
+    def metadata(self, connection: Any, request: MetadataRequest) -> MetadataPage:
+        """List one level of schema objects on the session's own connection, using driver parameters only."""
+        raise UnsupportedCapabilityError(f"{self.name} connections do not support schema browsing.")
+
+    def metadata_failure(self, error: BaseException) -> str:
+        """Classify a driver error raised by :meth:`metadata` as one of ``METADATA_FAILURES``."""
+        return "failed"
+
     def to_json(self) -> dict[str, Any]:
         reason = self.availability()
         return {"id": self.id, "name": self.name, "defaultPort": self.default_port, "watermark": self.watermark,
                 "driver": self.driver, "aliases": list(self.aliases), "available": reason is None, "unavailableReason": reason,
-                "capabilities": self.visualization_capabilities()}
+                "capabilities": self.visualization_capabilities(), "schemaBrowser": self.schema_browser()}
