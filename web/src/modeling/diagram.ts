@@ -24,7 +24,7 @@
 
 
 import type { ModelDiagram, ModelDocument } from '../models/modeling';
-import type { TableDraft } from '../models/tableDesigner';
+import type { ForeignKeyDraft, TableDraft } from '../models/tableDesigner';
 import type { CommandResult } from './modelCommands';
 
 /**
@@ -62,7 +62,7 @@ export function findTable(document: ModelDocument, tableId: string) {
   return null;
 }
 
-function withDiagram(document: ModelDocument, diagramId: string, change: (diagram: ModelDiagram) => ModelDiagram | string): CommandResult {
+export function withDiagram(document: ModelDocument, diagramId: string, change: (diagram: ModelDiagram) => ModelDiagram | string): CommandResult {
   const diagram = document.diagrams.find((item) => item.id === diagramId);
   if (!diagram) return { error: 'The diagram no longer exists.' };
   const next = change(diagram);
@@ -70,7 +70,60 @@ function withDiagram(document: ModelDocument, diagramId: string, change: (diagra
   return { document: { ...document, diagrams: document.diagrams.map((item) => item.id === diagramId ? next : item) } };
 }
 
-const fold = (name: string) => name.trim().toLowerCase();
+export const fold = (name: string) => name.trim().toLowerCase();
+
+/** Whether a foreign key of a table in `schemaName` points at the table `schema`.`name` (an empty schema means its own). */
+export const referencesTable = (key: ForeignKeyDraft, schemaName: string, schema: string, name: string) =>
+  fold(key.referencedSchema || schemaName) === fold(schema) && fold(key.referencedTable) === fold(name);
+
+/** Applies `change` to every foreign key of the model. */
+function mapForeignKeys(document: ModelDocument, change: (key: ForeignKeyDraft, schemaName: string) => ForeignKeyDraft | null): ModelDocument {
+  let changed = false;
+  const schemas = document.schemas.map((schema) => {
+    const tables = schema.tables.map((table) => {
+      const keys = table.definition.foreignKeys.flatMap((key) => { const next = change(key, schema.name); return next ? [next] : []; });
+      if (keys.length === table.definition.foreignKeys.length && keys.every((key, index) => key === table.definition.foreignKeys[index])) return table;
+      changed = true;
+      return { ...table, definition: { ...table.definition, foreignKeys: keys } };
+    });
+    return tables.every((table, index) => table === schema.tables[index]) ? schema : { ...schema, tables };
+  });
+  return changed ? pruneRoutes({ ...document, schemas }) : document;
+}
+
+/**
+ * Keeps foreign keys pointing at a table after it was renamed, moved to another schema name, or its columns were renamed:
+ * the key names the table and columns, so each relationship keeps one definition, in the child table.
+ */
+export function followRename(document: ModelDocument, before: { schema: string; name: string; columns: { id: string; name: string }[] },
+  after: { schema: string; name: string; columns: { id: string; name: string }[] }): ModelDocument {
+  const columnNames = new Map<string, string>();
+  const renamedColumns = new Map(after.columns.map((column) => [column.id, column.name]));
+  for (const column of before.columns) {
+    const name = renamedColumns.get(column.id);
+    if (name !== undefined && name !== column.name) columnNames.set(fold(column.name), name);
+  }
+  if (before.schema === after.schema && before.name === after.name && !columnNames.size) return document;
+  return mapForeignKeys(document, (key, schemaName) => !referencesTable(key, schemaName, before.schema, before.name) ? key : {
+    ...key,
+    referencedSchema: key.referencedSchema || fold(schemaName) !== fold(after.schema) ? after.schema : key.referencedSchema,
+    referencedTable: after.name,
+    columns: key.columns.map((pair) => ({ ...pair, referencedColumn: columnNames.get(fold(pair.referencedColumn)) ?? pair.referencedColumn })),
+  });
+}
+
+/** Routing placements whose foreign key no longer exists are dropped, so diagrams keep no stale paths. */
+export function pruneRoutes(document: ModelDocument): ModelDocument {
+  const keys = new Set(document.schemas.flatMap((schema) => schema.tables.flatMap((table) => table.definition.foreignKeys.map((key) => key.id))));
+  let changed = false;
+  const diagrams = document.diagrams.map((diagram) => {
+    const placements = diagram.placements.filter((item) => item.kind !== 'route' || keys.has(String(item.objectId)));
+    if (placements.length === diagram.placements.length) return diagram;
+    changed = true;
+    return { ...diagram, placements };
+  });
+  return changed ? { ...document, diagrams } : document;
+}
 
 /** Why a table name cannot be used in a schema of the model (empty or taken), or null. */
 export function tableNameProblem(document: ModelDocument, schemaId: string, name: string, tableId: string | null): string | null {
@@ -103,22 +156,37 @@ export function updateTable(document: ModelDocument, tableId: string, definition
   if (!found) return { error: 'The table no longer exists.' };
   const problem = tableNameProblem(document, found.schema.id, definition.name, tableId);
   if (problem) return { error: problem };
-  return { document: { ...document, schemas: document.schemas.map((schema) => schema.id !== found.schema.id ? schema
-    : { ...schema, tables: schema.tables.map((table) => table.id === tableId ? { ...table, definition: { ...definition, schema: schema.name } } : table) }) } };
+  const updated = { ...document, schemas: document.schemas.map((schema) => schema.id !== found.schema.id ? schema
+    : { ...schema, tables: schema.tables.map((table) => table.id === tableId ? { ...table, definition: { ...definition, schema: schema.name } } : table) }) };
+  const before = found.table.definition;
+  return { document: pruneRoutes(followRename(updated, { schema: found.schema.name, name: before.name, columns: before.columns },
+    { schema: found.schema.name, name: definition.name, columns: definition.columns })) };
 }
 
 /** How many diagrams show a table; deleting it removes those placements too. */
 export const tablePlacementCount = (document: ModelDocument, tableId: string) =>
   document.diagrams.filter((diagram) => tablePlacements(diagram).some((placement) => placement.objectId === tableId)).length;
 
-/** Deletes a table from the model and removes it from every diagram. */
+/** Foreign keys of other tables that reference a table; deleting the table deletes them (their columns stay). */
+export function referencingKeys(document: ModelDocument, tableId: string): { tableId: string; key: ForeignKeyDraft }[] {
+  const found = findTable(document, tableId);
+  if (!found) return [];
+  return document.schemas.flatMap((schema) => schema.tables.filter((table) => table.id !== tableId).flatMap((table) =>
+    table.definition.foreignKeys.filter((key) => referencesTable(key, schema.name, found.schema.name, found.table.definition.name))
+      .map((key) => ({ tableId: table.id, key }))));
+}
+
+/** Deletes a table from the model, removes it from every diagram, and deletes the foreign keys that referenced it. */
 export function deleteTable(document: ModelDocument, tableId: string): CommandResult {
-  if (!findTable(document, tableId)) return { error: 'The table no longer exists.' };
-  return { document: {
-    ...document,
-    schemas: document.schemas.map((schema) => ({ ...schema, tables: schema.tables.filter((table) => table.id !== tableId) })),
-    diagrams: document.diagrams.map((diagram) => ({ ...diagram, placements: diagram.placements.filter((item) => !(isPlacement(item) && item.objectId === tableId)) })),
-  } };
+  const found = findTable(document, tableId);
+  if (!found) return { error: 'The table no longer exists.' };
+  const { name } = found.table.definition;
+  const withoutReferences = mapForeignKeys(document, (key, schemaName) => referencesTable(key, schemaName, found.schema.name, name) ? null : key);
+  return { document: pruneRoutes({
+    ...withoutReferences,
+    schemas: withoutReferences.schemas.map((schema) => ({ ...schema, tables: schema.tables.filter((table) => table.id !== tableId) })),
+    diagrams: withoutReferences.diagrams.map((diagram) => ({ ...diagram, placements: diagram.placements.filter((item) => !(isPlacement(item) && item.objectId === tableId)) })),
+  }) };
 }
 
 export function placeTable(document: ModelDocument, diagramId: string, placementId: string, tableId: string, x: number, y: number): CommandResult {
@@ -129,17 +197,18 @@ export function placeTable(document: ModelDocument, diagramId: string, placement
       width: null, color: null, collapsed: false, locked: false } satisfies TablePlacement] });
 }
 
-/** Moves placements (one edit per drag); locked placements keep their position. */
+/** Moves placements of any kind — tables, notes, layers (one edit per drag); locked placements keep their position. */
 export function movePlacements(document: ModelDocument, diagramId: string, moves: { id: string; x: number; y: number }[]): CommandResult {
   const target = new Map(moves.map((move) => [move.id, move]));
   return withDiagram(document, diagramId, (diagram) => ({ ...diagram, placements: diagram.placements.map((item) => {
-    const move = isPlacement(item) && item.locked !== true ? target.get(item.id) : undefined;
+    const move = typeof item.id === 'string' && typeof item.x === 'number' && item.locked !== true ? target.get(item.id) : undefined;
     return move ? { ...item, x: Math.round(move.x), y: Math.round(move.y) } : item;
   }) }));
 }
 
 export function updatePlacement(document: ModelDocument, diagramId: string, placementId: string,
   patch: Partial<Pick<TablePlacement, 'x' | 'y' | 'width' | 'color' | 'collapsed' | 'locked'>>): CommandResult {
+  if (!document.diagrams.find((item) => item.id === diagramId)?.placements.some((item) => item.id === placementId)) return { error: 'The object is no longer on the diagram.' };
   return withDiagram(document, diagramId, (diagram) => ({ ...diagram, placements: diagram.placements.map((item) =>
     item.id === placementId ? { ...item, ...patch } : item) }));
 }

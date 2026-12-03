@@ -28,10 +28,11 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
-from app.modeling.model_file import ModelFileError, new_document, summary
+from app.modeling.engineering import engineer_model
+from app.modeling.model_file import ModelDocument, ModelFileError, new_document, summary
 from app.models.responses import TableDraftModel
 from app.plugins.base import UnsupportedCapabilityError
-from app.plugins.table_designer import TableDesigner
+from app.plugins.table_designer import DesignerContext, TableDesigner
 from app.modeling.model_library import ModelLibrary
 from app.plugins.loader import PluginRegistry
 
@@ -89,10 +90,17 @@ class OfflineDesignerRequest(BaseModel):
 class OfflinePlanRequest(OfflineDesignerRequest):
     draft: TableDraftModel
     original: TableDraftModel | None = None
+    # Model tables the draft's foreign keys reference, so their column types can be checked offline.
+    references: list[TableDraftModel] = Field(default_factory=list, max_length=500)
 
 
 class DiscardRecoveryRequest(BaseModel):
     modelId: str = Field(min_length=1, max_length=64)
+
+
+class EngineeringRequest(BaseModel):
+    document: ModelDocument
+    generateSql: bool = False
 
 
 def create_models_router(library: ModelLibrary, plugins: PluginRegistry) -> APIRouter:
@@ -189,7 +197,7 @@ def create_models_router(library: ModelLibrary, plugins: PluginRegistry) -> APIR
         await call(library.discard_recovery, request.modelId)
         return {"status": "discarded"}
 
-    def offline(engine: str, version: str) -> tuple[TableDesigner, object]:
+    def offline(engine: str, version: str) -> tuple[TableDesigner, DesignerContext]:
         plugin = plugins.for_type(engine)
         designer = plugin.table_designer() if plugin else None
         if designer is None or version not in {item["id"] for item in plugin.modeling_versions()}:
@@ -197,6 +205,15 @@ def create_models_router(library: ModelLibrary, plugins: PluginRegistry) -> APIR
         try:
             return designer, designer.offline_context(version)
         except (UnsupportedCapabilityError, ValueError) as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+
+    @router.post("/engineering")
+    async def engineering(request: EngineeringRequest) -> dict[str, Any]:
+        target = request.document.model.engine
+        designer, context = offline(target.plugin, target.version)
+        try:
+            return await run_in_threadpool(engineer_model, request.document, designer, context, request.generateSql)
+        except UnsupportedCapabilityError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
 
     @router.post("/designer/capabilities")
@@ -209,7 +226,8 @@ def create_models_router(library: ModelLibrary, plugins: PluginRegistry) -> APIR
     async def offline_plan(request: OfflinePlanRequest) -> dict[str, Any]:
         """Validates a model table with the target plugin and returns the SQL it would produce; runs nothing."""
         designer, context = offline(request.engine, request.version)
-        plan = designer.plan(context, request.draft.to_draft(), request.original.to_draft() if request.original else None)
+        references = designer.model_references(designer.capabilities(context), (table.to_draft() for table in request.references))
+        plan = designer.plan(context, request.draft.to_draft(), request.original.to_draft() if request.original else None, references)
         return {"type": "plan", "issues": [issue.to_json() for issue in plan.issues], "statements": plan.statements,
                 "warnings": [warning.to_json() for warning in plan.warnings], "script": plan.script}
 

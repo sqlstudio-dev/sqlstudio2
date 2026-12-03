@@ -399,14 +399,37 @@ The **table designer works offline** on model tables:
 - The same sections and controls as connected mode, driven by the model's target plugin and version (`POST /api/models/designer/{capabilities,plan}`), with no server.
 - Lists only a server can provide (collations, engines, filegroups) become typed values with validation, and the designer says so.
 - Apply changes the model only, checking the name is unique in the schema; Revert restores the draft. The SQL preview shows the plugin's CREATE statement without running it.
-- Foreign keys pick referenced tables and columns from the model.
+- Foreign keys pick referenced tables and columns from the model. The plan request carries the referenced model tables (`references`), so the plugin checks column compatibility (MySQL: integer type and sign, decimal precision) as it does against a server.
 
-**Shortcuts, closing and reopening:** Save is Ctrl/Cmd+S, Save As is Ctrl/Cmd+Shift+S, and Export downloads the model with unsaved changes. Closing a model with unsaved changes asks Save, Discard or Cancel. Open models are reopened at start; reopening never runs anything.
+**Relationships** are derived from foreign keys: the key in the child table is the only definition.
+- **Drawing:** Crow's Foot ends on orthogonal paths from the referenced key row to the foreign key row; identifying relationships are solid, others dashed. Cardinality follows the child's keys, unique indexes and nullability (1:1 when the key columns are unique, optional when one allows NULL). Hover or selection highlights a relationship and shows its name (the tag button shows all names). Parallel keys take separate lanes; self-references loop on the right; collapsed cards attach at the header.
+- **Routing:** right-click a line to add a bend; drag a selected relationship's bends, double-click one to remove it, or Reset Route. Bends are stored per diagram.
+- **Creating:** the relationship tool (R) with 1:N, 1:1 or N:M, Identifying and Existing columns. Click the parent, then the child, or drag from a key row to a row of the child. The editor picks the referenced key (primary key or unique index), the child column for each key column — existing, or a new one created explicitly with the key column's type — name, actions, and identifying, one-to-one and optional. Identifying adds the columns to the child's primary key; one-to-one adds a unique index. N:M creates a junction table with both keys as its primary key, as one edit.
+- **Keeping in step:** renaming a table, its columns or its schema updates the keys that reference it; deleting a table deletes the keys that referenced it (their columns stay), after saying how many.
 
-**Later milestones** of [the modeling task](doc/sql_editor_task/database_modeling_tasks.md): relationships and routing, layers and notes, undo/redo, automatic layout, reverse and forward engineering, and export.
+**Notes and layers** belong to a diagram and generate no SQL. Notes (N) have text (double-click to write), colour, font size, size and lock. Layers (L) have a title, colour, opacity, border, size, visibility (hiding a layer hides what lies on it) and lock, and are stacked from the context menu or inspector; moving a layer moves what lies on it. The navigator lists layers with a visibility toggle.
+
+**Undo and redo:** every change is one undoable edit — create, delete, rename, edit, relationships, moves, resizes, notes, layers, colours, routes and Auto Arrange. A drag or resize is one step, and typing in one field is one step. A new edit clears redo, up to 100 steps are kept per model, and undoing back to the saved state shows the model as saved.
+
+**Auto Arrange** (toolbar) lays out the whole diagram or the selected tables, left to right or top to bottom, with chosen spacing: parents before children, with fewer crossings. Locked tables stay, layers holding arranged tables are refitted around them, and it runs only when asked, as one undoable edit. It is the editor's own layered layout, so it adds no dependency.
+
+**Shortcuts, closing and reopening:**
+- Saving: Ctrl/Cmd+S saves, Ctrl/Cmd+Shift+S saves as.
+- History: Ctrl/Cmd+Z undoes; Ctrl/Cmd+Shift+Z or Ctrl+Y redoes.
+- Selection and clipboard: Ctrl/Cmd+A selects all; Ctrl/Cmd+C, V and D copy, paste and duplicate. Pasted tables get new ids and free names, and keys between pasted tables point at the copies.
+- Tools: V, H, T, R, N and L pick a tool; Escape cancels a tool, then the selection.
+- Delete removes selected tables from the diagram, and deletes selected notes, layers and relationships.
+
+Export downloads the model with unsaved changes. Closing a model with unsaved changes asks Save, Discard or Cancel. Open models are reopened at start; reopening never runs anything.
+
+**Validate** checks the entire model against the target Python plugin and version. The report links table errors to their definitions and lists checks that require a live server.
+
+**Forward Engineer** validates the current model, including unsaved edits, and opens a read-only SQL preview with Copy SQL and Download SQL. The plugin generates schema and table definitions in dependency order. Foreign keys that need a table created later are added after the tables. SQL stays in the preview until you copy or download it.
+
+**Reverse Engineer** on the Models home reads selected schemas and tables from a saved MySQL, MariaDB or SQL Server connection. Choose a target version, preview the definitions and any skipped or unresolved objects, then create the local model. The import carries the columns, keys, indexes, triggers and table options the plugin can read and arranges the tables on the diagram. Table rows, views, routines and unsupported catalog features are outside this import. Foreign keys whose targets were excluded stay in the model for review.
 
 API: `GET /api/models` (home: folder, recents, engines), `GET /api/models/files`, `POST /api/models` (create), and
-`POST /api/models/{open,read,save,save-as,rename,duplicate,import,delete,reveal,recents/remove,recovery/discard}`, `PUT /api/models/recovery`.
+`POST /api/models/{open,read,save,save-as,rename,duplicate,import,delete,reveal,recents/remove,recovery/discard,engineering}`, `PUT /api/models/recovery`.
 
 ### Time series, statistics, and live queries
 

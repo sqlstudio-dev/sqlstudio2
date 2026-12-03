@@ -439,6 +439,15 @@ class TableDraft:
     def column(self, column_id: str) -> ColumnDraft | None:
         return next((column for column in self.columns if column.id == column_id), None)
 
+    def primary_key_columns(self) -> tuple[ColumnDraft, ...]:
+        """Use catalog key order while the original set of key columns still applies."""
+        columns = {column.id: column for column in self.columns if column.primary_key}
+        order = self.origin.get("primaryKeyOrder")
+        if (isinstance(order, list) and len(order) == len(columns)
+                and all(isinstance(item, str) for item in order) and set(order) == columns.keys()):
+            return tuple(columns[item] for item in order)
+        return tuple(columns.values())
+
 
 @dataclass(frozen=True)
 class Issue:
@@ -670,6 +679,30 @@ class TableDesigner(ABC):
         """The identifier quoted for this dialect; safe for any name the validation accepts."""
 
     # -- SQL ------------------------------------------------------------------------------------------------------
+
+    def create_model_schema(self, context: DesignerContext, name: str) -> str:
+        """Create a schema in a forward engineering script."""
+        raise UnsupportedCapabilityError("Generating model schemas is not supported for this engine.")
+
+    def model_foreign_key_problem(self, draft: TableDraft, key: ForeignKeyDraft, target: TableDraft,
+                                  capabilities: Capabilities) -> str | None:
+        """Check model facts the live designer's column metadata cannot establish."""
+        fold = lambda name: self._fold(capabilities, name)
+        names = {fold(column.name): column.id for column in target.columns}
+        referenced = [names.get(fold(pair.referenced_column)) for pair in key.columns]
+        if not referenced or None in referenced:
+            return None  # The shared foreign-key validation reports the missing columns.
+        candidates = [tuple(column.id for column in target.primary_key_columns())]
+        candidates.extend((column.id,) for column in target.columns if column.unique)
+        candidates.extend(tuple(part.column_id for part in index.columns) for index in target.indexes
+                          if index.unique and not index.filter and all(part.length is None for part in index.columns))
+        if tuple(referenced) not in candidates:
+            return "The referenced columns must match a primary key or an unfiltered unique key in column order."
+        local = [draft.column(pair.column_id) for pair in key.columns]
+        if "SET NULL" in (key.on_delete, key.on_update) and any(
+                column and (column.not_null or column.primary_key) for column in local):
+            return "SET NULL requires nullable foreign key columns."
+        return None
 
     @abstractmethod
     def create_table(self, context: DesignerContext, capabilities: Capabilities, draft: TableDraft) -> list[str]:
@@ -937,7 +970,7 @@ class TableDesigner(ABC):
             if not key.columns:
                 issues.append(Issue(f"{base}.columns", "Choose at least one column pair."))
                 continue
-            referenced = self._referenced_columns(draft, key, references)
+            referenced = self._referenced_columns(capabilities, draft, key, references)
             local_seen: set[str] = set()
             for pair in key.columns:
                 column = columns.get(pair.column_id)
@@ -957,18 +990,26 @@ class TableDesigner(ABC):
                         issues.append(Issue(f"{base}.columns", f"{column.name} → {pair.referenced_column}: {problem}"))
         return issues
 
-    def _referenced_columns(self, draft: TableDraft, key: ForeignKeyDraft, references: References | None) -> dict[str, Mapping[str, Any]] | None:
+    def _referenced_columns(self, capabilities: Capabilities, draft: TableDraft, key: ForeignKeyDraft,
+                            references: References | None) -> dict[str, Mapping[str, Any]] | None:
         """Referenced columns by folded name; the draft's own columns for a self-reference; ``None`` when unknown."""
         if (key.referenced_schema or draft.schema) == draft.schema and key.referenced_table == draft.name:
-            return {column.name.casefold(): {"name": column.name, "type": self._declared_type(column)} for column in draft.columns}
+            return {self._fold(capabilities, column.name): {"name": column.name, "type": self._declared_type(column, capabilities)}
+                    for column in draft.columns}
         if references is None:
             return None
         listed = references.get((key.referenced_schema or draft.schema, key.referenced_table))
-        return None if listed is None else {str(item["name"]).casefold(): item for item in listed}
+        return None if listed is None else {self._fold(capabilities, str(item["name"])): item for item in listed}
 
-    def _declared_type(self, column: ColumnDraft) -> str:
+    def _declared_type(self, column: ColumnDraft, capabilities: Capabilities) -> str:
         """A draft column's type as text, for self-referencing compatibility checks."""
         return column.type_id or ""
+
+    def model_references(self, capabilities: Capabilities, tables: Iterable[TableDraft]) -> References:
+        """Referenced columns of offline model tables, typed as declared, so foreign keys between model tables are
+        checked with the same compatibility rules as references read from a server."""
+        return {(table.schema, table.name): [{"name": column.name, "type": self._declared_type(column, capabilities)} for column in table.columns]
+                for table in tables}
 
     def _validate_triggers(self, capabilities: Capabilities, draft: TableDraft) -> list[Issue]:
         if not draft.triggers:

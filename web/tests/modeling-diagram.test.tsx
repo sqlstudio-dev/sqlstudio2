@@ -31,17 +31,18 @@ import { modelsApi } from '../src/api/modelsApi';
 import { sqlApi } from '../src/api/sqlApi';
 import { diagramNodes } from '../src/components/modeling/DiagramCanvas';
 import type { ModelDocument, OpenedModel } from '../src/models/modeling';
+import type { SqlSession } from '../src/models/sql';
 import type { DataTypeDescriptor, TableDesignerCapabilities, TableDraft } from '../src/models/tableDesigner';
 import { addTable, deleteTable, movePlacements, placeTable, tablePlacements, updatePlacement, updateTable } from '../src/modeling/diagram';
 
 vi.mock('../src/api/sqlApi', () => ({ sqlApi: {
   listPlugins: vi.fn(), listConnections: vi.fn(), createConnection: vi.fn(), deleteConnection: vi.fn(), importConnections: vi.fn(),
-  createSession: vi.fn(), execute: vi.fn(), closeSession: vi.fn(), cancel: vi.fn(), metadata: vi.fn(),
+  createSession: vi.fn(), execute: vi.fn(), closeSession: vi.fn(), cancel: vi.fn(), metadata: vi.fn(), tableDefinition: vi.fn(),
 } }));
 vi.mock('../src/api/modelsApi', () => ({ modelsApi: {
   home: vi.fn(), files: vi.fn(), create: vi.fn(), open: vi.fn(), read: vi.fn(), save: vi.fn(), saveAs: vi.fn(), rename: vi.fn(), duplicate: vi.fn(),
   importDocument: vi.fn(), remove: vi.fn(), forget: vi.fn(), reveal: vi.fn(), writeRecovery: vi.fn(), discardRecovery: vi.fn(),
-  designerCapabilities: vi.fn(), planTable: vi.fn(),
+  designerCapabilities: vi.fn(), planTable: vi.fn(), engineer: vi.fn(),
 } }));
 
 const PATH = 'C:\\Models\\Shop.sqlmodel';
@@ -110,6 +111,91 @@ beforeEach(() => {
 });
 afterEach(async () => { cleanup(); await new Promise((resolve) => setTimeout(resolve, 0)); });
 
+describe('Model engineering', () => {
+  const session: SqlSession = {
+    sessionId: 'reverse-session', connectionId: 'source', name: 'Source DB', host: 'localhost', port: 3306,
+    username: 'reader', type: 'mysql', database: 'shop',
+  };
+  const openReverse = async () => {
+    vi.mocked(sqlApi.listPlugins).mockResolvedValue([{ id: 'mysql', name: 'MySQL', defaultPort: 3306, watermark: 'mysql',
+      driver: 'PyMySQL', aliases: [], available: true, unavailableReason: null, schemaBrowser: true, tableDesigner: true }]);
+    vi.mocked(sqlApi.listConnections).mockResolvedValue([{ id: 'source', name: session.name, host: session.host, port: session.port,
+      username: session.username, type: session.type, database: 'shop', default: true, lastConnected: null, options: {} }]);
+    vi.mocked(sqlApi.closeSession).mockResolvedValue(undefined);
+    localStorage.setItem('endless.workspace.area', 'modeling');
+    mount();
+    const reverse = await screen.findByRole('button', { name: 'Reverse Engineer' });
+    await waitFor(() => expect(reverse).toHaveProperty('disabled', false));
+    fireEvent.click(reverse);
+    const dialog = within(screen.getByRole('dialog', { name: 'Reverse Engineer' }));
+    await dialog.findByRole('option', { name: 'Source DB (localhost:3306)' });
+    fireEvent.change(dialog.getByLabelText('Source connection'), { target: { value: 'source' } });
+    fireEvent.change(dialog.getByLabelText('Password'), { target: { value: 'dummy-password' } });
+    fireEvent.change(dialog.getByLabelText('Model name'), { target: { value: 'From catalog' } });
+    fireEvent.change(dialog.getByLabelText('Target version'), { target: { value: 'mysql-8.4' } });
+    fireEvent.click(dialog.getByRole('button', { name: 'Connect and list schemas' }));
+    return dialog;
+  };
+
+  it('previews selected table definitions, reports missing targets, and saves only after confirmation', async () => {
+    vi.mocked(sqlApi.createSession).mockResolvedValue(session);
+    vi.mocked(sqlApi.metadata)
+      .mockResolvedValueOnce({ type: 'metadata', items: [{ name: 'shop' }], hasMore: true })
+      .mockResolvedValueOnce({ type: 'metadata', items: [{ name: 'other' }], hasMore: false })
+      .mockResolvedValueOnce({ type: 'metadata', items: [{ name: 'orders' }, { name: 'customers' }], hasMore: false });
+    const definition = { ...table('orders', [column('c1', 'id', { primaryKey: true })]),
+      foreignKeys: [{ id: 'fk', name: 'fk_customers', referencedSchema: 'shop', referencedTable: 'customers',
+        columns: [{ columnId: 'c1', referencedColumn: 'id' }], onDelete: '', onUpdate: '' }] };
+    vi.mocked(sqlApi.tableDefinition).mockResolvedValue({ type: 'definition', definition });
+    vi.mocked(modelsApi.importDocument).mockImplementation(async (document) => opened(document as ModelDocument));
+    const dialog = await openReverse();
+    await dialog.findByRole('checkbox', { name: 'other' });
+    expect(sqlApi.metadata).toHaveBeenNthCalledWith(2, session.sessionId, expect.objectContaining({ kind: 'schemas', offset: 1 }), expect.any(AbortSignal));
+    fireEvent.click(dialog.getByRole('button', { name: 'List tables' }));
+    fireEvent.click(await dialog.findByRole('checkbox', { name: 'shop.customers' }));
+    fireEvent.click(dialog.getByRole('button', { name: 'Preview import' }));
+    await dialog.findByText(/customers, which is outside the import/);
+    expect(sqlApi.closeSession).toHaveBeenCalledWith(session.sessionId);
+    expect(modelsApi.importDocument).not.toHaveBeenCalled();
+    expect(sqlApi.execute).not.toHaveBeenCalled();
+    fireEvent.click(dialog.getByRole('button', { name: 'Create model' }));
+    await screen.findByRole('group', { name: 'Diagram tools' });
+    const saved = vi.mocked(modelsApi.importDocument).mock.calls[0][0] as ModelDocument;
+    expect(saved.model.name).toBe('From catalog');
+    expect(saved.schemas[0].tables.map((item) => item.definition)).toEqual([definition]);
+    expect(tablePlacements(saved.diagrams[0]).map((item) => item.objectId)).toEqual([saved.schemas[0].tables[0].id]);
+    expect(JSON.stringify(saved)).not.toContain('dummy-password');
+  });
+
+  it('closes a source session that arrives after the wizard is cancelled', async () => {
+    let connected = (_session: SqlSession) => undefined;
+    vi.mocked(sqlApi.createSession).mockImplementation(() => new Promise((resolve) => {
+      connected = (value) => { resolve(value); return undefined; };
+    }));
+    const dialog = await openReverse();
+    fireEvent.click(dialog.getByRole('button', { name: 'Cancel' }));
+    await act(async () => connected(session));
+    expect(sqlApi.closeSession).toHaveBeenCalledWith(session.sessionId);
+    expect(sqlApi.metadata).not.toHaveBeenCalled();
+    expect(modelsApi.importDocument).not.toHaveBeenCalled();
+  });
+
+  it('navigates from a validation issue to its table and shows generated SQL without executing it', async () => {
+    vi.mocked(modelsApi.engineer).mockResolvedValue({ tableCount: 2, warnings: [], script: '',
+      issues: [{ severity: 'error', objectId: 't1', objectName: 'shop.orders', path: 'columns.c1', message: 'Invalid key.' }] });
+    await openModel();
+    fireEvent.click(screen.getByRole('button', { name: 'Validate' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Go to shop.orders' }));
+    expect(screen.queryByRole('dialog', { name: 'Validate Model' })).toBeNull();
+    expect(await screen.findByRole('button', { name: 'Apply' })).toBeTruthy();
+    vi.mocked(modelsApi.engineer).mockResolvedValue({ tableCount: 2, issues: [], warnings: [], script: 'CREATE TABLE orders (id INT);' });
+    fireEvent.click(screen.getByRole('button', { name: 'Forward Engineer' }));
+    expect(await screen.findByRole('textbox', { name: 'Generated model SQL' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Download SQL' })).toBeTruthy();
+    expect(sqlApi.execute).not.toHaveBeenCalled();
+  });
+});
+
 describe('Diagram model', () => {
   it('keeps one definition per table, placed on any number of diagrams', () => {
     let document = model();
@@ -169,7 +255,7 @@ describe('Model diagram workspace', () => {
     const items = saved.schemas[0].tables.find((item) => item.definition.name === 'items')!;
     expect(items.definition.columns.map((item) => item.name)).toEqual(['id']);
     expect(tablePlacements(saved.diagrams[0]).map((placement) => placement.objectId)).toEqual(['t1', items.id]);
-    expect(modelsApi.planTable).toHaveBeenCalledWith('mysql', 'mysql-8.4', expect.objectContaining({ name: 'items' }), null);
+    expect(modelsApi.planTable).toHaveBeenCalledWith('mysql', 'mysql-8.4', expect.objectContaining({ name: 'items' }), null, []);
     expect(sqlApi.execute).not.toHaveBeenCalled();
   });
 

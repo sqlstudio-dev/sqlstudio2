@@ -224,6 +224,104 @@ class OfflineDesignerApiTests(ApiTests):
         issues = self.client.post("/api/models/designer/plan", json={"engine": "mysql", "version": "mysql-8.4", "draft": bad}).json()["issues"]
         self.assertEqual(issues, [{"path": "columns.c1.name", "message": "Enter a column name."}])
 
+    def test_foreign_keys_between_model_tables_follow_the_plugin_compatibility_rules(self):
+        customers = {"schema": "shop", "name": "customers", "columns": [
+            {"id": "p1", "name": "id", "typeId": "int", "primaryKey": True, "attributes": {"unsigned": True}}]}
+
+        def plan(type_id: str, unsigned: bool, references: list[dict]) -> list[dict]:
+            draft = {"schema": "shop", "name": "orders", "columns": [
+                {"id": "c1", "name": "id", "typeId": "int", "primaryKey": True},
+                {"id": "c2", "name": "customer_id", "typeId": type_id, "attributes": {"unsigned": unsigned}}],
+                "foreignKeys": [{"id": "f1", "name": "fk_orders_customers", "referencedSchema": "shop", "referencedTable": "customers",
+                                 "columns": [{"columnId": "c2", "referencedColumn": "id"}]}]}
+            return self.client.post("/api/models/designer/plan", json={
+                "engine": "mysql", "version": "mysql-8.4", "draft": draft, "references": references}).json()["issues"]
+
+        self.assertEqual(plan("int", True, [customers]), [])
+        signed = plan("int", False, [customers])
+        self.assertEqual(len(signed), 1)
+        self.assertIn("sign must match", signed[0]["message"])
+        self.assertTrue(any("integer type" in issue["message"] for issue in plan("varchar", False, [customers])))
+        missing = {**customers, "columns": [{"id": "p1", "name": "code", "typeId": "int"}]}
+        self.assertIn("has no column id", plan("int", True, [missing])[0]["message"])
+        # Without the referenced table the reference cannot be checked, as before.
+        self.assertFalse(any("integer type" in issue["message"] for issue in plan("varchar", False, [])))
+
+
+class ModelEngineeringTests(ApiTests):
+    @staticmethod
+    def table(name: str, target: str | None = None, *, kind: str = "int", params: dict | None = None) -> dict:
+        keys = [] if target is None else [{
+            "id": "fk", "name": f"fk_{name}", "referencedSchema": "shop", "referencedTable": target,
+            "columns": [{"columnId": "c1", "referencedColumn": "id"}],
+        }]
+        return {"id": f"table-{name}", "definition": {"schema": "shop", "name": name, "foreignKeys": keys,
+                "columns": [{"id": "c1", "name": "id", "typeId": kind, "params": params or {}, "primaryKey": True}]}}
+
+    def engineer(self, tables: list[dict], *, engine: str = "mysql", version: str = "mysql-8.4", generate: bool = True) -> dict:
+        document = new_document("Engineering test", engine, version, "shop")
+        document["schemas"][0]["tables"] = tables
+        response = self.client.post("/api/models/engineering", json={"document": document, "generateSql": generate})
+        self.assertEqual(response.status_code, 200, response.text)
+        return response.json()
+
+    def test_orders_dependencies_and_defers_cyclic_and_self_references(self) -> None:
+        tables = [self.table("b", "a"), self.table("a", "b"), self.table("self_ref", "self_ref"),
+                  self.table("orders", "products"), self.table("products")]
+        result = self.engineer(tables)
+        self.assertEqual(result["issues"], [])
+        script = result["script"]
+        self.assertTrue(script.startswith("CREATE SCHEMA IF NOT EXISTS `shop`;"))
+        self.assertLess(script.index("CREATE TABLE `shop`.`products`"), script.index("CREATE TABLE `shop`.`orders`"))
+        self.assertGreater(script.index("ALTER TABLE `shop`.`a`"), script.index("CREATE TABLE `shop`.`b`"))
+        self.assertGreater(script.index("ALTER TABLE `shop`.`self_ref`"), script.index("CREATE TABLE `shop`.`self_ref`"))
+        self.assertEqual(script.count(" FOREIGN KEY "), 4)
+        self.assertEqual(script, self.engineer(list(reversed(tables)))["script"])
+        self.assertEqual(self.engineer(tables, generate=False)["script"], "")
+        self.assertFalse(self.library.files())
+
+    def test_validation_reports_broken_references_and_candidate_keys_on_the_table(self) -> None:
+        parent = self.table("parent")
+        parent["definition"]["columns"][0]["primaryKey"] = False
+        invalid = self.table("bad_type", kind="unknown")
+        result = self.engineer([self.table("orders", "parent"), self.table("missing", "unknown"), parent, invalid])
+        self.assertEqual(result["script"], "")
+        self.assertEqual({issue["objectId"] for issue in result["issues"]}, {"table-orders", "table-missing", "table-bad_type"})
+        self.assertTrue(any("unique key" in issue["message"] for issue in result["issues"]))
+        self.assertTrue(any("missing from this model" in issue["message"] for issue in result["issues"]))
+
+    def test_imported_primary_key_order_is_used_for_ddl_and_reference_validation(self) -> None:
+        parent = self.table("parent")
+        child = self.table("child", "parent")
+        for item in (parent, child):
+            item["definition"]["columns"].append({"id": "c2", "name": "code", "typeId": "int", "primaryKey": True})
+        parent["definition"]["origin"] = {"primaryKeyOrder": ["c2", "c1"]}
+        child["definition"]["foreignKeys"][0]["columns"] = [
+            {"columnId": "c2", "referencedColumn": "code"}, {"columnId": "c1", "referencedColumn": "id"},
+        ]
+        result = self.engineer([child, parent])
+        self.assertEqual(result["issues"], [])
+        self.assertIn("PRIMARY KEY (`code`, `id`)", result["script"])
+        self.assertIn("REFERENCES `shop`.`parent` (`code`, `id`)", result["script"])
+
+    def test_sqlserver_checks_lengths_and_serializes_ddl_in_batches(self) -> None:
+        parent = self.table("parent", kind="nvarchar", params={"length": 30})
+        child = self.table("child", "parent", kind="nvarchar", params={"length": 30})
+        tables = [child, parent]
+        result = self.engineer(tables, engine="sqlserver", version="2022")
+        self.assertEqual(result["issues"], [])
+        script = result["script"]
+        self.assertIn("IF SCHEMA_ID(N'shop') IS NULL EXEC(N'CREATE SCHEMA [shop];');\nGO", script)
+        self.assertLess(script.index("CREATE TABLE [shop].[parent]"), script.index("CREATE TABLE [shop].[child]"))
+        parent["definition"]["columns"][0]["params"]["length"] = 20
+        result = self.engineer(tables, engine="sqlserver", version="2022")
+        self.assertEqual(result["script"], "")
+        self.assertIn("must match", result["issues"][0]["message"])
+        parent["definition"]["columns"][0]["typeId"] = None
+        result = self.engineer(tables, engine="sqlserver", version="2022")
+        self.assertEqual(result["script"], "")
+        self.assertTrue(any("could not be verified" in issue["message"] for issue in result["issues"]))
+
 
 if __name__ == "__main__":
     unittest.main()

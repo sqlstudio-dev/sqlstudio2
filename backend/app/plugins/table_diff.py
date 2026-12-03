@@ -139,7 +139,7 @@ def diff_tables(original: "TableDraft", modified: "TableDraft") -> TableChanges:
     kept_after = [column.id for column in modified.columns if column.id in old_columns]
     moved = _moved(kept_before, kept_after) if kept_before != kept_after else []
 
-    key = lambda draft: [column.id for column in draft.columns if column.primary_key]  # noqa: E731
+    key = lambda draft: [column.id for column in draft.primary_key_columns()]  # noqa: E731
     options = {option: (original.options.get(option), modified.options.get(option))
                for option in {*original.options, *modified.options} if original.options.get(option) != modified.options.get(option)}
     added_indexes, dropped_indexes = _compare(original.indexes, modified.indexes)

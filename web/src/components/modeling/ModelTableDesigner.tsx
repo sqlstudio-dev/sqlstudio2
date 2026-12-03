@@ -29,6 +29,7 @@ import { useConnections } from '../../hooks/useConnections';
 import type { ModelDocument } from '../../models/modeling';
 import type { TableDraft } from '../../models/tableDesigner';
 import { tableNameProblem } from '../../modeling/diagram';
+import { referencedDrafts } from '../../modeling/relationships';
 import { dialectFor } from '../../sql/dialects';
 import { isDirty, newTableDesign, normalizeDraft, tableDesignReducer, type TableDesign } from '../../tableDesigner/design';
 import { useOfflineCapabilities, usePlan, type Planner } from '../../tableDesigner/hooks';
@@ -66,7 +67,8 @@ export function ModelTableDesigner({ model, schemaId, tableId, definition, onApp
   const { plugin: engine, version } = model.model.engine;
   const [capabilitiesState, retry] = useOfflineCapabilities(engine, version);
   const capabilities = capabilitiesState.status === 'ready' ? capabilitiesState.capabilities : null;
-  const planner = useCallback<Planner>((draft, original) => modelsApi.planTable(engine, version, draft, original), [engine, version]);
+  // The model tables the draft's foreign keys reference go along, so the plugin checks column compatibility offline.
+  const planner = useCallback<Planner>((draft, original) => modelsApi.planTable(engine, version, draft, original, referencedDrafts(model, draft)), [engine, version, model]);
   const { plan, current } = usePlan(planner, design.draft, Boolean(capabilities));
   const { state: { plugins } } = useConnections();
   const dialect = dialectFor(plugins.find((item) => item.id === engine));

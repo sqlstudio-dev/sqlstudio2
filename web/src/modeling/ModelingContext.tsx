@@ -40,7 +40,10 @@ export interface ModelingActions {
   activate: (key: string | null) => void;
   /** Closes a tab; `discard` drops its unsaved changes and their recovery copy. */
   close: (key: string, discard: boolean) => void;
-  edit: (key: string, document: ModelDocument) => void;
+  /** Applies an edit; edits with the same `group` in a row form one undo step. */
+  edit: (key: string, document: ModelDocument, group?: string) => void;
+  undo: (key: string) => void;
+  redo: (key: string) => void;
   save: (key: string) => Promise<string | null>;
   saveAs: (key: string, path: string, overwrite: boolean) => Promise<string | null>;
   resolveRecovery: (key: string, restore: boolean) => void;
@@ -138,7 +141,9 @@ export function ModelingProvider({ children }: { children: ReactNode }) {
         if (closing && discard) modelsApi.discardRecovery(closing.document.model.id).catch(() => undefined);
         dispatch({ type: 'MODEL_CLOSED', key });
       },
-      edit: (key, document) => dispatch({ type: 'MODEL_EDITED', key, document }),
+      edit: (key, document, group) => dispatch({ type: 'MODEL_EDITED', key, document, group }),
+      undo: (key) => dispatch({ type: 'MODEL_UNDONE', key }),
+      redo: (key) => dispatch({ type: 'MODEL_REDONE', key }),
       save: async (key) => {
         const current = tab(key);
         if (!current) return null;

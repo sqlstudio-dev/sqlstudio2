@@ -295,7 +295,7 @@ class MySqlDesigner(TableDesigner):
     def literal_problem(self, context: DesignerContext, data_type: DataType, column: ColumnDraft) -> str | None:
         return self._literal(context, data_type, column)[1]
 
-    def _declared_type(self, column: ColumnDraft) -> str:
+    def _declared_type(self, column: ColumnDraft, capabilities: Capabilities) -> str:
         text = column.type_id or ""
         if column.type_id == "decimal":
             text += f"({column.params.get('precision', 10)},{column.params.get('scale', 0)})"
@@ -414,10 +414,13 @@ class MySqlDesigner(TableDesigner):
                           for definition in partitioning.partitions)
         return f"{sql} (\n{rows}\n)"
 
+    def create_model_schema(self, context: DesignerContext, name: str) -> str:
+        return f"CREATE SCHEMA IF NOT EXISTS {self.quote_identifier(name)};"
+
     def create_table(self, context: DesignerContext, capabilities: Capabilities, draft: TableDraft) -> list[str]:
         quote = self.quote_identifier
         lines = [f"  {self._column_sql(context, capabilities, column)}" for column in draft.columns]
-        key = [column for column in draft.columns if column.primary_key]
+        key = draft.primary_key_columns()
         if key:
             lines.append(f"  PRIMARY KEY ({', '.join(quote(column.name) for column in key)})")
         unique_single = {index.columns[0].column_id for index in draft.indexes if index.unique and len(index.columns) == 1}
@@ -515,7 +518,7 @@ class MySqlDesigner(TableDesigner):
                                      for column in new.columns if column.id in moved]))
         adds = []
         if changes.primary_key_changed and any(column.primary_key for column in new.columns):
-            adds.append(f"ADD PRIMARY KEY ({', '.join(quote(column.name) for column in new.columns if column.primary_key)})")
+            adds.append(f"ADD PRIMARY KEY ({', '.join(quote(column.name) for column in new.primary_key_columns())})")
         adds.extend(f"ADD {self._index_sql(context, new, index)}" for index in changes.added_indexes)
         if adds:
             statements.append(alter(adds))
@@ -606,7 +609,7 @@ class MySqlDesigner(TableDesigner):
         indexes: list[IndexDraft] = []
         for number, (index_name, rows) in enumerate(grouped.items(), 1):
             if any(row[2] is None or str(row[2]).casefold() not in by_name for row in rows):
-                notes.append(f"Index {index_name} uses expressions; it is kept but not shown.")
+                notes.append(f"Index {index_name} uses expressions and is outside the editable table definition.")
                 continue
             kind = str(rows[0][5]).upper()
             indexes.append(IndexDraft(
@@ -640,7 +643,8 @@ class MySqlDesigner(TableDesigner):
         partitioning = self._read_partitioning(partition_rows, by_name, notes)
         return TableDraft(schema=schema, name=table, columns=tuple(columns), comment=str(comment or ""), options=options,
                           indexes=tuple(indexes), foreign_keys=tuple(foreign_keys), triggers=tuple(triggers), partitioning=partitioning,
-                          origin={"notes": notes} if notes else {})
+                          origin={**({"notes": notes} if notes else {}),
+                                  **({"primaryKeyOrder": [by_name[name].id for name in primary]} if len(primary) > 1 else {})})
 
     def _read_partitioning(self, rows: list[tuple[Any, ...]], by_name: dict[str, ColumnDraft], notes: list[str]) -> PartitioningDraft | None:
         if not rows:

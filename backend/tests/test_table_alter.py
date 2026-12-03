@@ -179,7 +179,7 @@ class MySqlReadAndAlterTests(unittest.TestCase):
         self.assertEqual(by_name["total"].computed, Computed("(`id` * 2)", persisted=True))
         self.assertEqual(by_name["flags"].default, DefaultValue("literal", "101"))
         self.assertEqual([(i.name, [(p.length, p.descending) for p in i.columns], i.comment) for i in table.indexes], [("by_name", [(10, True), (None, False)], "prefix")])
-        self.assertIn("Index fx uses expressions; it is kept but not shown.", table.origin["notes"])
+        self.assertIn("Index fx uses expressions and is outside the editable table definition.", table.origin["notes"])
         self.assertEqual((table.foreign_keys[0].referenced_table, table.foreign_keys[0].on_delete), ("parents", "CASCADE"))
         self.assertEqual((table.triggers[0].timing, table.triggers[0].events), ("BEFORE", ("INSERT",)))
         self.assertEqual([(p.name, p.values) for p in table.partitioning.partitions], [("p0", "100"), ("p1", "MAXVALUE")])

@@ -69,8 +69,8 @@ export const sqlApi = {
     { method: 'POST', body: JSON.stringify(original ? { draft, original } : { draft }), signal },
   ),
   /** An existing table as the designer edits it. */
-  tableDefinition: (sessionId: string, schema: string, table: string) => request<DefinitionResponse>(
-    '/api/sessions/' + encodeURIComponent(sessionId) + '/table-designer/definition', { method: 'POST', body: JSON.stringify({ schema, table }) },
+  tableDefinition: (sessionId: string, schema: string, table: string, signal?: AbortSignal) => request<DefinitionResponse>(
+    '/api/sessions/' + encodeURIComponent(sessionId) + '/table-designer/definition', { method: 'POST', body: JSON.stringify({ schema, table }), signal },
   ),
   tableDdl: (sessionId: string, schema: string, table: string) => request<DdlResponse>(
     '/api/sessions/' + encodeURIComponent(sessionId) + '/table-designer/ddl', { method: 'POST', body: JSON.stringify({ schema, table }) },

@@ -291,8 +291,9 @@ class SqlServerDesigner(TableDesigner):
     def literal_problem(self, context: DesignerContext, data_type: DataType, column: ColumnDraft) -> str | None:
         return self._literal(data_type, column)[1]
 
-    def _declared_type(self, column: ColumnDraft) -> str:
-        return column.type_id or ""
+    def _declared_type(self, column: ColumnDraft, capabilities: Capabilities) -> str:
+        data_type = capabilities.data_type(column.type_id)
+        return self._type_sql(data_type, column) if data_type is not None else ""
 
     def reference_problem(self, column: ColumnDraft, data_type: DataType | None, referenced_type: str) -> str | None:
         # SQL Server needs the same type, and the same length or precision and scale (error 1753).
@@ -300,7 +301,11 @@ class SqlServerDesigner(TableDesigner):
             return None
         local = self._type_sql(data_type, column).lower()
         remote = referenced_type.lower().replace(" ", "")
-        local_base, remote_base = re.match(r"[\w.\[\]]+", local).group(0), re.match(r"[\w.\[\]]+", remote).group(0)  # type: ignore[union-attr]
+        local_match = re.match(r"[\w.\[\]]+", local)
+        remote_match = re.match(r"[\w.\[\]]+", remote)
+        if local_match is None or remote_match is None:
+            return "The referenced column type could not be verified."
+        local_base, remote_base = local_match.group(0), remote_match.group(0)
         if local_base != remote_base:
             return f"{data_type.sql_name} cannot reference {referenced_type}."
         if (local_base in _LENGTH_TYPES or local_base in ("decimal", "numeric")) and local.replace(" ", "") != remote:
@@ -481,13 +486,17 @@ class SqlServerDesigner(TableDesigner):
                 f"{trigger.timing} {', '.join(trigger.events)}\nAS\n{trigger.body.strip()}")
 
     def _primary_key_sql(self, draft: TableDraft, name: str | None = None) -> str | None:
-        key = [column for column in draft.columns if column.primary_key]
+        key = draft.primary_key_columns()
         if not key:
             return None
         # A clustered index of its own, or a memory-optimized table, makes the primary key nonclustered.
         clustered = not draft.options.get("memoryOptimized") and not any(index.type_id == "CLUSTERED" for index in draft.indexes)
         return (f"CONSTRAINT {self.quote_identifier(name)} " if name else "") + \
             f"PRIMARY KEY {'CLUSTERED' if clustered else 'NONCLUSTERED'} ({', '.join(self.quote_identifier(column.name) for column in key)})"
+
+    def create_model_schema(self, context: DesignerContext, name: str) -> str:
+        statement = f"CREATE SCHEMA {self.quote_identifier(name)};"
+        return f"IF SCHEMA_ID({self.string_literal(name)}) IS NULL EXEC({self.string_literal(statement)});"
 
     def create_table(self, context: DesignerContext, capabilities: Capabilities, draft: TableDraft) -> list[str]:
         quote = self.quote_identifier
@@ -670,6 +679,8 @@ class SqlServerDesigner(TableDesigner):
             primary = {str(row[1]).casefold() for row in key_rows}
             columns = [replace(column, primary_key=True, not_null=True) if column.name.casefold() in primary else column for column in columns]
             by_name = {column.name.casefold(): column for column in columns}
+            if len(key_rows) > 1:
+                origin["primaryKeyOrder"] = [by_name[str(row[1]).casefold()].id for row in key_rows]
 
         index_rows = self._query(connection, "SELECT i.index_id, i.name, i.type_desc, i.is_unique, i.is_unique_constraint, i.filter_definition, "
                                              "col.name, ic.is_descending_key, ic.is_included_column FROM sys.indexes i "
@@ -684,7 +695,7 @@ class SqlServerDesigner(TableDesigner):
         for number, rows in grouped.items():
             first = rows[0]
             if str(first[2]) not in ("CLUSTERED", "NONCLUSTERED"):
-                notes.append(f"Index {first[1]} ({str(first[2]).lower()}) is kept but not shown.")
+                notes.append(f"Index {first[1]} ({str(first[2]).lower()}) is outside the editable table definition.")
                 continue
             keys = [row for row in rows if not row[8]]
             indexes.append(IndexDraft(

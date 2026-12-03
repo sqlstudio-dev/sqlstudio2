@@ -287,6 +287,15 @@ button.editor-tab { padding-right:14px; }
 .sql-editor-input::placeholder { color:#6a6a6a; }
 .sql-editor-input:focus-visible { box-shadow:inset 0 0 0 1px #007acc; }
 .sql-editor-results .notebook-content { padding-top:14px; }
+.modal-panel.model-engineering-modal { width:min(100%,850px); }
+.designer-preview-editor.model-script-preview { margin-top:12px; height:min(46vh,400px); }
+.model-engineering-issues,.model-import-items { max-height:40vh; overflow:auto; }
+.model-engineering-issues li { margin-bottom:12px; }
+.model-engineering-issues p { margin:4px 0 8px; }
+.model-engineering-warnings { color:#d1b879; }
+.model-import-items { margin:0 0 12px; }
+.model-import-items label { display:flex; align-items:center; gap:8px; padding:3px 0; }
+.model-import-items label input { margin:0; }
 .sql-editor-empty { margin:6px 0; color:#858585; font:11px 'IBM Plex Mono',monospace; }
 
 /* Tab panels fill the space under the tabs. */
@@ -651,3 +660,46 @@ button.editor-tab { padding-right:14px; }
 .model-table-empty { padding:4px 8px; color:var(--st-muted); font-style:italic; }
 .model-handle { width:6px; height:6px; min-width:0; min-height:0; border:0; background:transparent; }
 .model-table-node:hover .model-handle { background:var(--st-accent); }
+
+/* Relationships, notes and layers on the model canvas. */
+.diagram-hint { position:absolute; top:10px; left:50%; z-index:5; max-width:80%; padding:5px 10px; transform:translateX(-50%); border:1px solid var(--st-accent);
+  border-radius:4px; color:var(--st-text); background:var(--st-panel); font-size:12px; pointer-events:none; }
+.diagram-canvas.tool-relate .react-flow__node-table, .diagram-canvas.tool-add-note .react-flow__pane, .diagram-canvas.tool-add-layer .react-flow__pane { cursor:crosshair; }
+.diagram-canvas .react-flow__edge-path.relationship-path { stroke:var(--st-muted); stroke-width:1.4; }
+.diagram-canvas .react-flow__edge-path.relationship-path.non-identifying { stroke-dasharray:6 4; }
+.diagram-canvas .react-flow__edge-path.relationship-path.active { stroke:var(--st-accent); stroke-width:2; }
+.relationship-ends line, .relationship-ends circle { stroke:var(--st-muted); stroke-width:1.4; }
+.relationship-ends circle { fill:var(--st-surface); }
+.relationship-ends.active line, .relationship-ends.active circle { stroke:var(--st-accent); }
+.relationship-label { position:absolute; padding:1px 6px; border:1px solid var(--st-border); border-radius:3px; color:var(--st-muted); background:var(--st-panel);
+  font:10px 'IBM Plex Mono',monospace; white-space:nowrap; pointer-events:none; }
+.relationship-label.active { border-color:var(--st-accent); color:var(--st-text); }
+.relationship-bend { position:absolute; width:9px; height:9px; border:1px solid var(--st-accent); background:var(--st-panel); cursor:move; pointer-events:all; }
+.model-note { display:flex; width:100%; height:100%; padding:8px 10px; overflow:hidden; border:1px solid rgba(0,0,0,.18); border-radius:3px; color:#1e1e1e;
+  background:#fff4b8; box-shadow:0 2px 6px rgba(0,0,0,.3); }
+.model-note.selected { outline:1px solid var(--st-accent); }
+.model-note p { flex:1; margin:0; overflow:hidden; white-space:pre-wrap; overflow-wrap:anywhere; }
+.model-note .model-note-empty { color:rgba(0,0,0,.45); font-style:italic; }
+.model-note textarea { flex:1; resize:none; border:0; outline:none; color:inherit; background:rgba(255,255,255,.5); font:inherit; }
+.model-annotation-lock { position:absolute; top:4px; right:4px; color:rgba(0,0,0,.5); }
+/* A layer takes pointer input only on its title and resize handles, so clicks inside reach what lies on it. */
+.diagram-canvas .react-flow__node-layer { pointer-events:none !important; }
+.model-layer { width:100%; height:100%; border:1.5px solid var(--layer-color); border-radius:6px;
+  background:color-mix(in srgb, var(--layer-color) var(--layer-opacity), transparent); }
+.model-layer.selected { box-shadow:0 0 0 1px var(--st-accent); }
+.model-layer-title { display:inline-flex; align-items:center; gap:5px; max-width:100%; padding:3px 8px; overflow:hidden; border-radius:5px 0 5px 0; color:#fff;
+  background:var(--layer-color); font-size:11px; font-weight:600; text-overflow:ellipsis; white-space:nowrap; cursor:grab; pointer-events:all; }
+.model-resize-line { border-color:var(--st-accent) !important; }
+.model-resize-handle { width:8px !important; height:8px !important; border:1px solid var(--st-accent) !important; background:var(--st-panel) !important; pointer-events:all; }
+.relate-options { align-items:center; gap:8px; }
+.relate-options select { padding:2px 4px; border:1px solid var(--st-border); color:var(--st-text); background:var(--st-input); }
+.relationship-form .relationship-columns { width:100%; border-collapse:collapse; }
+.relationship-columns th, .relationship-columns td { padding:4px; border-bottom:1px solid var(--st-border); text-align:left; vertical-align:top; }
+.relationship-columns td { display:table-cell; }
+.relationship-columns td select, .relationship-columns td input { display:block; width:100%; margin-bottom:3px; }
+.relationship-flags { display:grid; gap:4px; margin:0; padding:6px 8px; border:1px solid var(--st-border); border-radius:4px; }
+.relationship-flags legend { padding:0 4px; color:var(--st-muted); font-size:11px; }
+.model-inspector-field { display:grid; gap:3px; color:var(--st-muted); font-size:11px; }
+.model-inspector-field input:not([type="range"]), .model-inspector-field textarea, .model-inspector-field select { min-width:0; padding:3px 6px; border:1px solid var(--st-border);
+  color:var(--st-text); background:var(--st-input); font:12px 'IBM Plex Sans',sans-serif; }
+.model-inspector .model-tools { margin-left:0; padding-left:0; border-left:0; flex-wrap:wrap; }

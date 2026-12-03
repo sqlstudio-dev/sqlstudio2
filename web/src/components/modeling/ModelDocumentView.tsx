@@ -22,23 +22,40 @@
  * 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { ReactFlowProvider, useReactFlow } from '@xyflow/react';
-import { Crosshair, Download, Grid3x3, Hand, Maximize2, MousePointer2, Pencil, Plus, Save, Search, SquarePlus as TablePlusIcon, Star, Trash2 } from 'lucide-react';
+import {
+  ArrowDownToLine, ArrowUpToLine, Crosshair, Download, Eye, EyeOff, Grid3x3, Hand, Layers, Maximize2, MousePointer2, Network, Pencil, Plus, Redo2, Save, Search,
+  Spline, SquarePlus as TablePlusIcon, Star, StickyNote, Tag, Trash2, Undo2,
+} from 'lucide-react';
 import type { ModelDiagram, ModelDocument, ModelEngine } from '../../models/modeling';
+import { useConnections } from '../../hooks/useConnections';
 import { useModeling } from '../../modeling/ModelingContext';
 import {
   addDiagram, addSchema, modelCounts, removeDiagram, removeSchema, renameDiagram, renameSchema, setDefaultSchema, updateInfo, type CommandResult,
 } from '../../modeling/modelCommands';
 import {
-  addTable, deleteTable, findTable, movePlacements, PLACEMENT_COLORS, placeTable, removePlacements, tablePlacementCount, tablePlacements, updatePlacement, updateTable,
+  addTable, deleteTable, findTable, movePlacements, PLACEMENT_COLORS, placeTable, referencingKeys, removePlacements, tablePlacementCount, tablePlacements,
+  updatePlacement, updateTable,
 } from '../../modeling/diagram';
+import {
+  addLayer, addNote, LAYER_COLORS, layerPlacements, NOTE_COLORS, NOTE_FONT_SIZES, notePlacements, resizeAnnotation, stackLayer, updateAnnotation,
+  type LayerPatch, type LayerPlacement, type NotePatch, type NotePlacement,
+} from '../../modeling/annotations';
+import { copySelection, modelClipboard, pasteClipboard, type ModelClipboard } from '../../modeling/clipboard';
+import { arrangeDiagram } from '../../modeling/layout';
+import {
+  applyRelationship, createJunction, deleteRelationship, diagramRoutes, modelRelationships, setRoute, type Relationship, type RelationshipKind,
+} from '../../modeling/relationships';
 import { isModelDirty, type ModelTab } from '../../modeling/modelingReducer';
 import { useOfflineCapabilities } from '../../tableDesigner/hooks';
+import { dialectFor } from '../../sql/dialects';
 import { Modal } from '../ui/Modal';
-import { DiagramCanvas, TABLE_DRAG_TYPE, type CanvasTool } from './DiagramCanvas';
+import { DiagramCanvas, TABLE_DRAG_TYPE, type AnnotationAction, type CanvasTool, type EdgeAction } from './DiagramCanvas';
 import { downloadModel } from './ModelingHome';
+import { ModelEngineeringDialog } from './ModelEngineeringDialog';
 import { ModelTableDesigner } from './ModelTableDesigner';
+import { ArrangeDialog, JunctionDialog, RelationshipDialog, type RelationshipRequest } from './RelationshipDialogs';
 
 const TablePlus = TablePlusIcon;
 
@@ -53,10 +70,22 @@ function storedLayout(): ViewLayout {
 const activeDiagramKey = (modelId: string) => `endless.modeling.diagram:${modelId}`;
 
 type Designing = { schemaId: string; tableId: string | null; at: { x: number; y: number } | null };
+/** How the relationship tool creates: the cardinality, whether identifying, and whether to use existing child columns. */
+interface RelateMode { kind: RelationshipKind; identifying: boolean; useExisting: boolean }
+type Apply = (result: CommandResult, group?: string) => boolean;
+/** How far each paste of the same copy lands from the last. */
+const PASTE_OFFSET = 32;
+const TOOL_KEYS: Record<string, CanvasTool> = { v: 'select', h: 'pan', t: 'add-table', n: 'add-note', l: 'add-layer', r: 'relate' };
+
+/** Whether a key event comes from somewhere that handles keys itself: a field, an editor or a dialog. */
+const typingTarget = (event: KeyboardEvent) => {
+  const target = event.target instanceof Element ? event.target : null;
+  return Boolean(target?.closest('input, textarea, select, [contenteditable="true"], .cm-editor, [role="dialog"]'));
+};
 
 /**
- * One open model: navigator, diagram canvas and inspector, with the model's properties in Overview. Save (Ctrl/Cmd+S),
- * Save As (Ctrl/Cmd+Shift+S) and Close. Nothing here touches a database.
+ * One open model: navigator, diagram canvas and inspector, with the model's properties in Overview. Every change is an
+ * undoable model edit; Save (Ctrl/Cmd+S), Save As (Ctrl/Cmd+Shift+S) and Close. Nothing here touches a database.
  */
 export function ModelDocumentView(props: { tab: ModelTab; engines: ModelEngine[]; onCloseRequest: () => void }) {
   return <ReactFlowProvider><ModelWorkspace {...props} /></ReactFlowProvider>;
@@ -64,37 +93,49 @@ export function ModelDocumentView(props: { tab: ModelTab; engines: ModelEngine[]
 
 function ModelWorkspace({ tab, engines, onCloseRequest }: { tab: ModelTab; engines: ModelEngine[]; onCloseRequest: () => void }) {
   const { actions } = useModeling();
+  const { state: { plugins } } = useConnections();
   const flow = useReactFlow();
   const { document } = tab;
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [savingAs, setSavingAs] = useState(false);
+  const [engineering, setEngineering] = useState<'validate' | 'forward' | null>(null);
   const [busy, setBusy] = useState(false);
   const [view, setView] = useState<'diagram' | 'overview'>('diagram');
-  const [tool, setTool] = useState<CanvasTool>('select');
+  const [tool, setToolState] = useState<CanvasTool>('select');
+  const [relateMode, setRelateMode] = useState<RelateMode>({ kind: '1:N', identifying: false, useExisting: false });
+  const [relatePick, setRelatePick] = useState<string | null>(null);
   const [snap, setSnap] = useState(false);
+  const [showLabels, setShowLabels] = useState(false);
   const [selected, setSelected] = useState<string[]>([]);
   const [designing, setDesigning] = useState<Designing | null>(null);
   const [deleting, setDeleting] = useState<string | null>(null);
+  const [relationship, setRelationship] = useState<RelationshipRequest | null>(null);
+  const [junction, setJunction] = useState<{ left: string; right: string } | null>(null);
+  const [arranging, setArranging] = useState(false);
   const [layout, setLayout] = useState<ViewLayout>(storedLayout);
   const [diagramId, setDiagramId] = useState<string>(() => {
     try { const stored = localStorage.getItem(activeDiagramKey(document.model.id)); if (document.diagrams.some((item) => item.id === stored)) return stored!; } catch { /* default below */ }
     return document.diagrams[0].id;
   });
+  const pastes = useRef<{ copied: ModelClipboard | null; count: number }>({ copied: null, count: 0 });
   const diagram = document.diagrams.find((item) => item.id === diagramId) ?? document.diagrams[0];
   const dirty = isModelDirty(tab);
   const engine = engines.find((item) => item.id === document.model.engine.plugin);
   const version = engine?.versions.find((item) => item.id === document.model.engine.version);
-  const [capabilities] = useOfflineCapabilities(document.model.engine.plugin, document.model.engine.version);
-  const types = capabilities.status === 'ready' ? capabilities.capabilities.dataTypes : [];
+  const [capabilitiesState] = useOfflineCapabilities(document.model.engine.plugin, document.model.engine.version);
+  const capabilities = capabilitiesState.status === 'ready' ? capabilitiesState.capabilities : null;
+  const types = useMemo(() => capabilities?.dataTypes ?? [], [capabilities]);
+  const relationships = useMemo(() => modelRelationships(document), [document]);
 
   useEffect(() => { try { localStorage.setItem(activeDiagramKey(document.model.id), diagram.id); } catch { /* convenience only */ } }, [document.model.id, diagram.id]);
   useEffect(() => { try { localStorage.setItem(LAYOUT_KEY, JSON.stringify(layout)); } catch { /* convenience only */ } }, [layout]);
 
-  const apply = (result: CommandResult) => {
+  const setTool = (next: CanvasTool) => { setToolState(next); setRelatePick(null); };
+  const apply: Apply = (result, group) => {
     if ('error' in result) { setError(result.error); return false; }
     setError(null);
-    actions.edit(tab.key, result.document);
+    actions.edit(tab.key, result.document, group);
     return true;
   };
   const save = async () => {
@@ -120,51 +161,159 @@ function ModelWorkspace({ tab, engines, onCloseRequest }: { tab: ModelTab; engin
     setSelected([placement.id]);
     void flow.setCenter(placement.x + 120, placement.y + 60, { zoom: Math.max(flow.getZoom(), 0.8), duration: 200 });
   };
+  const editTable = (tableId: string) => { const found = findTable(document, tableId); if (found) setDesigning({ schemaId: found.schema.id, tableId, at: null }); };
   const defaultSchemaId = document.schemas.find((item) => item.name === document.model.defaultSchema)?.id ?? document.schemas[0].id;
+  const tableOf = (placementId: string) => tablePlacements(diagram).find((placement) => placement.id === placementId)?.objectId ?? null;
+  const allPlacementIds = () => diagram.placements.flatMap((item) => item.kind !== 'route' && typeof item.id === 'string' ? [item.id] : []);
+  const undoable = !designing && view === 'diagram';
 
-  // Shortcuts while this model is shown: Ctrl/Cmd+S saves, Ctrl/Cmd+Shift+S saves as; V, H and T pick tools and Escape
-  // cancels one, except while typing in a field or an editor.
-  const shortcuts = useRef({ save, saveAs: () => setSavingAs(true), setTool });
-  useEffect(() => { shortcuts.current = { save, saveAs: () => setSavingAs(true), setTool }; });
+  const placeAt = (placing: CanvasTool, x: number, y: number) => {
+    const id = crypto.randomUUID();
+    if (placing === 'add-table') { setDesigning({ schemaId: defaultSchemaId, tableId: null, at: { x, y } }); return; }
+    const done = placing === 'add-note' ? apply(addNote(document, diagram.id, id, x, y))
+      : apply(addLayer(document, diagram.id, id, { x, y, width: 480, height: 320 }, `Layer ${layerPlacements(diagram).length + 1}`));
+    if (done) { setSelected([id]); setTool('select'); }
+  };
+  const pickForRelationship = (placementId: string) => {
+    const tableId = tableOf(placementId);
+    if (!tableId) return;
+    if (!relatePick) { setRelatePick(placementId); setSelected([placementId]); return; }
+    const first = tableOf(relatePick);
+    setRelatePick(null);
+    if (!first) return;
+    if (relateMode.kind === 'N:M') setJunction({ left: first, right: tableId });
+    else setRelationship({ mode: 'create', parentTableId: first, childTableId: tableId, oneToOne: relateMode.kind === '1:1', identifying: relateMode.identifying, useExisting: relateMode.useExisting });
+  };
+  const deleteSelection = (placementIds: string[], relationshipIds: string[]) => {
+    let result: CommandResult = removePlacements(document, diagram.id, placementIds);
+    for (const id of relationshipIds) {
+      const found = relationships.find((item) => item.id === id);
+      if (found && 'document' in result) result = deleteRelationship(result.document, found.childTableId, id);
+    }
+    if (apply(result)) setSelected([]);
+  };
+  const edgeAction = (target: Relationship, action: EdgeAction) => {
+    if (action === 'edit') setRelationship({ mode: 'edit', childTableId: target.childTableId, keyId: target.id });
+    else if (action === 'reset-route') apply(setRoute(document, diagram.id, target.id, []));
+    else if (apply(deleteRelationship(document, target.childTableId, target.id))) setSelected((current) => current.filter((id) => id !== target.id));
+  };
+  const annotationAction = (id: string, action: AnnotationAction) => {
+    const item = diagram.placements.find((placement) => placement.id === id);
+    if (!item) return;
+    if (action === 'lock') apply(updateAnnotation(document, diagram.id, id, { locked: item.locked !== true }));
+    else if (action === 'hide') apply(updateAnnotation(document, diagram.id, id, { hidden: item.hidden !== true }));
+    else if (action === 'delete') { if (apply(removePlacements(document, diagram.id, [id]))) setSelected([]); }
+    else apply(stackLayer(document, diagram.id, id, action));
+  };
+  const paste = (copied: ModelClipboard | null) => {
+    if (!copied) return;
+    if (pastes.current.copied !== copied) pastes.current = { copied, count: 0 };
+    pastes.current.count += 1;
+    const result = pasteClipboard(document, diagram.id, copied, PASTE_OFFSET * pastes.current.count);
+    if (apply(result) && result.placementIds) setSelected(result.placementIds);
+  };
+  const copy = () => {
+    const copied = copySelection(document, diagram.id, selected);
+    if (copied) modelClipboard.write(copied);
+    return copied;
+  };
+  const arrange = (options: Parameters<typeof arrangeDiagram>[3], selectionOnly: boolean) => {
+    const sizes = new Map(flow.getNodes().map((node) => [node.id, { width: node.measured?.width ?? node.width ?? 240, height: node.measured?.height ?? node.height ?? 120 }]));
+    const result = arrangeDiagram(document, diagram.id, sizes, options, selectionOnly ? selected : null);
+    if ('error' in result) return result.error;
+    apply(result);
+    window.setTimeout(() => void flow.fitView({ padding: 0.2, duration: 200 }), 50);
+    return null;
+  };
+
+  // Shortcuts while this model is shown, except while typing in a field, an editor or a dialog: Ctrl/Cmd+S saves and
+  // Ctrl/Cmd+Shift+S saves as; Ctrl/Cmd+Z undoes, Ctrl/Cmd+Shift+Z and Ctrl+Y redo; Ctrl/Cmd+A, C, V and D select all,
+  // copy, paste and duplicate; V, H, T, N, L and R pick tools and Escape cancels a tool, then the selection.
+  const shortcuts = useRef({ save, saveAs: () => setSavingAs(true), undo: () => actions.undo(tab.key), redo: () => actions.redo(tab.key),
+    selectAll: () => setSelected(allPlacementIds()), copy, paste: () => paste(modelClipboard.read()), duplicate: () => paste(copySelection(document, diagram.id, selected)),
+    escape: () => undefined as void, setTool, active: undoable });
+  useEffect(() => {
+    shortcuts.current = { save, saveAs: () => setSavingAs(true), undo: () => actions.undo(tab.key), redo: () => actions.redo(tab.key),
+      selectAll: () => setSelected(allPlacementIds()), copy, paste: () => paste(modelClipboard.read()), duplicate: () => paste(copySelection(document, diagram.id, selected)),
+      escape: () => { if (tool !== 'select' || relatePick) setTool('select'); else setSelected([]); }, setTool, active: undoable };
+  });
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
+      const handlers = shortcuts.current;
+      const command = event.ctrlKey || event.metaKey;
+      const key = event.key.toLowerCase();
+      if (command && key === 's') {
         event.preventDefault();
-        if (event.shiftKey) shortcuts.current.saveAs(); else void shortcuts.current.save();
+        if (event.shiftKey) handlers.saveAs(); else void handlers.save();
         return;
       }
-      const target = event.target instanceof Element ? event.target : null;
-      if (event.ctrlKey || event.metaKey || event.altKey || target?.closest('input, textarea, select, [contenteditable="true"], .cm-editor, [role="dialog"]')) return;
-      const tools: Record<string, CanvasTool> = { v: 'select', h: 'pan', t: 'add-table', escape: 'select' };
-      const next = tools[event.key.toLowerCase()];
-      if (next) shortcuts.current.setTool(next);
+      if (typingTarget(event) || event.altKey) return;
+      if (command) {
+        // Undo, clipboard and selection act on the canvas only, not while the overview or a table designer is shown.
+        if (!handlers.active) return;
+        const run = key === 'z' ? (event.shiftKey ? handlers.redo : handlers.undo) : key === 'y' ? handlers.redo
+          : key === 'a' ? handlers.selectAll : key === 'c' ? handlers.copy : key === 'v' ? handlers.paste : key === 'd' ? handlers.duplicate : null;
+        if (run) { event.preventDefault(); run(); }
+        return;
+      }
+      if (key === 'escape') { handlers.escape(); return; }
+      const next = TOOL_KEYS[key];
+      if (next) handlers.setTool(next);
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, []);
 
   const designerTable = designing?.tableId ? findTable(document, designing.tableId) : null;
+  const toolsOff = view !== 'diagram' || Boolean(designing);
   const toolButton = (id: CanvasTool, label: string, shortcut: string, icon: ReactNode) =>
     <button type="button" className={`icon-button${tool === id ? ' pressed' : ''}`} aria-pressed={tool === id} aria-label={label} title={`${label} (${shortcut})`}
-      onClick={() => setTool(id)} disabled={view !== 'diagram' || Boolean(designing)}>{icon}</button>;
+      onClick={() => setTool(id)} disabled={toolsOff}>{icon}</button>;
+  const hint = tool !== 'relate' ? null : relateMode.kind === 'N:M'
+    ? relatePick ? 'Click the second table of the many-to-many relationship. Esc cancels.' : 'Click the first table of the many-to-many relationship.'
+    : relatePick ? `Click the child table: it gets the foreign key${relateMode.useExisting ? ' on existing columns' : ''}. Esc cancels.`
+      : 'Click the parent table, whose key is referenced — or drag from a key row to a row of the child.';
 
   return <main className="console-main model-document" aria-label={document.model.name}>
     <header className="console-toolbar"><div className="toolbar-left">
       <div className="connection-label"><strong>{document.model.name}</strong><span>{version?.label ?? document.model.engine.plugin} · offline model</span></div>
+      <div className="model-tools" role="group" aria-label="History">
+        <button type="button" className="icon-button" aria-label="Undo" title="Undo (Ctrl+Z)" disabled={!tab.past.length || !undoable} onClick={() => actions.undo(tab.key)}><Undo2 size={15} /></button>
+        <button type="button" className="icon-button" aria-label="Redo" title="Redo (Ctrl+Shift+Z)" disabled={!tab.future.length || !undoable} onClick={() => actions.redo(tab.key)}><Redo2 size={15} /></button>
+      </div>
       <div className="model-tools" role="group" aria-label="Diagram tools">
         {toolButton('select', 'Select', 'V', <MousePointer2 size={15} />)}
         {toolButton('pan', 'Pan', 'H', <Hand size={15} />)}
         {toolButton('add-table', 'Add Table', 'T', <TablePlus size={15} />)}
-        <button type="button" className="icon-button" aria-label="Fit diagram" title="Fit diagram" disabled={view !== 'diagram' || Boolean(designing)}
+        {toolButton('relate', 'Add Relationship', 'R', <Spline size={15} />)}
+        {toolButton('add-note', 'Add Note', 'N', <StickyNote size={15} />)}
+        {toolButton('add-layer', 'Add Layer', 'L', <Layers size={15} />)}
+      </div>
+      {tool === 'relate' && !toolsOff && <div className="model-tools relate-options" role="group" aria-label="Relationship options">
+        <select aria-label="Relationship kind" value={relateMode.kind} onChange={(event) => { setRelateMode((mode) => ({ ...mode, kind: event.target.value as RelationshipKind })); setRelatePick(null); }}>
+          <option value="1:N">1:N</option><option value="1:1">1:1</option><option value="N:M">N:M</option>
+        </select>
+        <label className="designer-flag"><input type="checkbox" checked={relateMode.identifying} disabled={relateMode.kind === 'N:M'}
+          onChange={(event) => setRelateMode((mode) => ({ ...mode, identifying: event.target.checked }))} /> Identifying</label>
+        <label className="designer-flag"><input type="checkbox" checked={relateMode.useExisting} disabled={relateMode.kind === 'N:M'}
+          onChange={(event) => setRelateMode((mode) => ({ ...mode, useExisting: event.target.checked }))} /> Existing columns</label>
+      </div>}
+      <div className="model-tools" role="group" aria-label="View">
+        <button type="button" className="icon-button" aria-label="Fit diagram" title="Fit diagram" disabled={toolsOff}
           onClick={() => void flow.fitView({ padding: 0.2, duration: 200 })}><Maximize2 size={15} /></button>
         <button type="button" className={`icon-button${snap ? ' pressed' : ''}`} aria-pressed={snap} aria-label="Snap to grid" title="Snap to grid"
           onClick={() => setSnap((value) => !value)}><Grid3x3 size={15} /></button>
+        <button type="button" className={`icon-button${showLabels ? ' pressed' : ''}`} aria-pressed={showLabels} aria-label="Relationship names" title="Show relationship names"
+          onClick={() => setShowLabels((value) => !value)}><Tag size={15} /></button>
+        <button type="button" className="icon-button" aria-label="Auto Arrange" title="Auto Arrange…" disabled={toolsOff} onClick={() => setArranging(true)}><Network size={15} /></button>
       </div>
     </div><div className="toolbar-actions">
       <button type="button" className={`secondary-button${view === 'overview' ? ' pressed' : ''}`} aria-pressed={view === 'overview'}
         onClick={() => setView((value) => value === 'overview' ? 'diagram' : 'overview')}>Overview</button>
       <button type="button" className="run-button" disabled={busy} onClick={() => void save()} title="Save (Ctrl+S)"><Save size={13} /> Save</button>
       <button type="button" className="secondary-button" disabled={busy} onClick={() => setSavingAs(true)} title="Save As (Ctrl+Shift+S)">Save As…</button>
+      <button type="button" className="secondary-button" onClick={() => setEngineering('validate')}>Validate</button>
+      <button type="button" className="secondary-button" onClick={() => setEngineering('forward')}>Forward Engineer</button>
       <button type="button" className="secondary-button" onClick={() => downloadModel(document)} title="Download this model, including unsaved changes"><Download size={13} /> Export</button>
       <button type="button" className="secondary-button" onClick={onCloseRequest}>Close</button>
     </div></header>
@@ -176,9 +325,9 @@ function ModelWorkspace({ tab, engines, onCloseRequest }: { tab: ModelTab; engin
     {error && <div className="home-notice error" role="alert">{error}</div>}
     {notice && !error && !dirty && <div className="home-notice" role="status">{notice}</div>}
     <div className="model-body" style={{ gridTemplateColumns: `${layout.navigator}px 5px minmax(0, 1fr) 5px ${layout.inspector}px` }}>
-      <ModelNavigator document={document} diagram={diagram} onDiagram={(id) => { setDiagramId(id); setSelected([]); }} onLocate={locate}
-        onPlace={(tableId) => place(tableId)} onEdit={(tableId) => { const found = findTable(document, tableId); if (found) setDesigning({ schemaId: found.schema.id, tableId, at: null }); }}
-        onNewTable={(schemaId) => setDesigning({ schemaId, tableId: null, at: center() })} />
+      <ModelNavigator document={document} diagram={diagram} selected={selected} onDiagram={(id) => { setDiagramId(id); setSelected([]); }} onLocate={locate}
+        onPlace={(tableId) => place(tableId)} onEdit={editTable} onNewTable={(schemaId) => setDesigning({ schemaId, tableId: null, at: center() })}
+        onSelectLayer={(id) => setSelected([id])} onToggleLayer={(id) => annotationAction(id, 'hide')} />
       <PanelResizer label="Navigator width" value={layout.navigator} onChange={(value) => setLayout((current) => ({ ...current, navigator: value }))} />
       <div className="model-center">
         {view === 'overview' ? <ModelOverview document={document} engine={engine} versionLabel={version?.label} apply={apply} />
@@ -190,42 +339,86 @@ function ModelWorkspace({ tab, engines, onCloseRequest }: { tab: ModelTab; engin
                   designing.at ? { diagramId: diagram.id, placementId: crypto.randomUUID(), ...designing.at } : undefined));
               if (applied) { setDesigning(null); setTool('select'); }
             }} />
-          : <DiagramCanvas key={diagram.id} document={document} diagram={diagram} types={types} tool={tool} snap={snap} selected={selected} onSelect={setSelected}
+          : <DiagramCanvas key={diagram.id} document={document} diagram={diagram} types={types} tool={tool} snap={snap} showLabels={showLabels}
+            selected={selected} hint={hint} onSelect={setSelected}
             onMove={(moves) => apply(movePlacements(document, diagram.id, moves))}
-            onAddTableAt={(x, y) => setDesigning({ schemaId: defaultSchemaId, tableId: null, at: { x, y } })}
-            onPlaceTable={(tableId, x, y) => place(tableId, { x, y })}
-            onEditTable={(tableId) => { const found = findTable(document, tableId); if (found) setDesigning({ schemaId: found.schema.id, tableId, at: null }); }}
-            onPlacementAction={(placement, action) => {
+            onPlaceAt={placeAt} onPlaceTable={(tableId, x, y) => place(tableId, { x, y })} onEditTable={editTable}
+            onTableAction={(placement, action) => {
               if (action === 'collapse') apply(updatePlacement(document, diagram.id, placement.id, { collapsed: !placement.collapsed }));
               else if (action === 'lock') apply(updatePlacement(document, diagram.id, placement.id, { locked: !placement.locked }));
-              else if (action === 'remove') { apply(removePlacements(document, diagram.id, [placement.id])); setSelected([]); }
+              else if (action === 'remove') { if (apply(removePlacements(document, diagram.id, [placement.id]))) setSelected([]); }
               else setDeleting(placement.objectId);
             }}
-            onRemovePlacements={(ids) => { apply(removePlacements(document, diagram.id, ids)); setSelected([]); }} />}
+            onAnnotationAction={annotationAction} onEdgeAction={edgeAction} onDelete={deleteSelection}
+            onRelatePick={pickForRelationship}
+            onConnect={(parent, child) => {
+              const parentTableId = tableOf(parent.placementId);
+              const childTableId = tableOf(child.placementId);
+              if (parentTableId && childTableId) {
+                setRelationship({ mode: 'create', parentTableId, childTableId, oneToOne: false, identifying: false, useExisting: child.columnId !== null,
+                  parentColumnId: parent.columnId, childColumnId: child.columnId });
+              }
+            }}
+            onRoute={(keyId, points) => apply(setRoute(document, diagram.id, keyId, points))}
+            onResize={(id, box) => apply(resizeAnnotation(document, diagram.id, id, box))}
+            onNoteText={(id, text) => apply(updateAnnotation(document, diagram.id, id, { text }))} />}
       </div>
       <PanelResizer label="Inspector width" value={layout.inspector} invert onChange={(value) => setLayout((current) => ({ ...current, inspector: value }))} />
-      <ModelInspector document={document} diagram={diagram} selected={selected} apply={apply}
-        onEdit={(tableId) => { const found = findTable(document, tableId); if (found) setDesigning({ schemaId: found.schema.id, tableId, at: null }); }}
-        onRemove={(ids) => { apply(removePlacements(document, diagram.id, ids)); setSelected([]); }} onDelete={setDeleting} />
+      <ModelInspector document={document} diagram={diagram} relationships={relationships} selected={selected} apply={apply} onEdit={editTable}
+        onRemove={(ids) => { if (apply(removePlacements(document, diagram.id, ids))) setSelected([]); }} onDelete={setDeleting}
+        onEdgeAction={edgeAction} onAnnotationAction={annotationAction} />
     </div>
     <footer className="console-statusbar"><span>{dirty ? 'Unsaved changes' : 'Saved'}</span>
-      <span>{diagram.name} · {tablePlacements(diagram).length} tables placed · {tab.path} · revision {tab.saved.model.revision}</span></footer>
+      <span>{diagram.name} · {tablePlacements(diagram).length} tables placed · {relationships.length} relationships · {tab.path} · revision {tab.saved.model.revision}</span></footer>
     {deleting && (() => {
       const found = findTable(document, deleting);
       const count = tablePlacementCount(document, deleting);
+      const references = referencingKeys(document, deleting).length;
       return found && <Modal title={`Delete table ${found.table.definition.name}?`} onClose={() => setDeleting(null)}
-        description={`The table is deleted from the model${count ? ` and removed from ${count} diagram${count === 1 ? '' : 's'}` : ''}. Save the model to keep the change.`}>
+        description={`The table is deleted from the model${count ? ` and removed from ${count} diagram${count === 1 ? '' : 's'}` : ''}${references
+          ? `; ${references} foreign key${references === 1 ? '' : 's'} referencing it ${references === 1 ? 'is' : 'are'} deleted (their columns stay)` : ''}. Save the model to keep the change.`}>
         <div className="dialog-actions">
           <button type="button" className="secondary-button" onClick={() => setDeleting(null)}>Cancel</button>
           <button type="button" className="run-button danger-button" onClick={() => { apply(deleteTable(document, deleting)); setDeleting(null); setSelected([]); }}>Delete table</button>
         </div>
       </Modal>;
     })()}
+    {relationship && capabilities && <RelationshipDialog document={document} request={relationship} capabilities={capabilities}
+      onApply={(spec, ids) => apply(applyRelationship(document, spec, ids))}
+      onDelete={relationship.mode === 'edit' ? () => {
+        if (apply(deleteRelationship(document, relationship.childTableId, relationship.keyId))) setRelationship(null);
+      } : undefined}
+      onClose={() => setRelationship(null)} />}
+    {junction && <JunctionDialog document={document} leftTableId={junction.left} rightTableId={junction.right} onClose={() => setJunction(null)}
+      onCreate={(schemaId, name) => {
+        const ends = tablePlacements(diagram).filter((placement) => placement.objectId === junction.left || placement.objectId === junction.right);
+        const at = ends.length ? { x: ends.reduce((sum, item) => sum + item.x, 0) / ends.length, y: Math.max(...ends.map((item) => item.y)) + 200 } : center();
+        const action = capabilities?.foreignKeys?.defaultAction ?? '';
+        const result = createJunction(document, { schemaId, name, leftTableId: junction.left, rightTableId: junction.right, onDelete: action, onUpdate: action,
+          placement: { diagramId: diagram.id, ...at } });
+        if ('error' in result) return result.error;
+        apply(result);
+        setTool('select');
+        return null;
+      }} />}
+    {arranging && <ArrangeDialog selectionCount={tablePlacements(diagram).filter((placement) => selected.includes(placement.id)).length}
+      onArrange={arrange} onClose={() => setArranging(false)} />}
     {savingAs && <SaveAsDialog path={tab.path} onClose={() => setSavingAs(false)} onSave={async (path, overwrite) => {
       const failure = await actions.saveAs(tab.key, path, overwrite);
       if (!failure) { setSavingAs(false); setNotice(`Saved as ${path}.`); setError(null); }
       return failure;
     }} />}
+    {engineering && <ModelEngineeringDialog document={document} generateSql={engineering === 'forward'}
+      language={dialectFor(plugins.find((plugin) => plugin.id === document.model.engine.plugin)).language}
+      onClose={() => setEngineering(null)}
+      onLocate={(id) => {
+        setEngineering(null);
+        if (findTable(document, id)) {
+          setView('diagram');
+          locate(id);
+          editTable(id);
+        } else setView('overview');
+      }} />}
   </main>;
 }
 
@@ -244,13 +437,14 @@ function PanelResizer({ label, value, invert = false, onChange }: { label: strin
     }} />;
 }
 
-/** Diagrams and the model's tables; tables show whether this diagram places them, and can be dragged onto the canvas. */
-function ModelNavigator({ document, diagram, onDiagram, onLocate, onPlace, onEdit, onNewTable }: {
-  document: ModelDocument; diagram: ModelDiagram; onDiagram: (id: string) => void; onLocate: (tableId: string) => void; onPlace: (tableId: string) => void;
-  onEdit: (tableId: string) => void; onNewTable: (schemaId: string) => void;
+/** Diagrams, the model's tables and the diagram's layers; tables show whether this diagram places them, and can be dragged onto the canvas. */
+function ModelNavigator({ document, diagram, selected, onDiagram, onLocate, onPlace, onEdit, onNewTable, onSelectLayer, onToggleLayer }: {
+  document: ModelDocument; diagram: ModelDiagram; selected: string[]; onDiagram: (id: string) => void; onLocate: (tableId: string) => void; onPlace: (tableId: string) => void;
+  onEdit: (tableId: string) => void; onNewTable: (schemaId: string) => void; onSelectLayer: (id: string) => void; onToggleLayer: (id: string) => void;
 }) {
   const [filter, setFilter] = useState('');
   const placed = new Set(tablePlacements(diagram).map((placement) => placement.objectId));
+  const layers = layerPlacements(diagram);
   const text = filter.trim().toLowerCase();
   return <aside className="model-navigator" aria-label="Model navigator">
     <h2 className="designer-section-title">Diagrams</h2>
@@ -281,29 +475,55 @@ function ModelNavigator({ document, diagram, onDiagram, onLocate, onPlace, onEdi
         </ul>
       </section>;
     })}
+    {layers.length > 0 && <>
+      <h2 className="designer-section-title">Layers</h2>
+      <ul className="model-nav-list">
+        {[...layers].reverse().map((layer) => <li key={layer.id} className="model-nav-table">
+          <span className="placement-dot placed" style={{ background: layer.color, borderColor: layer.color }} aria-hidden="true" />
+          <button type="button" className={`model-nav-item${selected.includes(layer.id) ? ' active' : ''}`} onClick={() => onSelectLayer(layer.id)}>{layer.title || 'Layer'}</button>
+          <button type="button" className="icon-button" aria-label={`${layer.hidden ? 'Show' : 'Hide'} layer ${layer.title}`} title={layer.hidden ? 'Show' : 'Hide'}
+            aria-pressed={!layer.hidden} onClick={() => onToggleLayer(layer.id)}>{layer.hidden ? <EyeOff size={13} /> : <Eye size={13} />}</button>
+        </li>)}
+      </ul>
+    </>}
   </aside>;
 }
 
-/** Properties of what is selected on the diagram: the table and its placement, or the diagram itself. */
-function ModelInspector({ document, diagram, selected, apply, onEdit, onRemove, onDelete }: {
-  document: ModelDocument; diagram: ModelDiagram; selected: string[]; apply: (result: CommandResult) => boolean;
+const inspector = (title: string, children: ReactNode) => <aside className="model-inspector" aria-label="Inspector"><h2 className="designer-section-title">{title}</h2>{children}</aside>;
+
+/** Properties of what is selected on the diagram: a table and its placement, a relationship, a note, a layer, or the diagram. */
+function ModelInspector({ document, diagram, relationships, selected, apply, onEdit, onRemove, onDelete, onEdgeAction, onAnnotationAction }: {
+  document: ModelDocument; diagram: ModelDiagram; relationships: Relationship[]; selected: string[]; apply: Apply;
   onEdit: (tableId: string) => void; onRemove: (ids: string[]) => void; onDelete: (tableId: string) => void;
+  onEdgeAction: (relationship: Relationship, action: EdgeAction) => void; onAnnotationAction: (id: string, action: AnnotationAction) => void;
 }) {
-  const placements = tablePlacements(diagram).filter((placement) => selected.includes(placement.id));
-  if (placements.length > 1) {
-    return <aside className="model-inspector" aria-label="Inspector"><h2 className="designer-section-title">{placements.length} tables selected</h2>
-      <button type="button" className="secondary-button" onClick={() => onRemove(placements.map((placement) => placement.id))}>Remove from diagram</button></aside>;
+  const placementIds = new Set(diagram.placements.map((item) => String(item.id)));
+  const chosen = selected.filter((id) => placementIds.has(id) || relationships.some((item) => item.id === id));
+  if (chosen.length > 1) {
+    const removable = chosen.filter((id) => placementIds.has(id));
+    return inspector(`${chosen.length} objects selected`, removable.length > 0 &&
+      <button type="button" className="secondary-button" onClick={() => onRemove(removable)}>Remove from diagram</button>);
   }
-  const placement = placements[0];
+  const id = chosen[0];
+  const relationship = relationships.find((item) => item.id === id);
+  if (relationship) return <RelationshipInspector document={document} diagram={diagram} relationship={relationship} onAction={onEdgeAction} />;
+  const note = notePlacements(diagram).find((item) => item.id === id);
+  if (note) return <NoteInspector note={note} set={(patch, group) => apply(updateAnnotation(document, diagram.id, note.id, patch), group)} onAction={onAnnotationAction} />;
+  const layer = layerPlacements(diagram).find((item) => item.id === id);
+  if (layer) return <LayerInspector layer={layer} set={(patch, group) => apply(updateAnnotation(document, diagram.id, layer.id, patch), group)} onAction={onAnnotationAction} />;
+  const placement = tablePlacements(diagram).find((item) => item.id === id);
   const found = placement ? findTable(document, placement.objectId) : null;
   if (!placement || !found) {
-    return <aside className="model-inspector" aria-label="Inspector"><h2 className="designer-section-title">Diagram</h2>
-      <p className="field-hint">{diagram.name}: {tablePlacements(diagram).length} tables placed.</p>
-      <p className="field-hint">Select a table to see its properties. Double-click a table, or use Add Table, to design one.</p></aside>;
+    return inspector('Diagram', <>
+      <p className="field-hint">{diagram.name}: {tablePlacements(diagram).length} tables, {notePlacements(diagram).length} notes, {layerPlacements(diagram).length} layers.</p>
+      <p className="field-hint">Select a table, relationship, note or layer to see its properties. Double-click a table, or use Add Table, to design one.</p>
+    </>);
   }
   const { definition } = found.table;
-  const set = (patch: Parameters<typeof updatePlacement>[3]) => apply(updatePlacement(document, diagram.id, placement.id, patch));
+  const set = (patch: Parameters<typeof updatePlacement>[3], group?: string) => apply(updatePlacement(document, diagram.id, placement.id, patch), group);
   const number = (value: string, fallback: number) => Number.isFinite(Number(value)) && value.trim() !== '' ? Number(value) : fallback;
+  const related = relationships.filter((item) => item.childTableId === found.table.id || item.parentTableId === found.table.id);
+  const nameOf = (tableId: string) => findTable(document, tableId)?.table.definition.name ?? '?';
   return <aside className="model-inspector" aria-label="Inspector">
     <h2 className="designer-section-title">Table</h2>
     <dl className="model-inspector-facts">
@@ -313,10 +533,17 @@ function ModelInspector({ document, diagram, selected, apply, onEdit, onRemove, 
       {definition.comment && <><dt>Comment</dt><dd>{definition.comment}</dd></>}
     </dl>
     <button type="button" className="secondary-button" onClick={() => onEdit(found.table.id)}><Pencil size={12} /> Edit Table…</button>
+    {related.length > 0 && <>
+      <h2 className="designer-section-title">Relationships</h2>
+      <ul className="model-nav-list">
+        {related.map((item) => <li key={item.id}><button type="button" className="model-nav-item" onClick={() => onEdgeAction(item, 'edit')}
+          title="Edit relationship">{item.name}: {item.childTableId === found.table.id ? `→ ${nameOf(item.parentTableId)}` : `← ${nameOf(item.childTableId)}`}</button></li>)}
+      </ul>
+    </>}
     <h2 className="designer-section-title">Placement</h2>
     <div className="model-inspector-grid">
-      <label>X<input type="number" value={placement.x} onChange={(event) => set({ x: number(event.target.value, placement.x) })} disabled={placement.locked} /></label>
-      <label>Y<input type="number" value={placement.y} onChange={(event) => set({ y: number(event.target.value, placement.y) })} disabled={placement.locked} /></label>
+      <label>X<input type="number" value={placement.x} onChange={(event) => set({ x: number(event.target.value, placement.x) }, `x:${placement.id}`)} disabled={placement.locked} /></label>
+      <label>Y<input type="number" value={placement.y} onChange={(event) => set({ y: number(event.target.value, placement.y) }, `y:${placement.id}`)} disabled={placement.locked} /></label>
     </div>
     <div className="model-colors" role="radiogroup" aria-label="Header colour">
       <button type="button" role="radio" aria-checked={placement.color === null} aria-label="Default colour" className="model-color default" onClick={() => set({ color: null })} />
@@ -332,18 +559,85 @@ function ModelInspector({ document, diagram, selected, apply, onEdit, onRemove, 
   </aside>;
 }
 
+function RelationshipInspector({ document, diagram, relationship, onAction }: {
+  document: ModelDocument; diagram: ModelDiagram; relationship: Relationship; onAction: (relationship: Relationship, action: EdgeAction) => void;
+}) {
+  const child = findTable(document, relationship.childTableId)?.table.definition;
+  const parent = findTable(document, relationship.parentTableId)?.table.definition;
+  const column = (table: typeof child, id: string | null) => table?.columns.find((item) => item.id === id)?.name ?? '?';
+  const routed = Boolean(diagramRoutes(diagram).get(relationship.id)?.points.length);
+  return inspector('Relationship', <>
+    <dl className="model-inspector-facts">
+      <dt>Name</dt><dd>{relationship.name}</dd>
+      <dt>Parent</dt><dd>{parent?.name}</dd>
+      <dt>Child</dt><dd>{child?.name}</dd>
+      <dt>Columns</dt><dd>{relationship.pairs.map((pair) => `${column(child, pair.childColumnId)} → ${column(parent, pair.parentColumnId)}`).join(', ')}</dd>
+      <dt>Kind</dt><dd>{relationship.oneToOne ? 'One-to-one' : 'One-to-many'}, {relationship.identifying ? 'identifying' : 'non-identifying'}{relationship.optional ? ', optional' : ''}</dd>
+      <dt>Actions</dt><dd>On delete {relationship.key.onDelete || 'default'} · on update {relationship.key.onUpdate || 'default'}</dd>
+      <dt>Route</dt><dd>{routed ? 'Manual' : 'Automatic'}</dd>
+    </dl>
+    <div className="model-inspector-actions">
+      <button type="button" className="secondary-button" onClick={() => onAction(relationship, 'edit')}><Pencil size={12} /> Edit Relationship…</button>
+      <button type="button" className="secondary-button" disabled={!routed} onClick={() => onAction(relationship, 'reset-route')}>Reset route</button>
+      <button type="button" className="secondary-button danger-text" onClick={() => onAction(relationship, 'delete')}><Trash2 size={12} /> Delete relationship</button>
+    </div>
+    <p className="field-hint">The foreign key in {child?.name} defines it; its columns stay when it is deleted. Right-click the line to add a bend.</p>
+  </>);
+}
+
+function NoteInspector({ note, set, onAction }: { note: NotePlacement; set: (patch: NotePatch, group?: string) => void; onAction: (id: string, action: AnnotationAction) => void }) {
+  return inspector('Note', <>
+    <label className="model-inspector-field">Text<textarea rows={5} value={note.text} disabled={note.locked}
+      onChange={(event) => set({ text: event.target.value }, `note-text:${note.id}`)} /></label>
+    <div className="model-colors" role="radiogroup" aria-label="Note colour">
+      <button type="button" role="radio" aria-checked={note.color === null} aria-label="Default colour" className="model-color default" onClick={() => set({ color: null })} />
+      {NOTE_COLORS.map((color) => <button key={color} type="button" role="radio" aria-checked={note.color === color} aria-label={`Colour ${color}`}
+        className="model-color" style={{ background: color }} onClick={() => set({ color })} />)}
+    </div>
+    <label className="model-inspector-field">Font size<select value={note.fontSize} onChange={(event) => set({ fontSize: Number(event.target.value) })}>
+      {NOTE_FONT_SIZES.map((size) => <option key={size} value={size}>{size}px</option>)}</select></label>
+    <label className="designer-flag"><input type="checkbox" checked={note.locked} onChange={(event) => set({ locked: event.target.checked })} /> Locked</label>
+    <button type="button" className="secondary-button danger-text" onClick={() => onAction(note.id, 'delete')}><Trash2 size={12} /> Delete note</button>
+    <p className="field-hint">Notes document the diagram; they generate no SQL.</p>
+  </>);
+}
+
+function LayerInspector({ layer, set, onAction }: { layer: LayerPlacement; set: (patch: LayerPatch, group?: string) => void; onAction: (id: string, action: AnnotationAction) => void }) {
+  return inspector('Layer', <>
+    <label className="model-inspector-field">Title<input value={layer.title} maxLength={200} onChange={(event) => set({ title: event.target.value }, `layer-title:${layer.id}`)} /></label>
+    <div className="model-colors" role="radiogroup" aria-label="Layer colour">
+      {LAYER_COLORS.map((color) => <button key={color} type="button" role="radio" aria-checked={layer.color === color} aria-label={`Colour ${color}`}
+        className="model-color" style={{ background: color }} onClick={() => set({ color })} />)}
+    </div>
+    <label className="model-inspector-field">Opacity {Math.round(layer.opacity * 100)}%<input type="range" min={0} max={60} value={Math.round(layer.opacity * 100)}
+      onChange={(event) => set({ opacity: Number(event.target.value) / 100 }, `layer-opacity:${layer.id}`)} /></label>
+    <label className="model-inspector-field">Border<select value={layer.border} onChange={(event) => set({ border: event.target.value as LayerPlacement['border'] })}>
+      <option value="solid">Solid</option><option value="dashed">Dashed</option><option value="none">None</option></select></label>
+    <label className="designer-flag"><input type="checkbox" checked={!layer.hidden} onChange={(event) => set({ hidden: !event.target.checked })} /> Visible</label>
+    <label className="designer-flag"><input type="checkbox" checked={layer.locked} onChange={(event) => set({ locked: event.target.checked })} /> Locked</label>
+    <div className="model-tools" role="group" aria-label="Stacking">
+      <button type="button" className="icon-button" aria-label="Bring to front" title="Bring to front" onClick={() => onAction(layer.id, 'front')}><ArrowUpToLine size={14} /></button>
+      <button type="button" className="secondary-button" onClick={() => onAction(layer.id, 'forward')}>Forward</button>
+      <button type="button" className="secondary-button" onClick={() => onAction(layer.id, 'backward')}>Backward</button>
+      <button type="button" className="icon-button" aria-label="Send to back" title="Send to back" onClick={() => onAction(layer.id, 'back')}><ArrowDownToLine size={14} /></button>
+    </div>
+    <button type="button" className="secondary-button danger-text" onClick={() => onAction(layer.id, 'delete')}><Trash2 size={12} /> Delete layer</button>
+    <p className="field-hint">Moving a layer moves what lies on it. Layers group the diagram; they generate no SQL.</p>
+  </>);
+}
+
 /** The model's properties, schemas and diagrams. */
 function ModelOverview({ document, engine, versionLabel, apply }: {
-  document: ModelDocument; engine: ModelEngine | undefined; versionLabel: string | undefined; apply: (result: CommandResult) => boolean;
+  document: ModelDocument; engine: ModelEngine | undefined; versionLabel: string | undefined; apply: Apply;
 }) {
   const counts = modelCounts(document);
   return <div className="designer-scroll console-scroll">
     <section className="model-section" aria-label="Model">
       <h2 className="designer-section-title">Model</h2>
       <div className="model-properties">
-        <label>Name<input value={document.model.name} maxLength={200} onChange={(event) => apply(updateInfo(document, { name: event.target.value }))} /></label>
-        <label>Author<input value={document.model.author} maxLength={200} onChange={(event) => apply(updateInfo(document, { author: event.target.value }))} /></label>
-        <label className="wide">Description<textarea rows={2} value={document.model.description} onChange={(event) => apply(updateInfo(document, { description: event.target.value }))} /></label>
+        <label>Name<input value={document.model.name} maxLength={200} onChange={(event) => apply(updateInfo(document, { name: event.target.value }), 'info:name')} /></label>
+        <label>Author<input value={document.model.author} maxLength={200} onChange={(event) => apply(updateInfo(document, { author: event.target.value }), 'info:author')} /></label>
+        <label className="wide">Description<textarea rows={2} value={document.model.description} onChange={(event) => apply(updateInfo(document, { description: event.target.value }), 'info:description')} /></label>
         <div><span className="field-hint">Target</span><strong>{versionLabel ?? `${document.model.engine.plugin} ${document.model.engine.version}`}</strong>
           {!engine && <span className="field-error"> No installed plugin can model this engine.</span>}</div>
         <div><span className="field-hint">Contents</span><strong>{counts.schemas} schemas · {counts.tables} tables · {counts.diagrams} diagrams</strong></div>

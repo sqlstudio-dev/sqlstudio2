@@ -25,9 +25,9 @@
 import { useEffect, useId, useRef, type ReactNode } from 'react';
 import { X } from 'lucide-react';
 
-interface ModalProps { title: string; description?: string; onClose: () => void; children: ReactNode; footer?: ReactNode }
+interface ModalProps { title: string; description?: string; onClose: () => void; children: ReactNode; footer?: ReactNode; panelClassName?: string }
 
-export function Modal({ title, description, onClose, children, footer }: ModalProps) {
+export function Modal({ title, description, onClose, children, footer, panelClassName = '' }: ModalProps) {
   const titleId = useId();
   const panelRef = useRef<HTMLDivElement>(null);
   const closeRef = useRef(onClose);
@@ -42,7 +42,7 @@ export function Modal({ title, description, onClose, children, footer }: ModalPr
     return () => { document.removeEventListener('keydown', onKey); previous?.focus?.(); };
   }, []);
   return <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
-    <div ref={panelRef} className="modal-panel" role="dialog" aria-modal="true" aria-labelledby={titleId}>
+    <div ref={panelRef} className={`modal-panel ${panelClassName}`} role="dialog" aria-modal="true" aria-labelledby={titleId}>
       <header className="modal-header">
         <div><h2 id={titleId}>{title}</h2>{description && <p>{description}</p>}</div>
         <button type="button" className="icon-button" data-modal-close aria-label="Close dialog" onClick={onClose}><X size={15} /></button>

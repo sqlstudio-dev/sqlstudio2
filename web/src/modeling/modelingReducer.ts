@@ -33,7 +33,15 @@ export interface ModelTab {
   saved: ModelDocument;
   /** Autosaved changes newer than the file, offered once when the model opens. */
   recovery: OpenedModel['recovery'];
+  /** Earlier documents, most recent last (undo), and undone ones, next first (redo). */
+  past: ModelDocument[];
+  future: ModelDocument[];
+  /** The group of the last edit: further edits of the same group (typing in one field) join it instead of adding a step. */
+  group: string | null;
 }
+
+/** Undo steps kept per model. */
+export const HISTORY_LIMIT = 100;
 
 /** The Modeling workspace: its open models and which one is shown; `null` shows the models home. */
 export interface ModelingState { tabs: ModelTab[]; activeKey: string | null }
@@ -42,7 +50,10 @@ export type ModelingAction =
   | { type: 'MODEL_OPENED'; key: string; opened: OpenedModel }
   | { type: 'MODEL_ACTIVATED'; key: string | null }
   | { type: 'MODEL_CLOSED'; key: string }
-  | { type: 'MODEL_EDITED'; key: string; document: ModelDocument }
+  /** An edit. Consecutive edits with the same `group` form one undo step; each drag or command is its own. */
+  | { type: 'MODEL_EDITED'; key: string; document: ModelDocument; group?: string }
+  | { type: 'MODEL_UNDONE'; key: string }
+  | { type: 'MODEL_REDONE'; key: string }
   /** Saved (or saved as `path`): the saved document becomes the baseline. */
   | { type: 'MODEL_SAVED'; key: string; path: string; document: ModelDocument }
   /** The recovery offer was answered: restore it as unsaved changes, or drop it. */
@@ -63,7 +74,7 @@ export function modelingReducer(state: ModelingState, action: ModelingAction): M
       const open = state.tabs.find((tab) => samePath(tab.path, action.opened.path));
       if (open) return { ...state, activeKey: open.key };
       const { path, document, recovery } = action.opened;
-      return { tabs: [...state.tabs, { key: action.key, path, document, saved: document, recovery }], activeKey: action.key };
+      return { tabs: [...state.tabs, { key: action.key, path, document, saved: document, recovery, past: [], future: [], group: null }], activeKey: action.key };
     }
     case 'MODEL_ACTIVATED':
       return action.key === state.activeKey || (action.key !== null && !state.tabs.some((tab) => tab.key === action.key))
@@ -76,12 +87,23 @@ export function modelingReducer(state: ModelingState, action: ModelingAction): M
       return { tabs, activeKey };
     }
     case 'MODEL_EDITED':
-      return update(state, action.key, (tab) => tab.document === action.document ? tab : { ...tab, document: action.document });
+      return update(state, action.key, (tab) => {
+        if (tab.document === action.document) return tab;
+        if (action.group && action.group === tab.group) return { ...tab, document: action.document, future: [] };
+        return { ...tab, document: action.document, past: [...tab.past, tab.document].slice(-HISTORY_LIMIT), future: [], group: action.group ?? null };
+      });
+    case 'MODEL_UNDONE':
+      return update(state, action.key, (tab) => !tab.past.length ? tab
+        : { ...tab, document: tab.past.at(-1)!, past: tab.past.slice(0, -1), future: [tab.document, ...tab.future], group: null });
+    case 'MODEL_REDONE':
+      return update(state, action.key, (tab) => !tab.future.length ? tab
+        : { ...tab, document: tab.future[0], past: [...tab.past, tab.document].slice(-HISTORY_LIMIT), future: tab.future.slice(1), group: null });
     case 'MODEL_SAVED':
       return update(state, action.key, (tab) => ({ ...tab, path: action.path, document: action.document, saved: action.document, recovery: null }));
     case 'RECOVERY_RESOLVED':
-      return update(state, action.key, (tab) => !tab.recovery ? tab
-        : { ...tab, recovery: null, document: action.restore ? tab.recovery.document : tab.document });
+      return update(state, action.key, (tab) => !tab.recovery ? tab : action.restore
+        ? { ...tab, recovery: null, document: tab.recovery.document, past: [...tab.past, tab.document].slice(-HISTORY_LIMIT), future: [], group: null }
+        : { ...tab, recovery: null });
     case 'MODEL_FILE_MOVED':
       return { ...state, tabs: state.tabs.map((tab) => samePath(tab.path, action.from) ? { ...tab, path: action.to } : tab) };
     default: return assertNever(action);

@@ -70,10 +70,14 @@ export function renameSchema(document: ModelDocument, id: string, name: string):
   if (!schema) return { error: 'The schema no longer exists.' };
   if (document.schemas.some((item) => item.id !== id && fold(item.name) === fold(name))) return { error: `The model already has a schema named ${name.trim()}.` };
   const renamed = name.trim();
+  // Foreign keys that name the schema explicitly follow it.
+  const followed = document.schemas.map((item) => ({ ...item, tables: item.tables.map((table) => table.definition.foreignKeys.some((key) => key.referencedSchema === schema.name)
+    ? { ...table, definition: { ...table.definition, foreignKeys: table.definition.foreignKeys.map((key) => key.referencedSchema === schema.name ? { ...key, referencedSchema: renamed } : key) } }
+    : table) }));
   return { document: {
     ...document,
     model: document.model.defaultSchema === schema.name ? { ...document.model, defaultSchema: renamed } : document.model,
-    schemas: document.schemas.map((item) => item.id === id
+    schemas: followed.map((item) => item.id === id
       ? { ...item, name: renamed, tables: item.tables.map((table) => ({ ...table, definition: { ...table.definition, schema: renamed } })) } : item),
   } };
 }

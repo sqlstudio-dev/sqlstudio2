@@ -53,6 +53,8 @@ export interface ModelSummary {
 
 /** An engine a model can target: an installed plugin with a table designer and offline versions. */
 export interface ModelEngine { id: string; name: string; versions: { id: string; label: string }[] }
+export interface ModelIssue { severity: 'error' | 'warning'; objectId: string; objectName: string; path: string; message: string }
+export interface ModelEngineeringResult { issues: ModelIssue[]; warnings: string[]; tableCount: number; script: string }
 export interface ModelingHomeData { directory: string; recents: ModelSummary[]; engines: ModelEngine[] }
 
 export interface OpenedModel {

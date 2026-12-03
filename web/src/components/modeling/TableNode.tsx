@@ -36,8 +36,8 @@ export type TableFlowNode = Node<TableNodeData, 'table'>;
 
 /**
  * A model table on the canvas: coloured header, then one aligned row per column with its type and key indicators.
- * Every column has stable handles on both sides (ids `<columnId>:l` and `<columnId>:r`) for relationships; a collapsed
- * card keeps one fallback handle per side so connections stay attached.
+ * Every column has stable handles on both sides (ids `<columnId>:l` and `<columnId>:r`) for relationships, and the header
+ * has table handles (`table:l`, `table:r`) that collapsed cards and relationships without a shown row attach to.
  */
 export const TableNode = memo(function TableNode({ data, selected }: NodeProps<TableFlowNode>) {
   const style = data.color ? { '--table-color': data.color } as React.CSSProperties : undefined;
@@ -47,10 +47,8 @@ export const TableNode = memo(function TableNode({ data, selected }: NodeProps<T
       <span className="model-table-name">{data.name || '(unnamed)'}</span>
       <small>{data.schema}</small>
       {data.locked && <Lock size={11} aria-label="locked" />}
-      {data.collapsed && <>
-        <Handle type="target" position={Position.Left} id="table:l" className="model-handle" />
-        <Handle type="source" position={Position.Right} id="table:r" className="model-handle" />
-      </>}
+      <Handle type="target" position={Position.Left} id="table:l" className="model-handle" />
+      <Handle type="source" position={Position.Right} id="table:r" className="model-handle" />
     </header>
     {!data.collapsed && <ul className="model-table-rows">
       {data.rows.map((row) => <li key={row.id} className="model-table-row">

@@ -23,13 +23,14 @@
  */
 
 import { useCallback, useEffect, useRef, useState, type FormEvent, type MouseEvent } from 'react';
-import { FolderOpen, MoreHorizontal, Plus, Upload } from 'lucide-react';
+import { Database, FolderOpen, MoreHorizontal, Plus, Upload } from 'lucide-react';
 import { modelsApi } from '../../api/modelsApi';
 import type { ModelDocument, ModelingHomeData, ModelSummary } from '../../models/modeling';
 import { useModeling } from '../../modeling/ModelingContext';
 import { ContextMenu } from '../ui/ContextMenu';
 import { Modal } from '../ui/Modal';
 import { ModelFileIcon } from './ModelingIcon';
+import { ReverseEngineerDialog } from './ReverseEngineerDialog';
 
 type CardAction = 'open' | 'rename' | 'duplicate' | 'export' | 'reveal' | 'forget' | 'delete';
 const message = (error: unknown, fallback: string) => error instanceof Error ? error.message : fallback;
@@ -56,7 +57,7 @@ export function ModelingHome() {
   const [home, setHome] = useState<ModelingHomeData | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [dialog, setDialog] = useState<'new' | 'open' | { rename: ModelSummary } | { remove: ModelSummary } | null>(null);
+  const [dialog, setDialog] = useState<'new' | 'open' | 'reverse' | { rename: ModelSummary } | { remove: ModelSummary } | null>(null);
   const [menu, setMenu] = useState<{ card: ModelSummary; x: number; y: number } | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
 
@@ -97,6 +98,7 @@ export function ModelingHome() {
         <button type="button" className="run-button" onClick={() => setDialog('new')} disabled={!home?.engines.length}><Plus size={13} /> New Model</button>
         <button type="button" className="secondary-button" onClick={() => setDialog('open')}><FolderOpen size={13} /> Open Model</button>
         <button type="button" className="secondary-button" onClick={() => fileInput.current?.click()}><Upload size={13} /> Import</button>
+        <button type="button" className="secondary-button" disabled={!home?.engines.length} onClick={() => setDialog('reverse')}><Database size={13} /> Reverse Engineer</button>
         <input ref={fileInput} type="file" accept=".sqlmodel,application/json" hidden aria-label="Import a model file"
           onChange={(event) => { const file = event.target.files?.[0]; event.target.value = ''; if (file) void importFile(file); }} />
       </div>
@@ -126,6 +128,8 @@ export function ModelingHome() {
       onChoose={(action: CardAction) => { const { card } = menu; setMenu(null); perform(card, action); }} onClose={() => setMenu(null)} />}
     {dialog === 'new' && home && <NewModelDialog home={home} onClose={() => setDialog(null)} onCreated={() => { setDialog(null); void reload(); }} />}
     {dialog === 'open' && <OpenModelDialog onClose={() => setDialog(null)} onOpened={() => { setDialog(null); void reload(); }} />}
+    {dialog === 'reverse' && home && <ReverseEngineerDialog engines={home.engines} onClose={() => setDialog(null)}
+      onOpen={(model) => { setDialog(null); actions.show(model); void reload(); }} />}
     {dialog && typeof dialog === 'object' && 'rename' in dialog && <RenameModelDialog card={dialog.rename} onClose={() => setDialog(null)}
       onRenamed={(from, to) => { actions.fileMoved(from, to); setDialog(null); void reload(); }} />}
     {dialog && typeof dialog === 'object' && 'remove' in dialog && <Modal title={`Delete ${dialog.remove.name}?`} onClose={() => setDialog(null)}
