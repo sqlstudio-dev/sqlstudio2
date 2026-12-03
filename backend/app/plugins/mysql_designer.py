@@ -91,6 +91,18 @@ class MySqlDesigner(TableDesigner):
                 warnings.append(f"The server's {what} could not be listed ({error}); enter names by hand.")
         return DesignerContext(product=product, version=version, version_text=version_text, details=details, warnings=tuple(warnings))
 
+    def offline_context(self, version_id: str) -> DesignerContext:
+        match = re.fullmatch(r"(mysql|mariadb)-(\d+(?:\.\d+)*)", version_id)
+        if not match:
+            raise ValueError(f"Unknown MySQL or MariaDB version {version_id!r}.")
+        product = "MariaDB" if match.group(1) == "mariadb" else "MySQL"
+        version = parse_version(match.group(2))
+        # A version without a patch level means its latest release, so features of that line are offered.
+        version = (*version, 999)[:3] if len(version) == 2 else version
+        return DesignerContext(product=product, version=version, version_text=f"{product} {match.group(2)}", details={"sqlMode": set()},
+                               warnings=("Offline model: engines, character sets and collations are typed; the server's lists are used "
+                                         "when you connect.",))
+
     # -- catalog ------------------------------------------------------------------------------------------------
 
     def capabilities(self, context: DesignerContext) -> Capabilities:

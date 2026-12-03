@@ -184,7 +184,15 @@ function useReferenceLists(store: SchemaMetadataStore | null, schema: string, ta
 const noSubscription = () => () => undefined;
 const noVersion = () => 0;
 
-export function ForeignKeysSection({ design, capabilities, issues, readOnly, dispatch, metadata }: SectionProps & { metadata: SchemaMetadataStore | null }) {
+/**
+ * Where the foreign key pickers find schemas, tables and columns: the server's metadata when connected, or the tables of an
+ * offline model.
+ */
+export type ReferenceSource =
+  | { kind: 'metadata'; store: SchemaMetadataStore | null }
+  | { kind: 'model'; schemas: { name: string; tables: { name: string; columns: { name: string; type: string }[] }[] }[] };
+
+export function ForeignKeysSection({ design, capabilities, issues, readOnly, dispatch, references }: SectionProps & { references: ReferenceSource }) {
   const support = capabilities.foreignKeys!;
   const { draft } = design;
   const [selected, setSelected] = useState<string | null>(draft.foreignKeys[0]?.id ?? null);
@@ -205,20 +213,26 @@ export function ForeignKeysSection({ design, capabilities, issues, readOnly, dis
       onRename={(item, name) => change(item, { name })}
       onDelete={(item) => { dispatch({ type: 'FOREIGN_KEY_REMOVED', keyId: item.id }); setSelected(null); }} />
     {key ? <ForeignKeyDetails key={key.id} foreignKey={key} design={design} capabilities={capabilities} issues={issues} readOnly={readOnly}
-      metadata={metadata} change={(patch) => change(key, patch)} />
+      references={references} change={(patch) => change(key, patch)} />
       : <p className="column-details-empty">Type a name in the last row to add a foreign key, or select one to edit it.</p>}
   </div>;
 }
 
-function ForeignKeyDetails({ foreignKey, design, capabilities, issues, readOnly, metadata, change }: {
+function ForeignKeyDetails({ foreignKey, design, capabilities, issues, readOnly, references, change }: {
   foreignKey: ForeignKeyDraft; design: TableDesign; capabilities: TableDesignerCapabilities; issues: Map<string, string[]>; readOnly: boolean;
-  metadata: SchemaMetadataStore | null; change: (patch: Partial<ForeignKeyDraft>) => void;
+  references: ReferenceSource; change: (patch: Partial<ForeignKeyDraft>) => void;
 }) {
   const support = capabilities.foreignKeys!;
   const { draft } = design;
   const schema = foreignKey.referencedSchema || draft.schema;
   const self = schema === draft.schema && foreignKey.referencedTable === draft.name;
-  const lists = useReferenceLists(metadata, schema, self ? '' : foreignKey.referencedTable);
+  const live = useReferenceLists(references.kind === 'metadata' ? references.store : null, schema, self ? '' : foreignKey.referencedTable);
+  const modelSchema = references.kind === 'model' ? references.schemas.find((item) => item.name === schema) : undefined;
+  const lists = references.kind === 'metadata' ? live : {
+    schemas: references.schemas.map((item) => item.name),
+    tables: modelSchema?.tables.map((table) => table.name) ?? [],
+    columns: modelSchema?.tables.find((table) => table.name === foreignKey.referencedTable)?.columns ?? [],
+  };
   // The table being designed can reference itself, before it exists.
   const tables = [...new Set([...(draft.name ? [draft.name] : []), ...lists.tables])].filter((name) => schema === draft.schema || name !== draft.name);
   const referenced = self ? draft.columns.map((column) => ({ name: column.name, type: '' })) : lists.columns;

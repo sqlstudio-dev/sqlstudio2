@@ -25,6 +25,7 @@
 
 import { ApiError } from './apiError';
 import type { ModelDocument, ModelingHomeData, ModelSummary, NewModelRequest, OpenedModel } from '../models/modeling';
+import type { CapabilitiesResponse, PlanResponse, TableDraft } from '../models/tableDesigner';
 
 const apiBase = (import.meta.env.VITE_API_URL ?? 'http://127.0.0.1:8000').replace(/\/$/, '');
 
@@ -55,5 +56,9 @@ export const modelsApi = {
   forget: (path: string) => request<{ status: string }>('/recents/remove', 'POST', { path }),
   reveal: (path: string) => request<{ status: string }>('/reveal', 'POST', { path }),
   writeRecovery: (document: ModelDocument) => request<{ status: string }>('/recovery', 'PUT', { document }),
+  /** The table designer for a model's target engine and version, without a server. */
+  designerCapabilities: (engine: string, version: string) => request<CapabilitiesResponse>('/designer/capabilities', 'POST', { engine, version }),
+  planTable: (engine: string, version: string, draft: TableDraft, original: TableDraft | null) =>
+    request<PlanResponse>('/designer/plan', 'POST', original ? { engine, version, draft, original } : { engine, version, draft }),
   discardRecovery: (modelId: string) => request<{ status: string }>('/recovery/discard', 'POST', { modelId }),
 };

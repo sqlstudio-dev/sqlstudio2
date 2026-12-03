@@ -107,6 +107,18 @@ class SqlServerDesigner(TableDesigner):
 
     # -- catalog ------------------------------------------------------------------------------------------------
 
+    #: Offline versions: the RTM build of each release, so features of later service packs are not assumed.
+    OFFLINE_VERSIONS = {"2016": (13, 0, 1601), "2017": (14, 0, 1000), "2019": (15, 0, 2000), "2022": (16, 0, 1000)}
+
+    def offline_context(self, version_id: str) -> DesignerContext:
+        version = self.OFFLINE_VERSIONS.get(version_id)
+        if version is None:
+            raise ValueError(f"Unknown SQL Server version {version_id!r}.")
+        return DesignerContext(product="SQL Server", version=version, version_text=f"SQL Server {version_id}", edition=None,
+                               details={"engineEdition": 0, "types": {}},
+                               warnings=("Offline model: collations and filegroups are typed, and edition-specific options are not offered; "
+                                         "the server's lists are used when you connect.",))
+
     def capabilities(self, context: DesignerContext) -> Capabilities:
         identity = ("identity", "identitySeed", "identityIncrement")
         collation = ("collation",)

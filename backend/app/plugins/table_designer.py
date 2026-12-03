@@ -653,6 +653,14 @@ class TableDesigner(ABC):
     def discover(self, connection: Any) -> DesignerContext:
         """Read the server version and optional catalogs on the session's connection. Raise driver errors as they are."""
 
+    def offline_context(self, version_id: str) -> DesignerContext:
+        """A context for an offline model targeting ``version_id`` (one of the plugin's ``modeling_versions``), without a server.
+
+        Catalogs only a server can list (collations, engines …) are absent, so capabilities fall back to typed values with
+        validation; ``warnings`` says so. Live discovery stays authoritative whenever a connection is used.
+        """
+        raise UnsupportedCapabilityError("This engine cannot be modeled offline.")
+
     @abstractmethod
     def capabilities(self, context: DesignerContext) -> Capabilities:
         """The types, attributes, options and sections this server supports. Must not touch the database."""

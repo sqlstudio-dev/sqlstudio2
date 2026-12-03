@@ -377,11 +377,33 @@ connection, and switching between it and Connections keeps each workspace's tabs
 - The desktop hosts have no native file dialog bridge yet, so paths are typed or chosen from the models folder.
 
 **Model tabs**
-- Each open model shows its properties, schemas (add, rename, remove when empty, set default) and diagrams (add, rename, remove).
-- Save is Ctrl/Cmd+S and Save As is Ctrl/Cmd+Shift+S; Export downloads the model, including unsaved changes.
-- Closing a model with unsaved changes asks Save, Discard or Cancel.
-- Open models are reopened at start; reopening never runs anything.
-- The diagram canvas, table editing in models, relationships and reverse and forward engineering are later milestones of [the modeling task](doc/sql_editor_task/database_modeling_tasks.md).
+
+Each open model has:
+- a navigator of diagrams and tables, showing which tables the current diagram places;
+- a diagram canvas;
+- an inspector for the selection;
+- **Overview**, with the model's properties, schemas and diagrams.
+
+Canvas, built with [React Flow](https://reactflow.dev) (`@xyflow/react` 12.12.1, MIT):
+- **Viewing:** pan, zoom, fit, minimap, grid, optional snap, rectangle and multi-selection. The viewport, active diagram and panel widths are remembered per model.
+- **Tools:** Select (V), Pan (H) and Add Table (T); Escape returns to Select. Tool shortcuts are ignored while typing in a field or editor.
+- **Table cards:** coloured header, aligned column rows with types and PK/UQ/NN/G markers, and stable per-column handles for the coming relationships.
+- **Adding:** with Add Table active, a click on the canvas opens the designer for a new table at that point; nothing is created until Apply. Tables can also be dragged from the navigator, or placed with its + button.
+- **Editing:** double-click edits a table. A card's menu edits, collapses, locks, removes it from the diagram, or deletes the table from the model, after confirmation and from every diagram. Delete removes the selection from the diagram only.
+- **Inspector:** a placement's position, colour, collapsed and locked state.
+
+Each table is defined once and identified by id, so several diagrams can show it and renaming it updates every placement.
+Placements store position, width, colour, collapsed and locked state.
+
+The **table designer works offline** on model tables:
+- The same sections and controls as connected mode, driven by the model's target plugin and version (`POST /api/models/designer/{capabilities,plan}`), with no server.
+- Lists only a server can provide (collations, engines, filegroups) become typed values with validation, and the designer says so.
+- Apply changes the model only, checking the name is unique in the schema; Revert restores the draft. The SQL preview shows the plugin's CREATE statement without running it.
+- Foreign keys pick referenced tables and columns from the model.
+
+**Shortcuts, closing and reopening:** Save is Ctrl/Cmd+S, Save As is Ctrl/Cmd+Shift+S, and Export downloads the model with unsaved changes. Closing a model with unsaved changes asks Save, Discard or Cancel. Open models are reopened at start; reopening never runs anything.
+
+**Later milestones** of [the modeling task](doc/sql_editor_task/database_modeling_tasks.md): relationships and routing, layers and notes, undo/redo, automatic layout, reverse and forward engineering, and export.
 
 API: `GET /api/models` (home: folder, recents, engines), `GET /api/models/files`, `POST /api/models` (create), and
 `POST /api/models/{open,read,save,save-as,rename,duplicate,import,delete,reveal,recents/remove,recovery/discard}`, `PUT /api/models/recovery`.

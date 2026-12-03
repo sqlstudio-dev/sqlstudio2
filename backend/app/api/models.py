@@ -29,6 +29,9 @@ from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from app.modeling.model_file import ModelFileError, new_document, summary
+from app.models.responses import TableDraftModel
+from app.plugins.base import UnsupportedCapabilityError
+from app.plugins.table_designer import TableDesigner
 from app.modeling.model_library import ModelLibrary
 from app.plugins.loader import PluginRegistry
 
@@ -76,6 +79,16 @@ class ImportRequest(BaseModel):
 
 class RecoveryRequest(BaseModel):
     document: dict[str, Any]
+
+
+class OfflineDesignerRequest(BaseModel):
+    engine: str = Field(min_length=1, max_length=64)
+    version: str = Field(min_length=1, max_length=64)
+
+
+class OfflinePlanRequest(OfflineDesignerRequest):
+    draft: TableDraftModel
+    original: TableDraftModel | None = None
 
 
 class DiscardRecoveryRequest(BaseModel):
@@ -175,5 +188,29 @@ def create_models_router(library: ModelLibrary, plugins: PluginRegistry) -> APIR
     async def discard_recovery(request: DiscardRecoveryRequest) -> dict[str, str]:
         await call(library.discard_recovery, request.modelId)
         return {"status": "discarded"}
+
+    def offline(engine: str, version: str) -> tuple[TableDesigner, object]:
+        plugin = plugins.for_type(engine)
+        designer = plugin.table_designer() if plugin else None
+        if designer is None or version not in {item["id"] for item in plugin.modeling_versions()}:
+            raise HTTPException(status_code=400, detail=f"No installed plugin can model {engine} {version}.")
+        try:
+            return designer, designer.offline_context(version)
+        except (UnsupportedCapabilityError, ValueError) as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+
+    @router.post("/designer/capabilities")
+    async def offline_capabilities(request: OfflineDesignerRequest) -> dict[str, Any]:
+        """The table designer's capabilities for a model's target engine and version, resolved without a server."""
+        designer, context = offline(request.engine, request.version)
+        return {"type": "capabilities", "capabilities": designer.capabilities(context).to_json()}
+
+    @router.post("/designer/plan")
+    async def offline_plan(request: OfflinePlanRequest) -> dict[str, Any]:
+        """Validates a model table with the target plugin and returns the SQL it would produce; runs nothing."""
+        designer, context = offline(request.engine, request.version)
+        plan = designer.plan(context, request.draft.to_draft(), request.original.to_draft() if request.original else None)
+        return {"type": "plan", "issues": [issue.to_json() for issue in plan.issues], "statements": plan.statements,
+                "warnings": [warning.to_json() for warning in plan.warnings], "script": plan.script}
 
     return router

@@ -52,3 +52,21 @@ if (typeof window !== 'undefined' && typeof Range !== 'undefined') {
   }
   if (!document.elementFromPoint) document.elementFromPoint = () => null;
 }
+
+// React Flow reads the viewport transform with DOMMatrixReadOnly and SVG sizes with getBBox; jsdom has neither.
+if (typeof window !== 'undefined') {
+  if (!('DOMMatrixReadOnly' in window)) {
+    class DOMMatrixReadOnly {
+      m22: number;
+      constructor(transform?: string) {
+        const scale = /scale\(([^)]+)\)/.exec(transform ?? '')?.[1];
+        this.m22 = scale ? Number(scale) : 1;
+      }
+    }
+    (window as unknown as { DOMMatrixReadOnly: unknown }).DOMMatrixReadOnly = DOMMatrixReadOnly;
+    (globalThis as unknown as { DOMMatrixReadOnly: unknown }).DOMMatrixReadOnly = DOMMatrixReadOnly;
+  }
+  if (typeof SVGElement !== 'undefined' && !(SVGElement.prototype as unknown as { getBBox?: unknown }).getBBox) {
+    (SVGElement.prototype as unknown as { getBBox: () => DOMRect }).getBBox = () => ({ x: 0, y: 0, width: 0, height: 0 }) as DOMRect;
+  }
+}

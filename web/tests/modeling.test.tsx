@@ -40,6 +40,7 @@ vi.mock('../src/api/sqlApi', () => ({ sqlApi: {
 vi.mock('../src/api/modelsApi', () => ({ modelsApi: {
   home: vi.fn(), files: vi.fn(), create: vi.fn(), open: vi.fn(), read: vi.fn(), save: vi.fn(), saveAs: vi.fn(), rename: vi.fn(), duplicate: vi.fn(),
   importDocument: vi.fn(), remove: vi.fn(), forget: vi.fn(), reveal: vi.fn(), writeRecovery: vi.fn(), discardRecovery: vi.fn(),
+  designerCapabilities: vi.fn(), planTable: vi.fn(),
 } }));
 
 const PATH = 'C:\\Models\\Shop.sqlmodel';
@@ -78,6 +79,7 @@ beforeEach(() => {
   vi.mocked(modelsApi.remove).mockResolvedValue({ status: 'deleted' });
   vi.mocked(modelsApi.writeRecovery).mockResolvedValue({ status: 'saved' });
   vi.mocked(modelsApi.discardRecovery).mockResolvedValue({ status: 'discarded' });
+  vi.mocked(modelsApi.designerCapabilities).mockResolvedValue({ type: 'error', error: { reason: 'unsupported', message: 'Not needed here.' } });
 });
 afterEach(async () => { cleanup(); await new Promise((resolve) => setTimeout(resolve, 0)); });
 
@@ -131,6 +133,7 @@ describe('Modeling workspace', () => {
     const tab = await screen.findByRole('tab', { name: /Billing/ });
     expect(tab.getAttribute('aria-selected')).toBe('true');
 
+    fireEvent.click(await screen.findByRole('button', { name: 'Overview' }));
     fireEvent.change(screen.getByLabelText('Author'), { target: { value: 'Ann' } });
     expect(screen.getByRole('tab', { name: /Billing/ }).textContent).toContain('•');
     fireEvent.keyDown(window, { key: 's', ctrlKey: true });
@@ -148,7 +151,8 @@ describe('Modeling workspace', () => {
     mount();
     showModeling();
     fireEvent.click(within(await screen.findByRole('article', { name: 'Shop' })).getAllByRole('button')[0]);
-    fireEvent.change(await screen.findByLabelText('Description'), { target: { value: 'draft' } });
+    fireEvent.click(await screen.findByRole('button', { name: 'Overview' }));
+    fireEvent.change(screen.getByLabelText('Description'), { target: { value: 'draft' } });
     fireEvent.click(screen.getByRole('button', { name: 'Close Shop' }));
     const dialog = screen.getByRole('dialog', { name: 'Save changes to Shop?' });
     fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));

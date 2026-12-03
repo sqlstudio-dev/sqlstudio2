@@ -203,5 +203,27 @@ class ApiTests(Folder):
         self.assertEqual(self.client.post("/api/models/delete", json={"path": path}).json(), {"status": "deleted"})
 
 
+class OfflineDesignerApiTests(ApiTests):
+    def test_capabilities_and_plans_come_from_the_target_plugin_without_a_server(self):
+        capabilities = self.client.post("/api/models/designer/capabilities", json={"engine": "mysql", "version": "mysql-5.7"}).json()["capabilities"]
+        self.assertIn("Offline model", capabilities["warnings"][0])
+        self.assertEqual({o["id"]: o["kind"] for o in capabilities["tableOptions"]}["collation"], "text")
+        # Version gates still apply offline: 5.7 has display widths, 8.4 does not.
+        int_type = next(t for t in capabilities["dataTypes"] if t["id"] == "int")
+        self.assertEqual([p["id"] for p in int_type["parameters"]], ["width"])
+        mssql = self.client.post("/api/models/designer/capabilities", json={"engine": "sqlserver", "version": "2016"}).json()["capabilities"]
+        self.assertNotIn("dataCompression", [o["id"] for o in mssql["tableOptions"]])
+        self.assertNotIn("json", [t["id"] for t in mssql["dataTypes"]])
+        self.assertEqual(self.client.post("/api/models/designer/capabilities", json={"engine": "postgresql", "version": "16"}).status_code, 400)
+        self.assertEqual(self.client.post("/api/models/designer/capabilities", json={"engine": "mysql", "version": "mysql-9.9"}).status_code, 400)
+        draft = {"schema": "shop", "name": "orders", "columns": [{"id": "c1", "name": "id", "typeId": "int", "primaryKey": True}]}
+        plan = self.client.post("/api/models/designer/plan", json={"engine": "mysql", "version": "mysql-8.4", "draft": draft}).json()
+        self.assertEqual(plan["issues"], [])
+        self.assertTrue(plan["statements"][0].startswith("CREATE TABLE `shop`.`orders`"))
+        bad = {**draft, "columns": [{"id": "c1", "name": "", "typeId": "int"}]}
+        issues = self.client.post("/api/models/designer/plan", json={"engine": "mysql", "version": "mysql-8.4", "draft": bad}).json()["issues"]
+        self.assertEqual(issues, [{"path": "columns.c1.name", "message": "Enter a column name."}])
+
+
 if __name__ == "__main__":
     unittest.main()

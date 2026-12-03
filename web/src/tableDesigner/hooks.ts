@@ -24,8 +24,11 @@
 
 
 import { useEffect, useState } from 'react';
-import { sqlApi } from '../api/sqlApi';
-import type { ChangeWarning, DesignerFailure, DesignIssue, TableDesignerCapabilities, TableDraft } from '../models/tableDesigner';
+import type { ChangeWarning, DesignerFailure, DesignIssue, PlanResponse, TableDesignerCapabilities, TableDraft } from '../models/tableDesigner';
+
+/** Validates a draft and writes its SQL: the session's plugin when connected, the model's target plugin offline. */
+export type Planner = (draft: TableDraft, original: TableDraft | null, signal: AbortSignal) => Promise<PlanResponse>;
+import { modelsApi } from '../api/modelsApi';
 import type { TableDesignerCatalog } from './catalog';
 
 export type CapabilitiesState =
@@ -68,14 +71,15 @@ export const PLAN_DELAY_MS = 250;
  * the answer is for exactly this draft, so Apply never runs statements of an older draft. Issues of the previous answer
  * stay visible while the next check runs.
  */
-export function usePlan(sessionId: string | null, draft: TableDraft, enabled: boolean, original: TableDraft | null = null): { plan: PlanState; current: boolean } {
+export function usePlan(planner: Planner | null, draft: TableDraft, enabled: boolean, original: TableDraft | null = null): { plan: PlanState; current: boolean } {
   const [result, setResult] = useState<{ draft: TableDraft; original: TableDraft | null; plan: PlanState } | null>(null);
   useEffect(() => {
-    if (!enabled || !sessionId) return;
+    if (!enabled || !planner) return;
     const controller = new AbortController();
     const timer = setTimeout(() => {
-      sqlApi.planTable(sessionId, draft, controller.signal, original).then(
-        (response) => setResult({ draft, original, plan: response.type === 'plan'
+      planner(draft, original, controller.signal).then(
+        // A planner that cannot be aborted may still answer: an answer for a superseded draft is dropped.
+        (response) => !controller.signal.aborted && setResult({ draft, original, plan: response.type === 'plan'
           ? { status: 'ready', issues: response.issues, statements: response.statements, warnings: response.warnings ?? [],
             script: response.script ?? response.statements.join('\n\n') }
           : { status: 'error', message: response.error.message } }),
@@ -86,8 +90,24 @@ export function usePlan(sessionId: string | null, draft: TableDraft, enabled: bo
         });
     }, PLAN_DELAY_MS);
     return () => { clearTimeout(timer); controller.abort(); };
-  }, [sessionId, draft, enabled, original]);
-  if (!enabled || !sessionId) return { plan: { status: 'idle' }, current: false };
+  }, [planner, draft, enabled, original]);
+  if (!enabled || !planner) return { plan: { status: 'idle' }, current: false };
   if (!result) return { plan: { status: 'checking' }, current: false };
   return { plan: result.plan, current: result.draft === draft && result.original === original };
+}
+
+/** Capabilities for an offline model's target engine and version, resolved by its plugin without a server. */
+export function useOfflineCapabilities(engine: string, version: string): [CapabilitiesState, () => void] {
+  const [attempt, setAttempt] = useState(0);
+  const [loaded, setLoaded] = useState<{ key: string; state: CapabilitiesState } | null>(null);
+  const key = `${engine}:${version}:${attempt}`;
+  useEffect(() => {
+    let active = true;
+    modelsApi.designerCapabilities(engine, version).then(
+      (response) => { if (active) setLoaded({ key, state: response.type === 'capabilities' ? { status: 'ready', capabilities: response.capabilities }
+        : { status: 'error', reason: response.error.reason, message: response.error.message } }); },
+      (error: unknown) => { if (active) setLoaded({ key, state: { status: 'error', reason: 'failed', message: error instanceof Error ? error.message : 'The capabilities could not be read.' } }); });
+    return () => { active = false; };
+  }, [engine, version, key]);
+  return [loaded?.key === key ? loaded.state : { status: 'loading' }, () => setAttempt((value) => value + 1)];
 }
