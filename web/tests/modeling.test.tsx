@@ -32,6 +32,8 @@ import { sqlApi } from '../src/api/sqlApi';
 import type { ModelDocument, ModelingHomeData, OpenedModel } from '../src/models/modeling';
 import { addDiagram, removeDiagram, removeSchema, renameDiagram, renameSchema } from '../src/modeling/modelCommands';
 import { initialModelingState, isModelDirty, modelingReducer } from '../src/modeling/modelingReducer';
+import { ModelRecovery } from '../src/modeling/modelRecovery';
+import { rememberViewport, withViewports } from '../src/modeling/viewports';
 
 vi.mock('../src/api/sqlApi', () => ({ sqlApi: {
   listPlugins: vi.fn(), listConnections: vi.fn(), createConnection: vi.fn(), deleteConnection: vi.fn(), importConnections: vi.fn(),
@@ -84,6 +86,59 @@ beforeEach(() => {
 afterEach(async () => { cleanup(); await new Promise((resolve) => setTimeout(resolve, 0)); });
 
 describe('Modeling state', () => {
+  it('keeps edits made during save, with undo and redo relative to the revision actually written', () => {
+    let state = modelingReducer(initialModelingState, { type: 'MODEL_OPENED', key: 'a', opened: opened() });
+    const submitted = documentFor('First edit');
+    state = modelingReducer(state, { type: 'MODEL_EDITED', key: 'a', document: submitted });
+    state = modelingReducer(state, { type: 'MODEL_EDITED', key: 'a', document: documentFor('Second edit') });
+    const saved = documentFor('First edit', 1);
+    state = modelingReducer(state, { type: 'MODEL_SAVED', key: 'a', path: PATH, document: saved, submitted });
+    expect(state.tabs[0].document.model).toMatchObject({ name: 'Second edit', revision: 1 });
+    expect(isModelDirty(state.tabs[0])).toBe(true);
+    state = modelingReducer(state, { type: 'MODEL_UNDONE', key: 'a' });
+    expect(isModelDirty(state.tabs[0])).toBe(false);
+    state = modelingReducer(state, { type: 'MODEL_REDONE', key: 'a' });
+    expect(state.tabs[0].document.model.name).toBe('Second edit');
+  });
+
+  it('keeps separate diagram cameras in a portable snapshot', () => {
+    const original = documentFor();
+    const result = addDiagram(original, 'd2', 'Detail');
+    if ('error' in result) throw new Error(result.error);
+    rememberViewport('m1', 'd1', { x: 10, y: 80, zoom: 2 });
+    rememberViewport('m1', 'd2', { x: -40, y: 0, zoom: 0.5 });
+    expect(withViewports(result.document).diagrams.map(d => d.viewport)).toEqual([{ x: 10, y: 80, zoom: 2 }, { x: -40, y: 0, zoom: 0.5 }]);
+    expect(original.diagrams[0].viewport.zoom).toBe(1);
+  });
+
+  it('discards an in-flight recovery write after undo returns the model to its saved state', async () => {
+    const saved = modelingReducer(initialModelingState, { type: 'MODEL_OPENED', key: 'a', opened: opened() }).tabs[0];
+    let complete!: (response: { status: string }) => void;
+    vi.mocked(modelsApi.writeRecovery).mockImplementationOnce(() => new Promise(resolve => { complete = resolve; }));
+    const recovery = new ModelRecovery(0, message => { throw new Error(message); });
+    recovery.observe([{ ...saved, document: documentFor('Unsaved') }]);
+    await waitFor(() => expect(modelsApi.writeRecovery).toHaveBeenCalledTimes(1));
+    recovery.observe([saved]);
+    expect(modelsApi.discardRecovery).not.toHaveBeenCalled();
+    complete({ status: 'saved' });
+    await waitFor(() => expect(modelsApi.discardRecovery).toHaveBeenCalledWith('m1'));
+    recovery.stop();
+  });
+
+  it('suppresses an obsolete autosave queued while an explicit save was in flight', async () => {
+    const saved = modelingReducer(initialModelingState, { type: 'MODEL_OPENED', key: 'a', opened: opened() }).tabs[0];
+    const tab = { ...saved, document: documentFor('Changed') };
+    const recovery = new ModelRecovery(0, message => { throw new Error(message); });
+    let finish!: () => void;
+    const operation = recovery.save(tab, () => new Promise<void>(resolve => { finish = resolve; }));
+    recovery.observe([tab]);
+    await new Promise(resolve => setTimeout(resolve, 5));
+    finish();
+    await operation;
+    await Promise.resolve();
+    expect(modelsApi.writeRecovery).not.toHaveBeenCalled();
+    recovery.stop();
+  });
   it('opens a file once, tracks unsaved changes and recovery, and picks a neighbour when a tab closes', () => {
     let state = modelingReducer(initialModelingState, { type: 'MODEL_OPENED', key: 'a', opened: opened() });
     state = modelingReducer(state, { type: 'MODEL_OPENED', key: 'b', opened: { ...opened(), path: PATH.toUpperCase() } });
@@ -91,7 +146,7 @@ describe('Modeling state', () => {
     state = modelingReducer(state, { type: 'MODEL_OPENED', key: 'c', opened: { ...opened(documentFor('Other')), path: 'C:\\Models\\Other.sqlmodel', recovery: { document: documentFor('Recovered'), savedAt: 'x' } } });
     state = modelingReducer(state, { type: 'MODEL_EDITED', key: 'a', document: documentFor('Renamed') });
     expect(isModelDirty(state.tabs[0])).toBe(true);
-    state = modelingReducer(state, { type: 'MODEL_SAVED', key: 'a', path: PATH, document: documentFor('Renamed', 1) });
+    state = modelingReducer(state, { type: 'MODEL_SAVED', key: 'a', path: PATH, submitted: state.tabs[0].document, document: documentFor('Renamed', 1) });
     expect(isModelDirty(state.tabs[0])).toBe(false);
     state = modelingReducer(state, { type: 'RECOVERY_RESOLVED', key: 'c', restore: true });
     expect([state.tabs[1].document.model.name, isModelDirty(state.tabs[1]), state.tabs[1].recovery]).toEqual(['Recovered', true, null]);
@@ -161,7 +216,7 @@ describe('Modeling workspace', () => {
     fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Discard' }));
     expect(screen.queryByRole('tab', { name: /Shop/ })).toBeNull();
     expect(modelsApi.save).not.toHaveBeenCalled();
-    expect(modelsApi.discardRecovery).toHaveBeenCalledWith('m1');
+    await waitFor(() => expect(modelsApi.discardRecovery).toHaveBeenCalledWith('m1'));
   });
 
   it('removes a card from the recents without deleting its file, and deletes only after confirmation', async () => {

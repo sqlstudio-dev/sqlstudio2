@@ -45,7 +45,7 @@ export function connectionSides(parent: { x: number; width: number }, child: { x
  * around it. `stub` is
  * the length of the straight piece at each end; parallel relationships use different lengths to keep apart.
  */
-export function orthogonalRoute(source: Anchor, target: Anchor, bends: readonly Point[], stub = 24): Point[] {
+export function orthogonalRoute(source: Anchor, target: Anchor, bends: readonly Point[], stub = 24, lane = 0): Point[] {
   const start = stubOf(source, stub);
   const end = stubOf(target, stub);
   const points: Point[] = [{ x: source.x, y: source.y }, start];
@@ -56,8 +56,12 @@ export function orthogonalRoute(source: Anchor, target: Anchor, bends: readonly 
     points.push({ x: end.x, y: previous.y });
   } else if (source.side !== target.side) {
     const forward = (end.x - start.x) * direction(source.side) >= 0;
-    if (forward) {
-      const middle = (start.x + end.x) / 2;
+    if (forward && lane > 0 && Math.abs(start.y - end.y) < 4) {
+      const y = Math.max(start.y, end.y) + 10 * lane;
+      points.push({ x: start.x, y }, { x: end.x, y });
+    } else if (forward) {
+      const shift = Math.min(10 * lane, Math.abs(end.x - start.x) / 3);
+      const middle = (start.x + end.x) / 2 + direction(source.side) * shift;
       points.push({ x: middle, y: start.y }, { x: middle, y: end.y });
     } else {
       // The target lies behind the source: go round between the two rows.
@@ -66,10 +70,14 @@ export function orthogonalRoute(source: Anchor, target: Anchor, bends: readonly 
     }
   } else {
     // Same side: out past both, along, and back in (self-references and overlapping tables).
-    const outer = source.side === 'right' ? Math.max(start.x, end.x) : Math.min(start.x, end.x);
-    const apart = Math.abs(source.y - target.y) < 4 ? { ...target, y: target.y + 2 * stub } : end;
-    points.push({ x: outer, y: start.y }, { x: outer, y: apart.y });
-    if (apart !== end) points.push({ x: end.x, y: apart.y });
+    const farSide = source.side === 'right' ? Math.max(start.x, end.x) : Math.min(start.x, end.x);
+    if (Math.abs(source.y - target.y) < 4) {
+      const outer = farSide + direction(source.side) * stub;
+      const y = target.y + 2 * stub;
+      points.push({ x: outer, y: start.y }, { x: outer, y }, { x: end.x, y });
+    } else {
+      points.push({ x: farSide, y: start.y }, { x: farSide, y: end.y });
+    }
   }
   points.push(end, { x: target.x, y: target.y });
   return simplify(points);

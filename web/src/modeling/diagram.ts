@@ -23,7 +23,7 @@
  */
 
 
-import type { ModelDiagram, ModelDocument } from '../models/modeling';
+import type { ModelDiagram, ModelDocument, ModelSchema, ModelTable } from '../models/modeling';
 import type { ForeignKeyDraft, TableDraft } from '../models/tableDesigner';
 import type { CommandResult } from './modelCommands';
 
@@ -54,12 +54,32 @@ export const tablePlacements = (diagram: ModelDiagram): TablePlacement[] =>
     width: typeof item.width === 'number' ? item.width : null, color: typeof item.color === 'string' ? item.color : null,
     collapsed: item.collapsed === true, locked: item.locked === true }));
 
-export function findTable(document: ModelDocument, tableId: string) {
+type LocatedTable = { schema: ModelSchema; table: ModelTable };
+interface TableIndex { byId: Map<string, LocatedTable>; bySchema: Map<string, Map<string, LocatedTable>> }
+const indexes = new WeakMap<ModelSchema[], TableIndex>();
+
+/** Placements and foreign keys share these lookups while the immutable schema definitions are unchanged. */
+export function tableIndex(document: ModelDocument): TableIndex {
+  const cached = indexes.get(document.schemas);
+  if (cached) return cached;
+  const index: TableIndex = { byId: new Map(), bySchema: new Map() };
   for (const schema of document.schemas) {
-    const table = schema.tables.find((item) => item.id === tableId);
-    if (table) return { schema, table };
+    const schemaKey = fold(schema.name);
+    const names = index.bySchema.get(schemaKey) ?? new Map<string, LocatedTable>();
+    index.bySchema.set(schemaKey, names);
+    for (const table of schema.tables) {
+      const entry = { schema, table };
+      index.byId.set(table.id, entry);
+      const name = fold(table.definition.name);
+      if (!names.has(name)) names.set(name, entry);
+    }
   }
-  return null;
+  indexes.set(document.schemas, index);
+  return index;
+}
+
+export function findTable(document: ModelDocument, tableId: string) {
+  return tableIndex(document).byId.get(tableId) ?? null;
 }
 
 export function withDiagram(document: ModelDocument, diagramId: string, change: (diagram: ModelDiagram) => ModelDiagram | string): CommandResult {

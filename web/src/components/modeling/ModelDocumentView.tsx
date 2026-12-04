@@ -53,6 +53,7 @@ import { dialectFor } from '../../sql/dialects';
 import { Modal } from '../ui/Modal';
 import { DiagramCanvas, TABLE_DRAG_TYPE, type AnnotationAction, type CanvasTool, type EdgeAction } from './DiagramCanvas';
 import { downloadModel } from './ModelingHome';
+import { DiagramImageDialog } from './DiagramImageDialog';
 import { ModelEngineeringDialog } from './ModelEngineeringDialog';
 import { ModelTableDesigner } from './ModelTableDesigner';
 import { ArrangeDialog, JunctionDialog, RelationshipDialog, type RelationshipRequest } from './RelationshipDialogs';
@@ -99,6 +100,8 @@ function ModelWorkspace({ tab, engines, onCloseRequest }: { tab: ModelTab; engin
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [savingAs, setSavingAs] = useState(false);
+  const centerPanel = useRef<HTMLDivElement>(null);
+  const [exportCanvas, setExportCanvas] = useState<HTMLElement | null>(null);
   const [engineering, setEngineering] = useState<'validate' | 'forward' | null>(null);
   const [busy, setBusy] = useState(false);
   const [view, setView] = useState<'diagram' | 'overview'>('diagram');
@@ -314,7 +317,8 @@ function ModelWorkspace({ tab, engines, onCloseRequest }: { tab: ModelTab; engin
       <button type="button" className="secondary-button" disabled={busy} onClick={() => setSavingAs(true)} title="Save As (Ctrl+Shift+S)">Save As…</button>
       <button type="button" className="secondary-button" onClick={() => setEngineering('validate')}>Validate</button>
       <button type="button" className="secondary-button" onClick={() => setEngineering('forward')}>Forward Engineer</button>
-      <button type="button" className="secondary-button" onClick={() => downloadModel(document)} title="Download this model, including unsaved changes"><Download size={13} /> Export</button>
+      <button type="button" className="secondary-button" onClick={() => downloadModel(document)} title="Download this model, including unsaved changes"><Download size={13} /> Export model</button>
+      <button type="button" className="secondary-button" disabled={toolsOff} onClick={() => setExportCanvas(centerPanel.current?.querySelector<HTMLElement>('.diagram-canvas') ?? null)}>Export image</button>
       <button type="button" className="secondary-button" onClick={onCloseRequest}>Close</button>
     </div></header>
     {tab.recovery && <div className="designer-conflict model-banner" role="alert">
@@ -325,11 +329,13 @@ function ModelWorkspace({ tab, engines, onCloseRequest }: { tab: ModelTab; engin
     {error && <div className="home-notice error" role="alert">{error}</div>}
     {notice && !error && !dirty && <div className="home-notice" role="status">{notice}</div>}
     <div className="model-body" style={{ gridTemplateColumns: `${layout.navigator}px 5px minmax(0, 1fr) 5px ${layout.inspector}px` }}>
-      <ModelNavigator document={document} diagram={diagram} selected={selected} onDiagram={(id) => { setDiagramId(id); setSelected([]); }} onLocate={locate}
+      <ModelNavigator document={document} diagram={diagram} selected={selected} editingTable={Boolean(designing)} onDiagram={(id) => {
+        setDiagramId(id); setSelected([]); setTool('select'); setView('diagram');
+      }} onLocate={locate}
         onPlace={(tableId) => place(tableId)} onEdit={editTable} onNewTable={(schemaId) => setDesigning({ schemaId, tableId: null, at: center() })}
         onSelectLayer={(id) => setSelected([id])} onToggleLayer={(id) => annotationAction(id, 'hide')} />
       <PanelResizer label="Navigator width" value={layout.navigator} onChange={(value) => setLayout((current) => ({ ...current, navigator: value }))} />
-      <div className="model-center">
+      <div className="model-center" ref={centerPanel}>
         {view === 'overview' ? <ModelOverview document={document} engine={engine} versionLabel={version?.label} apply={apply} />
           : designing ? <ModelTableDesigner key={`${designing.schemaId}:${designing.tableId ?? 'new'}`} model={document} schemaId={designing.schemaId}
             tableId={designing.tableId} definition={designerTable?.table.definition ?? null} onClose={() => setDesigning(null)}
@@ -370,6 +376,7 @@ function ModelWorkspace({ tab, engines, onCloseRequest }: { tab: ModelTab; engin
     </div>
     <footer className="console-statusbar"><span>{dirty ? 'Unsaved changes' : 'Saved'}</span>
       <span>{diagram.name} · {tablePlacements(diagram).length} tables placed · {relationships.length} relationships · {tab.path} · revision {tab.saved.model.revision}</span></footer>
+    {exportCanvas && <DiagramImageDialog canvas={exportCanvas} name={diagram.name} selection={selected} onClose={() => setExportCanvas(null)} />}
     {deleting && (() => {
       const found = findTable(document, deleting);
       const count = tablePlacementCount(document, deleting);
@@ -438,8 +445,8 @@ function PanelResizer({ label, value, invert = false, onChange }: { label: strin
 }
 
 /** Diagrams, the model's tables and the diagram's layers; tables show whether this diagram places them, and can be dragged onto the canvas. */
-function ModelNavigator({ document, diagram, selected, onDiagram, onLocate, onPlace, onEdit, onNewTable, onSelectLayer, onToggleLayer }: {
-  document: ModelDocument; diagram: ModelDiagram; selected: string[]; onDiagram: (id: string) => void; onLocate: (tableId: string) => void; onPlace: (tableId: string) => void;
+function ModelNavigator({ document, diagram, selected, editingTable, onDiagram, onLocate, onPlace, onEdit, onNewTable, onSelectLayer, onToggleLayer }: {
+  document: ModelDocument; diagram: ModelDiagram; selected: string[]; editingTable: boolean; onDiagram: (id: string) => void; onLocate: (tableId: string) => void; onPlace: (tableId: string) => void;
   onEdit: (tableId: string) => void; onNewTable: (schemaId: string) => void; onSelectLayer: (id: string) => void; onToggleLayer: (id: string) => void;
 }) {
   const [filter, setFilter] = useState('');
@@ -450,7 +457,7 @@ function ModelNavigator({ document, diagram, selected, onDiagram, onLocate, onPl
     <h2 className="designer-section-title">Diagrams</h2>
     <ul className="model-nav-list">
       {document.diagrams.map((item) => <li key={item.id}><button type="button" className={`model-nav-item${item.id === diagram.id ? ' active' : ''}`}
-        aria-current={item.id === diagram.id ? 'true' : undefined} onClick={() => onDiagram(item.id)}>{item.name}</button></li>)}
+        aria-current={item.id === diagram.id ? 'true' : undefined} disabled={editingTable} onClick={() => onDiagram(item.id)}>{item.name}</button></li>)}
     </ul>
     <h2 className="designer-section-title">Tables</h2>
     <label className="schema-filter"><Search size={13} aria-hidden="true" />

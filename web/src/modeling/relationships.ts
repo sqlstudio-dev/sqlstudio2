@@ -25,7 +25,7 @@
 import type { ModelDiagram, ModelDocument } from '../models/modeling';
 import type { ColumnDraft, ForeignKeyDraft, IndexDraft, TableDraft } from '../models/tableDesigner';
 import { emptyColumn, emptyIndex } from '../tableDesigner/design';
-import { addTable, findTable, fold, pruneRoutes, referencesTable, updateTable, withDiagram } from './diagram';
+import { addTable, findTable, fold, pruneRoutes, tableIndex, updateTable, withDiagram } from './diagram';
 import type { CommandResult } from './modelCommands';
 
 /**
@@ -80,10 +80,7 @@ export function candidateKeys(table: TableDraft): { id: string; label: string; c
 
 /** The model table a foreign key of a table in `schemaName` references, or null when it names no model table. */
 export function referencedTable(document: ModelDocument, key: ForeignKeyDraft, schemaName: string) {
-  for (const schema of document.schemas) {
-    for (const table of schema.tables) if (referencesTable(key, schemaName, schema.name, table.definition.name)) return { schema, table };
-  }
-  return null;
+  return tableIndex(document).bySchema.get(fold(key.referencedSchema || schemaName))?.get(fold(key.referencedTable)) ?? null;
 }
 
 export function describeRelationship(document: ModelDocument, childTableId: string, key: ForeignKeyDraft): Relationship | null {

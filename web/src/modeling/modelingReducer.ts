@@ -55,7 +55,7 @@ export type ModelingAction =
   | { type: 'MODEL_UNDONE'; key: string }
   | { type: 'MODEL_REDONE'; key: string }
   /** Saved (or saved as `path`): the saved document becomes the baseline. */
-  | { type: 'MODEL_SAVED'; key: string; path: string; document: ModelDocument }
+  | { type: 'MODEL_SAVED'; key: string; path: string; document: ModelDocument; submitted: ModelDocument }
   /** The recovery offer was answered: restore it as unsaved changes, or drop it. */
   | { type: 'RECOVERY_RESOLVED'; key: string; restore: boolean }
   /** Another model's file moved (renamed from the home): open tabs follow it. */
@@ -63,7 +63,7 @@ export type ModelingAction =
 
 export const initialModelingState: ModelingState = { tabs: [], activeKey: null };
 
-export const isModelDirty = (tab: ModelTab) => JSON.stringify(tab.document) !== JSON.stringify(tab.saved);
+export const isModelDirty = (tab: ModelTab) => tab.document !== tab.saved && JSON.stringify(tab.document) !== JSON.stringify(tab.saved);
 
 const samePath = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
 
@@ -99,7 +99,15 @@ export function modelingReducer(state: ModelingState, action: ModelingAction): M
       return update(state, action.key, (tab) => !tab.future.length ? tab
         : { ...tab, document: tab.future[0], past: [...tab.past, tab.document].slice(-HISTORY_LIMIT), future: tab.future.slice(1), group: null });
     case 'MODEL_SAVED':
-      return update(state, action.key, (tab) => ({ ...tab, path: action.path, document: action.document, saved: action.document, recovery: null }));
+      return update(state, action.key, (tab) => {
+        const cameras = new Map(action.document.diagrams.map(diagram => [diagram.id, diagram.viewport]));
+        const rebase = (snapshot: ModelDocument): ModelDocument => snapshot === action.submitted ? action.document : {
+          ...snapshot, model: { ...snapshot.model, revision: action.document.model.revision, modifiedAt: action.document.model.modifiedAt },
+          diagrams: snapshot.diagrams.map(diagram => ({ ...diagram, viewport: cameras.get(diagram.id) ?? diagram.viewport })),
+        };
+        return { ...tab, path: action.path, document: rebase(tab.document), saved: action.document, recovery: null,
+          past: tab.past.map(rebase), future: tab.future.map(rebase), group: null };
+      });
     case 'RECOVERY_RESOLVED':
       return update(state, action.key, (tab) => !tab.recovery ? tab : action.restore
         ? { ...tab, recovery: null, document: tab.recovery.document, past: [...tab.past, tab.document].slice(-HISTORY_LIMIT), future: [], group: null }

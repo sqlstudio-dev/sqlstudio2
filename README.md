@@ -387,7 +387,7 @@ Each open model has:
 Canvas, built with [React Flow](https://reactflow.dev) (`@xyflow/react` 12.12.1, MIT):
 - **Viewing:** pan, zoom, fit, minimap, grid, optional snap, rectangle and multi-selection. The viewport, active diagram and panel widths are remembered per model.
 - **Tools:** Select (V), Pan (H) and Add Table (T); Escape returns to Select. Tool shortcuts are ignored while typing in a field or editor.
-- **Table cards:** coloured header, aligned column rows with types and PK/UQ/NN/G markers, and stable per-column handles for the coming relationships.
+- **Table cards:** coloured header, aligned column rows with types and PK/UQ/NN/G markers, and per-column handles for relationships.
 - **Adding:** with Add Table active, a click on the canvas opens the designer for a new table at that point; nothing is created until Apply. Tables can also be dragged from the navigator, or placed with its + button.
 - **Editing:** double-click edits a table. A card's menu edits, collapses, locks, removes it from the diagram, or deletes the table from the model, after confirmation and from every diagram. Delete removes the selection from the diagram only.
 - **Inspector:** a placement's position, colour, collapsed and locked state.
@@ -420,7 +420,13 @@ The **table designer works offline** on model tables:
 - Tools: V, H, T, R, N and L pick a tool; Escape cancels a tool, then the selection.
 - Delete removes selected tables from the diagram, and deletes selected notes, layers and relationships.
 
-Export downloads the model with unsaved changes. Closing a model with unsaved changes asks Save, Discard or Cancel. Open models are reopened at start; reopening never runs anything.
+**Export model** downloads a version 1 `.sqlmodel` including unsaved edits and each diagram’s remembered viewport. Add diagrams under **Overview → Diagrams**, then select one in the navigator. Use the plus beside a table to place its existing definition on the current diagram.
+
+**Export image** downloads SVG or PNG of the entire active diagram, selected objects, or the current viewport. Entire diagram includes offscreen objects. Selecting both ends of a relationship includes the connecting line. Choose a scale from 0.5× to 4×, a solid or transparent background, and an optional grid. Large diagrams can use SVG to avoid the PNG raster limit of 32 megapixels or 16,384 pixels on either side.
+
+Closing a dirty model prompts for Save, Discard or Cancel. Each open model autosaves independently after two seconds without edits. Reopening offers recovery when a newer copy exists. Restoring puts the recovered edits back into the model so they can be reviewed and saved.
+
+The browser verification guide includes an offline workflow, screenshots, and measurements for diagrams of up to 1,000 connected tables. [Modeling verification](doc/modeling-verification.md)
 
 **Validate** checks the entire model against the target Python plugin and version. The report links table errors to their definitions and lists checks that require a live server.
 

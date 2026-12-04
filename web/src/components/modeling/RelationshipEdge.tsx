@@ -89,7 +89,7 @@ export const RelationshipEdge = memo(function RelationshipEdge({ id, source, tar
   const start = anchorOf(parent, data.parentColumnId, parentSide);
   const end = anchorOf(child, data.childColumnId, childSide);
   const bends = dragging ?? data.bends;
-  const points = orthogonalRoute(start, end, bends, 26 + data.lane * 10);
+  const points = orthogonalRoute(start, end, bends, 26 + data.lane * 10, data.lane);
   const label = midpoint(points);
   const active = selected || hovered || data.highlighted;
   const className = `relationship-path${relationship.identifying ? ' identifying' : ' non-identifying'}${active ? ' active' : ''}`;
@@ -116,7 +116,7 @@ export const RelationshipEdge = memo(function RelationshipEdge({ id, source, tar
       </g>
     </g>
     <EdgeLabelRenderer>
-      {(canvas.showLabels || active) && <div className={`relationship-label${active ? ' active' : ''}`}
+      {(canvas.showLabels || active) && <div data-edge-id={id} className={`relationship-label${active ? ' active' : ''}`}
         style={{ transform: `translate(-50%, -50%) translate(${label.x}px, ${label.y}px)` }}>{data.label}</div>}
       {selected && bends.map((bend, index) => <div key={index} className="relationship-bend nodrag nopan" role="button" tabIndex={-1}
         aria-label={`Bend ${index + 1} of ${relationship.name}`} title="Drag to move; double-click to remove"

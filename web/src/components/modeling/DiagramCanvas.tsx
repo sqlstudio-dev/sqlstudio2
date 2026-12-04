@@ -25,7 +25,7 @@
 import { useEffect, useMemo, useRef, useState, type DragEvent, type MouseEvent as ReactMouseEvent } from 'react';
 import {
   applyNodeChanges, Background, BackgroundVariant, ConnectionMode, Controls, MiniMap, ReactFlow, useReactFlow, type Connection, type EdgeChange,
-  type NodeChange, type Viewport,
+  type NodeChange,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
 import type { ModelDiagram, ModelDocument } from '../../models/modeling';
@@ -40,6 +40,7 @@ import { LayerNode, NoteNode, type LayerFlowNode, type NoteFlowNode } from './An
 import { CanvasContext, type CanvasCallbacks } from './canvasContext';
 import { RelationshipEdge, type RelationshipFlowEdge } from './RelationshipEdge';
 import { TableNode, type TableFlowNode } from './TableNode';
+import { rememberViewport, storedViewport } from '../../modeling/viewports';
 
 export type CanvasTool = 'select' | 'pan' | 'add-table' | 'add-note' | 'add-layer' | 'relate';
 /** The drag-and-drop type of a model table dragged from the navigator. */
@@ -53,14 +54,6 @@ export type EdgeAction = 'edit' | 'reset-route' | 'delete';
 type EdgeMenuAction = EdgeAction | 'add-bend';
 /** Layers stay below everything, even when selected (selection raises nodes by 1000). */
 const LAYER_Z = -2000;
-
-const viewportKey = (modelId: string, diagramId: string) => `endless.modeling.viewport:${modelId}:${diagramId}`;
-function storedViewport(modelId: string, diagramId: string): Viewport | null {
-  try {
-    const value = JSON.parse(localStorage.getItem(viewportKey(modelId, diagramId)) ?? 'null') as Viewport | null;
-    return value && [value.x, value.y, value.zoom].every((number) => typeof number === 'number' && Number.isFinite(number)) && value.zoom > 0 ? value : null;
-  } catch { return null; }
-}
 
 /** Flow nodes of the diagram's tables: positions and colours from placements, rows from table definitions. */
 export function diagramNodes(document: ModelDocument, diagram: ModelDiagram, types: readonly DataTypeDescriptor[]): TableFlowNode[] {
@@ -161,7 +154,7 @@ interface DiagramCanvasProps {
   selected: string[];
   /** A hint over the canvas, such as the next step of creating a relationship. */
   hint: string | null;
-  onSelect: (ids: string[]) => void;
+  onSelect: (update: (current: string[]) => string[]) => void;
   onMove: (moves: { id: string; x: number; y: number }[]) => void;
   /** A click on empty canvas with a placing tool (table, note, layer). */
   onPlaceAt: (tool: CanvasTool, x: number, y: number) => void;
@@ -196,7 +189,8 @@ export function DiagramCanvas(props: DiagramCanvasProps) {
   const [menu, setMenu] = useState<Menu | null>(null);
   const placements = useMemo(() => new Map(tablePlacements(diagram).map((placement) => [placement.id, placement])), [diagram]);
   const relationships = useMemo(() => new Map(edges.map((edge) => [edge.id, edge.data!.relationship])), [edges]);
-  const initialViewport = useMemo(() => storedViewport(document.model.id, diagram.id), [document.model.id, diagram.id]);
+  const [initialViewport] = useState(() => storedViewport(document.model.id, diagram.id) ??
+    (diagram.viewport.x || diagram.viewport.y || diagram.viewport.zoom !== 1 ? diagram.viewport : null));
   // Contents carried along by the layers being dragged: id → position when the drag started.
   const carried = useRef<{ layers: Map<string, Point>; contents: Map<string, { layer: string; from: Point }> } | null>(null);
 
@@ -228,9 +222,11 @@ export function DiagramCanvas(props: DiagramCanvasProps) {
 
   const select = (changes: { id: string; selected: boolean }[]) => {
     if (!changes.length) return;
-    const chosen = new Set(selected);
-    for (const change of changes) { if (change.selected) chosen.add(change.id); else chosen.delete(change.id); }
-    onSelect([...chosen]);
+    onSelect(current => {
+      const chosen = new Set(current);
+      for (const change of changes) { if (change.selected) chosen.add(change.id); else chosen.delete(change.id); }
+      return [...chosen];
+    });
   };
   const onNodesChange = (changes: NodeChange<DiagramFlowNode>[]) => {
     setNodes((current) => applyNodeChanges(changes, current));
@@ -342,7 +338,7 @@ export function DiagramCanvas(props: DiagramCanvasProps) {
         panOnDrag={tool === 'pan' ? true : [1, 2]} selectionOnDrag={tool === 'select'} panOnScroll={false} zoomOnScroll
         snapToGrid={snap} snapGrid={[16, 16]} minZoom={0.1} maxZoom={3}
         {...(initialViewport ? { defaultViewport: initialViewport } : { fitView: true })}
-        onMoveEnd={(_event, viewport) => { try { localStorage.setItem(viewportKey(document.model.id, diagram.id), JSON.stringify(viewport)); } catch { /* convenience only */ } }}
+        onMoveEnd={(_event, viewport) => rememberViewport(document.model.id, diagram.id, viewport)}
         proOptions={{ hideAttribution: true }} aria-label={`Diagram ${diagram.name}`}>
         <Background variant={BackgroundVariant.Dots} gap={16} size={1} className="diagram-background" />
         <MiniMap pannable zoomable className="diagram-minimap" ariaLabel="Diagram overview" />

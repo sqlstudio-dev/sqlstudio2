@@ -25,7 +25,9 @@
 import { createContext, useContext, useEffect, useMemo, useReducer, useRef, useState, type ReactNode } from 'react';
 import { modelsApi } from '../api/modelsApi';
 import type { ModelDocument, NewModelRequest, OpenedModel } from '../models/modeling';
-import { initialModelingState, isModelDirty, modelingReducer, type ModelingState } from './modelingReducer';
+import { initialModelingState, modelingReducer, type ModelingState } from './modelingReducer';
+import { ModelRecovery } from './modelRecovery';
+import { withViewports } from './viewports';
 
 /** How long edits rest before their unsaved state is autosaved for recovery. */
 export const RECOVERY_DELAY_MS = 2000;
@@ -77,6 +79,7 @@ export function ModelingProvider({ children }: { children: ReactNode }) {
 
   // Reopen the models that were open last time, once (Strict Mode runs effects twice).
   const restored = useRef(false);
+  const [workspaceReady, setWorkspaceReady] = useState(false);
   useEffect(() => {
     if (restored.current) return;
     restored.current = true;
@@ -92,34 +95,24 @@ export function ModelingProvider({ children }: { children: ReactNode }) {
         } catch (error) { failed.push(`${path} could not be reopened: ${message(error, 'unknown error')}`); }
       }
       dispatch({ type: 'MODEL_ACTIVATED', key: shown });
+      setWorkspaceReady(true);
       if (failed.length) setNotices(failed);
     })();
   }, []);
 
   // Remember open models by path, never their contents.
   useEffect(() => {
-    if (!restored.current) return;
+    if (!workspaceReady) return;
     try {
       const active = state.tabs.find((tab) => tab.key === state.activeKey)?.path ?? null;
       localStorage.setItem(WORKSPACE_KEY, JSON.stringify({ version: 1, open: state.tabs.map((tab) => tab.path), active }));
     } catch { /* storage unavailable: the workspace simply starts empty next time */ }
-  }, [state.tabs, state.activeKey]);
+  }, [state.tabs, state.activeKey, workspaceReady]);
 
   // Autosave unsaved changes for recovery, a moment after the last edit of each model.
-  const recoveryTimers = useRef(new Map<string, ReturnType<typeof setTimeout>>());
-  useEffect(() => {
-    const timers = recoveryTimers.current;
-    for (const tab of state.tabs) {
-      clearTimeout(timers.get(tab.key));
-      timers.delete(tab.key);
-      if (!isModelDirty(tab)) continue;
-      timers.set(tab.key, setTimeout(() => {
-        timers.delete(tab.key);
-        modelsApi.writeRecovery(tab.document).catch(() => undefined);
-      }, RECOVERY_DELAY_MS));
-    }
-  }, [state.tabs]);
-  useEffect(() => () => { for (const timer of recoveryTimers.current.values()) clearTimeout(timer); }, []);
+  const [recovery] = useState(() => new ModelRecovery(RECOVERY_DELAY_MS, warning => setNotices(items => [...items, warning])));
+  useEffect(() => { recovery.observe(state.tabs); }, [recovery, state.tabs]);
+  useEffect(() => () => recovery.stop(), [recovery]);
 
   const actions = useMemo<ModelingActions>(() => {
     const tab = (key: string) => latest.current.tabs.find((item) => item.key === key);
@@ -136,9 +129,8 @@ export function ModelingProvider({ children }: { children: ReactNode }) {
       activate: (key) => dispatch({ type: 'MODEL_ACTIVATED', key }),
       close: (key, discard) => {
         const closing = tab(key);
-        clearTimeout(recoveryTimers.current.get(key));
-        recoveryTimers.current.delete(key);
-        if (closing && discard) modelsApi.discardRecovery(closing.document.model.id).catch(() => undefined);
+        recovery.cancel(key);
+        if (closing && discard) recovery.discard(closing.document.model.id);
         dispatch({ type: 'MODEL_CLOSED', key });
       },
       edit: (key, document, group) => dispatch({ type: 'MODEL_EDITED', key, document, group }),
@@ -148,8 +140,8 @@ export function ModelingProvider({ children }: { children: ReactNode }) {
         const current = tab(key);
         if (!current) return null;
         try {
-          const saved = await modelsApi.save(current.path, current.document, current.saved.model.revision);
-          dispatch({ type: 'MODEL_SAVED', key, path: saved.path, document: saved.document });
+          const saved = await recovery.save(current, () => modelsApi.save(current.path, withViewports(current.document), current.saved.model.revision));
+          dispatch({ type: 'MODEL_SAVED', key, path: saved.path, document: saved.document, submitted: current.document });
           return null;
         } catch (error) { return message(error, 'The model could not be saved.'); }
       },
@@ -157,19 +149,19 @@ export function ModelingProvider({ children }: { children: ReactNode }) {
         const current = tab(key);
         if (!current) return null;
         try {
-          const saved = await modelsApi.saveAs(path, current.document, overwrite);
-          dispatch({ type: 'MODEL_SAVED', key, path: saved.path, document: saved.document });
+          const saved = await recovery.save(current, () => modelsApi.saveAs(path, withViewports(current.document), overwrite));
+          dispatch({ type: 'MODEL_SAVED', key, path: saved.path, document: saved.document, submitted: current.document });
           return null;
         } catch (error) { return message(error, 'The model could not be saved.'); }
       },
       resolveRecovery: (key, restore) => {
         const current = tab(key);
-        if (current?.recovery && !restore) modelsApi.discardRecovery(current.document.model.id).catch(() => undefined);
+        if (current?.recovery && !restore) recovery.discard(current.document.model.id);
         dispatch({ type: 'RECOVERY_RESOLVED', key, restore });
       },
       fileMoved: (from, to) => dispatch({ type: 'MODEL_FILE_MOVED', from, to }),
     };
-  }, []);
+  }, [recovery]);
 
   const value = useMemo(() => ({ state, actions, notices, dismissNotices: () => setNotices([]) }), [state, actions, notices]);
   return <ModelingContext.Provider value={value}>{children}</ModelingContext.Provider>;

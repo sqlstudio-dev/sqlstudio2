@@ -83,6 +83,23 @@ const spec = (patch: Partial<RelationshipSpec> = {}): RelationshipSpec => ({
 const orders = (document: ModelDocument) => findTable(document, 't1')!.table.definition;
 
 describe('Relationships', () => {
+  it('keeps the ordered pairs of a composite key together on a single edge after a column rename', () => {
+    let document = model();
+    const parent = findTable(document, 't2')!.table.definition;
+    document = ok(updateTable(document, 't2', { ...parent, columns: [...parent.columns,
+      column('tenant', 'tenant_id', { primaryKey: true, notNull: true })] }));
+    document = ok(applyRelationship(document, spec({ keyColumnIds: ['c1', 'tenant'],
+      columns: [{ kind: 'new', name: 'customer_id' }, { kind: 'new', name: 'customer_tenant' }] }), counter()));
+    const before = modelRelationships(document)[0];
+    const updated = findTable(document, 't2')!.table.definition;
+    document = ok(updateTable(document, 't2', { ...updated, columns: updated.columns.map(field =>
+      field.id === 'tenant' ? { ...field, name: 'tenant_number' } : field) }));
+    const edges = diagramEdges(document, document.diagrams[0], []);
+    expect(edges).toHaveLength(1);
+    expect(edges[0].data?.relationship.pairs).toEqual(before.pairs);
+    expect(before.pairs.map(pair => pair.parentColumnId)).toEqual(['c1', 'tenant']);
+    expect(edges[0].data?.relationship.key.columns.map(pair => pair.referencedColumn)).toEqual(['id', 'tenant_number']);
+  });
   it('are derived from the child foreign key, with cardinality from its keys, uniqueness and nullability', () => {
     const document = ok(applyRelationship(model(), spec(), counter()));
     const [relationship] = modelRelationships(document);
@@ -241,6 +258,17 @@ describe('Auto Arrange', () => {
 });
 
 describe('Routing', () => {
+  it('draws a loop for a collapsed self-reference and separates parallel edges on the same row', () => {
+    const start = { x: 100, y: 30, side: 'right' } as const;
+    const end = { x: 400, y: 30, side: 'left' } as const;
+    const loop = orthogonalRoute(start, start, []);
+    expect(new Set(loop.map(point => point.x)).size).toBeGreaterThan(2);
+    expect(new Set(loop.map(point => point.y)).size).toBeGreaterThan(1);
+    expect(loop.at(-1)).toEqual(loop[0]);
+    const second = orthogonalRoute(start, end, [], 36, 1);
+    expect(second).not.toEqual(orthogonalRoute(start, end, [], 26));
+    expect(second.some(point => point.y !== start.y)).toBe(true);
+  });
   const orthogonal = (points: Point[]) => points.slice(1).every((point, index) => point.x === points[index].x || point.y === points[index].y);
 
   it('routes orthogonally between facing sides, behind, on the same side and through bends', () => {

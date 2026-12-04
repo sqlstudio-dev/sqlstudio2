@@ -24,6 +24,7 @@
 
 import { useCallback, useEffect, useRef, useState, type FormEvent, type MouseEvent } from 'react';
 import { Database, FolderOpen, MoreHorizontal, Plus, Upload } from 'lucide-react';
+import { withViewports } from '../../modeling/viewports';
 import { modelsApi } from '../../api/modelsApi';
 import type { ModelDocument, ModelingHomeData, ModelSummary } from '../../models/modeling';
 import { useModeling } from '../../modeling/ModelingContext';
@@ -37,7 +38,7 @@ const message = (error: unknown, fallback: string) => error instanceof Error ? e
 
 /** Saves `document` through the browser's download, as `<name>.sqlmodel`. */
 export function downloadModel(document: ModelDocument) {
-  const blob = new Blob([JSON.stringify(document, null, 2) + '\n'], { type: 'application/json' });
+  const blob = new Blob([JSON.stringify(withViewports(document), null, 2) + '\n'], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
   const link = window.document.createElement('a');
   link.href = url;
