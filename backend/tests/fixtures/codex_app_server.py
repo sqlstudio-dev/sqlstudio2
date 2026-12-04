@@ -76,6 +76,10 @@ def main(scenario: str) -> None:
             emit(method="turn/completed", params={"threadId": "thread", "turn": {"id": params["turnId"], "status": "interrupted"}})
         if method == "turn/start" and scenario == "exit":
             return
+        if method == "turn/start" and scenario == "refused":
+            emit(method="turn/completed", params={"threadId": "thread", "turn": {"id": "turn1", "status": "failed", "error": {
+                "message": "401 Unauthorized", "codexErrorInfo": {"httpConnectionFailed": {"httpStatusCode": 401}}}}})
+            continue
         if method == "turn/start" and turn == 1:
             # A refused call is answered with the reason and does not reach the editor.
             emit(id="bad", method="item/tool/call", params={"threadId": "thread", "turnId": "turn1",

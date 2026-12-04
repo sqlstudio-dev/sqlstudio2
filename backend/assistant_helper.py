@@ -119,7 +119,10 @@ class Session:
                     return [self.finish("cancelled")]
                 info = (final.get("error") or {}).get("codexErrorInfo")
                 quota = info == "usageLimitExceeded" or isinstance(info, dict) and "usageLimitExceeded" in info
-                return [{**self.finish("failed"), "reason": "quota_reached" if quota else "provider_failed"}]
+                http = info.get("httpConnectionFailed") if isinstance(info, dict) else None
+                refused = isinstance(http, dict) and http.get("httpStatusCode") in (401, 403)
+                reason = "quota_reached" if quota else "signed_out" if refused else "provider_failed"
+                return [{**self.finish("failed"), "reason": reason}]
             if params.get("turnId") != self.turn:
                 if "id" in msg:
                     proc.send({"id": msg["id"], "error": {"code": -32602, "message": "Unknown turn"}})

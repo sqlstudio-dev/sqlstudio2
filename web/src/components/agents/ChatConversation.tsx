@@ -20,6 +20,7 @@ const messagesFor = (name: string): Record<string, string> => ({
   session_limit: 'Too many agent sessions are open. Close one and send again.',
   bad_model: `${name} does not offer that model to your account. Choose another one.`,
   quota_reached: 'Subscription limit reached. Retry after your limit resets.',
+  signed_out: `${name} refused the request for this account. Sign in again, then send again.`,
   unsafe_configuration: `${name} offered tools the editor does not allow, so the conversation was stopped.`,
   claude_signed_out: 'Claude Code is not signed in. Sign in with your Claude account and send again.',
   claude_billing: 'Claude could not use your subscription. Check your plan with Claude.',

@@ -22,7 +22,7 @@ export const providerLabels = {
   claude_signed_out: 'Sign in to Claude Code with your Claude account.',
 };
 /** Why a turn failed, as the helper reports it. */
-export const failureReasons = ['quota_reached', 'provider_failed', 'bad_model', 'claude_signed_out', 'claude_billing', 'claude_overloaded', 'claude_max_turns'] as const;
+export const failureReasons = ['quota_reached', 'provider_failed', 'signed_out', 'bad_model', 'claude_signed_out', 'claude_billing', 'claude_overloaded', 'claude_max_turns'] as const;
 export type FailureReason = typeof failureReasons[number];
 export interface ProviderInfo { id: Provider; state: keyof typeof providerLabels }
 export interface SessionArgs { session: string; target: Target }

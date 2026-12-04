@@ -106,7 +106,7 @@ class CodexProcess:
         self.directory = tempfile.TemporaryDirectory(prefix="endless-codex-")
         settings = ['model_provider="openai"', 'forced_login_method="chatgpt"', 'sandbox_mode="read-only"',
                     'web_search="disabled"', 'approval_policy="never"', 'mcp_servers={}', 'project_doc_max_bytes=0',
-                    'openai_base_url="https://api.openai.com/v1"', 'chatgpt_base_url="https://chatgpt.com/backend-api/"',
+                    'chatgpt_base_url="https://chatgpt.com/backend-api/"',
                     *(f"features.{name}=false" for name in DISABLED)]
         args = [binary, "app-server", "--stdio", *(arg for item in settings for arg in ("-c", item))]
         try:

@@ -20,7 +20,10 @@ class CodexAdapterTests(unittest.TestCase):
         script = Path(__file__).parent / "fixtures/codex_app_server.py"
         popen = subprocess.Popen
 
+        self.launched: list[str] = []
+
         def fake_server(args: list[str], **kwargs: object) -> subprocess.Popen:
+            self.launched = args
             return popen([sys.executable, "-I", str(script.resolve()), self.scenario, *args[1:]], **kwargs)
 
         version = subprocess.CompletedProcess([], 0, stdout=b"codex-cli 0.173.0")
@@ -97,6 +100,16 @@ class CodexAdapterTests(unittest.TestCase):
         self.assertFalse(self.service.sessions)
         with patch.dict(os.environ, {"OPENAI_API_KEY": "test", "CODEX_API_KEY": "test"}):
             self.assertFalse({"OPENAI_API_KEY", "CODEX_API_KEY"} & environment(self.profile).keys())
+
+    def test_chatgpt_sign_in_keeps_codexs_own_endpoint_and_a_refusal_says_so(self) -> None:
+        # Pointing Codex at the OpenAI API URL sends a ChatGPT sign-in to the metered API, which refuses it (401).
+        self.scenario = "refused"
+        session = self.send("open", provider="codex", target=self.target)["events"][0]["session"]
+        self.assertFalse([item for item in self.launched if item.startswith("openai_base_url")])
+        args = {"session": session, "target": self.target}
+        self.send("start", **args, prompt="Review", revision=0)
+        done = self.next_event(args)
+        self.assertEqual((done["type"], done["status"], done["reason"]), ("turn.completed", "failed", "signed_out"))
 
     def test_exit_mid_turn_is_reported(self) -> None:
         self.scenario = "exit"
