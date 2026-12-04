@@ -61,6 +61,20 @@ async function workflow(page, output) {
   await screenshot('home');
   await page.locator('.model-card-open').click();
   await button('Edit orders').click();
+  await page.getByRole('tab', { name: 'Foreign Keys' }).click();
+  const pairs = page.getByRole('group', { name: 'Column pairs' });
+  const originalViewport = page.viewportSize();
+  for (const width of [2200, 1000, 860]) {
+    await page.setViewportSize({ width, height: originalViewport.height });
+    const mapped = await pairs.getByLabel('Referenced column 1').boundingBox();
+    const remove = await pairs.getByRole('button', { name: 'Remove column pair 1' }).boundingBox();
+    const onDelete = await page.getByLabel('On delete', { exact: true }).boundingBox();
+    const panel = await page.locator('.model-center').boundingBox();
+    assert.ok(mapped.y >= onDelete.y + onDelete.height, 'Column mappings must clear the action controls');
+    assert.ok(mapped.x + mapped.width <= remove.x && remove.x + remove.width <= panel.x + panel.width,
+      'Referenced column and remove button must both fit in the editor');
+  }
+  await page.setViewportSize(originalViewport);
   await page.getByLabel('Table name', { exact: true }).fill('purchases');
   await button('Apply').click();
   await button('Forward Engineer').click();

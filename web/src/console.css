@@ -546,6 +546,12 @@ button.editor-tab { padding-right:14px; }
 .mini-grid th { padding:2px 6px; color:var(--st-muted); font-weight:500; text-align:left; }
 .mini-grid td { padding:2px 4px; }
 .mini-grid input, .mini-grid select { height:22px; border:1px solid var(--st-border); color:var(--st-text); background:var(--st-input); font:12px 'IBM Plex Mono',monospace; }
+.foreign-key-fields { min-width:0; grid-template-columns:repeat(auto-fill, minmax(min(100%, 200px), 1fr)); }
+.foreign-key-pairs { grid-column:1 / -1; width:100%; max-width:42rem; }
+.foreign-key-pairs .mini-grid { width:100%; table-layout:fixed; }
+.foreign-key-pairs th:last-child { width:44px; }
+.foreign-key-pairs select { width:100%; min-width:0; }
+.foreign-key-pairs > button { align-self:flex-start; }
 .inline-add { display:flex; align-items:center; gap:6px; color:var(--st-muted); font-size:11px; }
 .inline-add select { height:22px; color:var(--st-text); background:var(--st-input); border:1px solid var(--st-border); }
 .designer-group-label { color:var(--st-muted); font-size:11px; }

@@ -243,14 +243,16 @@ function ForeignKeyDetails({ foreignKey, design, capabilities, issues, readOnly,
       <select {...props} value={value} onChange={(event) => onChange(event.target.value)}>
         <option value="">Server default</option>{choices.map((choice) => <option key={choice}>{choice}</option>)}</select>}</Field>;
   return <section className="column-details" aria-label={`Details of foreign key ${foreignKey.name || 'unnamed'}`}>
-    <fieldset className="column-details-body" disabled={readOnly}>
+    <fieldset className="column-details-body foreign-key-fields" disabled={readOnly}>
       {support.crossSchema && <Field label="Referenced schema" messages={issues.get(`${base}.referencedSchema`)}>{(props) =>
         <select {...props} value={schema} onChange={(event) => change({ referencedSchema: event.target.value, referencedTable: '', columns: pairs.map((pair) => ({ ...pair, referencedColumn: '' })) })}>
           {[...new Set([draft.schema, ...lists.schemas])].map((name) => <option key={name}>{name}</option>)}</select>}</Field>}
       <Field label="Referenced table" messages={issues.get(`${base}.referencedTable`)}>{(props) =>
         <select {...props} value={foreignKey.referencedTable} onChange={(event) => change({ referencedTable: event.target.value, columns: pairs.map((pair) => ({ ...pair, referencedColumn: '' })) })}>
           <option value="">Choose a table</option>{tables.map((name) => <option key={name}>{name}</option>)}</select>}</Field>
-      <div className="designer-group" role="group" aria-label="Column pairs">
+      {action(foreignKey.onDelete, 'On delete', support.onDelete, (value) => change({ onDelete: value }))}
+      {action(foreignKey.onUpdate, 'On update', support.onUpdate, (value) => change({ onUpdate: value }))}
+      <div className="designer-group foreign-key-pairs" role="group" aria-label="Column pairs">
         <table className="mini-grid"><thead><tr><th>Column</th><th>Referenced column</th><th /></tr></thead>
           <tbody>{pairs.map((pair, position) => <tr key={position}>
             <td><select aria-label={`Local column ${position + 1}`} value={pair.columnId}
@@ -267,8 +269,6 @@ function ForeignKeyDetails({ foreignKey, design, capabilities, issues, readOnly,
           onClick={() => change({ columns: [...pairs, { columnId: draft.columns[0].id, referencedColumn: '' }] })}><Plus size={12} /> Add column pair</button>
         <FieldIssues id={`${foreignKey.id}-columns-issues`} messages={issues.get(`${base}.columns`)} />
       </div>
-      {action(foreignKey.onDelete, 'On delete', support.onDelete, (value) => change({ onDelete: value }))}
-      {action(foreignKey.onUpdate, 'On update', support.onUpdate, (value) => change({ onUpdate: value }))}
     </fieldset>
   </section>;
 }
