@@ -26,7 +26,7 @@ import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRedu
 import type { TargetBinding } from '../assistant/contract';
 import { modelsApi } from '../api/modelsApi';
 import type { ModelDocument, NewModelRequest, OpenedModel } from '../models/modeling';
-import { initialModelingState, modelingReducer, type ModelingState } from './modelingReducer';
+import { initialModelingState, modelingReducer, type ModelingState, type ModelTab } from './modelingReducer';
 import { ModelRecovery } from './modelRecovery';
 import { withViewports } from './viewports';
 
@@ -36,6 +36,11 @@ const WORKSPACE_KEY = 'endless.modeling.workspace';
 
 export interface ModelingActions {
   assistantTarget: (key: string) => TargetBinding | null;
+  /** The model shown in a tab as it is now, outside React rendering; null once closed. */
+  tab: (key: string) => ModelTab | null;
+  /** A model view reports its active diagram and selected placements, which agent reads share; null when it closes. */
+  shareView: (key: string, view: AssistantView | null) => void;
+  assistantView: (key: string) => AssistantView | null;
   /** Opens a model file (or shows it when already open); resolves with an error message, or null. */
   open: (path: string) => Promise<string | null>;
   create: (request: NewModelRequest) => Promise<string | null>;
@@ -53,6 +58,8 @@ export interface ModelingActions {
   resolveRecovery: (key: string, restore: boolean) => void;
   fileMoved: (from: string, to: string) => void;
 }
+
+export interface AssistantView { diagramId: string; selected: string[] }
 
 interface ModelingContextValue { state: ModelingState; actions: ModelingActions; notices: string[]; dismissNotices: () => void }
 
@@ -78,6 +85,7 @@ export function ModelingProvider({ children }: { children: ReactNode }) {
   const [notices, setNotices] = useState<string[]>([]);
   const latest = useRef(state);
   const observers = useRef(new Set<() => void>());
+  const views = useRef(new Map<string, AssistantView>());
   useLayoutEffect(() => {
     latest.current = state;
     for (const listener of observers.current) listener();
@@ -126,16 +134,20 @@ export function ModelingProvider({ children }: { children: ReactNode }) {
 
   const actions = useMemo<ModelingActions>(() => {
     const tab = (key: string) => latest.current.tabs.find((item) => item.key === key);
+    const assistantTarget = (key: string): TargetBinding | null => {
+      const current = tab(key);
+      if (!current) return null;
+      return {
+        target: { kind: 'model', workspace: key, document: current.document.model.id },
+        revision: () => tab(key)?.editRevision ?? null,
+        subscribe: callback => { observers.current.add(callback); return () => { observers.current.delete(callback); }; },
+      };
+    };
     return {
-      assistantTarget: key => {
-        const current = tab(key);
-        if (!current) return null;
-        return {
-          target: { kind: 'model', workspace: key, document: current.document.model.id },
-          revision: () => tab(key)?.editRevision ?? null,
-          subscribe: callback => { observers.current.add(callback); return () => { observers.current.delete(callback); }; },
-        };
-      },
+      assistantTarget,
+      tab: key => tab(key) ?? null,
+      shareView: (key, view) => { if (view) views.current.set(key, view); else views.current.delete(key); },
+      assistantView: key => views.current.get(key) ?? null,
       open: async (path) => {
         try { dispatch({ type: 'MODEL_OPENED', key: crypto.randomUUID(), opened: await modelsApi.open(path) }); return null; }
         catch (error) { return message(error, 'The model could not be opened.'); }

@@ -79,6 +79,17 @@ export class SchemaMetadataStore {
     return (this.#entries.get(metadataKey(kind, owner)) ?? IDLE) as MetadataEntry<K>;
   }
 
+  /** Levels of `kind` already loaded, with their owners. Reads the cache only; never asks the server. */
+  cached<K extends MetadataKind>(kind: K): { owner: MetadataOwner; items: MetadataItems[K][] }[] {
+    const found: { owner: MetadataOwner; items: MetadataItems[K][] }[] = [];
+    for (const [key, entry] of this.#entries) {
+      const parsed = parseKey(key);
+      if (parsed.kind !== kind || entry.status !== 'ready') continue;
+      found.push({ owner: { schema: parsed.schema || undefined, table: parsed.table || undefined }, items: entry.items as MetadataItems[K][] });
+    }
+    return found;
+  }
+
   /** Points the store at a (new) session. Everything cached for the previous one is dropped. */
   setSession(sessionId: string | null): void {
     if (this.#disposed || sessionId === this.#sessionId) return;

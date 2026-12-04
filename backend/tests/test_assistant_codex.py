@@ -52,12 +52,12 @@ class CodexAdapterTests(unittest.TestCase):
         process = self.service.sessions[session].process
         started = self.send("start", **args, prompt="Review", revision=7)["events"][0]
         read = self.next_event(args)
-        self.assertEqual(read["tool"], "read_summary")
-        self.send("toolResult", **args, turn=started["turn"], call=read["call"], summary="select 1")
+        self.assertEqual((read["tool"], read["input"]), ("read_sql_context", {}))
+        self.send("toolResult", **args, turn=started["turn"], call=read["call"], revision=7, result={"sql": "select 1"})
         edit = self.next_event(args)
-        self.assertEqual(edit["summary"], "SELECT 1;")
+        self.assertEqual((edit["tool"], edit["change"]["replacement"]), ("propose_sql_edit", "SELECT 1;"))
         self.assertEqual(self.send("resolve", **args, turn=started["turn"], proposal=edit["proposal"],
-                                   decision="accept", revision=7)["events"][0]["outcome"], "accept")
+                                   decision="accept", revision=7, detail="")["events"][0]["outcome"], "accept")
         self.assertEqual(self.next_event(args)["text"], "Reviewed.")
         self.assertEqual(self.next_event(args)["status"], "completed")
         second = self.send("start", **args, prompt="Stop me", revision=8)["events"][0]
@@ -105,19 +105,20 @@ class SubscriptionAcceptance(unittest.TestCase):
 
         session = send("open", provider="codex", target=target)[0]["session"]
         args = {"session": session, "target": target}
-        turn = send("start", **args, revision=0, prompt="Call read_summary, then call propose_replacement "
+        turn = send("start", **args, revision=0, prompt="Call read_sql_context, then call propose_sql_edit "
                     "with the selected SQL uppercased. After review, finish the turn.")[0]["turn"]
         read = proposed = completed = False
         deadline = time.monotonic() + 120
         while time.monotonic() < deadline and not completed:
             for event in send("poll", **args):
                 if event["type"] == "tool.request":
-                    send("toolResult", **args, turn=turn, call=event["call"], summary="select 1;")
+                    send("toolResult", **args, turn=turn, call=event["call"], revision=0,
+                         result={"shared": {"scope": "selection", "sql": "select 1;"}})
                     read = True
                 elif event["type"] == "proposal":
                     self.assertTrue(read)
-                    self.assertIn("SELECT", event["summary"])
-                    send("resolve", **args, turn=turn, proposal=event["proposal"], revision=0, decision="accept")
+                    self.assertIn("SELECT", event["change"]["replacement"])
+                    send("resolve", **args, turn=turn, proposal=event["proposal"], revision=0, decision="accept", detail="")
                     proposed = True
                 elif event["type"] == "turn.completed":
                     self.assertEqual(event["status"], "completed")

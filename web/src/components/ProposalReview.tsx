@@ -1,0 +1,53 @@
+import { useMemo } from 'react';
+import { lineDiff } from '../assistant/lineDiff';
+import type { Review } from '../assistant/targets';
+import { describeOutcome, type ProposalView } from '../assistant/useAgentTarget';
+
+const applyLabels: Record<Review['kind'], string> = {
+  'sql-edit': 'Apply to query', 'new-query': 'Open as new query', 'console-input': 'Put in console input', model: 'Apply to model',
+};
+const marks = { same: ' ', removed: '-', added: '+' } as const;
+
+function Diff({ before, after, label }: { before: string; after: string; label: string }) {
+  const lines = useMemo(() => lineDiff(before, after), [before, after]);
+  return <pre className="agent-diff" aria-label={label}>{lines.map((line, index) =>
+    <span key={index} className={`agent-diff-${line.kind}`}>{marks[line.kind]} {line.text}{'\n'}</span>)}</pre>;
+}
+
+function ReviewBody({ review }: { review: Review }) {
+  switch (review.kind) {
+    case 'sql-edit': return <Diff before={review.before} after={review.after} label="SQL diff" />;
+    case 'console-input': return <Diff before={review.before} after={review.after} label="Console input diff" />;
+    case 'new-query': return <><p>New query document <strong>{review.title}</strong></p><pre aria-label="New query SQL">{review.sql}</pre></>;
+    case 'model': return <>
+      <ul className="agent-changes" aria-label="Affected objects">{review.items.map((item, index) =>
+        <li key={index}><strong>{item.change} {item.object}</strong> {item.name}{item.detail && <> — {item.detail}</>}</li>)}</ul>
+      {review.issues.length > 0 && <ul className="agent-issues" aria-label="Validation">{review.issues.map((issue, index) =>
+        <li key={index} data-severity={issue.severity}>{issue.severity === 'error' ? 'Error' : 'Warning'}: {issue.objectName} — {issue.message}</li>)}</ul>}
+      {review.warnings.map((warning, index) => <p key={index} className="agent-warning">{warning}</p>)}
+      {review.script && <details><summary>Generated SQL (preview only, not executed)</summary><pre>{review.script}</pre></details>}
+    </>;
+  }
+}
+
+/** A proposal under review: what it changes, and Apply or Reject; once settled, how it ended. */
+export function ProposalReview({ view, onDecide, onDismiss }: { view: ProposalView; onDecide: (decision: 'accept' | 'reject') => void; onDismiss: () => void }) {
+  return <section className="agent-proposal" aria-label="Agent proposal">
+    <h3>Proposal</h3>
+    <p>{view.summary}</p>
+    {view.state === 'checking' && <p role="status">Checking the proposal…</p>}
+    {view.state === 'ready' && <>
+      <ReviewBody review={view.review} />
+      <div className="agent-actions">
+        <button type="button" className="secondary-button" onClick={() => onDecide('reject')}>Reject</button>
+        <button type="button" className="run-button" onClick={() => onDecide('accept')}>{applyLabels[view.review.kind]}</button>
+      </div>
+    </>}
+    {view.state === 'settled' && <>
+      {view.review && <ReviewBody review={view.review} />}
+      <p role="status">{view.outcome === 'accept' ? view.detail : describeOutcome(view.outcome)}</p>
+      {view.outcome === 'invalid' && <pre className="agent-detail">{view.detail}</pre>}
+      <button type="button" className="secondary-button" onClick={onDismiss}>Dismiss</button>
+    </>}
+  </section>;
+}

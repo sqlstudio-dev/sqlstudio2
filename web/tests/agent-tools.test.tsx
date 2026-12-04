@@ -1,0 +1,350 @@
+import { createRef } from 'react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { undo } from '@codemirror/commands';
+import { EditorView } from '@codemirror/view';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import inputs from '../../tests/fixtures/assistant-tool-inputs.json';
+import { modelsApi } from '../src/api/modelsApi';
+import { sqlApi } from '../src/api/sqlApi';
+import type { TargetBinding } from '../src/assistant/contract';
+import { modelTarget } from '../src/assistant/modelTarget';
+import { readContext, type AgentTarget } from '../src/assistant/targets';
+import { callProblem, parseChange, type JsonObject, type ModelOperation, type ProposalChange, type TargetKind } from '../src/assistant/tools';
+import { consoleTarget, sqlEditorTarget, type WorkspaceFacts } from '../src/assistant/workspaceTargets';
+import { AgentsPanel } from '../src/components/agents/AgentsPanel';
+import { CodeEditor, type CodeEditorHandle } from '../src/components/sql-editor/CodeEditor';
+import { getEditorSettings } from '../src/editor/persistence';
+import type { ModelDocument, ModelEngineeringResult } from '../src/models/modeling';
+import type { ConnectionProfile } from '../src/models/sql';
+import type { ColumnDraft, TableDraft } from '../src/models/tableDesigner';
+import { initialModelingState, modelingReducer, type ModelingState } from '../src/modeling/modelingReducer';
+import { mysqlDialect } from '../src/sql/dialects';
+import { SqlWorkspaceSession } from '../src/workspaces/SqlWorkspaceSession';
+
+vi.mock('../src/api/sqlApi', () => ({ sqlApi: {
+  createSession: vi.fn(), execute: vi.fn(), closeSession: vi.fn(), cancel: vi.fn(), metadata: vi.fn(),
+} }));
+vi.mock('../src/api/modelsApi', () => ({ modelsApi: { designerCapabilities: vi.fn(), engineer: vi.fn() } }));
+
+const connection: ConnectionProfile = { id: 'c', name: 'Prod', type: 'mysql', host: 'db.internal', port: 3306, username: 'admin',
+  database: 'shop', default: false, lastConnected: null, options: {} };
+const facts: WorkspaceFacts = { workspace: 'w', engine: 'mysql', dialect: mysqlDialect, label: 'SQL: Prod' };
+const signal = () => new AbortController().signal;
+
+beforeEach(() => {
+  vi.mocked(sqlApi.createSession).mockResolvedValue({ sessionId: 'sess', connectionId: 'c', name: 'Prod', host: 'db.internal', port: 3306, username: 'admin', type: 'mysql' });
+  vi.mocked(sqlApi.closeSession).mockResolvedValue(undefined);
+});
+afterEach(() => { vi.clearAllMocks(); vi.unstubAllGlobals(); });
+
+describe('editor tool catalog', () => {
+  it('accepts and refuses the shared tool inputs exactly as the Python helper does', () => {
+    for (const { target, tool, input, error } of inputs) {
+      const found = callProblem(target as TargetKind, tool, input);
+      if (error === null) expect(found, tool).toBeNull();
+      else expect(found, tool).toMatch(new RegExp(`^${error.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+    }
+  });
+  it('types a proposal only when it matches its tool', () => {
+    expect(parseChange('propose_console_input', { summary: 's', sql: 'SELECT 1' })).toEqual({ tool: 'propose_console_input', summary: 's', sql: 'SELECT 1' });
+    expect(parseChange('propose_console_input', { summary: 's', sql: 'SELECT 1', run: true })).toBeNull();
+    expect(parseChange('read_model', {})).toBeNull();
+  });
+});
+
+/**
+ * A desktop bridge running a scripted Codex session. `poll` hands out the scripted events in order; requests are
+ * recorded so tests can assert what reached the helper, including that nothing executed SQL.
+ */
+function codexBridge(target: TargetBinding['target'], script: (requests: { op: string; args: Record<string, unknown> }[]) => unknown[][]) {
+  const requests: { op: string; args: Record<string, unknown> }[] = [];
+  let seq = 0;
+  let deferred: { id: string; op: string; args: Record<string, unknown> } | undefined;
+  const steps = script(requests);
+  const event = (body: Record<string, unknown>) => ({ session: 's', seq: ++seq, ...body });
+  vi.stubGlobal('endlessAssistantRequest', async (frame: string) => {
+    let request = JSON.parse(frame);
+    if (request.op === 'defer') { deferred = { ...request.args, id: request.id }; return JSON.stringify({ id: request.id, pending: true }); }
+    if (request.op === 'collect') { request = deferred; deferred = undefined; }
+    const { id, op, args } = request;
+    requests.push({ op, args });
+    const reply = (...events: Record<string, unknown>[]) => JSON.stringify({ id, events: events.map(event) });
+    switch (op) {
+      case 'providers': return JSON.stringify({ id, events: [], providers: [{ id: 'codex', state: 'ready' }, { id: 'claude', state: 'claude_missing' }] });
+      case 'open': return reply({ type: 'session.opened', target, provider: 'codex' });
+      case 'start': return reply({ type: 'turn.started', turn: 't' });
+      case 'poll': return reply(...(steps.shift() ?? []) as Record<string, unknown>[]);
+      case 'toolResult': return reply({ type: 'tool.answered', turn: 't', call: args.call });
+      case 'resolve': return reply({ type: 'proposal.resolved', turn: 't', proposal: args.proposal, outcome: args.decision });
+      case 'close': return reply({ type: 'session.closed' });
+      default: throw new Error(`Unexpected ${op}`);
+    }
+  });
+  return requests;
+}
+
+/** The Agents panel with one Codex tab opened on `target`. */
+async function openCodex(target: AgentTarget) {
+  const view = render(<AgentsPanel open current={{ describe: () => target.title, resolve: () => target, subscribe: () => () => undefined }} onHide={() => undefined} />);
+  const open = await screen.findByRole('button', { name: 'Open Codex' });
+  await waitFor(() => expect(open).toHaveProperty('disabled', false));
+  fireEvent.click(open);
+  return view;
+}
+
+const ask = async (prompt: string) => {
+  fireEvent.change(await screen.findByLabelText('Ask Codex'), { target: { value: prompt } });
+  fireEvent.click(screen.getByText('Send to Codex'));
+};
+
+describe('SQL Editor workflow', () => {
+  const editor = (sql: string, caret: number) => {
+    const session = new SqlWorkspaceSession('editor', connection, 'secret-password', () => undefined, [{ kind: 'query', title: 'Query 1', sql }]);
+    const id = session.getState().documents[0].id;
+    session.setSelection(id, { from: caret, to: caret });
+    return { session, id, target: sqlEditorTarget(session, id, facts)! };
+  };
+  const rewrite = (revision: number) => [
+    [{ type: 'tool.request', turn: 't', call: 'c', tool: 'read_sql_context', revision, input: {} }],
+    [{ type: 'proposal', turn: 't', proposal: 'p', tool: 'propose_sql_edit', revision, change: { summary: 'Uppercase the statement.', replacement: 'SELECT 2' } }],
+  ];
+
+  it('shares the statement at the caret without connection secrets, previews a diff and applies it once', async () => {
+    const { session, id, target } = editor('select 1;\nselect 2;', 12);
+    const requests = codexBridge(target.binding.target, () => rewrite(0));
+    const view = await openCodex(target);
+    try {
+      await ask('Uppercase this');
+      const apply = await screen.findByRole('button', { name: 'Apply to query' });
+      const read = requests.find(request => request.op === 'toolResult')!.args;
+      expect(read).toMatchObject({ revision: 0, result: { dialect: 'mysql', shared: { scope: 'statement', sql: 'select 2', line: 2 } } });
+      expect(JSON.stringify(read)).not.toMatch(/secret-password|db\.internal|admin/);
+      expect(screen.getByLabelText('SQL diff').textContent).toBe('- select 2\n+ SELECT 2\n');
+      fireEvent.click(apply);
+      fireEvent.click(apply);
+      expect(await screen.findByText('Applied to the query. Undo reverts it.')).toBeTruthy();
+      expect(session.getState().documents.find(document => document.id === id)).toMatchObject({ sql: 'select 1;\nSELECT 2;', editRevision: 1 });
+      expect(requests.filter(request => request.op === 'resolve').map(request => request.args)).toEqual([
+        expect.objectContaining({ decision: 'accept', revision: 0, proposal: 'p' })]);
+      expect(sqlApi.execute).not.toHaveBeenCalled();
+      expect(sqlApi.createSession).not.toHaveBeenCalled();
+    } finally { view.unmount(); }
+  });
+
+  it('marks the proposal stale when the query is edited after its SQL was shared, and keeps the edit', async () => {
+    const { session, id, target } = editor('select 1;', 0);
+    const requests = codexBridge(target.binding.target, () => rewrite(0));
+    const view = await openCodex(target);
+    try {
+      await ask('Rewrite');
+      await screen.findByRole('button', { name: 'Apply to query' });
+      act(() => session.setSql('select 1 from dual;', id));
+      expect(await screen.findByText(/Outdated: the document changed/)).toBeTruthy();
+      expect(screen.queryByRole('button', { name: 'Apply to query' })).toBeNull();
+      await waitFor(() => expect(requests.find(request => request.op === 'resolve')?.args).toMatchObject({ decision: 'stale', revision: 1 }));
+      expect(session.getState().documents[0]).toMatchObject({ sql: 'select 1 from dual;' });
+    } finally { view.unmount(); }
+  });
+
+  it('opens a proposed query as a new document only on request', async () => {
+    const { session, target } = editor('select 1;', 0);
+    const prepared = await target.prepare({ tool: 'propose_new_query', summary: 's', title: 'Totals', sql: 'SELECT SUM(x) FROM t;' }, 0, signal());
+    expect(session.getState().documents).toHaveLength(1);
+    if (prepared.status !== 'ready') throw new Error(prepared.status);
+    expect(prepared.apply()).toMatchObject({ ok: true });
+    expect(session.getState().documents.map(document => document.title)).toEqual(['Query 1', 'Totals']);
+    expect(sqlApi.execute).not.toHaveBeenCalled();
+  });
+
+  it('refuses an edit before any SQL was shared and SQL larger than the limit', async () => {
+    const { target } = editor('x'.repeat(9000), 0);
+    expect(await target.prepare({ tool: 'propose_sql_edit', summary: 's', replacement: '' }, 0, signal())).toMatchObject({ status: 'invalid' });
+    expect((await readContext(target, 'read_sql_context', signal())).result).toMatchObject({ error: 'selection_too_large' });
+  });
+
+  it('applies through the shown editor as one change that Undo reverts', () => {
+    const ref = createRef<CodeEditorHandle>();
+    const changes: string[] = [];
+    const view = render(<CodeEditor ref={ref} documentId="d" documentIds={['d']} value={'select 1;\nselect 2;'} label="SQL" settings={getEditorSettings()}
+      readOnly={false} completion={() => null} onChange={text => changes.push(text)} onRun={() => undefined} onFormat={() => undefined} onCursor={() => undefined} />);
+    try {
+      expect(ref.current!.applyChange('other', 0, 0, 'x')).toBe(false);
+      expect(ref.current!.applyChange('d', 10, 18, 'SELECT 2')).toBe(true);
+      const editor = EditorView.findFromDOM(view.container.querySelector<HTMLElement>('.cm-editor')!)!;
+      expect(editor.state.doc.toString()).toBe('select 1;\nSELECT 2;');
+      undo(editor);
+      expect(changes).toEqual(['select 1;\nSELECT 2;', 'select 1;\nselect 2;']);
+    } finally { view.unmount(); }
+  });
+});
+
+describe('Endless Console workflow', () => {
+  it('shares the last error without rows, proposes a corrected statement for the input and keeps the history', async () => {
+    const session = new SqlWorkspaceSession('notebook', connection, 'secret-password', () => undefined);
+    session.start();
+    await waitFor(() => expect(session.getState().sessionStatus).toBe('ready'));
+    vi.mocked(sqlApi.execute)
+      .mockResolvedValueOnce({ type: 'resultset', columns: [{ name: 'id' }], rows: [[1], [2], [3], [4], [5], [6]], returnedRows: 6, truncated: false, executionTimeMs: 1, warningCount: 0 })
+      .mockResolvedValueOnce({ type: 'error', error: { message: "Unknown column 'nme' in 'field list'", code: 1054, sqlState: '42S22', executionTimeMs: 1 } });
+    for (const sql of ['select id from t', 'select nme from t']) { session.setSql(sql); await session.execute(); }
+    const runs = vi.mocked(sqlApi.execute).mock.calls.length;
+    const target = consoleTarget(session, facts)!;
+
+    const read = await readContext(target, 'read_console_context', signal());
+    expect(read.result).toMatchObject({ input: '', executions: 2, sampleShared: false,
+      lastExecution: { sql: 'select nme from t', status: 'error', error: { message: "Unknown column 'nme' in 'field list'", code: 1054 } } });
+    expect(JSON.stringify(read.result)).not.toMatch(/secret-password|db\.internal|admin/);
+
+    const prepared = await target.prepare({ tool: 'propose_console_input', summary: 'Fix the column name.', sql: 'select name from t' }, read.revision, signal());
+    if (prepared.status !== 'ready') throw new Error(prepared.status);
+    expect(prepared.review).toEqual({ kind: 'console-input', before: '', after: 'select name from t' });
+    expect(prepared.apply()).toMatchObject({ ok: true });
+    const document = session.getState().documents[0];
+    expect(document.kind === 'query' && document.sql).toBe('select name from t');
+    expect(document.executions.map(execution => execution.sql)).toEqual(['select id from t', 'select nme from t']);
+    expect(sqlApi.execute).toHaveBeenCalledTimes(runs);
+
+    expect(await target.prepare({ tool: 'propose_console_input', summary: 's', sql: 'select 1' }, read.revision, signal())).toMatchObject({ status: 'stale' });
+    session.dispose();
+  });
+
+  it('includes a bounded result sample only after the user turns it on', async () => {
+    const session = new SqlWorkspaceSession('notebook', connection, 'p', () => undefined);
+    session.start();
+    await waitFor(() => expect(session.getState().sessionStatus).toBe('ready'));
+    vi.mocked(sqlApi.execute).mockResolvedValueOnce({ type: 'resultset', columns: [{ name: 'note' }], returnedRows: 7, truncated: false, executionTimeMs: 1,
+      warningCount: 0, rows: Array.from({ length: 7 }, (_, row) => [`${row}`.repeat(300)]) });
+    session.setSql('select note from t');
+    await session.execute();
+    const target = consoleTarget(session, facts)!;
+    const summary = async () => (await target.read('read_console_context', signal())).lastExecution as { results: JsonObject[] };
+    expect((await summary()).results[0]).not.toHaveProperty('sample');
+    target.sample!.set(true);
+    const rows = (await summary()).results[0].sample as string[][];
+    expect(rows).toHaveLength(5);
+    expect(rows[0][0].length).toBeLessThan(260);
+    session.dispose();
+  });
+});
+
+describe('Database Modeling workflow', () => {
+  const column = (id: string, name: string, patch: Partial<ColumnDraft> = {}): ColumnDraft => ({
+    id, name, typeId: 'int', params: {}, primaryKey: false, notNull: false, unique: false, default: { kind: 'none', value: '' }, comment: '',
+    attributes: {}, computed: null, ...patch,
+  });
+  const table = (name: string, columns: ColumnDraft[]): TableDraft => ({
+    schema: 'shop', name, comment: '', options: {}, columns, indexes: [], foreignKeys: [], triggers: [], partitioning: null,
+  });
+  /** orders has a composite primary key (id, region); nothing is connected anywhere. */
+  const document = (): ModelDocument => ({
+    format: 'endless.sqlmodel', version: 1,
+    model: { id: 'm1', name: 'Shop', description: '', author: '', engine: { plugin: 'mysql', version: 'mysql-8.4' }, defaultSchema: 'shop', settings: {},
+      createdAt: '', modifiedAt: '', revision: 4 },
+    schemas: [{ id: 's1', name: 'shop', tables: [{ id: 't1', definition: table('orders', [
+      column('o1', 'id', { primaryKey: true, notNull: true }), column('o2', 'region', { primaryKey: true, notNull: true, typeId: 'char', params: { length: 2 } }),
+      column('o3', 'note', { typeId: 'varchar', params: { length: 40 } })]) }] }],
+    diagrams: [{ id: 'd1', name: 'Main', viewport: { x: 0, y: 0, zoom: 1 }, placements: [{ id: 'p1', kind: 'table', objectId: 't1', x: 0, y: 0 }] }],
+  });
+  const clean: ModelEngineeringResult = { issues: [], warnings: [], tableCount: 1, script: 'CREATE TABLE `shop`.`order_lines` (...);' };
+
+  /** The modeling reducer behind the four actions an agent target uses. */
+  function harness() {
+    let state: ModelingState = modelingReducer(initialModelingState, { type: 'MODEL_OPENED', key: 'k',
+      opened: { path: 'Shop.sqlmodel', document: document(), summary: { path: 'Shop.sqlmodel', name: 'Shop' }, recovery: null } });
+    const listeners = new Set<() => void>();
+    const dispatch = (action: Parameters<typeof modelingReducer>[1]) => { state = modelingReducer(state, action); listeners.forEach(listener => listener()); };
+    const tab = () => state.tabs.find(item => item.key === 'k') ?? null;
+    const actions = {
+      tab, assistantView: () => ({ diagramId: 'd1', selected: ['p1'] }),
+      edit: (key: string, next: ModelDocument) => dispatch({ type: 'MODEL_EDITED', key, document: next }),
+      assistantTarget: (): TargetBinding => ({ target: { kind: 'model', workspace: 'k', document: 'm1' }, revision: () => tab()?.editRevision ?? null,
+        subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener); }; } }),
+    };
+    return { actions, dispatch, tab, target: modelTarget(actions, 'k')! };
+  }
+  const lines: ModelOperation[] = [
+    { op: 'add_table', ref: 'lines', schemaId: 's1', name: 'order_lines', columns: [
+      { ref: 'oid', name: 'order_id', typeId: 'int', notNull: true }, { ref: 'oreg', name: 'order_region', typeId: 'char', params: { length: 2 }, notNull: true },
+      { name: 'line_no', typeId: 'int', primaryKey: true }] },
+    { op: 'add_foreign_key', child: 'lines', parent: 't1', name: 'fk_lines_orders', columns: [{ child: 'oid', parent: 'o1' }, { child: 'oreg', parent: 'o2' }] },
+    { op: 'place_table', diagramId: 'd1', table: 'lines', x: 420, y: 80 },
+  ];
+  const change = (operations: ModelOperation[]): ProposalChange => ({ tool: 'propose_model_changes', summary: 'Add order lines.', operations });
+
+  beforeEach(() => {
+    vi.mocked(modelsApi.designerCapabilities).mockResolvedValue({ type: 'capabilities', capabilities: {
+      dialect: 'mysql', serverVersion: '8.4', defaultType: 'int', dataTypes: [{ id: 'int', sqlName: 'INT', category: 'numeric', parameters: [],
+        supportedAttributes: [], aliases: [], deprecated: false, description: '' }], columnAttributes: [], tableOptions: [], computed: null,
+      expressionDefaults: true, columnComments: true, tableComments: true, maxIdentifierLength: 64, maxColumnComment: 1024, maxTableComment: 2048,
+      maxColumns: 4096, caseInsensitiveNames: true, warnings: [],
+      foreignKeys: { onDelete: ['RESTRICT', 'CASCADE'], onUpdate: ['RESTRICT', 'CASCADE'], defaultAction: 'RESTRICT', crossSchema: true },
+      indexes: { types: [], defaultType: 'BTREE', comments: true, uniqueConstraints: true, maxColumns: 16 } } });
+    vi.mocked(modelsApi.engineer).mockResolvedValue(clean);
+  });
+
+  it('reads the model and types, then applies a table with a composite foreign key as one undoable edit', async () => {
+    const { target, tab, dispatch } = harness();
+    const read = await readContext(target, 'read_model', signal());
+    expect(read.result).toMatchObject({ model: { engine: 'mysql', version: 'mysql-8.4' }, selectedTableIds: ['t1'], truncated: false,
+      schemas: [{ id: 's1', tables: [{ id: 't1', columns: [{ id: 'o1', primaryKey: true }, { id: 'o2' }, { id: 'o3' }] }] }] });
+    expect((await readContext(target, 'read_model_types', signal())).result).toMatchObject({ types: [{ id: 'int', sqlName: 'INT' }],
+      foreignKeyActions: { default: 'RESTRICT' } });
+
+    const prepared = await target.prepare(change(lines), read.revision, signal());
+    if (prepared.status !== 'ready' || prepared.review.kind !== 'model') throw new Error(JSON.stringify(prepared));
+    expect(prepared.review.items.map(item => `${item.change} ${item.object} ${item.name}: ${item.detail}`)).toEqual([
+      'added table shop.order_lines: 3 columns: order_id int NOT NULL, order_region char(2) NOT NULL, line_no int PK NOT NULL',
+      'added foreign key shop.order_lines: fk_lines_orders (order_id, order_region) → shop.orders (id, region)',
+      'placed placement shop.order_lines: on Main at 420, 80',
+    ]);
+    expect(prepared.review.script).toContain('order_lines');
+    expect(vi.mocked(modelsApi.engineer).mock.calls.map(call => call[1])).toEqual([false, true]);
+    expect(tab()!.document.schemas[0].tables).toHaveLength(1);
+
+    expect(prepared.apply()).toMatchObject({ ok: true });
+    const applied = tab()!;
+    expect(applied.past).toHaveLength(1);
+    const key = applied.document.schemas[0].tables[1].definition.foreignKeys[0];
+    expect(key).toMatchObject({ referencedTable: 'orders', onDelete: 'RESTRICT', columns: [{ referencedColumn: 'id' }, { referencedColumn: 'region' }] });
+    expect(prepared.apply()).toMatchObject({ ok: false, decision: 'stale' });
+
+    dispatch({ type: 'MODEL_UNDONE', key: 'k' });
+    expect(tab()!.document).toEqual(document());
+    expect(sqlApi.createSession).not.toHaveBeenCalled();
+    expect(sqlApi.execute).not.toHaveBeenCalled();
+  });
+
+  it('refuses a proposal that fails offline validation and leaves the model intact', async () => {
+    const { target, tab } = harness();
+    vi.mocked(modelsApi.engineer).mockResolvedValueOnce(clean).mockResolvedValueOnce({ ...clean, issues: [
+      { severity: 'error', objectId: 'x', objectName: 'order_lines', path: 'columns.x.typeId', message: 'Choose a data type.' }] });
+    const prepared = await target.prepare(change(lines), 0, signal());
+    expect(prepared).toMatchObject({ status: 'invalid', detail: expect.stringContaining('order_lines (columns.x.typeId): Choose a data type.') });
+    expect(prepared.status === 'invalid' && prepared.review?.kind === 'model' && prepared.review.issues).toHaveLength(1);
+    expect(tab()!.editRevision).toBe(0);
+  });
+
+  it('fails the whole proposal when one step cannot be applied', async () => {
+    const { target, tab } = harness();
+    const notAKey = [lines[0], { ...lines[1], columns: [{ child: 'oid', parent: 'o3' }] }] as ModelOperation[];
+    expect(await target.prepare(change(notAKey), 0, signal())).toEqual({ status: 'invalid',
+      detail: 'Step 2 (add_foreign_key): the referenced columns of orders must be its primary key or a unique index' });
+    expect(await target.prepare(change([{ op: 'remove_column', table: 't1', column: 'o1' }]), 0, signal())).toMatchObject({ status: 'invalid',
+      detail: expect.stringContaining('it is part of the primary key') });
+    expect(await target.prepare(change([{ op: 'rename_table', table: 'missing', name: 'x' }]), 0, signal())).toMatchObject({ status: 'invalid',
+      detail: 'Step 1 (rename_table): no table with id or ref "missing"' });
+    expect(tab()!.editRevision).toBe(0);
+    expect(modelsApi.engineer).not.toHaveBeenCalled();
+  });
+
+  it('turns stale when the model is edited after the proposal was prepared', async () => {
+    const { target, actions, tab } = harness();
+    const prepared = await target.prepare(change(lines), 0, signal());
+    if (prepared.status !== 'ready') throw new Error(prepared.status);
+    actions.edit('k', { ...tab()!.document, model: { ...tab()!.document.model, name: 'Renamed' } });
+    expect(prepared.apply()).toMatchObject({ ok: false, decision: 'stale' });
+    expect(tab()!.document.schemas[0].tables).toHaveLength(1);
+    expect(await target.prepare(change(lines), 0, signal())).toMatchObject({ status: 'stale' });
+  });
+});
+

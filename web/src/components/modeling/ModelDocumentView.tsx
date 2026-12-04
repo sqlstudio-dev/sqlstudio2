@@ -167,6 +167,11 @@ function ModelWorkspace({ tab, engines, onCloseRequest }: { tab: ModelTab; engin
   const editTable = (tableId: string) => { const found = findTable(document, tableId); if (found) setDesigning({ schemaId: found.schema.id, tableId, at: null }); };
   const defaultSchemaId = document.schemas.find((item) => item.name === document.model.defaultSchema)?.id ?? document.schemas[0].id;
   const tableOf = (placementId: string) => tablePlacements(diagram).find((placement) => placement.id === placementId)?.objectId ?? null;
+  // Agent reads share the active diagram and what is selected on it.
+  useEffect(() => {
+    actions.shareView(tab.key, { diagramId: diagram.id, selected });
+    return () => actions.shareView(tab.key, null);
+  }, [actions, tab.key, diagram.id, selected]);
   const allPlacementIds = () => diagram.placements.flatMap((item) => item.kind !== 'route' && typeof item.id === 'string' ? [item.id] : []);
   const undoable = !designing && view === 'diagram';
 

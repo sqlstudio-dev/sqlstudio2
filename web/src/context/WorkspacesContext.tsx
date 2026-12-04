@@ -62,6 +62,7 @@ export interface SqlWorkspace {
   useSchema: (schema: string) => Promise<string | null>;
   setSql: (sql: string, documentId?: string) => void;
   setSelection: SqlWorkspaceSession['setSelection'];
+  attachEditor: SqlWorkspaceSession['attachEditor'];
   clearExecutions: (documentId?: string) => void;
   openDocument: (sql?: string, title?: string) => string;
   activateDocument: (documentId: string) => void;

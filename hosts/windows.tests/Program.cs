@@ -66,11 +66,12 @@ internal static class Program
             var read = start["events"]![1]!;
             var turn = read["turn"]!.GetValue<string>();
             var call = read["call"]!.GetValue<string>();
-            var answer = new { session, turn, call, target, summary = "Example" };
+            var answer = new { session, turn, call, target, revision = 0, result = new { tables = new[] { "shop.products" } } };
             var refused = await Send(second, "toolResult", answer);
             Check(refused["error"]!.GetValue<string>() == "unknown_session", "A different window cannot answer this call.");
             var suggestion = await Send(first, "toolResult", answer);
-            Check(suggestion["events"]![0]!["type"]!.GetValue<string>() == "proposal", "The owning window receives a proposal.");
+            Check(suggestion["events"]![1]!["type"]!.GetValue<string>() == "proposal", "The owning window receives a proposal.");
+            Check(suggestion["events"]![1]!["tool"]!.GetValue<string>() == "propose_model_changes", "A model target proposes model changes.");
             var cancelled = await Send(first, "cancel", new { target, session, turn });
             Check(cancelled["events"]![0]!["status"]!.GetValue<string>() == "cancelled", "Cancellation completes a pending turn.");
         }

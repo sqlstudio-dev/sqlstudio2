@@ -1,4 +1,5 @@
-import { parseReply, sameTarget, SessionStream, type AgentEvent, type Commands, type Provider, type TargetBinding } from './contract';
+import { parseReply, sameTarget, SessionStream, type AgentEvent, type Commands, type Decision, type Provider, type TargetBinding } from './contract';
+import { toolLimits, type JsonObject } from './tools';
 
 type Exchange = (frame: string) => Promise<string>;
 type WindowsBridge = EventTarget & { postMessage(frame: string): void };
@@ -78,8 +79,9 @@ export class AssistantClient {
   }
 
   async open(provider: Provider, binding: TargetBinding) {
-    if (binding.revision() === null) throw new Error('Document closed.');
-    const { events } = await this.request('open', { provider, target: binding.target });
+    const revision = binding.revision();
+    if (revision === null) throw new Error('Document closed.');
+    const { events } = await this.request('open', { provider, target: binding.target, ...(provider === 'claude' ? { revision } : {}) });
     const opened = events[0];
     if (events.length !== 1 || opened?.type !== 'session.opened' || opened.provider !== provider || !sameTarget(binding.target, opened.target))
       throw new Error('Unexpected assistant target.');
@@ -118,14 +120,28 @@ export class BoundSession {
     this.revision();
     return this.replay((await this.client.request('poll', this.args)).events);
   }
-  async answer(call: string, summary: string) {
+  async input(text: string) {
+    this.revision();
+    await this.client.request('terminalInput', { ...this.args, text });
+  }
+  async resize(cols: number, rows: number) {
+    this.revision();
+    await this.client.request('terminalResize', { ...this.args, cols, rows });
+  }
+  /** Answers a context read with the result read at `revision`. */
+  async answer(call: string, revision: number, result: JsonObject) {
     this.revision();
     if (call !== this.stream.call || !this.stream.turn) throw new Error('Unknown assistant call.');
-    return this.replay((await this.client.request('toolResult', { ...this.args, turn: this.stream.turn, call, summary })).events);
+    return this.replay((await this.client.request('toolResult', { ...this.args, turn: this.stream.turn, call, revision, result })).events);
   }
-  async resolve(proposal: string, decision: 'accept' | 'reject') {
+  /**
+   * Reports how the page settled a proposal. An accepted proposal has already been applied at `revision`, the
+   * revision it was made against; the document's current revision has moved past it.
+   */
+  async resolve(proposal: string, decision: Decision, revision: number, detail = '') {
     if (proposal !== this.stream.proposal || !this.stream.turn) throw new Error('Unknown proposal.');
-    return this.replay((await this.client.request('resolve', { ...this.args, turn: this.stream.turn, proposal, decision, revision: this.revision() })).events);
+    return this.replay((await this.client.request('resolve', { ...this.args, turn: this.stream.turn, proposal, decision, revision,
+      detail: detail.slice(0, toolLimits.detailChars) })).events);
   }
   async cancel() {
     if (!this.stream.turn || this.closing) return [];

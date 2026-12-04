@@ -1,0 +1,20 @@
+[
+  { "target": "sql", "tool": "read_sql_context", "input": {}, "error": null },
+  { "target": "sql", "tool": "read_sql_context", "input": { "all": true }, "error": "invalid_input: input.all: not allowed" },
+  { "target": "console", "tool": "read_sql_context", "input": {}, "error": "unknown_tool" },
+  { "target": "sql", "tool": "run_sql", "input": { "sql": "DROP TABLE t" }, "error": "unknown_tool" },
+  { "target": "sql", "tool": "propose_sql_edit", "input": { "summary": "x", "replacement": "" }, "error": null },
+  { "target": "sql", "tool": "propose_sql_edit", "input": { "summary": "", "replacement": "SELECT 1" }, "error": "invalid_input: input.summary: must not be empty" },
+  { "target": "sql", "tool": "propose_sql_edit", "input": { "summary": "x" }, "error": "invalid_input: input.replacement: required" },
+  { "target": "sql", "tool": "propose_sql_edit", "input": { "summary": "x", "replacement": 1 }, "error": "invalid_input: input.replacement: expected string" },
+  { "target": "sql", "tool": "propose_new_query", "input": { "summary": "x", "title": "Report", "sql": "SELECT 1" }, "error": null },
+  { "target": "console", "tool": "propose_console_input", "input": { "summary": "x", "sql": "SELECT 1" }, "error": null },
+  { "target": "console", "tool": "propose_console_input", "input": { "summary": "x", "sql": "SELECT 1", "run": true }, "error": "invalid_input: input.run: not allowed" },
+  { "target": "model", "tool": "propose_model_changes", "input": { "summary": "x", "operations": [] }, "error": "invalid_input: input.operations: at least 1 items" },
+  { "target": "model", "tool": "propose_model_changes", "input": { "summary": "x", "operations": [ { "op": "drop_schema", "schemaId": "s" } ] }, "error": "invalid_input: input.operations[0]: matches no allowed form" },
+  { "target": "model", "tool": "propose_model_changes", "input": { "summary": "x", "operations": [ { "op": "add_table", "ref": "1bad", "schemaId": "s", "name": "t", "columns": [ { "name": "id", "typeId": "int" } ] } ] }, "error": "invalid_input: input.operations[0].ref: invalid format" },
+  { "target": "model", "tool": "propose_model_changes", "input": { "summary": "x", "operations": [ { "op": "add_table", "ref": "t", "schemaId": "s", "name": "t", "columns": [ { "name": "id", "typeId": "int", "params": { "length": 1.5 } } ] } ] }, "error": "invalid_input: input.operations[0].columns[0].params.length: matches no allowed form" },
+  { "target": "model", "tool": "propose_model_changes", "input": { "summary": "x", "operations": [ { "op": "place_table", "diagramId": "d", "table": "t", "x": 1e9, "y": 0 } ] }, "error": "invalid_input: input.operations[0].x: at most 100000" },
+  { "target": "model", "tool": "propose_model_changes", "input": { "summary": "x", "operations": [ { "op": "add_foreign_key", "child": "a", "parent": "b", "name": "fk", "columns": [ { "child": "c1", "parent": "p1" }, { "child": "c2", "parent": "p2" } ] } ] }, "error": null },
+  { "target": "model", "tool": "propose_model_changes", "input": { "summary": "x", "operations": [ { "op": "update_column", "table": "t", "column": "c", "notNull": "yes" } ] }, "error": "invalid_input: input.operations[0].notNull: expected boolean" }
+]

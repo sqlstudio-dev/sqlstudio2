@@ -31,6 +31,7 @@ $devPort = 5173
 $devUrl = "http://127.0.0.1:$devPort"
 $server = $null
 $previousUrl = $env:ENDLESS_CONTROL_WEB_URL
+$previousAssistantPython = $env:ENDLESS_ASSISTANT_PYTHON
 
 function Test-DevServer {
     try {
@@ -73,6 +74,11 @@ try {
     if ($NativeExecutable) {
         if (-not (Test-Path -LiteralPath $NativeExecutable)) { throw "Native executable is missing: $NativeExecutable" }
         $env:ENDLESS_CONTROL_WEB_URL = $devUrl
+        $relativePython = if ($IsWindows) { 'backend/.venv/Scripts/python.exe' } else { 'backend/.venv/bin/python' }
+        $assistantPython = Join-Path $workspacePath $relativePython
+        if (-not $previousAssistantPython -and (Test-Path -LiteralPath $assistantPython)) {
+            $env:ENDLESS_ASSISTANT_PYTHON = $assistantPython
+        }
         $nativeProcess = Start-Process -FilePath $NativeExecutable -WorkingDirectory $workspacePath -PassThru
         Write-Host "Native app started (PID $($nativeProcess.Id)), using $devUrl with hot reload." -ForegroundColor Green
     }
@@ -83,4 +89,7 @@ catch {
     if ($null -ne $server -and -not $server.HasExited) { Stop-Process -Id $server.Id -ErrorAction SilentlyContinue }
     throw
 }
-finally { $env:ENDLESS_CONTROL_WEB_URL = $previousUrl }
+finally {
+    $env:ENDLESS_CONTROL_WEB_URL = $previousUrl
+    $env:ENDLESS_ASSISTANT_PYTHON = $previousAssistantPython
+}

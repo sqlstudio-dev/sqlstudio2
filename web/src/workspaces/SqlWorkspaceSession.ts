@@ -99,18 +99,29 @@ export class SqlWorkspaceSession {
     this.#selections.set(id, { from: range.from, to: range.to });
   };
 
-  sharedSql(workspace: string) {
-    const doc = this.#state.documents.find(item => item.id === this.#state.activeDocumentId);
-    if (doc?.kind !== 'query' || this.#state.kind !== 'editor') return null;
-    const selection = this.#selections.get(doc.id);
-    const range = selection && selection.from !== selection.to ? selection : { from: 0, to: doc.sql.length };
-    const binding = this.assistantTarget(workspace, doc.id);
-    return { binding, title: doc.title, sql: doc.sql.slice(range.from, range.to), revision: doc.editRevision,
-      replace: (replacement: string) => {
-        if (binding.revision() !== doc.editRevision) return false;
-        this.setSql(doc.sql.slice(0, range.from) + replacement + doc.sql.slice(range.to), doc.id);
-        return true;
-      } };
+  /** The last known selection of a query document; a caret has `from === to`. */
+  selectionOf(id: string): { from: number; to: number } {
+    return this.#selections.get(id) ?? { from: 0, to: 0 };
+  }
+
+  // Editors showing this workspace's documents. A change made through one joins that document's undo history.
+  readonly #editors = new Set<(documentId: string, from: number, to: number, text: string) => boolean>();
+  /** Registers an editor that can apply a range change to the document it shows; returns its removal. */
+  readonly attachEditor = (apply: (documentId: string, from: number, to: number, text: string) => boolean): (() => void) => {
+    this.#editors.add(apply);
+    return () => { this.#editors.delete(apply); };
+  };
+
+  /**
+   * Replaces `from`–`to` of a query document as one undoable edit: through its editor when it is shown, else through the
+   * document state (the editor records it in that document's history when it is shown again). Never runs anything.
+   */
+  replaceText(documentId: string, from: number, to: number, text: string): boolean {
+    const document = this.#state.documents.find(item => item.id === documentId);
+    if (this.#disposed || document?.kind !== 'query' || from < 0 || to > document.sql.length || from > to) return false;
+    for (const apply of this.#editors) if (apply(documentId, from, to, text)) return true;
+    this.setSql(document.sql.slice(0, from) + text + document.sql.slice(to), documentId);
+    return true;
   }
 
   assistantTarget(workspace: string, document: string): TargetBinding {

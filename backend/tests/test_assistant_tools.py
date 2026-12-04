@@ -1,0 +1,53 @@
+import json
+import unittest
+from pathlib import Path
+
+from assistant_tools import CATALOG, KINDS, LIMITS, TOOLS, ToolError, check_call, codex_tools, encoded_size, problem, tools_for
+
+FIXTURE = Path(__file__).resolve().parents[2] / "tests/fixtures/assistant-tool-inputs.json"
+
+
+class ToolCatalogTests(unittest.TestCase):
+    def test_every_target_reads_context_and_offers_a_proposal(self) -> None:
+        for kind in KINDS:
+            with self.subTest(kind=kind):
+                kinds = {tool.kind for tool in tools_for(kind)}
+                self.assertEqual(kinds, {"read", "proposal"})
+                self.assertTrue(CATALOG["instructions"][kind])
+                self.assertEqual([tool["name"] for tool in codex_tools(kind)], [tool.name for tool in tools_for(kind)])
+
+    def test_every_tool_documents_errors_and_has_a_valid_bounded_example(self) -> None:
+        for item in CATALOG["tools"]:
+            with self.subTest(tool=item["name"]):
+                self.assertTrue(item["errors"])
+                self.assertIsNone(problem(item["inputSchema"], item["example"]))
+                self.assertLessEqual(encoded_size(item["example"]), LIMITS["changeBytes"])
+                self.assertIs(item["inputSchema"].get("additionalProperties"), False)
+
+    def test_shared_inputs_fixture(self) -> None:
+        for case in json.loads(FIXTURE.read_text(encoding="utf-8")):
+            with self.subTest(tool=case["tool"], input=case["input"]):
+                if case["error"] is None:
+                    self.assertEqual(check_call(case["target"], case["tool"], case["input"]).name, case["tool"])
+                else:
+                    with self.assertRaises(ToolError) as raised:
+                        check_call(case["target"], case["tool"], case["input"])
+                    self.assertTrue(str(raised.exception).startswith(case["error"]), str(raised.exception))
+
+    def test_oversized_and_deeply_nested_input_is_refused(self) -> None:
+        operation = {"op": "add_table", "ref": "t", "schemaId": "s", "name": "t",
+                     "columns": [{"name": f"c{i}", "typeId": "varchar", "comment": "x" * 1000} for i in range(40)]}
+        with self.assertRaisesRegex(ToolError, "too large"):
+            check_call("model", "propose_model_changes", {"summary": "x", "operations": [operation]})
+        nested: object = "x"
+        for _ in range(20):
+            nested = {"a": nested}
+        recursive: dict = {"type": "object"}
+        recursive["additionalProperties"] = recursive
+        self.assertIn("nested too deeply", problem(recursive, nested) or "")
+        self.assertEqual(problem(TOOLS["propose_sql_edit"].schema, {"summary": "x", "replacement": True}),
+                         "input.replacement: expected string")
+
+
+if __name__ == "__main__":
+    unittest.main()

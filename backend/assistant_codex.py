@@ -18,6 +18,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from assistant_tools import codex_tools, instructions
+
 
 Message = dict[str, Any]
 DISABLED = ("shell_tool", "unified_exec", "image_generation", "multi_agent", "multi_agent_v2",
@@ -85,16 +87,6 @@ def account_state(account: Message) -> str:
             and identity.get("type") == "chatgpt" and identity.get("planType") in SUBSCRIPTIONS):
         return "ready"
     return "unsupported_account"
-
-
-def tools_for(kind: str) -> list[Message]:
-    def tool(name: str, description: str, properties: Message) -> Message:
-        return {"type": "function", "name": name, "description": description,
-                "inputSchema": {"type": "object", "properties": properties, "required": list(properties),
-                                "additionalProperties": False}}
-    return [tool("read_summary", f"Read the shared {kind} selection from the bound editor document.", {}),
-            tool("propose_replacement", f"Show the user a proposed replacement for the shared {kind} selection.",
-                 {"replacement": {"type": "string", "maxLength": 4096}})]
 
 
 class CodexProcess:
@@ -275,10 +267,9 @@ class CodexProcess:
             raise CodexError("unsafe_configuration")
         reply = self.call("thread/start", {
             "cwd": self.directory.name, "ephemeral": True, "sandbox": "read-only", "approvalPolicy": "never",
-            "modelProvider": "openai", "allowProviderModelFallback": False, "dynamicTools": tools_for(kind),
+            "modelProvider": "openai", "allowProviderModelFallback": False, "dynamicTools": codex_tools(kind),
             "environments": [], "runtimeWorkspaceRoots": [],
-            "developerInstructions": "Use read_summary for the shared selection. Offer edits via propose_replacement. "
-                                     "The editor displays proposals for review. You cannot run SQL or edit files.",
+            "developerInstructions": instructions(kind),
         })
         if (reply.get("modelProvider") != "openai" or reply.get("sandbox", {}).get("type") != "readOnly"
                 or reply.get("sandbox", {}).get("networkAccess") is not False

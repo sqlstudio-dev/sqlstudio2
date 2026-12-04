@@ -38,6 +38,8 @@ export interface CodeEditorHandle {
   replace: (text: string, whole: boolean) => void;
   text: () => string;
   selection: () => { from: number; to: number };
+  /** Replaces `from`–`to` of `documentId` as one undoable change, when that document is the one shown; else false. */
+  applyChange: (documentId: string, from: number, to: number, text: string) => boolean;
   hasFocus: () => boolean;
 }
 
@@ -156,6 +158,13 @@ export function CodeEditor({ ref, documentId, documentIds, value, label, setting
       return main ? { from: main.from, to: main.to } : { from: 0, to: 0 };
     },
     hasFocus: () => view.current?.hasFocus ?? false,
+    applyChange: (id, from, to, text) => {
+      const editor = view.current;
+      if (!editor || shownDocument.current !== id || to > editor.state.doc.length) return false;
+      editor.dispatch({ changes: { from, to, insert: text }, selection: { anchor: from, head: from + text.length },
+        scrollIntoView: true, userEvent: 'input.assistant' });
+      return true;
+    },
   }), []);
 
   return <div ref={host} className="code-editor" data-testid="sql-code-editor" />;

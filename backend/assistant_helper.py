@@ -18,10 +18,13 @@ from uuid import uuid4
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 from assistant_codex import CodexError, CodexProcess
+from assistant_claude import ClaudeError, ClaudeTerminal, availability as claude_availability
+from assistant_tools import CATALOG, LIMITS, TOOLS, ToolError, check_call, encoded_size, tools_for
 
 
 MAX_BYTES = 65536
 MAX_SESSIONS = 16
+DECISIONS = ("accept", "reject", "stale", "invalid")
 ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 Message = dict[str, Any]
 
@@ -72,6 +75,7 @@ class Session:
     proposal: str | None = None
     base: int = 0
     process: CodexProcess | None = None
+    claude: ClaudeTerminal | None = None
     thread: str = ""
     rpc_id: str | int | None = None
 
@@ -86,6 +90,18 @@ class Session:
         return event
 
     def poll(self) -> list[Message]:
+        if self.claude:
+            output = self.claude.output()
+            events = [self.event("terminal.output", text=output)] if output else []
+            pending = self.claude.tools.current()
+            if self.turn and (pending is None or self.turn != pending.id):
+                events.append(self.finish("cancelled"))
+            if pending and not self.turn:
+                # Each MCP call is one editor turn; the MCP endpoint validated it against the catalog.
+                self.turn = pending.id
+                events.append(self.event("turn.started", turn=self.turn))
+                events.append(self.request(pending.name, pending.arguments, pending.id))
+            return events
         proc = self.process
         if not proc:
             return []
@@ -115,18 +131,28 @@ class Session:
                     raise CodexError("provider_overflow")
                 return [self.event("text.delta", turn=self.turn, text=delta)]
             if method == "item/tool/call":
-                tool, arguments = params.get("tool"), params.get("arguments")
-                if self.rpc_id is None and not params.get("namespace"):
-                    if tool == "read_summary" and arguments == {}:
-                        self.call, self.rpc_id = uuid4().hex, msg["id"]
-                        return [self.event("tool.request", turn=self.turn, call=self.call, tool=tool, revision=self.base)]
-                    if (tool == "propose_replacement" and isinstance(arguments, dict) and set(arguments) == {"replacement"}
-                            and isinstance(arguments["replacement"], str) and len(arguments["replacement"]) <= 4096):
-                        self.proposal, self.rpc_id = uuid4().hex, msg["id"]
-                        return [self.event("proposal", turn=self.turn, proposal=self.proposal,
-                                           summary=arguments["replacement"], revision=self.base)]
-                proc.send({"id": msg["id"], "error": {"code": -32602, "message": "Unknown or busy editor tool"}})
+                if self.rpc_id is not None or params.get("namespace"):
+                    proc.send({"id": msg["id"], "error": {"code": -32602, "message": "Editor tool busy"}})
+                    continue
+                arguments = params.get("arguments")
+                try:
+                    tool = check_call(self.target.kind, params.get("tool"), arguments)
+                except ToolError as error:
+                    # The model learns why its call was refused and can correct it within the turn.
+                    self.rpc_id = msg["id"]
+                    self.respond(str(error), False)
+                    continue
+                self.rpc_id = msg["id"]
+                return [self.request(tool.name, arguments)]
         return []
+
+    def request(self, tool: str, arguments: Message, ident: str | None = None) -> Message:
+        """The editor event for a validated tool call: a context read to answer, or a proposal to review."""
+        if TOOLS[tool].kind == "read":
+            self.call = ident or uuid4().hex
+            return self.event("tool.request", turn=self.turn, call=self.call, tool=tool, revision=self.base, input=arguments)
+        self.proposal = ident or uuid4().hex
+        return self.event("proposal", turn=self.turn, proposal=self.proposal, tool=tool, revision=self.base, change=arguments)
 
     def respond(self, text: str, success: bool) -> None:
         if self.process is not None:
@@ -172,6 +198,8 @@ class Service:
         for session in self.sessions.values():
             if session.process:
                 session.process.close()
+            if session.claude:
+                session.claude.close()
         self.sessions.clear()
         if self.account:
             self.account.close()
@@ -193,13 +221,14 @@ class Service:
                 if self.account:
                     self.account.close()
                     self.account = None
-            response["providers"] = [{"id": "codex", "state": state}, {"id": "claude", "state": "unavailable"}]
+            response["providers"] = [{"id": "codex", "state": state}, {"id": "claude", "state": claude_availability()}]
             if "fixture" in self.providers:
                 response["providers"].append({"id": "fixture", "state": "ready"})
         elif op in ("signIn", "open"):
-            fields(args, "provider", *(["target"] if op == "open" else []))
+            claude_open = op == "open" and isinstance(args, dict) and args.get("provider") == "claude"
+            fields(args, "provider", *(["target"] if op == "open" else []), *(["revision"] if claude_open else []))
             provider = args["provider"]
-            if provider not in self.providers or provider == "claude":
+            if provider not in self.providers or (provider == "claude" and op == "signIn"):
                 raise ProtocolError("provider_unavailable")
             if op == "signIn" and provider == "codex":
                 self.account_process().login()
@@ -208,9 +237,10 @@ class Service:
                 if len(self.sessions) >= MAX_SESSIONS:
                     raise ProtocolError("session_limit")
                 session = Session(target, uuid4().hex)
+                if provider == "claude":
+                    session.base = revision(args["revision"])
+                    session.claude = ClaudeTerminal(target.kind)
                 if provider == "codex":
-                    if target.kind != "sql":
-                        raise ProtocolError("unsupported_target")
                     session.process = CodexProcess()
                     try:
                         session.thread = identifier(session.process.open_thread(target.kind))
@@ -225,7 +255,9 @@ class Service:
 
     def session_command(self, op: object, args: object) -> list[Message]:
         params = {"start": ("revision", "prompt"), "cancel": ("turn",), "close": (), "poll": (),
-                  "toolResult": ("turn", "call", "summary"), "resolve": ("turn", "proposal", "decision", "revision")}
+                  "toolResult": ("turn", "call", "revision", "result"),
+                  "resolve": ("turn", "proposal", "decision", "revision", "detail"),
+                  "terminalInput": ("text",), "terminalResize": ("cols", "rows")}
         if not isinstance(op, str) or op not in params:
             raise ProtocolError("unknown_operation")
         args = fields(args, "session", "target", *params[op])
@@ -237,10 +269,28 @@ class Service:
             del self.sessions[session.id]
             if session.process:
                 session.process.close()
+            if session.claude:
+                session.claude.close()
             return events + [session.event("session.closed")]
         if op == "poll":
             return session.poll()
+        if op in ("terminalInput", "terminalResize"):
+            if not session.claude:
+                raise ProtocolError("unknown_operation")
+            if op == "terminalInput":
+                text = args["text"]
+                if not isinstance(text, str) or not 1 <= len(text) <= 4096:
+                    raise ProtocolError("bad_input")
+                session.claude.terminal.write(text)
+            else:
+                cols, rows = args["cols"], args["rows"]
+                if type(cols) is not int or type(rows) is not int or not (2 <= cols <= 500 and 2 <= rows <= 200):
+                    raise ProtocolError("bad_size")
+                session.claude.terminal.resize(cols, rows)
+            return []
         if op == "start":
+            if session.claude:
+                raise ProtocolError("use_terminal")
             if session.turn:
                 raise ProtocolError("turn_busy")
             if not isinstance(args["prompt"], str) or not 0 < len(args["prompt"]) <= 4096:
@@ -254,35 +304,54 @@ class Service:
                                               "input": [{"type": "text", "text": args["prompt"]}]})
                 session.turn = identifier(result["turn"]["id"])
                 return [session.event("turn.started", turn=session.turn)]
-            session.turn, session.call = uuid4().hex, uuid4().hex
-            return [session.event("turn.started", turn=session.turn),
-                    session.event("tool.request", turn=session.turn, call=session.call, tool="read_summary", revision=session.base)]
+            # The test provider reads its target's context, then proposes the catalog example for that target.
+            session.turn = uuid4().hex
+            read = next(tool for tool in tools_for(session.target.kind) if tool.kind == "read")
+            return [session.event("turn.started", turn=session.turn), session.request(read.name, {})]
         if identifier(args["turn"]) != session.turn:
             raise ProtocolError("unknown_turn")
         if op == "cancel":
+            if session.claude:
+                raise ProtocolError("use_terminal")
             return session.interrupt()
         if op == "toolResult":
             if identifier(args["call"]) != session.call:
                 raise ProtocolError("unknown_call")
-            if not isinstance(args["summary"], str) or len(args["summary"]) > 4096:
+            result = args["result"]
+            if not isinstance(result, dict) or encoded_size(result) > LIMITS["resultBytes"]:
                 raise ProtocolError("bad_result")
+            # Later proposals are checked against the revision this context was read at.
+            session.base = revision(args["revision"])
             session.call = None
+            text, success = json.dumps(result, separators=(",", ":")), "error" not in result
+            if session.claude:
+                if not session.claude.tools.answer(args["call"], text, success):
+                    return [session.finish("cancelled")]
+                return [session.event("tool.answered", turn=session.turn, call=args["call"]), session.finish("completed")]
             if session.process:
-                session.respond(args["summary"], True)
+                session.respond(text, success)
                 return [session.event("tool.answered", turn=session.turn, call=args["call"])]
-            session.proposal = uuid4().hex
-            return [session.event("proposal", turn=session.turn, proposal=session.proposal, revision=session.base,
-                                  summary="Fixture edit for the bound document")]
+            example = next(item["example"] for item in CATALOG["tools"]
+                           if item["kind"] == "proposal" and session.target.kind in item["targets"])
+            proposal = next(tool for tool in tools_for(session.target.kind) if tool.kind == "proposal")
+            return [session.event("tool.answered", turn=session.turn, call=args["call"]), session.request(proposal.name, example)]
         if identifier(args["proposal"]) != session.proposal:
             raise ProtocolError("unknown_proposal")
-        decision = args["decision"]
+        decision, detail = args["decision"], args["detail"]
         current = revision(args["revision"])
-        if decision not in ("accept", "reject"):
+        if decision not in DECISIONS:
             raise ProtocolError("bad_decision")
-        outcome = "stale" if decision == "accept" and current != session.base else decision
+        if not isinstance(detail, str) or len(detail) > LIMITS["detailChars"]:
+            raise ProtocolError("bad_detail")
+        # The page applies an accepted proposal itself, only at the revision the proposal was made against.
+        if decision == "accept" and current != session.base:
+            raise ProtocolError("stale_revision")
+        text, outcome = json.dumps({"outcome": decision, "detail": detail}), decision
+        if session.claude and not session.claude.tools.answer(args["proposal"], text, outcome == "accept"):
+            return [session.finish("cancelled")]
         resolved = session.event("proposal.resolved", turn=session.turn, proposal=session.proposal, outcome=outcome)
         if session.process:
-            session.respond(outcome, outcome == "accept")
+            session.respond(text, outcome == "accept")
             session.proposal = None
             return [resolved]
         return [resolved, session.finish("completed")]
@@ -323,7 +392,7 @@ def _read_requests(source: BinaryIO, sink: BinaryIO, service: Service, worker: T
                 reply = {"id": request_id, "pending": True}
             else:
                 reply = service.handle(request)
-        except (ProtocolError, CodexError) as error:
+        except (ProtocolError, CodexError, ClaudeError) as error:
             reply = {"id": request_id, "error": str(error)}
         except (OSError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
             reply = {"id": request_id, "error": "provider_failed"}

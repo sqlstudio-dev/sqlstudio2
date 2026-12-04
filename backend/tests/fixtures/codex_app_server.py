@@ -16,9 +16,12 @@ def main(scenario: str) -> None:
         if method == "initialized":
             continue
         if method is None:
-            if msg["id"] == "read" and msg["result"]["contentItems"][0]["text"] == "select 1":
+            if msg["id"] == "bad":
+                result = msg["result"]
+                assert result["success"] is False and result["contentItems"][0]["text"].startswith("unknown_tool")
+            if msg["id"] == "read" and json.loads(msg["result"]["contentItems"][0]["text"]) == {"sql": "select 1"}:
                 emit(id="edit", method="item/tool/call", params={"threadId": "thread", "turnId": "turn1",
-                     "callId": "two", "tool": "propose_replacement", "arguments": {"replacement": "SELECT 1;"}})
+                     "callId": "two", "tool": "propose_sql_edit", "arguments": {"summary": "Uppercase", "replacement": "SELECT 1;"}})
             elif msg["id"] == "edit":
                 emit(method="item/agentMessage/delta", params={"threadId": "thread", "turnId": "turn1", "delta": "Reviewed."})
                 emit(method="turn/completed", params={"threadId": "thread", "turn": {"id": "turn1", "status": "completed"}})
@@ -41,7 +44,8 @@ def main(scenario: str) -> None:
             result = {"data": [{}] if scenario == "external" else [], "nextCursor": None}
         elif method == "thread/start":
             assert params["environments"] == [] and params["ephemeral"] and not params["allowProviderModelFallback"]
-            assert {tool["name"] for tool in params["dynamicTools"]} == {"read_summary", "propose_replacement"}
+            assert {tool["name"] for tool in params["dynamicTools"]} == {"read_sql_context", "propose_sql_edit", "propose_new_query"}
+            assert params["developerInstructions"].startswith("You assist with one SQL Editor")
             result = {"thread": {"id": "thread"}, "modelProvider": "openai", "approvalPolicy": "never",
                       "runtimeWorkspaceRoots": [], "sandbox": {"type": "readOnly", "networkAccess": False}}
         elif method == "turn/start":
@@ -60,8 +64,11 @@ def main(scenario: str) -> None:
         if method == "turn/start" and scenario == "exit":
             return
         if method == "turn/start" and turn == 1:
+            # A refused call is answered with the reason and does not reach the editor.
+            emit(id="bad", method="item/tool/call", params={"threadId": "thread", "turnId": "turn1",
+                 "callId": "zero", "tool": "run_sql", "arguments": {"sql": "DROP TABLE t"}})
             emit(id="read", method="item/tool/call", params={"threadId": "thread", "turnId": "turn1",
-                 "callId": "one", "tool": "read_summary", "arguments": {}})
+                 "callId": "one", "tool": "read_sql_context", "arguments": {}})
 
 
 if __name__ == "__main__":
