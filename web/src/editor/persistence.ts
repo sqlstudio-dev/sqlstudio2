@@ -51,8 +51,13 @@ export interface EditorSettings {
   showWhitespace: boolean;
   /** Row limit of Select Rows and table double clicks. */
   previewLimit: number;
+  /** Database Modeling: whether a model view opens with snap to grid on. */
+  snapToGrid: boolean;
+  /** Database Modeling: whether a model view opens showing relationship names. */
+  relationshipNames: boolean;
 }
-export const defaultEditorSettings: EditorSettings = { wordWrap: false, minimap: false, fontSize: 13, showWhitespace: false, previewLimit: DEFAULT_PREVIEW_LIMIT };
+export const defaultEditorSettings: EditorSettings = { wordWrap: false, minimap: false, fontSize: 13, showWhitespace: false, previewLimit: DEFAULT_PREVIEW_LIMIT,
+  snapToGrid: false, relationshipNames: false };
 export const FONT_SIZES = { min: 10, max: 24 } as const;
 const SETTINGS_KEY = 'endless.editor.settings';
 
@@ -62,6 +67,7 @@ function sanitize(value: Partial<EditorSettings> | null): EditorSettings {
     typeof number === 'number' && Number.isFinite(number) ? Math.min(max, Math.max(min, Math.round(number))) : fallback;
   return {
     wordWrap: settings.wordWrap === true, minimap: settings.minimap === true, showWhitespace: settings.showWhitespace === true,
+    snapToGrid: settings.snapToGrid === true, relationshipNames: settings.relationshipNames === true,
     fontSize: integer(settings.fontSize, FONT_SIZES.min, FONT_SIZES.max, defaultEditorSettings.fontSize),
     previewLimit: integer(settings.previewLimit, 1, 1_000_000, DEFAULT_PREVIEW_LIMIT),
   };

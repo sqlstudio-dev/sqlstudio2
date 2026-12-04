@@ -29,13 +29,17 @@ import { modelTarget } from './assistant/modelTarget';
 import type { AgentTarget } from './assistant/targets';
 import { consoleTarget, sqlEditorTarget } from './assistant/workspaceTargets';
 import { ConnectionsHome } from './components/connections/ConnectionsHome';
+import { MenuBar, type Commands, type Menu } from './components/MenuBar';
+import { SettingsDialog } from './components/settings/SettingsDialog';
 import { ModelingIcon } from './components/modeling/ModelingIcon';
 import { WorkspaceTabs, MANAGEMENT_TAB, panelElementId, tabElementId } from './components/workspace/WorkspaceTabs';
 import { WorkspaceView } from './components/workspace/WorkspaceView';
+import { updateEditorSettings, useEditorSettings } from './editor/persistence';
 import { useConnections } from './hooks/useConnections';
 import { useWorkspaceActions, useWorkspaceTabs } from './hooks/useWorkspaces';
 import { tabLabels } from './models/workspace';
 import { useModeling } from './modeling/ModelingContext';
+import { isModelDirty } from './modeling/modelingReducer';
 import { pluginFor } from './reducers/connectionsReducer';
 import { activeQueryDocument } from './reducers/sqlWorkspaceReducer';
 import { dialectFor } from './sql/dialects';
@@ -45,6 +49,17 @@ type Area = 'connections' | 'modeling';
 // The Modeling screens load the first time Modeling is shown.
 const ModelingWorkspace = lazy(() => import('./components/modeling/ModelingWorkspace').then((module) => ({ default: module.ModelingWorkspace })));
 const AREA_KEY = 'endless.workspace.area';
+/** The application menus; App supplies each command's state. The SQL editor and model views keep their own key bindings. */
+const MENUS: readonly Menu[] = [
+  { label: 'File', items: [{ label: 'New Query', command: 'new-query' }, 'separator', { label: 'Save Model', command: 'save-model', shortcut: 'Ctrl+S' }] },
+  { label: 'Edit', items: [{ label: 'Settings…', command: 'settings', shortcut: 'Ctrl+,' }] },
+  { label: 'View', items: [
+    { label: 'Connections', command: 'show-connections' }, { label: 'Database Modeling', command: 'show-modeling' },
+    { label: 'Agents', command: 'toggle-agents', check: true }, 'separator',
+    { label: 'Word Wrap', command: 'word-wrap', check: true }, { label: 'Minimap', command: 'minimap', check: true },
+    { label: 'Show Whitespace', command: 'show-whitespace', check: true },
+  ] },
+];
 const storedArea = (): Area => { try { return localStorage.getItem(AREA_KEY) === 'modeling' ? 'modeling' : 'connections'; } catch { return 'connections'; } };
 
 export default function App() {
@@ -58,6 +73,17 @@ export default function App() {
   const [agents, setAgents] = useState<'never' | 'shown' | 'hidden'>('never');
   const { state: { plugins } } = useConnections();
   useEffect(() => { try { localStorage.setItem(AREA_KEY, area); } catch { /* the area is only a convenience */ } }, [area]);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+  const editorSettings = useEditorSettings();
+  // Ctrl/Cmd+, opens Settings from anywhere, as in other desktop editors.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key === ',') { event.preventDefault(); setSettingsOpen(true); }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
   const modeling = useModeling();
   const model = modeling.state.tabs.find((tab) => tab.key === modeling.state.activeKey);
   // What a newly opened agent works on: the shown query document, console or model. Open agents keep their own target.
@@ -81,9 +107,31 @@ export default function App() {
       subscribe: workspace ? workspace.session.subscribe : () => () => undefined,
     };
   }, [area, active, session, label, plugins, modelKey, modelName, modeling.actions]);
+  const commands = useMemo<Commands>(() => {
+    const queryWorkspace = area === 'connections' && active?.tool === 'sql-editor' ? session : undefined;
+    const openModel = area === 'modeling' ? model : undefined;
+    const toggle = (key: 'wordWrap' | 'minimap' | 'showWhitespace') =>
+      ({ enabled: true, checked: editorSettings[key], run: () => updateEditorSettings({ [key]: !editorSettings[key] }) });
+    return {
+      'new-query': { enabled: Boolean(queryWorkspace), run: () => { queryWorkspace?.openDocument(); } },
+      'save-model': { enabled: Boolean(openModel && isModelDirty(openModel)), run: () => {
+        if (openModel) void modeling.actions.save(openModel.key).then(error => setNotice(error));
+      } },
+      settings: { enabled: true, run: () => setSettingsOpen(true) },
+      'show-connections': { enabled: true, run: () => { setArea('connections'); workspaces.showManagement(); } },
+      'show-modeling': { enabled: true, run: () => setArea('modeling') },
+      'toggle-agents': { enabled: true, checked: agents === 'shown', run: () => setAgents(agents === 'shown' ? 'hidden' : 'shown') },
+      'word-wrap': toggle('wordWrap'), minimap: toggle('minimap'), 'show-whitespace': toggle('showWhitespace'),
+    };
+  }, [area, active, session, model, modeling.actions, workspaces, agents, editorSettings]);
   const showConnections = () => { if (area === 'connections') workspaces.showManagement(); else setArea('connections'); };
 
-  return <div className="app-shell">
+  return <div className="app-frame">
+    <MenuBar menus={MENUS} commands={commands} />
+    {notice && <div className="app-notice" role="alert"><span>{notice}</span>
+      <button type="button" className="secondary-button" onClick={() => setNotice(null)}>Dismiss</button></div>}
+    {settingsOpen && <SettingsDialog onClose={() => setSettingsOpen(false)} />}
+    <div className="app-shell">
     <aside className="activity-rail" aria-label="Workspace">
       <div className="app-brand" role="img" aria-label="Endless Editor" title="Endless Editor"><InfinityIcon size={24} strokeWidth={2.25} aria-hidden="true" /></div>
       <div className="rail-divider" />
@@ -116,5 +164,6 @@ export default function App() {
         : <div className="workspace-panel" role="tabpanel" id={panelElementId(MANAGEMENT_TAB)} aria-labelledby={tabElementId(MANAGEMENT_TAB)}><ConnectionsHome /></div>}
     </section>}
     {agents !== 'never' && <AgentsPanel open={agents === 'shown'} current={current} onHide={() => setAgents('hidden')} />}
+    </div>
   </div>;
 }

@@ -30,6 +30,7 @@ import {
 } from 'lucide-react';
 import type { ModelDiagram, ModelDocument, ModelEngine } from '../../models/modeling';
 import { useConnections } from '../../hooks/useConnections';
+import { getEditorSettings } from '../../editor/persistence';
 import { useModeling } from '../../modeling/ModelingContext';
 import {
   addDiagram, addSchema, modelCounts, removeDiagram, removeSchema, renameDiagram, renameSchema, setDefaultSchema, updateInfo, type CommandResult,
@@ -108,8 +109,9 @@ function ModelWorkspace({ tab, engines, onCloseRequest }: { tab: ModelTab; engin
   const [tool, setToolState] = useState<CanvasTool>('select');
   const [relateMode, setRelateMode] = useState<RelateMode>({ kind: '1:N', identifying: false, useExisting: false });
   const [relatePick, setRelatePick] = useState<string | null>(null);
-  const [snap, setSnap] = useState(false);
-  const [showLabels, setShowLabels] = useState(false);
+  // Each view starts from the Settings defaults; the toolbar toggles change only this view.
+  const [snap, setSnap] = useState(() => getEditorSettings().snapToGrid);
+  const [showLabels, setShowLabels] = useState(() => getEditorSettings().relationshipNames);
   const [selected, setSelected] = useState<string[]>([]);
   const [designing, setDesigning] = useState<Designing | null>(null);
   const [deleting, setDeleting] = useState<string | null>(null);

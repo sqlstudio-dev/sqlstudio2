@@ -96,6 +96,31 @@ describe('Connections home', () => {
     expect(screen.getByRole('tab', { name: 'Console: test' }).getAttribute('aria-selected')).toBe('true');
   });
 
+  it('opens Settings from the Edit menu and with Ctrl+comma, and toggles editor options from the View menu', async () => {
+    mount();
+    await screen.findByRole('button', { name: 'Open test' });
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Edit' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /Settings/ }));
+    expect(screen.getByRole('dialog', { name: 'Settings' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(screen.queryByRole('dialog', { name: 'Settings' })).toBeNull();
+    fireEvent.keyDown(window, { key: ',', ctrlKey: true });
+    expect(screen.getByRole('dialog', { name: 'Settings' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+
+    fireEvent.click(screen.getByRole('menuitem', { name: 'View' }));
+    const wrap = screen.getByRole('menuitemcheckbox', { name: 'Word Wrap' });
+    expect(wrap.getAttribute('aria-checked')).toBe('false');
+    fireEvent.click(wrap);
+    fireEvent.click(screen.getByRole('menuitem', { name: 'View' }));
+    expect(screen.getByRole('menuitemcheckbox', { name: 'Word Wrap' }).getAttribute('aria-checked')).toBe('true');
+    fireEvent.click(screen.getByRole('menuitemcheckbox', { name: 'Word Wrap' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'File' }));
+    // No SQL Editor or model is shown: their commands are unavailable.
+    expect(screen.getByRole('menuitem', { name: 'New Query' }).getAttribute('aria-disabled')).toBe('true');
+    expect(screen.getByRole('menuitem', { name: /Save Model/ }).getAttribute('aria-disabled')).toBe('true');
+  });
+
   it('groups tiles by engine with watermarks, adds a connection, imports XML, and removes tiles', async () => {
     mount();
     const mysql = within(await screen.findByRole('region', { name: 'MySQL connections' }));

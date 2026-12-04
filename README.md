@@ -266,6 +266,21 @@ Open http://127.0.0.1:5173. Backend CORS permits localhost and 127.0.0.1 on port
 - backend/app/services/sql_executor.py executes SQL in a worker thread, consumes every result, caps retained rows, and normalizes errors through the session's plugin. backend/app/models/responses.py handles request models and JSON-safe cell values.
 - web/src/timeseries/ is the framework-free time-series core: detection, timestamp parsing, dataset building/merging, downsampling, statistics, preference persistence, and the `useLiveQuery` controller. web/src/components/timeseries/ renders the result tabs, uPlot chart, live toolbar, series configuration, and statistics panel.
 
+### Menu and Settings
+
+A menu bar runs along the top of the window, in the browser and in the desktop hosts:
+- **File:** **New Query** opens a query in the shown SQL Editor. **Save Model** saves the shown model (Ctrl+S in the model view).
+- **Edit:** **Settings…** (Ctrl+, from anywhere) opens the Settings dialog.
+- **View:** switches between Connections and Database Modeling, shows or hides the Agents panel, and toggles the SQL editor's Word Wrap, Minimap and Show Whitespace.
+
+Menus work with the mouse or the keyboard: Enter, Space or Down opens a menu, the arrow keys move between items and menus, and Escape closes.
+
+The Settings dialog groups settings by category, with a search field. Changes are a draft until **Apply** or **OK**; **Cancel** or Escape discards them, and **Reset to Defaults** sets the shown settings back as a draft. Invalid values are marked and not saved.
+- **SQL Editor:** font size, word wrap, minimap, whitespace and the Select Rows limit.
+- **Database Modeling:** whether a model view opens with snap to grid and relationship names on. The view's toolbar still changes them for that view.
+
+Settings are kept in the browser profile under `endless.editor.settings`. The fields are defined once in `web/src/settings/settingsSchema.ts`.
+
 ### SQL Editor and schema explorer
 
 A SQL Editor tab holds query documents (`Query 1`, `Query 2`, …) that share the tab's own database session. The editor is
