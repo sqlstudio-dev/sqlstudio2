@@ -114,6 +114,8 @@ For transport tests, `ENDLESS_ASSISTANT_TEST_PROVIDER=1` enables a deterministic
 
 The standard backend suite also tests Codex over a scripted app-server pipe. To run the separate subscription acceptance test, sign in with a designated test account in the desktop app and set `ENDLESS_CODEX_LIVE_TEST=1` for the test process. From `backend/`, run the virtual environment's Python with `-m unittest discover -s tests -p test_assistant_codex.py -v`. The live case shares a synthetic `select 1;`, reviews the proposed edit, and interrupts a second turn.
 
+For Claude Code, set `ENDLESS_CLAUDE_LIVE_TEST=1` and run `-m unittest tests.test_assistant_claude.SubscriptionAcceptance -v` from `backend/`. It uses the Claude Code sign-in of the machine for one short turn. Claude reads a synthetic model over the editor's MCP endpoint and proposes a rename, which the test rejects; it then checks that closing the session leaves no Claude process. Claude Code works in an empty folder of the Endless Editor profile (`EndlessEditor/claude/workspace` under Local App Data on Windows), so its folder-trust question appears only the first time. If that folder is not empty, a session uses a fresh private folder instead and Claude asks again.
+
 ### Windows
 
 Requires the .NET 10 SDK and the Microsoft Edge WebView2 Runtime.

@@ -83,11 +83,16 @@ The SQL, console and model tests confirm that no SQL execution or database sessi
 
 **Verification (simulated, Windows 11, 2026-12-04).**
 - Frontend: typecheck, production build and 229 unit tests pass. `web/tests/agents-panel.test.tsx` drives the panel against a scripted host that holds Codex and Claude sessions at once. It covers both providers on one query, where applying one proposal makes the other stale and the agent is told. It also covers different documents, switching documents mid-turn, stopping one provider while the other keeps polling, and hiding the panel without ending sessions. Further cases: an unreachable database (edits still apply, nothing executes), a closed workspace, a model closed with a proposal pending (nothing applied or reported), the opt-in console sample, keyboard tabs and the resizer, and the standalone-browser message.
-- Backend: 135 unittest cases run, 11 skipped as opt-in, including the shared contract fixture and the tool-input fixture. `test_native_terminal_input_output_resize_and_exit` fails on Windows because the ConPTY child still holds its temporary directory at cleanup. That is a test teardown issue in milestone 3, not a product failure.
+- Backend: 137 unittest cases pass, 12 skipped as opt-in, including the shared contract fixture and the tool-input fixture. Closing a Windows Claude terminal now waits until the process tree has exited, so no terminal outlives its session.
 - Windows host: `dotnet run --project hosts/windows.tests/HostTests.csproj` passes, including two real helper processes that cannot answer each other's calls. The host project builds with .NET SDK 10.0.403 and copies the helper and tool catalog.
 
 **Runtime versions and setup.** Codex CLI 0.173.0 or newer, signed in with a ChatGPT subscription through the dedicated Endless Editor profile. Claude Code 2.1.334 or newer, signed in inside its terminal. Python 3.10 or newer for the helper (3.14.4 tested), with `pywinpty` on Windows. The available tools are those in `backend/assistant_tools.json`, per target.
 
-**Not yet verified (live).** Opt-in subscription sessions (`ENDLESS_CODEX_LIVE_TEST=1` and a signed-in Claude Code) were not run for milestones 4 and 5. Neither was a manual run of the installed desktop app with both providers. macOS build and launch, and Linux launch, remain unverified. The release check below is pending.
+**Live results (Windows 11, 2026-12-04).**
+- **Claude Code 2.1.334, Claude Pro subscription:** `ENDLESS_CLAUDE_LIVE_TEST=1` passes through the real helper. Claude called `read_model` over the session's MCP endpoint, proposed `rename_table t1 → products` with `propose_model_changes`, and received the rejection. Closing the session left no Claude process.
+- The live runs found that every terminal opened in a new random folder, so Claude Code asked to trust a folder for every tab, and its default answer exits. Terminals now share one empty folder of the profile, so the question comes once. A second run confirmed it was not asked again.
+- **Codex CLI 0.173.0:** the Endless Editor profile is signed in but reports `quota_reached`, so `ENDLESS_CODEX_LIVE_TEST=1` could not run; it remains to be run after the limit resets.
+
+**Not yet verified.** A manual run of the installed desktop app with both providers (the release check below), macOS build and launch, and Linux launch.
 
 **Release check.** Demonstrate Codex alone, Claude Code alone and both open at once in the desktop app. Capture one SQL diff and one offline model proposal. Verify that accepted edits survive save/reopen, rejected edits leave the document intact, and closing the application leaves no agent process running.

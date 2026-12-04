@@ -10,11 +10,13 @@ import signal
 import struct
 import subprocess
 import sys
+import time
 import tempfile
 from contextlib import ExitStack
 from pathlib import Path
 
 from assistant_claude_mcp import EditorTools
+from assistant_codex import profile_dir
 from assistant_tools import instructions
 
 if os.name == "nt":
@@ -96,7 +98,13 @@ class WindowsTerminal:
             raise ClaudeError("claude_exited") from error
 
     def close(self) -> None:
+        # Closing the job kills the tree, but asynchronously: wait until Claude has exited, so no agent process
+        # outlives its session and its working directory can be removed.
         self.job.close()
+        deadline = time.monotonic() + 3
+        while self.pty.isalive() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.pty.cancel_io()
 
 
 class UnixTerminal:
@@ -151,13 +159,28 @@ class UnixTerminal:
             self.child.wait(timeout=2)
 
 
+def workspace(private: Path) -> Path:
+    """Claude's working directory: a stable, empty folder of the Endless Editor profile, so Claude Code asks to trust it
+    once rather than for every terminal. Anything placed there (a CLAUDE.md, say) would become context Claude reads, so a
+    non-empty folder is not used; the session then works in a fresh private folder instead."""
+    stable = profile_dir().parent / "claude" / "workspace"
+    try:
+        stable.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not any(stable.iterdir()):
+            return stable
+    except OSError:
+        pass
+    fresh = private / "workspace"
+    fresh.mkdir()
+    return fresh
+
+
 class ClaudeTerminal:
     def __init__(self, kind: str) -> None:
         binary = runtime()
         with ExitStack() as stack:
             directory = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="endless-claude-")))
-            cwd = directory / "workspace"
-            cwd.mkdir()
+            cwd = workspace(directory)
             self.tools = EditorTools(kind)
             stack.callback(self.tools.close)
             config = directory / "editor-mcp.json"
