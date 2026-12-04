@@ -18,17 +18,26 @@ export const providerLabels = {
   unsafe_configuration: 'Codex could not isolate the editor tools. Check the Endless Editor Codex configuration.',
   claude_missing: 'Install the Claude Code CLI, then check again.',
   claude_incompatible: 'Update Claude Code to 2.1.334 or newer.',
-  claude_pty_missing: 'Set ENDLESS_ASSISTANT_PYTHON to a Python environment with the backend requirements installed.',
+  claude_models_unavailable: 'Claude Code did not list its models.',
+  claude_signed_out: 'Sign in to Claude Code with your Claude account.',
 };
+/** Why a turn failed, as the helper reports it. */
+export const failureReasons = ['quota_reached', 'provider_failed', 'bad_model', 'claude_signed_out', 'claude_billing', 'claude_overloaded', 'claude_max_turns'] as const;
+export type FailureReason = typeof failureReasons[number];
 export interface ProviderInfo { id: Provider; state: keyof typeof providerLabels }
 export interface SessionArgs { session: string; target: Target }
+/** A model the provider offers the signed-in account, as the provider reports it (Codex model/list, Claude Code initialize). */
+export interface ModelInfo { id: string; name: string; description?: string; efforts?: string[]; defaultEffort?: string; isDefault?: boolean }
+/** The composer's model and reasoning effort; an empty choice lets the provider decide. */
+export interface ModelChoice { model?: string; effort?: string }
+export const isModelId = (v: unknown): v is string => typeof v === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:/[\]-]{0,99}$/.test(v);
+export const isEffort = (v: unknown): v is string => typeof v === 'string' && /^[a-z]{1,20}$/.test(v);
 export interface Commands {
   providers: Record<string, never>;
   signIn: { provider: Provider };
-  open: { provider: Provider; target: Target; revision?: number };
-  terminalInput: SessionArgs & { text: string };
-  terminalResize: SessionArgs & { cols: number; rows: number };
-  start: SessionArgs & { revision: number; prompt: string };
+  open: { provider: Provider; target: Target; revision?: number } & ModelChoice;
+  models: { provider: Provider };
+  start: SessionArgs & { revision: number; prompt: string } & ModelChoice;
   cancel: SessionArgs & { turn: string };
   close: SessionArgs;
   poll: SessionArgs;
@@ -37,7 +46,6 @@ export interface Commands {
   resolve: SessionArgs & { turn: string; proposal: string; decision: Decision; revision: number; detail: string };
 }
 type EventBody =
-  | { type: 'terminal.output'; text: string }
   | { type: 'session.opened'; target: Target; provider: Provider }
   | { type: 'turn.started'; turn: string }
   | { type: 'text.delta'; turn: string; text: string }
@@ -45,10 +53,10 @@ type EventBody =
   | { type: 'tool.request'; turn: string; call: string; tool: ReadTool; revision: number; input: JsonObject }
   | { type: 'proposal'; turn: string; proposal: string; revision: number; change: ProposalChange }
   | { type: 'proposal.resolved'; turn: string; proposal: string; outcome: Decision }
-  | { type: 'turn.completed'; turn: string; status: 'completed' | 'cancelled' | 'failed'; reason?: 'quota_reached' | 'provider_failed' }
+  | { type: 'turn.completed'; turn: string; status: 'completed' | 'cancelled' | 'failed'; reason?: FailureReason }
   | { type: 'session.closed' };
 export type AgentEvent = EventBody & { session: string; seq: number };
-export interface Reply { id: string; events: AgentEvent[]; providers?: ProviderInfo[] }
+export interface Reply { id: string; events: AgentEvent[]; providers?: ProviderInfo[]; models?: ModelInfo[] }
 
 const decisions: readonly unknown[] = ['accept', 'reject', 'stale', 'invalid'] satisfies Decision[];
 const record = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -62,7 +70,6 @@ function event(v: unknown): v is AgentEvent {
   if (!record(v) || !id(v.session) || !count(v.seq) || !v.seq) return false;
   if (v.type === 'session.opened') return target(v.target) && provider(v.provider);
   if (v.type === 'session.closed') return true;
-  if (v.type === 'terminal.output') return typeof v.text === 'string' && v.text.length <= 8192;
   if (!id(v.turn)) return false;
   switch (v.type) {
     case 'turn.started': return true;
@@ -72,7 +79,7 @@ function event(v: unknown): v is AgentEvent {
     case 'proposal': return id(v.proposal) && count(v.revision) && parseChange(v.tool, v.change) !== null;
     case 'proposal.resolved': return id(v.proposal) && decisions.includes(v.outcome);
     case 'turn.completed': return v.status === 'completed' || v.status === 'cancelled' ||
-      (v.status === 'failed' && (v.reason === 'quota_reached' || v.reason === 'provider_failed'));
+      (v.status === 'failed' && (failureReasons as readonly unknown[]).includes(v.reason));
     default: return false;
   }
 }
@@ -87,7 +94,21 @@ export function parseReply(line: string, requestId: string): Reply {
     p => record(p) && provider(p.id) && typeof p.state === 'string' && Object.hasOwn(providerLabels, p.state)))) throw new Error('Invalid provider status.');
   // A proposal arrives as its tool's raw input; consumers get the typed change.
   const events = value.events.map(e => e.type === 'proposal' ? { ...e, change: parseChange((e as { tool?: unknown }).tool, e.change)! } : e);
-  return { id: requestId, events, providers: value.providers as ProviderInfo[] | undefined };
+  return { id: requestId, events, providers: value.providers as ProviderInfo[] | undefined, ...(value.models !== undefined && { models: parseModels(value.models) }) };
+}
+
+/** The well-formed entries of a model list, at most 64; anything else is dropped rather than shown. */
+export function parseModels(value: unknown): ModelInfo[] {
+  if (!Array.isArray(value)) throw new Error('Invalid model list.');
+  const text = (v: unknown, limit: number) => typeof v === 'string' && v.length <= limit;
+  return value.filter(m => record(m) && isModelId(m.id) && text(m.name, 100) && (m.description === undefined || text(m.description, 200))
+    && (m.efforts === undefined || Array.isArray(m.efforts) && m.efforts.length <= 10 && m.efforts.every(isEffort))
+    && (m.defaultEffort === undefined || isEffort(m.defaultEffort)) && (m.isDefault === undefined || typeof m.isDefault === 'boolean'))
+    .slice(0, 64).map(m => {
+      const { id, name, description, efforts, defaultEffort, isDefault } = m as unknown as ModelInfo;
+      return { id, name, ...(description && { description }), ...(efforts?.length && { efforts }),
+        ...(defaultEffort && efforts?.includes(defaultEffort) && { defaultEffort }), ...(isDefault && { isDefault }) };
+    });
 }
 
 /** Once a gap is detected, subsequent tool events cannot be acted on. */
@@ -115,7 +136,6 @@ export class SessionStream {
   private advance(e: AgentEvent): boolean {
     if (!this.sequence || e.type === 'session.opened') return !this.sequence && e.type === 'session.opened';
     if (e.type === 'session.closed') { this.closed = true; return !this.turn; }
-    if (e.type === 'terminal.output') return true;
     if (e.type === 'turn.started') {
       if (this.turn) return false;
       this.turn = e.turn;

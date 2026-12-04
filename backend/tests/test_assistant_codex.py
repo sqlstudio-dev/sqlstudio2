@@ -60,11 +60,25 @@ class CodexAdapterTests(unittest.TestCase):
                                    decision="accept", revision=7, detail="")["events"][0]["outcome"], "accept")
         self.assertEqual(self.next_event(args)["text"], "Reviewed.")
         self.assertEqual(self.next_event(args)["status"], "completed")
-        second = self.send("start", **args, prompt="Stop me", revision=8)["events"][0]
+        second = self.send("start", **args, prompt="Stop me", revision=8, model="gpt-test", effort="high")["events"][0]
         self.assertEqual(self.send("cancel", **args, turn=second["turn"])["events"][0]["status"], "cancelled")
         self.send("close", **args)
         self.assertIsNotNone(process.child.poll())
         self.assertFalse(Path(process.directory.name).exists())
+
+    def test_lists_the_account_models_across_pages_and_validates_a_choice(self) -> None:
+        models = self.send("models", provider="codex")["models"]
+        self.assertEqual(models, [
+            {"id": "gpt-test", "name": "GPT Test", "description": "Fast", "efforts": ["medium", "high"], "defaultEffort": "medium",
+             "isDefault": True},
+            {"id": "gpt-old", "name": "GPT Old"}])
+        session = self.send("open", target=self.target, provider="codex")["events"][0]["session"]
+        args = {"session": session, "target": self.target}
+        for bad in ({"model": "no spaces"}, {"effort": "HIGH"}, {"model": 5}):
+            with self.assertRaises(ValueError):
+                self.send("start", **args, prompt="Hi", revision=1, **bad)
+        with self.assertRaises(ValueError):
+            self.send("start", **args, prompt="Hi", revision=1, temperature=1)
 
     def test_provider_login_rechecks_account(self) -> None:
         self.scenario = "login"

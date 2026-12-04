@@ -258,6 +258,23 @@ class CodexProcess:
         if not webbrowser.open(url):
             raise CodexError("login_failed")
 
+    def models(self) -> list[Message]:
+        """The picker's models for the signed-in ChatGPT account (model/list without hidden ones), following its pages."""
+        models: list[Message] = []
+        cursor: str | None = None
+        for _ in range(10):
+            page = self.call("model/list", {"includeHidden": False, **({"cursor": cursor} if cursor else {})})
+            for model in page.get("data") or []:
+                if isinstance(model, dict) and not model.get("hidden"):
+                    efforts = [e.get("reasoningEffort") for e in model.get("supportedReasoningEfforts") or [] if isinstance(e, dict)]
+                    models.append({"id": model.get("model") or model.get("id"), "name": model.get("displayName"),
+                                   "description": model.get("description"), "efforts": efforts,
+                                   "defaultEffort": model.get("defaultReasoningEffort"), "isDefault": model.get("isDefault") is True})
+            cursor = page.get("nextCursor")
+            if not isinstance(cursor, str) or not cursor or len(models) >= 64:
+                break
+        return models
+
     def open_thread(self, kind: str) -> str:
         state = self.status()
         if state != "ready":

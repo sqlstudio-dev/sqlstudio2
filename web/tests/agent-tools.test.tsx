@@ -83,18 +83,17 @@ function codexBridge(target: TargetBinding['target'], script: (requests: { op: s
   return requests;
 }
 
-/** The Agents panel with one Codex tab opened on `target`. */
+/** The Agents panel showing `target`, with Codex ready; the first message starts a conversation about it. */
 async function openCodex(target: AgentTarget) {
-  const view = render(<AgentsPanel open current={{ describe: () => target.title, resolve: () => target, subscribe: () => () => undefined }} onHide={() => undefined} />);
-  const open = await screen.findByRole('button', { name: 'Open Codex' });
-  await waitFor(() => expect(open).toHaveProperty('disabled', false));
-  fireEvent.click(open);
+  const view = render(<AgentsPanel open current={{ describe: () => target.title, key: () => 'target', resolve: () => target, subscribe: () => () => undefined }}
+    onHide={() => undefined} />);
+  await waitFor(() => expect(screen.getByLabelText('Message Codex')).toHaveProperty('disabled', false));
   return view;
 }
 
 const ask = async (prompt: string) => {
-  fireEvent.change(await screen.findByLabelText('Ask Codex'), { target: { value: prompt } });
-  fireEvent.click(screen.getByText('Send to Codex'));
+  fireEvent.change(screen.getByLabelText('Message Codex'), { target: { value: prompt } });
+  fireEvent.click(await waitFor(() => { const send = screen.getByRole('button', { name: 'Send' }); expect(send).toHaveProperty('disabled', false); return send; }));
 };
 
 describe('SQL Editor workflow', () => {

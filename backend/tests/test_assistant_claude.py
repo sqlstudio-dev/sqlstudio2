@@ -1,6 +1,7 @@
 import http.client
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -11,11 +12,11 @@ from unittest.mock import patch
 
 from pathlib import Path
 
-from assistant_claude import ClaudeError, UnixTerminal, WindowsTerminal, workspace
+from assistant_claude import ClaudeError, availability, workspace
 from assistant_claude_mcp import EditorTools
 from assistant_helper import ProtocolError, Service
-from assistant_tools import TOOLS
 
+FIXTURE = Path(__file__).parent / "fixtures/claude_stream.py"
 CHANGE = {"summary": "Describe products", "operations": [{"op": "rename_table", "table": "t1", "name": "products"}]}
 
 
@@ -37,64 +38,111 @@ class ClaudeIntegrationTests(unittest.TestCase):
         self.service = Service()
         self.addCleanup(self.service.close)
         self.target = {"kind": "model", "workspace": "modelTab", "document": "shop"}
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.log = Path(directory.name) / "claude.log"
+        patcher = patch.dict(os.environ, {"CLAUDE_FIXTURE_LOG": str(self.log)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def send(self, op: str, **args: object) -> list[dict]:
         return self.service.handle({"id": "test", "op": op, "args": args})["events"]
 
-    def open(self) -> tuple[dict, EditorTools]:
-        with patch("assistant_claude.runtime", return_value=sys.executable), patch(
-                "assistant_claude.WindowsTerminal" if os.name == "nt" else "assistant_claude.UnixTerminal") as pty:
-            pty.return_value.read.return_value = ""
-            opened = self.send("open", target=self.target, provider="claude", revision=3)[0]
-            args = {"session": opened["session"], "target": self.target}
-            argv = pty.call_args.args[0]
-            self.assertEqual(argv[argv.index("--tools") + 1], "")
-            self.assertIn("--strict-mcp-config", argv)
-            self.assertIn("--restricted", argv)
-            return args, self.service.sessions[opened["session"]].claude.tools
+    def logged(self) -> list:
+        return [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()] if self.log.exists() else []
 
-    def poll_event(self, args: dict, kind: str) -> dict:
-        deadline = time.monotonic() + 2
+    def open(self, **choice: str) -> tuple[dict, EditorTools]:
+        with patch("assistant_claude.command", return_value=[sys.executable, "-I", str(FIXTURE)]):
+            opened = self.send("open", target=self.target, provider="claude", revision=3, **choice)[0]
+        return {"session": opened["session"], "target": self.target}, self.service.sessions[opened["session"]].claude.tools
+
+    def until(self, args: dict, kind: str, seen: list[dict] | None = None) -> dict:
+        deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
             for event in self.send("poll", **args):
+                if seen is not None:
+                    seen.append(event)
                 if event["type"] == kind:
                     return event
             time.sleep(0.01)
         self.fail(f"Missing event {kind}")
 
-    def test_scoped_model_read_proposal_and_revision_check(self) -> None:
+    def test_chat_runs_the_cli_locked_down_with_only_the_targets_tools(self) -> None:
+        args, _ = self.open(model="sonnet", effort="high")
+        self.send("start", **args, prompt="hold", revision=3)
+        deadline = time.monotonic() + 10
+        while not self.logged() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        argv = self.logged()[0]
+        option = lambda name: argv[argv.index(name) + 1]
+        self.assertEqual((option("--input-format"), option("--output-format")), ("stream-json", "stream-json"))
+        self.assertEqual((option("--tools"), option("--setting-sources"), option("--permission-mode")), ("", "", "dontAsk"))
+        self.assertEqual(option("--allowedTools").split(","),
+                         sorted(f"mcp__endless_editor__{name}" for name in ("read_model", "read_model_types", "propose_model_changes")))
+        self.assertEqual(json.loads(option("--settings")), {"disableAllHooks": True})
+        self.assertEqual((option("--model"), option("--effort")), ("sonnet", "high"))
+        for flag in ("--strict-mcp-config", "--no-session-persistence", "--restricted", "-p"):
+            self.assertIn(flag, argv)
+        with self.assertRaises(ValueError):
+            self.send("open", target=self.target, provider="claude", revision=0, model="--dangerously-skip-permissions")
+
+    def test_turn_streams_text_reads_the_target_and_reviews_a_proposal(self) -> None:
         args, server = self.open()
-        other, second = self.open()
-        self.assertEqual(rpc(server, "initialize", {"protocolVersion": "2025-11-25"})[1]["result"]["protocolVersion"], "2025-11-25")
-        listed = rpc(server, "tools/list", {})[1]["result"]["tools"]
-        self.assertEqual([tool["name"] for tool in listed], ["read_model", "read_model_types", "propose_model_changes"])
-        self.assertEqual(listed[2]["inputSchema"], TOOLS["propose_model_changes"].schema)
-        self.assertEqual(rpc(second, "tools/list", {}, server.config["mcpServers"]["endless_editor"]["headers"]["Authorization"])[0], 403)
-        for name, arguments in (("read_model", {"target": "other"}), ("read_sql_context", {})):
-            refused = rpc(server, "tools/call", {"name": name, "arguments": arguments})[1]["result"]
-            self.assertTrue(refused["isError"])
+        started = self.send("start", **args, prompt="read", revision=3, model="haiku", effort="low")[0]
+        seen: list[dict] = []
+        request = self.until(args, "tool.request", seen)
+        self.assertEqual((request["turn"], request["tool"], request["revision"]), (started["turn"], "read_model", 3))
+        self.assertEqual("".join(e["text"] for e in seen if e["type"] == "text.delta"), "Reading.")
+        self.send("toolResult", **args, turn=request["turn"], call=request["call"], revision=5, result={"tables": ["shop.t1"]})
+        proposal = self.until(args, "proposal")
+        self.assertEqual((proposal["revision"], proposal["change"]["operations"][0]["name"]), (5, "products"))
+        with self.assertRaisesRegex(ProtocolError, "stale_revision"):
+            self.send("resolve", **args, turn=proposal["turn"], proposal=proposal["proposal"], decision="accept", revision=6, detail="")
+        resolved = self.send("resolve", **args, turn=proposal["turn"], proposal=proposal["proposal"], decision="accept", revision=5, detail="")
+        self.assertEqual([e["type"] for e in resolved], ["proposal.resolved"])
+        seen = []
+        done = self.until(args, "turn.completed", seen)
+        self.assertEqual(done["status"], "completed")
+        self.assertEqual("".join(e["text"] for e in seen if e["type"] == "text.delta"), "\n\nDone.")
+        log = self.logged()
+        self.assertIn({"subtype": "set_model", "model": "haiku"}, log)
+        self.assertIn({"subtype": "apply_flag_settings", "settings": {"effortLevel": "low"}}, log)
+        self.assertEqual(json.loads(next(e["read"] for e in log if isinstance(e, dict) and "read" in e)["content"][0]["text"]),
+                         {"tables": ["shop.t1"]})
+        self.assertEqual(json.loads(next(e["proposal"] for e in log if isinstance(e, dict) and "proposal" in e)["content"][0]["text"]),
+                         {"outcome": "accept", "detail": ""})
+        # The process keeps the conversation: a later message goes to the same Claude Code.
+        self.send("start", **args, prompt="fail", revision=5)
+        failed = self.until(args, "turn.completed")
+        self.assertEqual((failed["status"], failed["reason"]), ("failed", "quota_reached"))
+        self.assertEqual(len([e for e in self.logged() if isinstance(e, list)]), 1)
         self.assertIsNone(server.current())
+
+    def test_stop_interrupts_the_turn_and_calls_outside_a_turn_are_refused(self) -> None:
+        args, server = self.open()
         with ThreadPoolExecutor(max_workers=1) as pool:
-            read = pool.submit(rpc, server, "tools/call", {"name": "read_model", "arguments": {}})
-            event = self.poll_event(args, "tool.request")
-            self.assertEqual((event["tool"], event["input"], event["revision"]), ("read_model", {}, 3))
-            answer = {"turn": event["turn"], "call": event["call"], "revision": 5, "result": {"tables": ["shop.products"]}}
-            with self.assertRaises(ProtocolError):
-                self.send("toolResult", **other, **answer)
-            self.send("toolResult", **args, **answer)
-            self.assertEqual(json.loads(read.result()[1]["result"]["content"][0]["text"]), answer["result"])
-            for decision, revision in (("accept", 5), ("stale", 6)):
-                proposal = pool.submit(rpc, server, "tools/call", {"name": "propose_model_changes", "arguments": CHANGE})
-                event = self.poll_event(args, "proposal")
-                self.assertEqual((event["change"], event["revision"]), (CHANGE, 5))
-                with self.assertRaisesRegex(ProtocolError, "stale_revision"):
-                    self.send("resolve", **args, turn=event["turn"], proposal=event["proposal"], decision="accept",
-                              revision=6, detail="")
-                self.send("resolve", **args, turn=event["turn"], proposal=event["proposal"], decision=decision,
-                          revision=revision, detail="")
-                reply = proposal.result()[1]["result"]
-                self.assertEqual(json.loads(reply["content"][0]["text"]), {"outcome": decision, "detail": ""})
-                self.assertEqual(reply["isError"], decision != "accept")
+            early = pool.submit(rpc, server, "tools/call", {"name": "read_model", "arguments": {}})
+            deadline = time.monotonic() + 5
+            while not early.done() and time.monotonic() < deadline:
+                self.send("poll", **args)
+                time.sleep(0.01)
+            self.assertTrue(early.result()[1]["result"]["isError"])
+        turn = self.send("start", **args, prompt="wait", revision=3)[0]["turn"]
+        with self.assertRaisesRegex(ProtocolError, "turn_busy"):
+            self.send("start", **args, prompt="again", revision=3)
+        self.until(args, "text.delta")
+        stopped = self.send("cancel", **args, turn=turn)
+        self.assertEqual([(e["type"], e.get("status")) for e in stopped], [("turn.completed", "cancelled")])
+        self.assertIn({"subtype": "interrupt"}, self.logged())
+
+    def test_a_tool_the_editor_does_not_allow_fails_closed(self) -> None:
+        args, _ = self.open()
+        self.send("start", **args, prompt="shell", revision=3)
+        deadline = time.monotonic() + 10
+        with self.assertRaisesRegex(ClaudeError, "unsafe_configuration"):
+            while time.monotonic() < deadline:
+                self.send("poll", **args)
+                time.sleep(0.01)
 
     def test_close_releases_pending_call_and_preserves_codex_turn(self) -> None:
         sql = {**self.target, "kind": "sql"}
@@ -105,23 +153,64 @@ class ClaudeIntegrationTests(unittest.TestCase):
             session = self.send("open", target=sql, provider="codex")[0]["session"]
             self.send("start", target=sql, session=session, prompt="Review", revision=0)
             args, server = self.open()
+            self.send("start", **args, prompt="hold", revision=3)
+            chat = self.service.sessions[args["session"]].claude
             with ThreadPoolExecutor(max_workers=1) as pool:
                 proposal = pool.submit(rpc, server, "tools/call", {"name": "propose_model_changes", "arguments": CHANGE})
-                self.poll_event(args, "proposal")
-                self.send("close", **args)
+                self.until(args, "proposal")
+                closed = self.send("close", **args)
+                self.assertEqual([e["type"] for e in closed], ["turn.completed", "session.closed"])
                 self.assertTrue(proposal.result()[1]["result"]["isError"])
             with self.assertRaises(OSError):
                 rpc(server, "tools/list", {})
+            # No Claude Code process outlives its conversation.
+            self.assertIsNotNone(chat.child.poll())
             codex.return_value.close.assert_not_called()
             self.assertEqual(self.service.sessions[session].turn, "turn")
 
-    def test_missing_runtime_only_affects_claude(self) -> None:
+    def test_models_come_from_the_cli_initialize_response_without_a_prompt(self) -> None:
+        lines = [{"type": "system", "subtype": "init"}, "not json", {"type": "control_response", "response": {
+            "subtype": "success", "request_id": "models", "response": {"models": [
+                {"value": "default", "displayName": "Default (recommended)", "description": "Opus · Best", "supportsEffort": True,
+                 "supportedEffortLevels": ["low", "high"]},
+                {"value": "haiku", "displayName": "Haiku", "supportsEffort": False}]}}}]
+        stdout = b"\n".join(line.encode() if isinstance(line, str) else json.dumps(line).encode() for line in lines)
+        done = subprocess.CompletedProcess([], 0, stdout=stdout, stderr=b"")
+        with patch("assistant_claude.command", return_value=[sys.executable]), patch("assistant_claude.subprocess.run", return_value=done) as run:
+            models = self.service.handle({"id": "m", "op": "models", "args": {"provider": "claude"}})["models"]
+        sent = json.loads(run.call_args.kwargs["input"])
+        self.assertEqual(sent["request"], {"subtype": "initialize"})
+        self.assertIn("--tools", run.call_args.args[0])
+        self.assertEqual(models, [{"id": "default", "name": "Default (recommended)", "description": "Opus · Best", "efforts": ["low", "high"],
+                                   "isDefault": True}, {"id": "haiku", "name": "Haiku"}])
+        failed = subprocess.CompletedProcess([], 1, stdout=b"", stderr=b"")
+        with patch("assistant_claude.command", return_value=[sys.executable]), patch("assistant_claude.subprocess.run", return_value=failed):
+            with self.assertRaises(ClaudeError):
+                self.service.handle({"id": "m", "op": "models", "args": {"provider": "claude"}})
+
+    def test_missing_runtime_or_sign_in_only_affects_claude(self) -> None:
         with patch("assistant_claude.runtime", side_effect=ClaudeError("claude_missing")), patch("assistant_helper.CodexProcess") as codex:
             codex.return_value.status.return_value = "ready"
             states = self.service.handle({"id": "p", "op": "providers", "args": {}})["providers"]
             self.assertEqual(states, [{"id": "codex", "state": "ready"}, {"id": "claude", "state": "claude_missing"}])
+        for output, state in ((b'{"loggedIn": false}', "claude_signed_out"), (b"not json", "claude_signed_out"),
+                              (b'{"loggedIn": true, "authMethod": "claude.ai"}', "ready")):
+            status = subprocess.CompletedProcess([], 0, stdout=output, stderr=b"")
+            with patch("assistant_claude.runtime", return_value="claude"), patch("assistant_claude.subprocess.run", return_value=status) as run:
+                self.assertEqual(availability(), state)
+            self.assertEqual(run.call_args.args[0], ["claude", "auth", "status", "--json"])
 
-    def test_terminals_share_one_trusted_workspace_only_while_it_is_empty(self) -> None:
+    def test_sign_in_runs_claude_codes_own_login_once(self) -> None:
+        with patch("assistant_claude.runtime", return_value="claude"), patch("assistant_claude.subprocess.Popen") as popen:
+            popen.return_value.poll.return_value = None
+            self.service.handle({"id": "s", "op": "signIn", "args": {"provider": "claude"}})
+            self.service.handle({"id": "s", "op": "signIn", "args": {"provider": "claude"}})
+            popen.assert_called_once()
+            self.assertEqual(popen.call_args.args[0], ["claude", "auth", "login", "--claudeai"])
+            self.service.close()
+            popen.return_value.kill.assert_called_once()
+
+    def test_conversations_share_one_workspace_only_while_it_is_empty(self) -> None:
         with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as private:
             with patch("assistant_claude.profile_dir", return_value=Path(root) / "codex"):
                 stable = workspace(Path(private))
@@ -132,37 +221,15 @@ class ClaudeIntegrationTests(unittest.TestCase):
                 self.assertEqual(fresh, Path(private) / "workspace")
                 self.assertEqual(list(fresh.iterdir()), [])
 
-    def test_native_terminal_input_output_resize_and_exit(self) -> None:
-        script = 'import sys; print("ReaderReady", flush=True); print("Received=" + input(), flush=True); input()'
-        with tempfile.TemporaryDirectory() as cwd:
-            terminal = (WindowsTerminal if os.name == "nt" else UnixTerminal)([sys.executable, "-Ic", script], cwd, dict(os.environ))
-            try:
-                def until(marker: str) -> None:
-                    buffer = ""
-                    end = time.monotonic() + 5
-                    while marker not in buffer and time.monotonic() < end:
-                        buffer += terminal.read()
-                        time.sleep(0.01)
-                    self.assertIn(marker, buffer)
-                until("ReaderReady")
-                terminal.resize(100, 30)
-                terminal.write("hello\r")
-                until("Received=hello")
-            finally:
-                terminal.close()
-            # No terminal process outlives close(), so its working directory can be removed right away.
-            self.assertFalse(terminal.pty.isalive() if os.name == "nt" else terminal.child.poll() is None)
-
 
 @unittest.skipUnless(os.getenv("ENDLESS_CLAUDE_LIVE_TEST") == "1", "uses the signed-in Claude Code subscription of this machine")
 class SubscriptionAcceptance(unittest.TestCase):
-    """One real Claude Code turn: it reads a model over the editor's MCP endpoint and proposes a change for review."""
+    """One real Claude Code chat turn: it reads a model over the editor's MCP endpoint and proposes a change for review."""
 
     MODEL = {"model": {"name": "Shop", "engine": "mysql"}, "schemas": [{"id": "s1", "name": "shop", "tables": [
         {"id": "t1", "name": "items", "columns": [{"id": "c1", "name": "id", "typeId": "int", "primaryKey": True}]}]}]}
 
     def test_live_model_read_proposal_and_teardown(self) -> None:
-        import re
         service = Service()
         self.addCleanup(service.close)
         target = {"kind": "model", "workspace": "live", "document": "shop"}
@@ -171,15 +238,15 @@ class SubscriptionAcceptance(unittest.TestCase):
             return service.handle({"id": "live", "op": op, "args": args})["events"]
 
         session = send("open", provider="claude", target=target, revision=0)[0]["session"]
-        process = service.sessions[session].claude.terminal
+        chat = service.sessions[session].claude
         args = {"session": session, "target": target}
-        ansi = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07|\x1b[=>()][0-9A-Za-z]?")
-        screen, ready_at, asked, read, change = "", None, False, False, None
+        send("start", **args, revision=0, prompt="Call read_model, then propose_model_changes renaming table t1 to products. Nothing else.")
+        read, change, status, text = False, None, None, ""
         deadline = time.monotonic() + 180
-        while time.monotonic() < deadline and change is None:
+        while time.monotonic() < deadline and status is None:
             for event in send("poll", **args):
-                if event["type"] == "terminal.output":
-                    screen += ansi.sub("", event["text"]).replace(" ", "")
+                if event["type"] == "text.delta":
+                    text += event["text"]
                 elif event["type"] == "tool.request":
                     self.assertEqual(event["tool"], "read_model")
                     send("toolResult", **args, turn=event["turn"], call=event["call"], revision=0, result=self.MODEL)
@@ -188,22 +255,12 @@ class SubscriptionAcceptance(unittest.TestCase):
                     change = event["change"]
                     send("resolve", **args, turn=event["turn"], proposal=event["proposal"], decision="reject", revision=0,
                          detail="Live acceptance test: rejected on purpose.")
-            if ready_at is None and "trustthisfolder" in screen:
-                # Claude Code's own first-run question for the editor's empty workspace: answer Yes once.
-                time.sleep(1.5)
-                send("terminalInput", **args, text="\x1b[B")
-                time.sleep(1.5)
-                send("terminalInput", **args, text="\r")
-                ready_at = time.monotonic() + 8
-            elif ready_at is None and "ClaudeCodev" in screen:
-                ready_at = time.monotonic() + 8
-            if ready_at is not None and not asked and time.monotonic() > ready_at:
-                asked = True
-                send("terminalInput", **args, text="Call read_model, then propose_model_changes renaming table t1 to products. Nothing else.")
-                time.sleep(0.5)
-                send("terminalInput", **args, text="\r")
-            time.sleep(0.1)
+                elif event["type"] == "turn.completed":
+                    status = event["status"]
+            time.sleep(0.05)
         self.assertTrue(read)
         self.assertEqual(change and change["operations"], [{"op": "rename_table", "table": "t1", "name": "products"}])
+        self.assertEqual(status, "completed")
+        self.assertTrue(text.strip())
         send("close", **args)
-        self.assertFalse(process.pty.isalive() if os.name == "nt" else process.child.poll() is None)
+        self.assertIsNotNone(chat.child.poll())

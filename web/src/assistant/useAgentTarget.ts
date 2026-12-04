@@ -79,7 +79,7 @@ export function useAgentTarget(target: AgentTarget) {
       if (prepared.status === 'ready') setView({ id: entry.id, summary: entry.change.summary, state: 'ready', review: prepared.review });
       else await settle(entry, prepared.status, prepared.detail, 'review' in prepared ? prepared.review : undefined);
     } else if (event.type === 'turn.completed' || event.type === 'session.closed') {
-      // The provider gave up on its call (interrupt, timeout, closed terminal): nothing is left to apply.
+      // The provider gave up on its call (interrupt, timeout, closed conversation): nothing is left to apply.
       const entry = pending.current;
       if (entry) {
         pending.current = null;

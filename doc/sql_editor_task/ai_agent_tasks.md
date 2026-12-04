@@ -54,6 +54,8 @@ Reference checkout: `D:\develop\industry\mstitch`, inspected at `991d934`. Start
 
 **Verification.** Claude Code 2.1.334 rendered its onboarding in a real Windows ConPTY. An offline model-request probe with that CLI exposed the two editor MCP tools and no shell or file tools. Windows and Ubuntu PTY tests exercised input, output, resize and teardown. Loopback MCP and frontend tests cover scoped reads, proposal review, stale revisions, and closing Claude during a separate Codex turn. A live subscription conversation and native macOS launch remain unverified.
 
+**Change (2026-12-04).** At the user's request, the Claude Code tab is now a chat like mStitch's Assistant instead of a terminal. Each conversation runs the unmodified CLI in its stream-json print mode with the user's own Claude Code sign-in (`claude auth login --claudeai` from the tab when signed out), no built-in tools, no user settings, hooks or MCP servers, no saved session, and only the target's editor tools allowed. Endless Editor still never sees credentials and uses no SDK. This replaces the interactive-terminal requirement above. Review Anthropic's terms for running Claude Code this way on a consumer subscription before distribution. Verified with Claude Code 2.1.336 on a Claude Pro subscription: `ENDLESS_CLAUDE_LIVE_TEST=1` read a model over MCP, proposed the rename, completed the turn with a reply, and closing left no process.
+
 ### 4. Implement tools against existing editor commands
 
 | Target | Context the user can share | Proposed changes and integration points |
@@ -88,7 +90,7 @@ The SQL, console and model tests confirm that no SQL execution or database sessi
 
 **Runtime versions and setup.** Codex CLI 0.173.0 or newer, signed in with a ChatGPT subscription through the dedicated Endless Editor profile. Claude Code 2.1.334 or newer, signed in inside its terminal. Python 3.10 or newer for the helper (3.14.4 tested), with `pywinpty` on Windows. The available tools are those in `backend/assistant_tools.json`, per target.
 
-**Live results (Windows 11, 2026-12-04).**
+**Live results (Windows 11, 2026-12-04).** 
 - **Claude Code 2.1.334, Claude Pro subscription:** `ENDLESS_CLAUDE_LIVE_TEST=1` passes through the real helper. Claude called `read_model` over the session's MCP endpoint, proposed `rename_table t1 → products` with `propose_model_changes`, and received the rejection. Closing the session left no Claude process.
 - The live runs found that every terminal opened in a new random folder, so Claude Code asked to trust a folder for every tab, and its default answer exits. Terminals now share one empty folder of the profile, so the question comes once. A second run confirmed it was not asked again.
 - **Codex CLI 0.173.0:** the Endless Editor profile is signed in but reports `quota_reached`, so `ENDLESS_CODEX_LIVE_TEST=1` could not run; it remains to be run after the limit resets.

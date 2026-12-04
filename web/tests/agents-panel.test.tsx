@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { modelsApi } from '../src/api/modelsApi';
 import { sqlApi } from '../src/api/sqlApi';
-import { agentTabsReducer, initialAgentTabs, MAX_AGENT_TABS } from '../src/assistant/agentTabs';
+import { closeTab, DEFAULT_AGENT_PREFS, effectiveChoice, openTabs, readAgentPrefs, reopenTab } from '../src/assistant/agentTabs';
 import type { TargetBinding } from '../src/assistant/contract';
 import { modelTarget } from '../src/assistant/modelTarget';
 import type { AgentTarget } from '../src/assistant/targets';
@@ -15,12 +15,6 @@ import { mysqlDialect } from '../src/sql/dialects';
 import { SqlWorkspaceSession } from '../src/workspaces/SqlWorkspaceSession';
 import { FakeAgentHost, read, sqlEdit } from './support/fakeAgentHost';
 
-const terminal = vi.hoisted(() => ({ dispose: vi.fn() }));
-vi.mock('@xterm/xterm', () => ({ Terminal: class {
-  loadAddon() {} open() {} focus() {} resize() {} onResize() {} onData() {} write() {}
-  dispose = terminal.dispose;
-} }));
-vi.mock('@xterm/addon-fit', () => ({ FitAddon: class { proposeDimensions() { return { cols: 80, rows: 24 }; } } }));
 vi.mock('../src/api/sqlApi', () => ({ sqlApi: { createSession: vi.fn(), execute: vi.fn(), closeSession: vi.fn(), cancel: vi.fn(), metadata: vi.fn() } }));
 vi.mock('../src/api/modelsApi', () => ({ modelsApi: { designerCapabilities: vi.fn(), engineer: vi.fn() } }));
 
@@ -32,7 +26,7 @@ beforeEach(() => {
   vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
   vi.mocked(sqlApi.closeSession).mockResolvedValue(undefined);
 });
-afterEach(() => { vi.clearAllMocks(); vi.unstubAllGlobals(); });
+afterEach(() => { vi.clearAllMocks(); vi.unstubAllGlobals(); localStorage.clear(); });
 
 /** A SQL Editor workspace with two query documents, the first shown, nothing connected. */
 function workspace() {
@@ -42,6 +36,7 @@ function workspace() {
   session.activateDocument(orders);
   const current: CurrentTarget = {
     describe: () => { const id = session.getState().activeDocumentId; return session.getState().documents.find(item => item.id === id)?.title ?? null; },
+    key: () => `sql:w:${session.getState().activeDocumentId}`,
     resolve: () => sqlEditorTarget(session, session.getState().activeDocumentId, facts),
     subscribe: session.subscribe,
   };
@@ -50,29 +45,38 @@ function workspace() {
 }
 
 const panel = (current: CurrentTarget) => render(<AgentsPanel open current={current} onHide={() => undefined} />);
-const openAgent = async (name: 'Codex' | 'Claude Code') => {
-  const button = await screen.findByRole('button', { name: `Open ${name}` });
-  await waitFor(() => expect(button).toHaveProperty('disabled', false));
-  fireEvent.click(button);
-};
+/** A fixed current target, as App gives for a console or a model. */
+const fixed = (target: AgentTarget, key = 'x:1'): CurrentTarget => ({ describe: () => target.title, key: () => key, resolve: () => target, subscribe: () => () => undefined });
 const tab = (name: RegExp) => screen.getByRole('tab', { name });
 const inPanel = (name: RegExp) => within(document.getElementById(tab(name).getAttribute('aria-controls')!)!);
-const ask = async (prompt: string) => {
-  fireEvent.change(await screen.findByLabelText('Ask Codex'), { target: { value: prompt } });
-  fireEvent.click(screen.getByText('Send to Codex'));
+/** Sends a message from the provider tab's composer, once the provider is ready. */
+const ask = async (prompt: string, provider: 'Codex' | 'Claude Code' = 'Codex') => {
+  if (provider === 'Claude Code') fireEvent.click(tab(/Claude Code/));
+  const box = await waitFor(() => { const element = inPanel(new RegExp(provider)).getByLabelText(`Message ${provider}`); expect(element).toHaveProperty('disabled', false); return element; });
+  fireEvent.change(box, { target: { value: prompt } });
+  fireEvent.click(await waitFor(() => { const send = inPanel(new RegExp(provider)).getByRole('button', { name: 'Send' }); expect(send).toHaveProperty('disabled', false); return send; }));
 };
 
-describe('agent tabs', () => {
-  it('opens each conversation in its own tab, closes to the neighbour and bounds the count', () => {
-    const target = {} as AgentTarget;
-    let state = initialAgentTabs;
-    for (const id of ['a', 'b', 'c']) state = agentTabsReducer(state, { type: 'TAB_OPENED', tab: { id, provider: 'codex', target } });
-    state = agentTabsReducer(state, { type: 'TAB_ACTIVATED', id: 'b' });
-    state = agentTabsReducer(state, { type: 'STATUS_CHANGED', id: 'a', status: 'review' });
-    state = agentTabsReducer(state, { type: 'TAB_CLOSED', id: 'b' });
-    expect(state).toMatchObject({ activeId: 'c', tabs: [{ id: 'a', status: 'review' }, { id: 'c', status: 'idle' }] });
-    for (let index = 0; index < MAX_AGENT_TABS + 2; index += 1) state = agentTabsReducer(state, { type: 'TAB_OPENED', tab: { id: `x${index}`, provider: 'claude', target } });
-    expect(state.tabs).toHaveLength(MAX_AGENT_TABS);
+describe('agent tab preferences', () => {
+  it('keeps one tab open, reopens a closed one as the active tab, and drops damaged saved values', () => {
+    let prefs = closeTab(DEFAULT_AGENT_PREFS, 'codex');
+    expect(openTabs(prefs)).toEqual(['claude']);
+    expect(closeTab(prefs, 'claude')).toBe(prefs);
+    prefs = reopenTab(prefs, 'codex');
+    expect(prefs).toMatchObject({ closed: [], active: 'codex' });
+    localStorage.setItem('endless.agents.tabs', JSON.stringify({ version: 1, closed: ['claude', 'nope'], active: 'claude', autoApprove: 'yes',
+      choices: { codex: { model: 'gpt b', effort: 'high' }, claude: { model: 'sonnet' } } }));
+    expect(readAgentPrefs()).toEqual({ closed: ['claude'], active: 'claude', autoApprove: false, choices: { codex: { effort: 'high' }, claude: { model: 'sonnet' } } });
+    localStorage.setItem('endless.agents.tabs', '{');
+    expect(readAgentPrefs()).toEqual(DEFAULT_AGENT_PREFS);
+  });
+
+  it('sends only a choice the account still offers, and shows the provider default otherwise', () => {
+    const models = [{ id: 'a', name: 'A', efforts: ['low', 'high'], defaultEffort: 'low', isDefault: true }, { id: 'b', name: 'B' }];
+    expect(effectiveChoice(models, { model: 'b' })).toMatchObject({ model: { id: 'b' }, effort: undefined, send: { model: 'b' } });
+    expect(effectiveChoice(models, { model: 'gone', effort: 'high' })).toMatchObject({ model: { id: 'a' }, effort: 'high', send: { effort: 'high' } });
+    expect(effectiveChoice(models, { model: 'a', effort: 'max' })).toMatchObject({ effort: 'low', send: { model: 'a' } });
+    expect(effectiveChoice('failed', { model: 'a' })).toEqual({ model: undefined, effort: undefined, send: {} });
   });
 });
 
@@ -81,15 +85,15 @@ describe('Agents panel', () => {
     const { current, orders, sql } = workspace();
     const host = new FakeAgentHost().install()
       .script('codex', [[read('t', 'c', 0)], [sqlEdit('t', 'p', 0, 'SELECT 1')]])
-      .script('claude', [[{ type: 'turn.started', turn: 'u' }, read('u', 'k', 0)], [{ type: 'turn.started', turn: 'v' }, sqlEdit('v', 'q', 0, 'select 1 -- claude')]]);
+      .script('claude', [[read('t', 'k', 0)], [sqlEdit('t', 'q', 0, 'select 1 -- claude')]]);
     const view = panel(current);
     try {
-      await openAgent('Codex');
+      expect(screen.getAllByRole('tab').map(item => item.textContent)).toEqual(['CodexReady', 'Claude CodeReady']);
       await ask('Uppercase');
-      await screen.findByRole('button', { name: 'Apply to query' });
-      await openAgent('Claude Code');
-      expect(tab(/Codex · Orders/)).toBeTruthy();
-      expect(tab(/Claude Code · Orders/).getAttribute('aria-selected')).toBe('true');
+      await waitFor(() => inPanel(/Codex/).getByRole('button', { name: 'Apply to query' }));
+      await ask('Review', 'Claude Code');
+      expect(tab(/Claude Code/).getAttribute('aria-selected')).toBe('true');
+      expect(inPanel(/Claude Code/).getByText(/^Orders/, { selector: 'strong' })).toBeTruthy();
       await waitFor(() => expect(inPanel(/Claude Code/).getByRole('button', { name: 'Apply to query' })).toBeTruthy());
       // Both conversations stay mounted: Codex's proposal is still there while Claude's tab is shown.
       expect(inPanel(/Codex/).getByRole('button', { name: 'Apply to query', hidden: true })).toBeTruthy();
@@ -101,50 +105,49 @@ describe('Agents panel', () => {
       await waitFor(() => expect(host.calls('resolve', 'claude').map(call => call.args.decision)).toEqual(['stale']));
       expect(host.calls('resolve', 'codex').map(call => call.args)).toEqual([expect.objectContaining({ decision: 'accept', revision: 0 })]);
       expect(inPanel(/Claude Code/).getByText(/Outdated: the document changed/, { ignore: 'script' })).toBeTruthy();
-      expect(sql(orders)).toBe('SELECT 1;');
-      expect(terminal.dispose).not.toHaveBeenCalled();
       expect(sqlApi.execute).not.toHaveBeenCalled();
     } finally { view.unmount(); }
   });
 
-  it('keeps proposals on different documents independent and each tab on the document it was opened on', async () => {
+  it('keeps a conversation on the document it started on, and a new conversation takes the shown one', async () => {
     const { session, current, orders, customers, sql } = workspace();
     const host = new FakeAgentHost().install()
-      .script('codex', [[read('t', 'c', 0)], [], [], [sqlEdit('t', 'p', 0, 'SELECT 1')]])
-      .script('claude', [[{ type: 'turn.started', turn: 'u' }, read('u', 'k', 0)], [{ type: 'turn.started', turn: 'v' }, sqlEdit('v', 'q', 0, 'SELECT 2')]]);
+      .script('codex', [[read('t', 'c', 0)], [], [], [sqlEdit('t', 'p', 0, 'SELECT 1')], [{ type: 'turn.completed', turn: 't', status: 'completed' }]])
+      .script('codex', [[{ type: 'turn.completed', turn: 't', status: 'completed' }]]);
     const view = panel(current);
     try {
-      await openAgent('Codex');
       await ask('Uppercase');
       await waitFor(() => expect(host.calls('toolResult', 'codex')).toHaveLength(1));
-      // Switch documents mid-turn, then open Claude Code on the newly shown one.
+      // Switch documents mid-turn: the turn goes on with Orders, and sending waits for a switch back or a new conversation.
       act(() => session.activateDocument(customers));
-      await openAgent('Claude Code');
-      expect(tab(/Claude Code · Customers/)).toBeTruthy();
-      expect(tab(/Codex · Orders/)).toBeTruthy();
-      fireEvent.click(await waitFor(() => inPanel(/Claude Code/).getByRole('button', { name: 'Apply to query' })));
-      expect(sql(customers)).toBe('SELECT 2;');
-
-      fireEvent.click(tab(/Codex/));
       fireEvent.click(await waitFor(() => inPanel(/Codex/).getByRole('button', { name: 'Apply to query' })));
       expect(sql(orders)).toBe('SELECT 1;');
-      await waitFor(() => expect(host.calls('resolve').map(call => `${call.provider}:${call.args.decision}`).sort()).toEqual(['claude:accept', 'codex:accept']));
+      expect(sql(customers)).toBe('select 2;');
+      expect(inPanel(/Codex/).getByRole('note').textContent).toMatch(/^This conversation is about “Orders.*”\. Switch back to it, or start a new conversation about “Customers”\.$/);
+      fireEvent.change(inPanel(/Codex/).getByLabelText('Message Codex'), { target: { value: 'More' } });
+      await waitFor(() => expect(inPanel(/Codex/).getByRole('button', { name: 'Send' })).toHaveProperty('disabled', true));
+      fireEvent.click(await waitFor(() => { const button = inPanel(/Codex/).getByRole('button', { name: 'New conversation' }); expect(button).toHaveProperty('disabled', false); return button; }));
+      await waitFor(() => expect(host.calls('close', 'codex')).toHaveLength(1));
+      expect(inPanel(/Codex/).getByLabelText('Message Codex')).toHaveProperty('value', 'More');
+      await ask('More');
+      await waitFor(() => expect(host.calls('open', 'codex').map(call => (call.args.target as { document: string }).document)).toEqual([orders, customers]));
     } finally { view.unmount(); }
   });
 
-  it('stops one provider without disturbing the other, and hiding the panel keeps both running', async () => {
+  it('stops one provider without disturbing the other; hiding keeps both running; closing a tab ends its conversation', async () => {
     const { current } = workspace();
     const host = new FakeAgentHost().install().script('codex', []).script('claude', []);
     const hide = vi.fn();
     const view = render(<AgentsPanel open current={current} onHide={hide} />);
     try {
-      await openAgent('Codex');
       await ask('Think for a while');
-      await openAgent('Claude Code');
+      await ask('Think too', 'Claude Code');
       await waitFor(() => expect(host.calls('poll', 'claude').length).toBeGreaterThan(0));
       fireEvent.click(tab(/Codex/));
-      fireEvent.click(await screen.findByRole('button', { name: 'Stop' }));
-      expect(await screen.findByText(/Turn stopped/)).toBeTruthy();
+      // A working tab cannot be closed.
+      expect(screen.getByRole('button', { name: 'Close the Codex tab' }).getAttribute('aria-disabled')).toBe('true');
+      fireEvent.click(await waitFor(() => inPanel(/Codex/).getByRole('button', { name: 'Stop' })));
+      expect(await waitFor(() => inPanel(/Codex/).getByText('Stopped.'))).toBeTruthy();
       expect(host.calls('cancel').map(call => call.provider)).toEqual(['codex']);
       const polls = host.calls('poll', 'claude').length;
       await waitFor(() => expect(host.calls('poll', 'claude').length).toBeGreaterThan(polls));
@@ -157,9 +160,17 @@ describe('Agents panel', () => {
       view.rerender(<AgentsPanel open current={current} onHide={hide} />);
       expect(within(tab(/Codex/)).getByText('Stopped')).toBeTruthy();
 
-      fireEvent.click(screen.getByRole('button', { name: /^Close Codex/ }));
+      fireEvent.click(screen.getByRole('button', { name: 'Close the Codex tab' }));
       await waitFor(() => expect(host.calls('close').map(call => call.provider)).toEqual(['codex']));
+      expect(screen.getAllByRole('tab')).toHaveLength(1);
       expect(tab(/Claude Code/).getAttribute('aria-selected')).toBe('true');
+      // The last tab has no ×; + reopens the closed one, which stays closed across a reload until then.
+      expect(screen.queryByRole('button', { name: 'Close the Claude Code tab' })).toBeNull();
+      expect(readAgentPrefs().closed).toEqual(['codex']);
+      fireEvent.click(screen.getByRole('button', { name: 'Open an agent tab' }));
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Codex' }));
+      expect(tab(/Codex/).getAttribute('aria-selected')).toBe('true');
+      expect(readAgentPrefs()).toMatchObject({ closed: [], active: 'codex' });
     } finally { view.unmount(); }
   });
 
@@ -171,15 +182,14 @@ describe('Agents panel', () => {
     const host = new FakeAgentHost().install()
       .script('codex', [[read('t', 'c', 0)], [sqlEdit('t', 'p', 0, 'SELECT 1')]])
       // Claude reads the query after Codex's edit was applied: revision 1.
-      .script('claude', [[{ type: 'turn.started', turn: 'u' }, read('u', 'k', 1)], [{ type: 'turn.started', turn: 'v' }, sqlEdit('v', 'q', 1, 'SELECT 9')]]);
+      .script('claude', [[read('t', 'k', 1)], [sqlEdit('t', 'q', 1, 'SELECT 9')]]);
     const view = panel(current);
     try {
-      await openAgent('Codex');
       await ask('Fix it');
-      fireEvent.click(await screen.findByRole('button', { name: 'Apply to query' }));
+      fireEvent.click(await waitFor(() => inPanel(/Codex/).getByRole('button', { name: 'Apply to query' })));
       expect(sql(orders)).toBe('SELECT 1;');
 
-      await openAgent('Claude Code');
+      await ask('Review', 'Claude Code');
       await waitFor(() => expect(inPanel(/Claude Code/).getByRole('button', { name: 'Apply to query' })).toBeTruthy());
       act(() => session.dispose());
       await waitFor(() => expect(host.calls('close').map(call => call.provider).sort()).toEqual(['claude', 'codex']));
@@ -194,15 +204,17 @@ describe('Agents panel', () => {
   it('shares console result rows only after the visible opt-in', async () => {
     const session = new SqlWorkspaceSession('notebook', connection, 'p', () => undefined);
     const target = consoleTarget(session, facts)!;
-    const host = new FakeAgentHost().install().script('codex', [[read('t', 'c', 0, 'read_console_context')]]);
-    const view = panel({ describe: () => 'SQL: Prod', resolve: () => target, subscribe: () => () => undefined });
+    const host = new FakeAgentHost().install().script('codex', [[read('t', 'c', 0, 'read_console_context')],
+      [{ type: 'turn.completed', turn: 't', status: 'completed' }], [read('t', 'd', 0, 'read_console_context')]]);
+    const view = panel(fixed(target, 'console:w'));
     try {
-      await openAgent('Codex');
-      const optIn = screen.getByLabelText('Also share up to 5 rows of the last result');
+      await ask('Why did it fail?');
+      await waitFor(() => expect(host.calls('toolResult')[0]?.args.result).toMatchObject({ sampleShared: false }));
+      const optIn = inPanel(/Codex/).getByLabelText('Also share up to 5 rows of the last result');
       expect(optIn).toHaveProperty('checked', false);
       fireEvent.click(optIn);
-      await ask('Why did it fail?');
-      await waitFor(() => expect(host.calls('toolResult')[0]?.args.result).toMatchObject({ sampleShared: true }));
+      await ask('And now?');
+      await waitFor(() => expect(host.calls('toolResult')[1]?.args.result).toMatchObject({ sampleShared: true }));
     } finally { view.unmount(); session.dispose(); }
   });
 
@@ -226,9 +238,8 @@ describe('Agents panel', () => {
     vi.mocked(modelsApi.designerCapabilities).mockReturnValue(new Promise(resolve => { finishCheck = resolve; }));
     const host = new FakeAgentHost().install().script('codex', [[{ type: 'proposal', turn: 't', proposal: 'p', tool: 'propose_model_changes', revision: 0,
       change: { summary: 'Add a table.', operations: [{ op: 'add_table', ref: 'x', schemaId: 's1', name: 'x', columns: [{ name: 'id', typeId: 'int' }] }] } }]]);
-    const view = panel({ describe: () => 'Shop', resolve: () => modelTarget(actions, 'k'), subscribe: () => () => undefined });
+    const view = panel({ describe: () => 'Shop', key: () => 'model:k', resolve: () => modelTarget(actions, 'k'), subscribe: () => () => undefined });
     try {
-      await openAgent('Codex');
       await ask('Add a table');
       expect(await screen.findByText('Checking the proposal…')).toBeTruthy();
       act(() => { state = modelingReducer(state, { type: 'MODEL_CLOSED', key: 'k' }); listeners.forEach(listener => listener()); });
@@ -237,24 +248,134 @@ describe('Agents panel', () => {
       finishCheck(undefined as never);
       expect(edit).not.toHaveBeenCalled();
       expect(host.calls('resolve')).toHaveLength(0);
-      expect(within(tab(/Codex · Shop/)).getByText('Document closed')).toBeTruthy();
+      expect(within(tab(/Codex/)).getByText('Document closed')).toBeTruthy();
     } finally { view.unmount(); }
   });
 
-  it('is keyboard accessible: tabs move with arrow keys and the width follows the separator', async () => {
+  it('shows the Codex conversation as a chat: Enter sends, turns stay in the transcript, New conversation starts over', async () => {
     const { current } = workspace();
-    new FakeAgentHost().install().script('codex', []).script('codex', []);
+    const host = new FakeAgentHost().install()
+      .script('codex', [[{ type: 'text.delta', turn: 't', text: 'First ' }, { type: 'text.delta', turn: 't', text: 'answer' }, { type: 'turn.completed', turn: 't', status: 'completed' }],
+        [{ type: 'text.delta', turn: 't', text: 'Second answer' }, { type: 'turn.completed', turn: 't', status: 'completed' }]])
+      .script('codex', []);
     const view = panel(current);
     try {
-      await openAgent('Codex');
-      await openAgent('Codex');
-      const [first, second] = screen.getAllByRole('tab');
-      expect(second.getAttribute('aria-selected')).toBe('true');
-      fireEvent.keyDown(second, { key: 'ArrowRight' });
-      expect(first.getAttribute('aria-selected')).toBe('true');
-      expect(document.activeElement).toBe(first);
-      fireEvent.keyDown(first, { key: 'End' });
-      expect(second.getAttribute('aria-selected')).toBe('true');
+      const box = await waitFor(() => { const element = screen.getByLabelText('Message Codex'); expect(element).toHaveProperty('disabled', false); return element; });
+      fireEvent.change(box, { target: { value: 'One' } });
+      fireEvent.keyDown(box, { key: 'Enter', shiftKey: true });
+      expect(host.calls('open')).toHaveLength(0);
+      fireEvent.keyDown(box, { key: 'Enter' });
+      expect(await screen.findByText('First answer')).toBeTruthy();
+      await ask('Two');
+      expect(await screen.findByText('Second answer')).toBeTruthy();
+      expect(screen.getByText('One')).toBeTruthy();
+      expect(host.calls('open', 'codex')).toHaveLength(1);
+
+      // + offers quick requests for the document kind, and a new conversation.
+      fireEvent.click(inPanel(/Codex/).getByRole('button', { name: 'Add' }));
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Explain this query' }));
+      expect(screen.getByLabelText('Message Codex')).toHaveProperty('value', 'Explain what this query does.');
+      fireEvent.click(inPanel(/Codex/).getByRole('button', { name: 'Add' }));
+      fireEvent.click(screen.getByRole('menuitem', { name: 'New conversation' }));
+      await waitFor(() => expect(host.calls('close', 'codex')).toHaveLength(1));
+      expect(screen.queryByText('First answer')).toBeNull();
+      await ask('Three');
+      await waitFor(() => expect(host.calls('open', 'codex')).toHaveLength(2));
+    } finally { view.unmount(); }
+  });
+
+  it('lists each provider’s models, sends the chosen model and effort, and remembers them', async () => {
+    const { current } = workspace();
+    const host = new FakeAgentHost().install().script('codex', []).script('claude', []);
+    const view = panel(current);
+    try {
+      const picker = await waitFor(() => { const button = inPanel(/Codex/).getByRole('button', { name: 'Model and reasoning effort' }); expect(button.textContent).toBe('GPT ALow'); return button; });
+      fireEvent.click(picker);
+      expect(screen.getAllByRole('menuitemradio').map(item => [item.textContent, item.getAttribute('aria-checked')])).toEqual([
+        ['GPT ADefault', 'true'], ['GPT B', 'false'], ['Low', 'true'], ['High', 'false']]);
+      fireEvent.click(screen.getByRole('menuitemradio', { name: 'High' }));
+      await ask('Hi');
+      // Choosing an effort keeps the model it was chosen for.
+      await waitFor(() => expect(host.calls('start', 'codex')[0]?.args).toMatchObject({ prompt: 'Hi', model: 'gpt-a', effort: 'high' }));
+      fireEvent.click(inPanel(/Codex/).getByRole('button', { name: 'Model and reasoning effort' }));
+      fireEvent.click(screen.getByRole('menuitemradio', { name: 'GPT B' }));
+      expect(readAgentPrefs().choices.codex).toEqual({ model: 'gpt-b' });
+
+      // Claude Code starts with the chosen model and takes it with each message too.
+      fireEvent.click(tab(/Claude Code/));
+      fireEvent.click(await waitFor(() => { const button = inPanel(/Claude Code/).getByRole('button', { name: 'Model and reasoning effort' }); expect(button.textContent).toContain('Default (recommended)'); return button; }));
+      fireEvent.click(screen.getByRole('menuitemradio', { name: 'Sonnet' }));
+      await ask('Hello', 'Claude Code');
+      await waitFor(() => expect(host.calls('open', 'claude')[0]?.args).toMatchObject({ model: 'sonnet', revision: 0 }));
+      await waitFor(() => expect(host.calls('start', 'claude')[0]?.args).toMatchObject({ prompt: 'Hello', model: 'sonnet' }));
+      expect(host.calls('models').map(call => call.provider).sort()).toEqual(['claude', 'codex']);
+    } finally { view.unmount(); }
+  });
+
+  it('offers the default model when a provider lists none, and asks again from the picker', async () => {
+    const { current } = workspace();
+    const host = new FakeAgentHost().install();
+    delete host.models.codex;
+    const view = panel(current);
+    try {
+      const picker = await waitFor(() => { const button = inPanel(/Codex/).getByRole('button', { name: 'Model and reasoning effort' }); expect(button.textContent).toBe('Default model'); return button; });
+      await waitFor(() => expect(host.calls('models', 'codex')).toHaveLength(1));
+      host.models.codex = [{ id: 'gpt-c', name: 'GPT C' }];
+      fireEvent.click(picker);
+      await waitFor(() => expect(picker.textContent).toBe('GPT C'));
+    } finally { view.unmount(); }
+  });
+
+  it('applies proposals at once with Auto', async () => {
+    const { current, orders, sql } = workspace();
+    const host = new FakeAgentHost().install().script('codex', [[read('t', 'c', 0)], [sqlEdit('t', 'p', 0, 'SELECT 1')]]);
+    const view = panel(current);
+    try {
+      const auto = await waitFor(() => inPanel(/Codex/).getByRole('button', { name: 'Auto' }));
+      fireEvent.click(auto);
+      expect(auto.getAttribute('aria-pressed')).toBe('true');
+      expect(readAgentPrefs().autoApprove).toBe(true);
+      await ask('Uppercase');
+      await waitFor(() => expect(sql(orders)).toBe('SELECT 1;'));
+      expect(host.calls('resolve', 'codex').map(call => call.args.decision)).toEqual(['accept']);
+    } finally { view.unmount(); }
+  });
+
+  it('chats with Claude Code like Codex: streamed replies, Esc stops, and a failed turn says why', async () => {
+    const { current } = workspace();
+    const host = new FakeAgentHost().install().script('claude', [
+      [{ type: 'text.delta', turn: 't', text: 'Hello from ' }, { type: 'text.delta', turn: 't', text: 'Claude' }, { type: 'turn.completed', turn: 't', status: 'completed' }],
+      [], [], [{ type: 'turn.completed', turn: 't', status: 'failed', reason: 'claude_signed_out' }]]);
+    const view = panel(current);
+    try {
+      await ask('Describe it', 'Claude Code');
+      expect(await inPanel(/Claude Code/).findByText('Hello from Claude')).toBeTruthy();
+      expect(inPanel(/Claude Code/).queryByRole('textbox', { name: /terminal/i })).toBeNull();
+      await ask('Think', 'Claude Code');
+      await waitFor(() => expect(inPanel(/Claude Code/).getByRole('button', { name: 'Stop' })).toBeTruthy());
+      fireEvent.keyDown(inPanel(/Claude Code/).getByLabelText('Message Claude Code'), { key: 'Escape' });
+      expect(await inPanel(/Claude Code/).findByText('Stopped.')).toBeTruthy();
+      expect(host.calls('cancel').map(call => call.provider)).toEqual(['claude']);
+      await ask('Again', 'Claude Code');
+      expect(await inPanel(/Claude Code/).findByText('Claude Code is not signed in. Sign in with your Claude account and send again.')).toBeTruthy();
+      expect(host.calls('open', 'claude')).toHaveLength(1);
+    } finally { view.unmount(); }
+  });
+
+  it('is keyboard accessible: provider tabs move with arrow keys, Delete closes one, and the width follows the separator', async () => {
+    const { current } = workspace();
+    new FakeAgentHost().install();
+    const view = panel(current);
+    try {
+      const [codex, claude] = screen.getAllByRole('tab');
+      expect(codex.getAttribute('aria-selected')).toBe('true');
+      fireEvent.keyDown(codex, { key: 'ArrowRight' });
+      expect(claude.getAttribute('aria-selected')).toBe('true');
+      expect(document.activeElement).toBe(claude);
+      fireEvent.keyDown(claude, { key: 'Home' });
+      expect(codex.getAttribute('aria-selected')).toBe('true');
+      fireEvent.keyDown(codex, { key: 'Delete' });
+      expect(screen.getAllByRole('tab').map(item => item.getAttribute('data-agent-tab'))).toEqual(['claude']);
       const separator = screen.getByRole('separator', { name: 'Agents panel width' });
       const before = Number(separator.getAttribute('aria-valuenow'));
       fireEvent.keyDown(separator, { key: 'ArrowLeft' });
@@ -262,12 +383,28 @@ describe('Agents panel', () => {
     } finally { view.unmount(); }
   });
 
-  it('explains that local agents need the desktop app', async () => {
+  it('shows setup for a provider that is not ready, and explains that local agents need the desktop app', async () => {
     const { current } = workspace();
-    const view = panel(current);
+    const host = new FakeAgentHost().install();
+    host.providers = [{ id: 'codex', state: 'signed_out' }, { id: 'claude', state: 'claude_missing' }];
+    let view = panel(current);
+    try {
+      expect(await waitFor(() => inPanel(/Codex/).getByRole('button', { name: 'Sign in with ChatGPT' }))).toBeTruthy();
+      expect(inPanel(/Codex/).getByText('Sign-in needed')).toBeTruthy();
+      expect(inPanel(/Codex/).getByLabelText('Message Codex')).toHaveProperty('disabled', true);
+      expect(inPanel(/Claude Code/).getByText('Install the Claude Code CLI, then check again.', { ignore: 'script' })).toBeTruthy();
+    } finally { view.unmount(); }
+    host.providers = [{ id: 'codex', state: 'ready' }, { id: 'claude', state: 'claude_signed_out' }];
+    view = panel(current);
+    try {
+      fireEvent.click(await waitFor(() => inPanel(/Claude Code/).getByRole('button', { name: 'Sign in with Claude', hidden: true })));
+      await waitFor(() => expect(host.calls('signIn').map(call => call.provider)).toEqual(['claude']));
+      expect(await waitFor(() => inPanel(/Claude Code/).getByText('Complete sign-in in your browser.', { ignore: 'script' }))).toBeTruthy();
+    } finally { view.unmount(); }
+    vi.unstubAllGlobals();
+    view = panel(current);
     try {
       expect(await screen.findByText('Local agents require the desktop app.')).toBeTruthy();
-      expect(screen.getByRole('button', { name: 'Open Codex' })).toHaveProperty('disabled', true);
     } finally { view.unmount(); }
   });
 });

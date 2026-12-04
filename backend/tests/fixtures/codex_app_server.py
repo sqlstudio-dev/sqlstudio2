@@ -50,8 +50,21 @@ def main(scenario: str) -> None:
                       "runtimeWorkspaceRoots": [], "sandbox": {"type": "readOnly", "networkAccess": False}}
         elif method == "turn/start":
             assert params["threadId"] == "thread" and params["environments"] == []
+            # The first turn uses Codex's own model; later ones carry the composer's choice.
+            assert {"model", "effort"} <= set(params) if turn else "model" not in params
+            if turn:
+                assert (params["model"], params["effort"]) == ("gpt-test", "high")
             turn += 1
             result = {"turn": {"id": f"turn{turn}"}}
+        elif method == "model/list":
+            if params.get("cursor") is None:
+                result = {"data": [{"model": "gpt-test", "displayName": "GPT Test", "description": "Fast", "isDefault": True,
+                                    "defaultReasoningEffort": "medium", "supportedReasoningEfforts": [
+                                        {"reasoningEffort": "medium"}, {"reasoningEffort": "high"}, {"reasoningEffort": "Bad!"}]},
+                                   {"model": "gpt-hidden", "displayName": "Hidden", "hidden": True}], "nextCursor": "page2"}
+            else:
+                assert params == {"includeHidden": False, "cursor": "page2"}
+                result = {"data": [{"model": "gpt-old", "displayName": "GPT Old"}, {"model": "bad model"}], "nextCursor": None}
         elif method == "turn/interrupt":
             assert params == {"threadId": "thread", "turnId": "turn2"}
         elif method != "initialize":

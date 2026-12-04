@@ -15,6 +15,11 @@ export class FakeAgentHost {
   private readonly scripts: Record<string, Body[][][]> = { codex: [], claude: [] };
   private deferred?: { id: string; op: string; args: Record<string, unknown> };
   providers = [{ id: 'codex', state: 'ready' }, { id: 'claude', state: 'ready' }];
+  /** What `models` answers per provider; a missing entry fails the request, as a provider that lists nothing. */
+  models: Record<string, Body[]> = {
+    codex: [{ id: 'gpt-a', name: 'GPT A', description: 'Default', efforts: ['low', 'high'], defaultEffort: 'low', isDefault: true }, { id: 'gpt-b', name: 'GPT B' }],
+    claude: [{ id: 'default', name: 'Default (recommended)', efforts: ['low', 'high'], isDefault: true }, { id: 'sonnet', name: 'Sonnet', efforts: ['low', 'high'] }],
+  };
 
   /** Queues the poll script of the next session opened with `provider`. */
   script(provider: 'codex' | 'claude', steps: Body[][]) { this.scripts[provider].push(steps); return this; }
@@ -33,7 +38,13 @@ export class FakeAgentHost {
     if (request.op === 'defer') { this.deferred = { ...request.args, id: request.id }; return JSON.stringify({ id: request.id, pending: true }); }
     if (request.op === 'collect') { request = this.deferred; this.deferred = undefined; }
     const { id, op, args } = request as { id: string; op: string; args: Record<string, unknown> };
+    if (op === 'signIn') { this.requests.push({ op, args, provider: String(args.provider) }); return JSON.stringify({ id, events: [] }); }
     if (op === 'providers') { this.requests.push({ op, args }); return JSON.stringify({ id, events: [], providers: this.providers }); }
+    if (op === 'models') {
+      this.requests.push({ op, args, provider: String(args.provider) });
+      const models = this.models[String(args.provider)];
+      return JSON.stringify(models ? { id, events: [], models } : { id, error: 'claude_models_unavailable' });
+    }
     if (op === 'open') {
       const provider = String(args.provider);
       const session: FakeSession = { id: `${provider}${this.sessions.size + 1}`, provider, target: args.target, seq: 0, steps: this.scripts[provider].shift() ?? [], closed: false };
@@ -44,16 +55,12 @@ export class FakeAgentHost {
     const session = this.sessions.get(String(args.session));
     if (!session || session.closed) return JSON.stringify({ id, error: 'unknown_session' });
     this.requests.push({ op, args, session: session.id, provider: session.provider });
-    const claude = session.provider === 'claude';
     switch (op) {
       case 'start': return this.reply(id, session, [{ type: 'turn.started', turn: 't' }]);
       case 'poll': return this.reply(id, session, session.steps.shift() ?? []);
-      case 'toolResult': return this.reply(id, session, [{ type: 'tool.answered', turn: args.turn, call: args.call },
-        ...claude ? [{ type: 'turn.completed', turn: args.turn, status: 'completed' }] : []]);
-      case 'resolve': return this.reply(id, session, [{ type: 'proposal.resolved', turn: args.turn, proposal: args.proposal, outcome: args.decision },
-        ...claude ? [{ type: 'turn.completed', turn: args.turn, status: 'completed' }] : []]);
+      case 'toolResult': return this.reply(id, session, [{ type: 'tool.answered', turn: args.turn, call: args.call }]);
+      case 'resolve': return this.reply(id, session, [{ type: 'proposal.resolved', turn: args.turn, proposal: args.proposal, outcome: args.decision }]);
       case 'cancel': return this.reply(id, session, [{ type: 'turn.completed', turn: args.turn, status: 'cancelled' }]);
-      case 'terminalInput': case 'terminalResize': return this.reply(id, session, []);
       case 'close': session.closed = true; return this.reply(id, session, [{ type: 'session.closed' }]);
       default: throw new Error(`Unexpected ${op}`);
     }

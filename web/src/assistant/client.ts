@@ -1,4 +1,4 @@
-import { parseReply, sameTarget, SessionStream, type AgentEvent, type Commands, type Decision, type Provider, type TargetBinding } from './contract';
+import { parseReply, sameTarget, SessionStream, type AgentEvent, type Commands, type Decision, type ModelChoice, type Provider, type TargetBinding } from './contract';
 import { toolLimits, type JsonObject } from './tools';
 
 type Exchange = (frame: string) => Promise<string>;
@@ -15,7 +15,7 @@ async function desktopRequest(frame: string): Promise<string> {
   const exchange = nativeExchange(window);
   if (!exchange) throw new Error(desktopRequired);
   const { id, op, args } = JSON.parse(frame);
-  if (!['providers', 'signIn', 'open', 'start', 'close', 'cancel'].includes(op)) return exchange(frame);
+  if (!['providers', 'models', 'signIn', 'open', 'start', 'close', 'cancel'].includes(op)) return exchange(frame);
   let reply = await exchange(JSON.stringify({ id, op: 'defer', args: { op, args } }));
   const deadline = performance.now() + 30000;
   for (;;) {
@@ -78,10 +78,18 @@ export class AssistantClient {
     return { providers, message: null };
   }
 
-  async open(provider: Provider, binding: TargetBinding) {
+  /** The models the provider offers the signed-in account. */
+  async models(provider: Provider) {
+    const { models } = await this.request('models', { provider });
+    if (!models) throw new Error('Missing model list.');
+    return models;
+  }
+
+  /** Opens a session on the target. Claude Code starts with `choice`; both providers also take it with each message. */
+  async open(provider: Provider, binding: TargetBinding, choice: ModelChoice = {}) {
     const revision = binding.revision();
     if (revision === null) throw new Error('Document closed.');
-    const { events } = await this.request('open', { provider, target: binding.target, ...(provider === 'claude' ? { revision } : {}) });
+    const { events } = await this.request('open', { provider, target: binding.target, ...(provider === 'claude' ? { revision, ...choice } : {}) });
     const opened = events[0];
     if (events.length !== 1 || opened?.type !== 'session.opened' || opened.provider !== provider || !sameTarget(binding.target, opened.target))
       throw new Error('Unexpected assistant target.');
@@ -113,20 +121,12 @@ export class BoundSession {
 
   private replay(events: AgentEvent[]) { return events.filter(event => this.stream.receive(event)); }
 
-  async start(prompt: string) {
-    return this.replay((await this.client.request('start', { ...this.args, prompt, revision: this.revision() })).events);
+  async start(prompt: string, choice: ModelChoice = {}) {
+    return this.replay((await this.client.request('start', { ...this.args, prompt, revision: this.revision(), ...choice })).events);
   }
   async poll() {
     this.revision();
     return this.replay((await this.client.request('poll', this.args)).events);
-  }
-  async input(text: string) {
-    this.revision();
-    await this.client.request('terminalInput', { ...this.args, text });
-  }
-  async resize(cols: number, rows: number) {
-    this.revision();
-    await this.client.request('terminalResize', { ...this.args, cols, rows });
   }
   /** Answers a context read with the result read at `revision`. */
   async answer(call: string, revision: number, result: JsonObject) {

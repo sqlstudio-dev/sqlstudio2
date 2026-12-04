@@ -1,0 +1,193 @@
+import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
+import type { AgentStatus } from '../../assistant/agentTabs';
+import { assistantClient, type BoundSession } from '../../assistant/client';
+import { providerLabels, type ModelChoice, type Provider } from '../../assistant/contract';
+import type { AgentTarget } from '../../assistant/targets';
+import { useAgentTarget } from '../../assistant/useAgentTarget';
+import { ProposalReview } from '../ProposalReview';
+import { Composer, type ComposerProps } from './Composer';
+import { MESSAGE_CHARS, type SharedComposer } from './composerShared';
+
+type ChatProvider = Extract<Provider, 'codex' | 'claude'>;
+const names: Record<ChatProvider, string> = { codex: 'Codex', claude: 'Claude Code' };
+/** What went wrong, in the user's terms; the helper reports only these codes, never provider output. */
+const messagesFor = (name: string): Record<string, string> => ({
+  ...providerLabels,
+  provider_exited: `${name} stopped. Send again to start a new conversation.`,
+  claude_exited: `${name} stopped. Send again to start a new conversation.`,
+  provider_failed: `${name} could not complete this request. Check the connection and send again.`,
+  provider_timeout: `${name} timed out. Check the connection and send again.`,
+  session_limit: 'Too many agent sessions are open. Close one and send again.',
+  bad_model: `${name} does not offer that model to your account. Choose another one.`,
+  quota_reached: 'Subscription limit reached. Retry after your limit resets.',
+  unsafe_configuration: `${name} offered tools the editor does not allow, so the conversation was stopped.`,
+  claude_signed_out: 'Claude Code is not signed in. Sign in with your Claude account and send again.',
+  claude_billing: 'Claude could not use your subscription. Check your plan with Claude.',
+  claude_overloaded: 'Claude is overloaded. Try again in a moment.',
+  claude_max_turns: 'The answer took too many steps and was stopped.',
+});
+
+type Phase = 'idle' | 'starting' | 'running' | 'stopping';
+/** One exchange as shown: what the user asked, the agent's streamed reply, and how the turn ended. */
+interface Turn { id: number; prompt: string; answer: string; status: 'running' | 'completed' | 'cancelled' | 'failed'; error?: string }
+/** The transcript keeps the latest turns and the end of a long reply. */
+const MAX_TURNS = 50;
+const MAX_ANSWER = 65536;
+
+interface Props {
+  provider: ChatProvider;
+  target: AgentTarget;
+  /** The message that started the conversation, sent once when it opens. */
+  first: string | undefined;
+  choice: ModelChoice;
+  autoApprove: boolean;
+  /** The conversation is about another document than the one shown: sending waits until the user switches back. */
+  elsewhere: boolean;
+  composer: SharedComposer;
+  onStatus: (status: AgentStatus) => void;
+}
+
+/**
+ * One agent conversation bound to its target: the transcript, then the composer, as in mStitch's Assistant. Its session
+ * (a Codex app-server thread, or one Claude Code process in its stream-json mode) lives as long as the conversation, so
+ * later turns keep the provider-side history. Each message is sent with the composer's model and effort.
+ */
+export function ChatConversation({ provider, target, first, choice, autoApprove, elsewhere, composer, onStatus }: Props) {
+  const name = names[provider];
+  const messages = messagesFor(name);
+  const explain = (error: unknown) => messages[error instanceof Error ? error.message : ''] ?? `Could not reach ${name}. Check the desktop runtime and send again.`;
+  const session = useRef<BoundSession | null>(null);
+  const mounted = useRef(false);
+  const sentFirst = useRef(false);
+  const [turns, setTurns] = useState<Turn[]>([]);
+  const [phase, setPhase] = useState<Phase>('idle');
+  const [message, setMessage] = useState('');
+  const { view, error, activity, closed, handle, decide, dismiss } = useAgentTarget(target);
+  const list = useRef<HTMLDivElement>(null);
+  const follow = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      void session.current?.close().catch(() => undefined);
+      session.current = null;
+    };
+  }, []);
+  // Follow the reply as it streams, unless the user scrolled up to read.
+  useLayoutEffect(() => {
+    if (list.current && follow.current) list.current.scrollTop = list.current.scrollHeight;
+  }, [turns, view, activity, message]);
+
+  const last = turns.at(-1);
+  const status: AgentStatus = closed ? 'closed' : view?.state === 'ready' || view?.state === 'checking' ? 'review'
+    : phase === 'starting' ? 'starting' : phase !== 'idle' ? 'running' : last?.status === 'failed' ? 'failed' : last?.status === 'cancelled' ? 'stopped' : 'idle';
+  useEffect(() => { onStatus(status); }, [onStatus, status]);
+
+  // Auto: a proposal ready for review applies at once, as if Apply were pressed; each is tried once.
+  const autoApplied = useRef(new Set<string>());
+  useEffect(() => {
+    if (autoApprove && view?.state === 'ready' && !autoApplied.current.has(view.id)) {
+      autoApplied.current.add(view.id);
+      decide('accept');
+    }
+  }, [autoApprove, view, decide]);
+
+  const endTurn = (status: Turn['status'], error?: string) =>
+    setTurns(previous => previous.length ? [...previous.slice(0, -1), { ...previous.at(-1)!, status, ...(error && { error }) }] : previous);
+  const fail = (e: unknown) => {
+    void session.current?.close().catch(() => undefined);
+    session.current = null;
+    endTurn('failed', explain(e)); setPhase('idle');
+  };
+  const send = async (text: string) => {
+    setPhase('starting'); setMessage(''); dismiss();
+    follow.current = true;
+    setTurns(previous => [...previous, { id: (previous.at(-1)?.id ?? 0) + 1, prompt: text, answer: '', status: 'running' as const }].slice(-MAX_TURNS));
+    try {
+      const current = session.current ?? await assistantClient.open(provider, target.binding, choice);
+      if (!mounted.current) { await current.close(); return; }
+      session.current = current;
+      await current.start(text, choice);
+      if (mounted.current) setPhase('running');
+    } catch (e) { if (mounted.current) fail(e); }
+  };
+  // The first message is sent once, when the conversation opens.
+  const sendFirst = useEffectEvent(() => { if (first && !sentFirst.current) { sentFirst.current = true; void send(first); } });
+  useEffect(() => { sendFirst(); }, []);
+
+  useEffect(() => {
+    const current = session.current;
+    if (phase !== 'running' || !current) return;
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    const poll = async () => {
+      try {
+        const events = await current.poll();
+        for (const e of events) {
+          if (controller.signal.aborted) return;
+          if (e.type === 'text.delta') setTurns(previous => previous.length ? [...previous.slice(0, -1),
+            { ...previous.at(-1)!, answer: (previous.at(-1)!.answer + e.text).slice(-MAX_ANSWER) }] : previous);
+          await handle(current, e, controller.signal);
+          if (e.type === 'turn.completed') {
+            setPhase('idle');
+            endTurn(e.reason ? 'failed' : e.status === 'cancelled' ? 'cancelled' : e.status, e.reason && messagesFor(name)[e.reason]);
+            return;
+          }
+        }
+        if (!controller.signal.aborted) timer = setTimeout(() => void poll(), events.length ? 0 : 100);
+      } catch (e) { if (!controller.signal.aborted) fail(e); }
+    };
+    void poll();
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [phase, handle, name]);
+  const stop = async () => {
+    const current = session.current;
+    if (!current || phase !== 'running') return;
+    setPhase('stopping');
+    try {
+      for (const e of await current.cancel()) await handle(current, e, new AbortController().signal);
+      if (mounted.current) { setPhase('idle'); endTurn('cancelled'); }
+    } catch (e) { if (mounted.current) fail(e); }
+  };
+
+  const { text, setText } = composer;
+  const tooLong = [...text].length > MESSAGE_CHARS;
+  const ready = composer.props.ready && !closed;
+  const running = phase === 'running' || phase === 'stopping';
+  const canSend = ready && phase === 'idle' && !elsewhere && !!text.trim() && !tooLong;
+  const submit = () => {
+    if (!canSend) return;
+    void send(text.trim());
+    setText('');
+  };
+  const keys = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); submit(); }
+    else if (event.key === 'Escape' && running) { event.preventDefault(); void stop(); }
+  };
+  const props: ComposerProps = {
+    ...composer.props, text, onText: setText, onKeyDown: keys, onSubmit: submit, onStop: () => void stop(), ready, running,
+    stopping: phase === 'stopping', canSend, tooLong,
+    status: phase === 'starting' ? `Starting ${name}…` : phase === 'stopping' ? 'Stopping…' : running ? 'Answering… (Esc stops)' : '',
+  };
+
+  return <>
+    <div ref={list} className="agent-transcript" aria-live="polite" aria-busy={running} aria-label={`${name} conversation about ${target.title}`}
+      onScroll={event => { const element = event.currentTarget; follow.current = element.scrollHeight - element.scrollTop - element.clientHeight < 24; }}>
+      {turns.map((turn, index) => <div key={turn.id} className="agent-turn" data-turn={turn.status}>
+        <p className="agent-user">{turn.prompt}</p>
+        {turn.answer && <div className="agent-answer" aria-label={index === turns.length - 1 ? `${name} reply` : undefined}>{turn.answer}
+          {turn.status === 'running' && <span aria-hidden="true" className="agent-caret">▍</span>}</div>}
+        {turn.status === 'running' && !turn.answer && !activity && <p className="agent-note" role="status">Thinking…</p>}
+        {turn.status === 'cancelled' && <p className="agent-note">Stopped.</p>}
+        {turn.status === 'failed' && <p className="agent-error" role="alert">{turn.error ?? 'The answer failed.'}</p>}
+      </div>)}
+      {activity && <p role="status" className="agent-activity">… {activity}</p>}
+      {view && <ProposalReview view={view} onDecide={decide} onDismiss={dismiss} />}
+      {error && <p role="alert" className="agent-error">{error}</p>}
+      {message && <p role="status" className="agent-note">{message}</p>}
+      {closed && <p role="status" className="agent-note">{target.title} was closed. Start a new conversation to continue.</p>}
+    </div>
+    {composer.notes}
+    <Composer {...props} />
+  </>;
+}

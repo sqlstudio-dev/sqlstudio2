@@ -1,4 +1,4 @@
-"""Loopback, session-scoped MCP endpoint for the interactive Claude Code terminal."""
+"""Loopback, session-scoped MCP endpoint that serves one target's editor tools to a Claude Code conversation."""
 from __future__ import annotations
 
 import hmac

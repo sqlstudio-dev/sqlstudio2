@@ -97,6 +97,8 @@ export default function App() {
     return {
       describe: () => modelKey ? modelName : !facts ? null : workspace!.active.tool === 'console' ? facts.label
         : queryDocument() ? `${queryDocument()!.title} · ${facts.label}` : null,
+      key: () => modelKey ? `model:${modelKey}` : !workspace ? null : workspace.active.tool === 'console' ? `console:${workspace.active.id}`
+        : queryDocument() ? `sql:${workspace.active.id}:${queryDocument()!.id}` : null,
       resolve: (): AgentTarget | null => {
         if (modelKey) return modelTarget(modeling.actions, modelKey);
         if (!workspace || !facts) return null;

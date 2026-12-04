@@ -34,6 +34,7 @@ along with this program; if not, write to the Free Software Foundation, Inc.,
   <ItemGroup>
     <Content Include="../../backend/assistant_helper.py" Link="backend/assistant_helper.py" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="../../backend/assistant_codex.py" Link="backend/assistant_codex.py" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="../../backend/assistant_models.py" Link="backend/assistant_models.py" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="../../backend/assistant_claude*.py" Link="backend/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="../../backend/assistant_tools.py;../../backend/assistant_tools.json" Link="backend/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="../../backend/assistant_windows_job.py" Link="backend/assistant_windows_job.py" CopyToOutputDirectory="PreserveNewest" />

@@ -1,107 +1,246 @@
-import { lazy, Suspense, useCallback, useEffect, useReducer, useRef, useState, useSyncExternalStore, type KeyboardEvent } from 'react';
+import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore, type KeyboardEvent } from 'react';
 import { X } from 'lucide-react';
-import { agentTabsReducer, initialAgentTabs, MAX_AGENT_TABS, type AgentProvider, type AgentStatus, type AgentTab } from '../../assistant/agentTabs';
+import {
+  AGENT_PROVIDERS, chooseModel, chooseTab, closeTab, effectiveChoice, openTabs, reopenTab, useAgentPrefs,
+  type AgentPrefs, type AgentProvider, type AgentStatus, type ModelList,
+} from '../../assistant/agentTabs';
 import { assistantClient } from '../../assistant/client';
 import { providerLabels, type ProviderInfo } from '../../assistant/contract';
 import type { AgentTarget } from '../../assistant/targets';
-import { CodexTab } from './CodexTab';
+import type { TargetKind } from '../../assistant/tools';
+import { ChatConversation } from './ChatConversation';
+import { Composer } from './Composer';
+import { MESSAGE_CHARS, type SharedComposer } from './composerShared';
 
-const ClaudeTerminalTab = lazy(() => import('../ClaudeTerminalTab'));
 const names: Record<AgentProvider, string> = { codex: 'Codex', claude: 'Claude Code' };
+const accounts: Record<AgentProvider, string> = { codex: 'ChatGPT', claude: 'Claude' };
 const statusLabels: Record<AgentStatus, string> = {
   idle: 'Ready', starting: 'Starting', running: 'Working', review: 'Proposal to review', stopped: 'Stopped', failed: 'Needs attention', closed: 'Document closed',
 };
+/** The provider's state in a word or two, for the tab header; the setup block explains it. */
+const stateLabels: Partial<Record<ProviderInfo['state'], string>> = {
+  ready: 'Ready', signed_out: 'Sign-in needed', unsupported_account: 'Sign-in needed', login_failed: 'Sign-in needed',
+  claude_signed_out: 'Sign-in needed', missing_runtime: 'Not installed', claude_missing: 'Not installed', incompatible_runtime: 'Update needed', claude_incompatible: 'Update needed',
+  quota_reached: 'Limit reached',
+};
+const busyStatuses: ReadonlySet<AgentStatus> = new Set(['starting', 'running']);
 const WIDTH_KEY = 'endless.agents.width';
 const MIN_WIDTH = 320;
 const MAX_WIDTH = 900;
 const clampWidth = (width: number) => Math.max(MIN_WIDTH, Math.min(MAX_WIDTH, Math.round(width)));
 const storedWidth = () => { try { return clampWidth(Number(localStorage.getItem(WIDTH_KEY)) || 440); } catch { return 440; } };
 
-/** The document an agent would work on if opened now: the shown query, console or model. */
+/** The document an agent would work on if a conversation started now: the shown query, console or model. */
 export interface CurrentTarget {
   /** A short name of the shown target, or null when there is none; must be stable between changes. */
   describe(): string | null;
+  /** Identifies the shown target (`kind:…`), or null; a conversation about another key is about another document. */
+  key(): string | null;
   /** Binds a new target to the shown document. */
   resolve(): AgentTarget | null;
   subscribe(listener: () => void): () => void;
 }
 
+const kindOf = (key: string | null): TargetKind | null => {
+  const kind = key?.split(':')[0];
+  return kind === 'sql' || kind === 'console' || kind === 'model' ? kind : null;
+};
+
 /**
- * The Agents panel beside the editor or model canvas. Each tab is one provider conversation bound to the document it
- * was opened on; every tab stays mounted while another is shown, and while the panel is hidden, so conversations and
- * terminals keep running. Switching documents or workspaces never rebinds an open tab.
+ * The Agents panel beside the editor or model canvas, laid out like mStitch's Assistant: one tab per provider, each with
+ * its own conversation bound to the document it started on. Both tabs stay mounted while the other is shown, and while
+ * the panel is hidden, so their conversations keep running.
  */
 export function AgentsPanel({ open, current, onHide }: { open: boolean; current: CurrentTarget; onHide: () => void }) {
-  const [state, dispatch] = useReducer(agentTabsReducer, initialAgentTabs);
   const [width, setWidth] = useState(storedWidth);
   useEffect(() => { try { localStorage.setItem(WIDTH_KEY, String(width)); } catch { /* the width is only a convenience */ } }, [width]);
   const providers = useProviders(open);
-  const shown = useSyncExternalStore(current.subscribe, current.describe);
-
-  const openTab = (provider: AgentProvider) => {
-    const target = current.resolve();
-    if (target) dispatch({ type: 'TAB_OPENED', tab: { id: crypto.randomUUID(), provider, target } });
-  };
-  // One stable status callback per tab, so a tab's status effect runs only when its status changes.
-  const handlers = useRef(new Map<string, (status: AgentStatus) => void>());
-  const statusOf = useCallback((id: string) => {
-    let handler = handlers.current.get(id);
-    if (!handler) handlers.current.set(id, handler = status => dispatch({ type: 'STATUS_CHANGED', id, status }));
-    return handler;
-  }, []);
-  const ready = (provider: AgentProvider) => providers.list.find(item => item.id === provider)?.state === 'ready';
-  const full = state.tabs.length >= MAX_AGENT_TABS;
+  const [prefs, updatePrefs] = useAgentPrefs();
+  const shown = openTabs(prefs);
+  const active = prefs.active && shown.includes(prefs.active) ? prefs.active : shown[0];
+  const panelId = useId();
+  const [statuses, setStatuses] = useState<Record<AgentProvider, AgentStatus>>({ codex: 'idle', claude: 'idle' });
+  const statusOf = useCallback((id: AgentProvider, status: AgentStatus) => setStatuses(previous => previous[id] === status ? previous : { ...previous, [id]: status }), []);
+  const ready = (id: AgentProvider) => providers.list.find(item => item.id === id)?.state === 'ready';
+  const models = useModels(providers.list);
 
   return <aside id="agents-panel" className="agents-panel" aria-label="Agents" hidden={!open} style={{ width }}>
     <PanelResizer width={width} onChange={setWidth} />
     <div className="agents-body">
-      <header className="agents-header">
-        <h2>Agents</h2>
-        <button type="button" className="icon-button" aria-label="Hide Agents panel" title="Hide (conversations keep running)" onClick={onHide}><X size={15} /></button>
-      </header>
-      <ProviderSetup providers={providers} />
-      <section className="agents-open" aria-label="Open an agent">
-        <p>{shown ? <>Open an agent on <strong>{shown}</strong></> : 'Open a query, a console or a model to work on it with an agent.'}</p>
-        <div className="agent-actions">
-          {(['codex', 'claude'] as const).map(provider => <button key={provider} type="button" className="secondary-button"
-            disabled={!shown || !ready(provider) || full} onClick={() => openTab(provider)}
-            title={full ? `Close a tab first; at most ${MAX_AGENT_TABS} agents can be open.` : !ready(provider) ? `${names[provider]} is not ready.` : undefined}>
-            Open {names[provider]}</button>)}
-        </div>
-      </section>
-      {state.tabs.length > 0 && <AgentTabStrip tabs={state.tabs} activeId={state.activeId}
-        onActivate={id => dispatch({ type: 'TAB_ACTIVATED', id })} onClose={id => { handlers.current.delete(id); dispatch({ type: 'TAB_CLOSED', id }); }} />}
-      {state.tabs.map(tab => <div key={tab.id} id={`agent-panel-${tab.id}`} role="tabpanel" aria-labelledby={`agent-tab-${tab.id}`}
-        className="agent-tab-panel" hidden={tab.id !== state.activeId}>
-        <p className="agent-target"><strong>{tab.target.title}</strong> · {tab.target.shares}</p>
-        {tab.target.sample && <SampleToggle target={tab.target} />}
-        {tab.provider === 'codex' ? <CodexTab target={tab.target} onStatus={statusOf(tab.id)} />
-          : <Suspense fallback={<p role="status">Opening terminal…</p>}><ClaudeTerminalTab target={tab.target} onStatus={statusOf(tab.id)} /></Suspense>}
-      </div>)}
+      <ProviderTabs shown={shown} current={active} statuses={statuses} panelId={panelId} onHide={onHide}
+        onChoose={id => updatePrefs(p => chooseTab(p, id))} onClose={id => updatePrefs(p => closeTab(p, id))} onReopen={id => updatePrefs(p => reopenTab(p, id))} />
+      {providers.desktop === false ? <div className="agents-empty" data-agent-state="no-host">
+        <p className="agent-strong">Local agents require the desktop app.</p>
+        <p>They run Codex and Claude Code on your computer, which the browser version cannot start. Everything else in the editor works here as usual.</p>
+      </div> : AGENT_PROVIDERS.filter(id => shown.includes(id)).map(id => <ProviderPanel key={id} provider={id} hidden={id !== active} panelId={panelId}
+        info={providers.list.find(item => item.id === id) ?? null} providers={providers} ready={ready(id)} current={current} prefs={prefs}
+        updatePrefs={updatePrefs} models={models.lists[id]} loadModels={() => models.load(id)} onStatus={statusOf} />)}
     </div>
   </aside>;
 }
 
-const tabLabel = (tab: AgentTab) => `${names[tab.provider]} · ${tab.target.title}`;
+interface Conversation { id: string; target: AgentTarget; key: string | null; first?: string }
 
-function AgentTabStrip({ tabs, activeId, onActivate, onClose }: { tabs: AgentTab[]; activeId: string | null; onActivate: (id: string) => void; onClose: (id: string) => void }) {
-  const strip = useRef<HTMLDivElement>(null);
-  const move = (event: KeyboardEvent, index: number) => {
-    const next = event.key === 'ArrowRight' ? index + 1 : event.key === 'ArrowLeft' ? index - 1 : event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1 : null;
-    if (next === null) return;
-    event.preventDefault();
-    const tab = tabs[(next + tabs.length) % tabs.length];
-    onActivate(tab.id);
-    strip.current?.querySelector<HTMLElement>(`#agent-tab-${CSS.escape(tab.id)}`)?.focus();
+interface PanelProps {
+  provider: AgentProvider; hidden: boolean; panelId: string; info: ProviderInfo | null; providers: Providers; ready: boolean;
+  current: CurrentTarget; prefs: AgentPrefs; updatePrefs: (change: (prefs: AgentPrefs) => AgentPrefs) => void;
+  models: ModelList | undefined; loadModels: () => void; onStatus: (id: AgentProvider, status: AgentStatus) => void;
+}
+
+/** One provider's tab: header, setup while it is not ready, the conversation and the composer. */
+function ProviderPanel({ provider, hidden, panelId, info, providers, ready, current, prefs, updatePrefs, models, loadModels, onStatus }: PanelProps) {
+  const name = names[provider];
+  const [conversation, setConversation] = useState<Conversation | null>(null);
+  const [text, setText] = useState('');
+  const [status, setStatus] = useState<AgentStatus>('idle');
+  const [problem, setProblem] = useState('');
+  const inputId = useId();
+  const shownKey = useSyncExternalStore(current.subscribe, current.key);
+  const shownTitle = useSyncExternalStore(current.subscribe, current.describe);
+  const report = useCallback((next: AgentStatus) => setStatus(next), []);
+  const shownStatus: AgentStatus = conversation ? status : 'idle';
+  useEffect(() => { onStatus(provider, shownStatus); }, [onStatus, provider, shownStatus]);
+
+  const choice = effectiveChoice(models, prefs.choices[provider]);
+  const elsewhere = !!conversation && status !== 'closed' && shownKey !== null && shownKey !== conversation.key;
+  const begin = (first?: string) => {
+    const target = current.resolve();
+    if (!target) { setProblem('Open a query, a console or a model first.'); return false; }
+    setProblem('');
+    setStatus('starting');
+    setConversation({ id: crypto.randomUUID(), target, key: current.key(), first });
+    return true;
   };
-  return <div ref={strip} role="tablist" aria-label="Agent conversations" className="agent-tabs">
-    {tabs.map((tab, index) => <div key={tab.id} className={`agent-tab${tab.id === activeId ? ' active' : ''}`}>
-      <button type="button" role="tab" id={`agent-tab-${tab.id}`} aria-selected={tab.id === activeId} aria-controls={`agent-panel-${tab.id}`}
-        tabIndex={tab.id === activeId ? 0 : -1} onClick={() => onActivate(tab.id)} onKeyDown={event => move(event, index)}>
-        <span>{tabLabel(tab)}</span><small data-status={tab.status}>{statusLabels[tab.status]}</small>
-      </button>
-      <button type="button" className="icon-button" aria-label={`Close ${tabLabel(tab)}`} title="Close and end this agent" onClick={() => onClose(tab.id)}><X size={13} /></button>
-    </div>)}
+  const newConversation = () => { setConversation(null); setProblem(''); };
+  const busy = busyStatuses.has(shownStatus);
+
+  const notes = <>
+    {elsewhere && conversation && <div className="agent-elsewhere" role="note">
+      This conversation is about “{conversation.target.title}”. Switch back to it, or start a new conversation about “{shownTitle}”.</div>}
+    {problem && <div className="agent-problem" role="alert">{problem}</div>}
+  </>;
+  const shared: SharedComposer = {
+    text, setText, notes,
+    props: {
+      inputId, maxLength: MESSAGE_CHARS * 2, providerName: name, kind: kindOf(conversation?.key ?? shownKey), ready,
+      models, model: choice.model, effort: choice.effort,
+      onChooseModel: (model, effort) => updatePrefs(p => chooseModel(p, provider, { model, ...(effort && { effort }) })),
+      onChooseEffort: effort => updatePrefs(p => chooseModel(p, provider, { ...p.choices[provider], ...(choice.model && { model: choice.model.id }), effort })),
+      onRetryModels: loadModels,
+      autoApprove: prefs.autoApprove, onAutoApprove: on => updatePrefs(p => ({ ...p, autoApprove: on })),
+      onNewConversation: conversation && !busy ? newConversation : null,
+      onSnippet: snippet => setText(previous => previous.trim() ? `${previous.trimEnd()} ${snippet}` : snippet),
+    },
+  };
+
+  const header = <header className="agent-header">
+    <div className="agent-heading">
+      <span className="agent-name">{name}</span>
+      <span className="agent-state" data-status={ready ? shownStatus : 'failed'} data-agent-status>
+        {!info ? 'Checking…' : !ready ? stateLabels[info.state] ?? 'Unavailable' : statusLabels[shownStatus]}</span>
+      <button type="button" className="secondary-button agent-new" disabled={!conversation || busy} onClick={newConversation}>New conversation</button>
+    </div>
+    {conversation && <p className="agent-target" title={conversation.target.shares}><strong>{conversation.target.title}</strong> · {conversation.target.shares}</p>}
+    {conversation?.target.sample && <SampleToggle target={conversation.target} />}
+  </header>;
+
+  return <div id={`${panelId}-${provider}-panel`} role="tabpanel" aria-labelledby={`${panelId}-${provider}`} className="agent-tab-panel" hidden={hidden}
+    data-agent-provider={provider}>
+    {header}
+    {!ready && <ProviderSetup provider={provider} info={info} providers={providers} />}
+    {conversation
+      ? <ChatConversation key={conversation.id} provider={provider} target={conversation.target} first={conversation.first} choice={choice.send}
+        autoApprove={prefs.autoApprove} elsewhere={elsewhere} composer={shared} onStatus={report} />
+      : <EmptyConversation provider={provider} title={shownTitle} ready={ready} shared={shared} onStart={begin} />}
+  </div>;
+}
+
+/** A tab without a conversation: what the agent does with the shown document, and a composer that starts one. */
+function EmptyConversation({ provider, title, ready, shared, onStart }: {
+  provider: AgentProvider; title: string | null; ready: boolean; shared: SharedComposer; onStart: (first?: string) => boolean;
+}) {
+  const { text, setText } = shared;
+  const tooLong = [...text].length > MESSAGE_CHARS;
+  const canSend = ready && !!title && !tooLong && !!text.trim();
+  const submit = () => {
+    if (canSend && onStart(text.trim())) setText('');
+  };
+  const keys = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); submit(); }
+  };
+  return <>
+    <div className="agent-transcript agent-intro">
+      <p>{title ? <>Ask about <strong>{title}</strong>, for example: “Explain this query”, “Add an index for the slow join”, “Add a table for invoices”.</>
+        : `Open a query, a console or a model to work on it with ${names[provider]}.`}</p>
+      <p>Your messages, and the details {names[provider]} reads from the document to answer, are sent to {names[provider]} with your own {accounts[provider]} account.
+        It changes the document only when you press Apply.</p>
+    </div>
+    {shared.notes}
+    <Composer {...shared.props} text={text} onText={setText} onKeyDown={keys} onSubmit={submit} onStop={() => undefined}
+      running={false} stopping={false} canSend={canSend} tooLong={tooLong} status="" />
+  </>;
+}
+
+interface TabProps {
+  shown: readonly AgentProvider[]; current: AgentProvider; statuses: Record<AgentProvider, AgentStatus>; panelId: string;
+  onChoose: (id: AgentProvider) => void; onClose: (id: AgentProvider) => void; onReopen: (id: AgentProvider) => void; onHide: () => void;
+}
+
+/**
+ * One tab per provider, like the editor tabs of VS Code: click or arrow keys switch, × or a middle click or Delete closes
+ * (not the last one, nor one that is working), + reopens a closed one. A dot shows a tab that is working or has a
+ * proposal to review.
+ */
+function ProviderTabs({ shown, current, statuses, panelId, onChoose, onClose, onReopen, onHide }: TabProps) {
+  const [menu, setMenu] = useState(false);
+  const closed = AGENT_PROVIDERS.filter(id => !shown.includes(id));
+  const strip = useRef<HTMLDivElement>(null);
+  const closable = shown.length > 1;
+  const canClose = (id: AgentProvider) => closable && !busyStatuses.has(statuses[id]);
+  const move = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
+    const step = ({ ArrowLeft: -1, ArrowRight: 1, Home: -index, End: shown.length - 1 - index } as Record<string, number>)[event.key];
+    if (step !== undefined) {
+      event.preventDefault();
+      const next = shown[(index + step + shown.length) % shown.length];
+      strip.current?.querySelector<HTMLButtonElement>(`[data-agent-tab="${next}"]`)?.focus();
+      onChoose(next);
+    } else if (event.key === 'Delete' && canClose(shown[index])) {
+      event.preventDefault();
+      onClose(shown[index]);
+    }
+  };
+  return <div ref={strip} className="agent-strip">
+    <div role="tablist" aria-label="Agent provider" className="agent-tabs">
+      {shown.map((id, index) => {
+        const selected = id === current;
+        const status = statuses[id];
+        return <div key={id} className={`agent-tab${selected ? ' active' : ''}`}
+          onAuxClick={event => { if (event.button === 1 && canClose(id)) { event.preventDefault(); onClose(id); } }}>
+          <button type="button" role="tab" id={`${panelId}-${id}`} aria-selected={selected} aria-controls={`${panelId}-${id}-panel`}
+            tabIndex={selected ? 0 : -1} data-agent-tab={id} title={`${names[id]} — ${statusLabels[status]}`}
+            onClick={() => onChoose(id)} onKeyDown={event => move(event, index)}>
+            <span className="agent-tab-label">{names[id]}</span>
+            {status !== 'idle' && <span className="agent-dot" data-status={status} data-busy={busyStatuses.has(status) || undefined} aria-hidden="true" />}
+            <span className="sr-only">{statusLabels[status]}</span>
+          </button>
+          {closable && <button type="button" className="agent-tab-close" tabIndex={-1} aria-label={`Close the ${names[id]} tab`} aria-disabled={!canClose(id)}
+            title={canClose(id) ? `Close the ${names[id]} tab and end its conversation (reopen it with +)` : `Wait for ${names[id]} to finish, or stop it, before closing its tab.`}
+            onClick={() => { if (canClose(id)) onClose(id); }}><X size={13} /></button>}
+        </div>;
+      })}
+    </div>
+    {closed.length > 0 && <div className="agent-open-menu" onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) setMenu(false); }}>
+      <button type="button" className="icon-button" aria-label="Open an agent tab" title="Open an agent tab" aria-haspopup="menu" aria-expanded={menu}
+        onClick={() => setMenu(value => !value)}
+        onKeyDown={event => { if (event.key === 'Escape' && menu) { event.preventDefault(); event.stopPropagation(); setMenu(false); } }}>+</button>
+      {menu && <div role="menu" aria-label="Closed agent tabs" className="menu-list">
+        {closed.map(id => <button key={id} type="button" role="menuitem" className="menu-item"
+          onClick={() => { setMenu(false); onReopen(id); }}
+          onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); setMenu(false); } }}>
+          <span className="menu-label">{names[id]}</span></button>)}
+      </div>}
+    </div>}
+    <button type="button" className="icon-button agent-hide" aria-label="Hide Agents panel" title="Hide (conversations keep running)" onClick={onHide}><X size={15} /></button>
   </div>;
 }
 
@@ -112,13 +251,35 @@ function SampleToggle({ target }: { target: AgentTarget }) {
     Also share up to 5 rows of the last result</label>;
 }
 
-interface Providers { list: ProviderInfo[]; message: string | null; login: boolean; signIn: () => void; recheck: () => void; error: string }
+/** Each provider's models for the picker, asked once when it is ready ("Retry" in the picker asks again). */
+function useModels(list: ProviderInfo[]) {
+  const [lists, setLists] = useState<Partial<Record<AgentProvider, ModelList>>>({});
+  const load = useCallback(async (id: AgentProvider) => {
+    setLists(previous => ({ ...previous, [id]: 'loading' }));
+    try {
+      const models = await assistantClient.models(id);
+      setLists(previous => ({ ...previous, [id]: models.length ? models : 'failed' }));
+    } catch {
+      setLists(previous => ({ ...previous, [id]: 'failed' }));
+    }
+  }, []);
+  const readyIds = list.filter(item => item.state === 'ready').map(item => item.id).join(',');
+  useEffect(() => {
+    for (const id of AGENT_PROVIDERS) if (readyIds.split(',').includes(id) && lists[id] === undefined) void load(id);
+  }, [readyIds, lists, load]);
+  return { lists, load };
+}
 
-/** Provider availability, checked when the panel opens and while a ChatGPT sign-in is pending. */
+interface Providers {
+  list: ProviderInfo[]; desktop: boolean | null; login: AgentProvider | null; signIn: (id: AgentProvider) => void; recheck: () => void; error: string;
+}
+const signedOut: ReadonlySet<ProviderInfo['state']> = new Set(['signed_out', 'unsupported_account', 'claude_signed_out']);
+
+/** Provider availability, checked when the panel opens and while a sign-in is pending. */
 function useProviders(open: boolean): Providers {
-  const [status, setStatus] = useState<{ list: ProviderInfo[]; message: string | null }>({ list: [], message: null });
+  const [status, setStatus] = useState<{ list: ProviderInfo[]; desktop: boolean | null }>({ list: [], desktop: null });
   const [refresh, setRefresh] = useState(0);
-  const [login, setLogin] = useState(false);
+  const [login, setLogin] = useState<AgentProvider | null>(null);
   const [error, setError] = useState('');
   useEffect(() => {
     if (!open) return;
@@ -128,39 +289,39 @@ function useProviders(open: boolean): Providers {
       try {
         const next = await assistantClient.availability();
         if (!active) return;
-        setStatus({ list: next.providers, message: next.message });
-        const state = next.providers.find(p => p.id === 'codex')?.state;
-        if (login && (state === 'signed_out' || state === 'unsupported_account')) timer = setTimeout(() => void check(), 2000);
-        else setLogin(false);
+        setStatus({ list: next.providers, desktop: next.message === null });
+        const state = next.providers.find(p => p.id === login)?.state;
+        if (state && signedOut.has(state)) timer = setTimeout(() => void check(), 2000);
+        else setLogin(null);
       } catch {
-        if (active) { setStatus({ list: [], message: 'Could not reach the local assistant helper. Check the desktop Python runtime.' }); setLogin(false); }
+        if (active) { setStatus({ list: [], desktop: true }); setError('Could not reach the local assistant helper. Check the desktop Python runtime.'); setLogin(null); }
       }
     };
     void check();
     return () => { active = false; clearTimeout(timer); };
   }, [open, refresh, login]);
-  const signIn = () => {
+  const signIn = (id: AgentProvider) => {
     setError('');
-    assistantClient.request('signIn', { provider: 'codex' }).then(() => setLogin(true),
-      () => setError('Could not open the ChatGPT sign-in page. Try signing in again.'));
+    assistantClient.request('signIn', { provider: id }).then(() => setLogin(id),
+      () => setError(`Could not open the ${accounts[id]} sign-in page. Try signing in again.`));
   };
-  return { ...status, login, signIn, recheck: () => setRefresh(n => n + 1), error };
+  return { ...status, login, signIn, recheck: () => { setError(''); setRefresh(n => n + 1); }, error };
 }
 
-function ProviderSetup({ providers }: { providers: Providers }) {
-  const codex = providers.list.find(item => item.id === 'codex')?.state;
-  const visible = providers.list.filter(item => item.id !== 'fixture');
-  return <section className="agents-setup" aria-label="Agent setup">
-    {visible.length ? <dl className="model-inspector-facts">{visible.map(provider =>
-      <div key={provider.id}><dt>{names[provider.id as AgentProvider]}</dt><dd>{providerLabels[provider.state]}</dd></div>)}</dl>
-      : <p role="status">{providers.message ?? 'Checking local agents…'}</p>}
-    <div className="agent-actions">
-      {(codex === 'signed_out' || codex === 'unsupported_account' || codex === 'login_failed') && <button type="button" className="secondary-button"
-        onClick={providers.signIn}>{providers.login ? 'Reopen ChatGPT sign-in' : 'Sign in with ChatGPT'}</button>}
-      {visible.some(item => item.state !== 'ready') && <button type="button" className="secondary-button" onClick={providers.recheck}>Check again</button>}
+/** Why a provider is not ready, and what the user can do: sign in, install or update, and check again. */
+function ProviderSetup({ provider, info, providers }: { provider: AgentProvider; info: ProviderInfo | null; providers: Providers }) {
+  const state = info?.state;
+  const canSignIn = !!state && (signedOut.has(state) || (provider === 'codex' && state === 'login_failed'));
+  const pending = providers.login === provider;
+  return <section className="agents-setup" aria-label={`${names[provider]} setup`} data-agent-setup>
+    <p>{providers.error || (state ? providerLabels[state] : 'Checking local agents…')}</p>
+    <div className="agent-openers">
+      {canSignIn && <button type="button" className="run-button" onClick={() => providers.signIn(provider)}>
+        {pending ? `Reopen ${accounts[provider]} sign-in` : `Sign in with ${accounts[provider]}`}</button>}
+      {(state || providers.error) && <button type="button" className="secondary-button" onClick={providers.recheck}>Check again</button>}
     </div>
-    {providers.login && <p role="status">Complete sign-in in your browser.</p>}
-    {providers.error && <p role="alert">{providers.error}</p>}
+    {canSignIn && <p className="agent-note">Uses your own {accounts[provider]} account and subscription; no API key is needed.</p>}
+    {pending && <p role="status" className="agent-note">Complete sign-in in your browser.</p>}
   </section>;
 }
 
