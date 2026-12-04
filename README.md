@@ -88,11 +88,17 @@ Run commands from the repository root after building the React app.
 
 ### Local agents
 
-Open **Local agents** in the activity rail to see provider availability. The desktop host starts a private Python 3.10+ helper for that window on the first request. Browser users see a desktop-app requirement. Codex and Claude Code currently report **Unavailable**. Subscription sign-in and conversations are scheduled in the [agent implementation plan](doc/sql_editor_task/ai_agent_tasks.md).
+In the desktop SQL Editor, select SQL and open **Local agents** in the activity rail. Choose **Sign in with ChatGPT** to connect your subscription in the system browser. Expand **SQL shared from** to inspect the selection. With an empty selection the editor offers the current query, up to 4,096 characters. Enter a request and choose **Send to Codex**. You can stop the turn, reject a replacement or apply it to the original query. Run the query separately with the editor's Run button.
+
+Install Codex CLI 0.173.0 or newer. The helper looks on PATH, including the native executable bundled with the Windows npm package. Set `ENDLESS_CODEX_EXECUTABLE` to an absolute native executable path to choose a specific installation. Endless Editor uses a dedicated Codex profile, so the first use requires signing in even if your regular CLI is already connected. Codex manages that profile under `EndlessEditor/codex` in Local App Data on Windows, Application Support on macOS, or the XDG data directory on Linux. Account eligibility and included usage are checked before a turn. Closing the dialog ends that conversation.
+
+Codex currently supports SQL queries. Console and model tools, the persistent Agents panel and Claude Code are tracked in the [agent implementation plan](doc/sql_editor_task/ai_agent_tasks.md).
 
 Set `ENDLESS_ASSISTANT_PYTHON` to the absolute path of a Python 3.10+ interpreter to override the host default. The helper uses only the standard library. The Windows host copies it into the build output. On macOS and Linux, point `ENDLESS_CONTROL_WEB_ROOT` at the repository's `web/dist` directory so the host can locate `backend/assistant_helper.py`.
 
 For transport tests, `ENDLESS_ASSISTANT_TEST_PROVIDER=1` enables a deterministic provider in the helper. The shared fixture in `tests/fixtures/assistant-session.json` exercises a read request, an edit proposal and cancellation without a provider account.
+
+The standard backend suite also tests Codex over a scripted app-server pipe. To run the separate subscription acceptance test, sign in with a designated test account in the desktop app and set `ENDLESS_CODEX_LIVE_TEST=1` for the test process. From `backend/`, run the virtual environment's Python with `-m unittest discover -s tests -p test_assistant_codex.py -v`. The live case shares a synthetic `select 1;`, reviews the proposed edit, and interrupts a second turn.
 
 ### Windows
 

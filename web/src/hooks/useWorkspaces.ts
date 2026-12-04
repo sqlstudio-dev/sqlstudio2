@@ -46,7 +46,7 @@ export function useSessionWorkspace(session: SqlWorkspaceSession, profileRemoved
     state, profileRemoved, metadata: session.metadata, retry: session.start, execute: session.execute, run: session.run, cancel: session.cancel,
     useSchema: session.useSchema, setSql: session.setSql, clearExecutions: session.clearExecutions, openDocument: session.openDocument,
     activateDocument: session.activateDocument, closeDocument: session.closeDocument, openTableDesign: session.openTableDesign,
-    changeDesign: session.changeDesign, designer: session.designer,
+    changeDesign: session.changeDesign, designer: session.designer, setSelection: session.setSelection,
   }), [state, profileRemoved, session]);
 }
 

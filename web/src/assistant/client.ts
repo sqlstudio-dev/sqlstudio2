@@ -10,6 +10,22 @@ interface Desktop extends Window {
 const channel = 'endless.assistant:';
 const desktopRequired = 'Local agents require the desktop app.';
 
+async function desktopRequest(frame: string): Promise<string> {
+  const exchange = nativeExchange(window);
+  if (!exchange) throw new Error(desktopRequired);
+  const { id, op, args } = JSON.parse(frame);
+  if (!['providers', 'signIn', 'open', 'start', 'close', 'cancel'].includes(op)) return exchange(frame);
+  let reply = await exchange(JSON.stringify({ id, op: 'defer', args: { op, args } }));
+  const deadline = performance.now() + 30000;
+  for (;;) {
+    const body = JSON.parse(reply);
+    if (body.id !== id || body.pending !== true) return reply;
+    if (performance.now() > deadline) throw new Error('Codex request timed out.');
+    await new Promise(resolve => setTimeout(resolve, 100));
+    reply = await exchange(JSON.stringify({ id, op: 'collect', args: {} }));
+  }
+}
+
 function nativeExchange(host: Desktop): Exchange | undefined {
   if (host.endlessAssistantRequest) return host.endlessAssistantRequest;
   const handler = host.webkit?.messageHandlers?.endlessAssistant;
@@ -34,7 +50,7 @@ function nativeExchange(host: Desktop): Exchange | undefined {
 export class AssistantClient {
   private tail = Promise.resolve();
   private pending = 0;
-  constructor(private readonly exchange: () => Exchange | undefined = () => nativeExchange(window)) {}
+  constructor(private readonly exchange: () => Exchange | undefined = () => nativeExchange(window) && desktopRequest) {}
 
   async request<K extends keyof Commands>(op: K, args: Commands[K]) {
     const exchange = this.exchange();
@@ -47,7 +63,7 @@ export class AssistantClient {
     this.pending++;
     const queued = performance.now();
     const run = this.tail.then(async () => {
-      if (performance.now() - queued > 6000) throw new Error('Assistant request expired in queue.');
+      if (!control && performance.now() - queued > 6000) throw new Error('Assistant request expired in queue.');
       return parseReply(await exchange(frame), id);
     });
     this.tail = run.then(() => undefined, () => undefined);
@@ -97,6 +113,10 @@ export class BoundSession {
 
   async start(prompt: string) {
     return this.replay((await this.client.request('start', { ...this.args, prompt, revision: this.revision() })).events);
+  }
+  async poll() {
+    this.revision();
+    return this.replay((await this.client.request('poll', this.args)).events);
   }
   async answer(call: string, summary: string) {
     this.revision();

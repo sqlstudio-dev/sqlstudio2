@@ -35,6 +35,8 @@ along with this program; if not, write to the Free Software Foundation, Inc.,
   <ItemGroup>
     <Compile Include="../windows/AssistantPipe.cs" Link="AssistantPipe.cs" />
     <Content Include="../../backend/assistant_helper.py" Link="backend/assistant_helper.py" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="../../backend/assistant_codex.py" Link="backend/assistant_codex.py" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="../../backend/assistant_windows_job.py" Link="backend/assistant_windows_job.py" CopyToOutputDirectory="PreserveNewest" />
     <Compile Include="../windows/WindowGeometry.cs" Link="WindowGeometry.cs" />
     <Compile Include="../windows/WorkspaceStore.cs" Link="WorkspaceStore.cs" />
   </ItemGroup>

@@ -55,7 +55,7 @@ interface CodeEditorProps {
   onChange: (value: string) => void;
   onRun: (scope: RunScope) => void;
   onFormat: () => void;
-  onCursor: (position: { line: number; column: number }) => void;
+  onCursor: (position: { line: number; column: number; from: number; to: number }) => void;
   /** Fixed for the editor's life: highlighting and keywords of the connection's dialect. */
   language?: 'mysql' | 'mssql';
 }
@@ -86,7 +86,8 @@ export function CodeEditor({ ref, documentId, documentIds, value, label, setting
       if (update.docChanged || update.selectionSet) {
         const head = update.state.selection.main.head;
         const line = update.state.doc.lineAt(head);
-        latest.current.onCursor({ line: line.number, column: head - line.from + 1 });
+        const { from, to } = update.state.selection.main;
+        latest.current.onCursor({ line: line.number, column: head - line.from + 1, from, to });
       }
     }),
   }) }), []);
@@ -94,6 +95,7 @@ export function CodeEditor({ ref, documentId, documentIds, value, label, setting
   useEffect(() => {
     const editor = new EditorView({ state: createState(initialValue.current), parent: host.current! });
     view.current = editor;
+    latest.current.onCursor({ line: 1, column: 1, from: 0, to: 0 });
     const cached = states.current;
     return () => { editor.destroy(); view.current = null; cached.clear(); };
   }, [createState]);

@@ -37,10 +37,12 @@ Reference checkout: `D:\develop\industry\mstitch`, inspected at `991d934`. Start
 
 ### 2. Integrate Codex with ChatGPT sign-in
 
-- [ ] Discover the installed Codex runtime and check protocol compatibility. Start `codex app-server` over stdio, initialize it, query `account/read` and use provider-managed ChatGPT sign-in when required. Recheck account state after login. Distinguish missing runtime, signed out, unsupported account, quota reached and ready. Never silently switch to metered API billing. [Codex App Server](https://developers.openai.com/codex/app-server)
-- [ ] Start an ephemeral thread in an isolated working directory. Register only the editor tools for the target. Stream text and tool events, interrupt turns, handle process exit and close the child process tree. Verify the effective configuration excludes general shell/file tools and inherited external tool servers.
+- [x] Discover the installed Codex runtime and check protocol compatibility. Start `codex app-server` over stdio, initialize it, query `account/read` and use provider-managed ChatGPT sign-in when required. Recheck account state after login. Distinguish missing runtime, signed out, unsupported account, quota reached and ready. Never silently switch to metered API billing. [Codex App Server](https://developers.openai.com/codex/app-server)
+- [x] Start an ephemeral thread in an isolated working directory. Register only the editor tools for the target. Stream text and tool events, interrupt turns, handle process exit and close the child process tree. Verify the effective configuration excludes general shell/file tools and inherited external tool servers.
 
 **Acceptance.** Using a signed-in test account, complete a turn that reads the selected SQL and proposes a replacement. Cancel a second turn. A missing login or exhausted subscription produces an actionable status while the editor stays usable.
+
+**Verification.** On Windows, Codex CLI 0.173.0 initialized with a fresh profile, reported signed out, listed zero MCP servers and opened an ephemeral thread with environment access disabled, zero workspace roots and a read-only sandbox. Scripted stdio and frontend tests cover login, selection reads, proposal review, interruption and process exit. The live subscription acceptance test is opt-in and awaits a signed-in test profile. Native macOS and Linux launch checks are pending.
 
 ### 3. Integrate Claude Code with the user's Claude subscription
 

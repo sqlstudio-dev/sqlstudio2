@@ -94,6 +94,25 @@ export class SqlWorkspaceSession {
 
   get disposed(): boolean { return this.#disposed; }
 
+  readonly #selections = new Map<string, { from: number; to: number }>();
+  readonly setSelection = (id: string, range: { from: number; to: number }): void => {
+    this.#selections.set(id, { from: range.from, to: range.to });
+  };
+
+  sharedSql(workspace: string) {
+    const doc = this.#state.documents.find(item => item.id === this.#state.activeDocumentId);
+    if (doc?.kind !== 'query' || this.#state.kind !== 'editor') return null;
+    const selection = this.#selections.get(doc.id);
+    const range = selection && selection.from !== selection.to ? selection : { from: 0, to: doc.sql.length };
+    const binding = this.assistantTarget(workspace, doc.id);
+    return { binding, title: doc.title, sql: doc.sql.slice(range.from, range.to), revision: doc.editRevision,
+      replace: (replacement: string) => {
+        if (binding.revision() !== doc.editRevision) return false;
+        this.setSql(doc.sql.slice(0, range.from) + replacement + doc.sql.slice(range.to), doc.id);
+        return true;
+      } };
+  }
+
   assistantTarget(workspace: string, document: string): TargetBinding {
     return {
       target: { kind: this.#state.kind === 'editor' ? 'sql' : 'console', workspace, document },
@@ -236,6 +255,7 @@ export class SqlWorkspaceSession {
     const replacement = emptyDocument(crypto.randomUUID(), `Query ${this.#documentNumber + 1}`);
     const before = this.#state;
     this.#dispatch({ type: 'DOCUMENT_CLOSED', documentId, replacement });
+    if (this.#state !== before) this.#selections.delete(documentId);
     if (this.#state !== before && this.#state.documents[0]?.id === replacement.id) this.#documentNumber += 1;
   };
 

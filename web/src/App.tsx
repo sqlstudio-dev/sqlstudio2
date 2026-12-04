@@ -25,6 +25,7 @@
 import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
 import { Bot, Braces, Infinity as InfinityIcon, LayoutGrid } from 'lucide-react';
 import { AgentAvailability } from './components/AgentAvailability';
+import type { SharedSql } from './assistant/contract';
 import { ConnectionsHome } from './components/connections/ConnectionsHome';
 import { ModelingIcon } from './components/modeling/ModelingIcon';
 import { WorkspaceTabs, MANAGEMENT_TAB, panelElementId, tabElementId } from './components/workspace/WorkspaceTabs';
@@ -47,7 +48,7 @@ export default function App() {
   const session = active ? workspaces.session(active.id) : undefined;
   const label = useMemo(() => active ? tabLabels(tabs).get(active.id) : undefined, [tabs, active]);
   const [area, setArea] = useState<Area>(storedArea);
-  const [agentStatus, setAgentStatus] = useState(false);
+  const [agentStatus, setAgentStatus] = useState<{ selection: SharedSql | null } | null>(null);
   useEffect(() => { try { localStorage.setItem(AREA_KEY, area); } catch { /* the area is only a convenience */ } }, [area]);
   const modeling = useModeling();
   const model = modeling.state.tabs.find((tab) => tab.key === modeling.state.activeKey);
@@ -62,10 +63,10 @@ export default function App() {
       <button type="button" className={`rail-action${area === 'modeling' ? ' active' : ''}`} aria-label="Database Modeling" title="Database Modeling"
         aria-pressed={area === 'modeling'} onClick={() => setArea('modeling')}><ModelingIcon /></button>
       <button type="button" className="rail-action" aria-label="Local agents" title="Local agents" aria-haspopup="dialog"
-        onClick={() => setAgentStatus(true)}><Bot size={19} /></button>
+        onClick={() => setAgentStatus({ selection: area === 'connections' && active ? session?.sharedSql(active.id) ?? null : null })}><Bot size={19} /></button>
       <div className="rail-spacer" /><div className="user-mark" aria-hidden="true">EC</div>
     </aside>
-    {agentStatus && <AgentAvailability onClose={() => setAgentStatus(false)} />}
+    {agentStatus && <AgentAvailability selection={agentStatus.selection} onClose={() => setAgentStatus(null)} />}
     {area === 'modeling' ? <section className="workspace-shell">
       <header className="window-bar">
         <div className="breadcrumbs"><span>WORKSPACE</span><b>/</b>{model

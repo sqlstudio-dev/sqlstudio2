@@ -1,0 +1,128 @@
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from assistant_codex import CodexError, Message, environment
+from assistant_helper import Service
+
+
+class CodexAdapterTests(unittest.TestCase):
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.profile = Path(folder.name)
+        self.scenario = "ready"
+        script = Path(__file__).parent / "fixtures/codex_app_server.py"
+        popen = subprocess.Popen
+
+        def fake_server(args: list[str], **kwargs: object) -> subprocess.Popen:
+            return popen([sys.executable, "-I", str(script.resolve()), self.scenario, *args[1:]], **kwargs)
+
+        version = subprocess.CompletedProcess([], 0, stdout=b"codex-cli 0.173.0")
+        for mock in (patch("assistant_codex.executable", return_value=sys.executable),
+                     patch("assistant_codex.profile_dir", return_value=self.profile),
+                     patch("assistant_codex.subprocess.run", return_value=version),
+                     patch("assistant_codex.subprocess.Popen", side_effect=fake_server)):
+            mock.start()
+            self.addCleanup(mock.stop)
+        self.service = Service()
+        self.addCleanup(self.service.close)
+        self.target = {"kind": "sql", "workspace": "ws", "document": "query"}
+
+    def send(self, op: str, **args: object) -> Message:
+        return self.service.handle({"id": "r", "op": op, "args": args})
+
+    def next_event(self, args: Message) -> Message:
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            events = self.send("poll", **args)["events"]
+            if events:
+                return events[0]
+            time.sleep(0.01)
+        self.fail("Timed out waiting for editor event")
+
+    def test_selected_sql_proposal_stream_interrupt_and_close(self) -> None:
+        session = self.send("open", target=self.target, provider="codex")["events"][0]["session"]
+        args = {"session": session, "target": self.target}
+        process = self.service.sessions[session].process
+        started = self.send("start", **args, prompt="Review", revision=7)["events"][0]
+        read = self.next_event(args)
+        self.assertEqual(read["tool"], "read_summary")
+        self.send("toolResult", **args, turn=started["turn"], call=read["call"], summary="select 1")
+        edit = self.next_event(args)
+        self.assertEqual(edit["summary"], "SELECT 1;")
+        self.assertEqual(self.send("resolve", **args, turn=started["turn"], proposal=edit["proposal"],
+                                   decision="accept", revision=7)["events"][0]["outcome"], "accept")
+        self.assertEqual(self.next_event(args)["text"], "Reviewed.")
+        self.assertEqual(self.next_event(args)["status"], "completed")
+        second = self.send("start", **args, prompt="Stop me", revision=8)["events"][0]
+        self.assertEqual(self.send("cancel", **args, turn=second["turn"])["events"][0]["status"], "cancelled")
+        self.send("close", **args)
+        self.assertIsNotNone(process.child.poll())
+        self.assertFalse(Path(process.directory.name).exists())
+
+    def test_provider_login_rechecks_account(self) -> None:
+        self.scenario = "login"
+        self.assertEqual(self.send("providers")["providers"][0]["state"], "signed_out")
+        with patch("assistant_codex.webbrowser.open", return_value=True) as browser:
+            self.send("signIn", provider="codex")
+        browser.assert_called_once_with("https://auth.openai.com/authorize")
+        self.assertEqual(self.send("providers")["providers"][0]["state"], "ready")
+
+    def test_rejects_metered_account_exhausted_quota_and_external_server(self) -> None:
+        for scenario, reason in (("api", "unsupported_account"), ("quota", "quota_reached"),
+                                 ("external", "unsafe_configuration")):
+            with self.subTest(scenario=scenario), self.assertRaisesRegex(CodexError, reason):
+                self.scenario = scenario
+                self.send("open", provider="codex", target=self.target)
+        self.assertFalse(self.service.sessions)
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "test", "CODEX_API_KEY": "test"}):
+            self.assertFalse({"OPENAI_API_KEY", "CODEX_API_KEY"} & environment(self.profile).keys())
+
+    def test_exit_mid_turn_is_reported(self) -> None:
+        self.scenario = "exit"
+        session = self.send("open", provider="codex", target=self.target)["events"][0]["session"]
+        args = {"session": session, "target": self.target}
+        with self.assertRaisesRegex(CodexError, "provider_exited"):
+            self.send("start", **args, prompt="Review", revision=0)
+            self.next_event(args)
+
+
+@unittest.skipUnless(os.getenv("ENDLESS_CODEX_LIVE_TEST") == "1", "requires a signed-in Endless Editor Codex test profile")
+class SubscriptionAcceptance(unittest.TestCase):
+    def test_live_selection_proposal_and_interrupt(self) -> None:
+        service = Service()
+        self.addCleanup(service.close)
+        target = {"kind": "sql", "workspace": "test", "document": "query"}
+
+        def send(op: str, **args: object) -> list[Message]:
+            return service.handle({"id": "live", "op": op, "args": args})["events"]
+
+        session = send("open", provider="codex", target=target)[0]["session"]
+        args = {"session": session, "target": target}
+        turn = send("start", **args, revision=0, prompt="Call read_summary, then call propose_replacement "
+                    "with the selected SQL uppercased. After review, finish the turn.")[0]["turn"]
+        read = proposed = completed = False
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline and not completed:
+            for event in send("poll", **args):
+                if event["type"] == "tool.request":
+                    send("toolResult", **args, turn=turn, call=event["call"], summary="select 1;")
+                    read = True
+                elif event["type"] == "proposal":
+                    self.assertTrue(read)
+                    self.assertIn("SELECT", event["summary"])
+                    send("resolve", **args, turn=turn, proposal=event["proposal"], revision=0, decision="accept")
+                    proposed = True
+                elif event["type"] == "turn.completed":
+                    self.assertEqual(event["status"], "completed")
+                    completed = True
+            time.sleep(0.05)
+        self.assertTrue(read and proposed and completed)
+        second = send("start", **args, revision=1, prompt="Read the selection and explain the result.")[0]["turn"]
+        self.assertEqual(send("cancel", **args, turn=second)[0]["status"], "cancelled")

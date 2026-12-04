@@ -1,5 +1,6 @@
 #include "assistant.h"
 #include <string.h>
+#include <signal.h>
 #include <sys/random.h>
 
 typedef struct {
@@ -20,7 +21,7 @@ typedef struct {
 
 static void stop(Bridge *bridge) {
     g_clear_pointer(&bridge->token, g_free);
-    if (bridge->child) g_subprocess_force_exit(bridge->child);
+    if (bridge->child) g_subprocess_send_signal(bridge->child, SIGTERM);
     g_clear_object(&bridge->child);
     bridge->pending = FALSE;
 }
@@ -38,7 +39,7 @@ static void complete(Request *request, const char *line) {
     if (request->child != bridge->child || !line) {
         webkit_script_message_reply_return_error_message(request->reply, "Assistant transport closed");
         if (request->child == bridge->child) {
-            g_subprocess_force_exit(bridge->child);
+            g_subprocess_send_signal(bridge->child, SIGTERM);
             g_clear_object(&bridge->child);
             bridge->pending = FALSE;
         }
@@ -59,7 +60,7 @@ static void complete(Request *request, const char *line) {
 static gboolean expire(gpointer data) {
     Request *request = data;
     request->deadline = 0;
-    g_subprocess_force_exit(request->child);
+    g_subprocess_send_signal(request->child, SIGTERM);
     return G_SOURCE_REMOVE;
 }
 

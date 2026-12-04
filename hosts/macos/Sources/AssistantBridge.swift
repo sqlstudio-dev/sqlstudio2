@@ -20,7 +20,7 @@ final class AssistantBridge: NSObject, WKScriptMessageHandlerWithReply {
     func stop() {
         timeout?.cancel()
         timeout = nil
-        if let process = child, process.isRunning { kill(process.processIdentifier, SIGKILL) }
+        if let process = child, process.isRunning { process.terminate() }
         child = nil
         input = nil
         output = nil

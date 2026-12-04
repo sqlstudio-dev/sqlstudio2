@@ -124,7 +124,8 @@ function QueryEditor({ editorRef, document }: { editorRef: RefObject<CodeEditorH
     <div className="sql-editor-pane">
       <CodeEditor ref={editorRef} documentId={document.id} documentIds={documentIds} value={document.sql} label={`SQL editor, ${document.title}`}
         settings={settings} readOnly={false} completion={completion} language={dialect.language}
-        onChange={(sql) => workspace.setSql(sql, document.id)} onRun={run} onFormat={() => void format()} onCursor={setCursor} />
+        onChange={(sql) => workspace.setSql(sql, document.id)} onRun={run} onFormat={() => void format()}
+        onCursor={position => { setCursor(position); workspace.setSelection(document.id, position); }} />
     </div>
     <section className="sql-editor-results console-scroll" aria-label="Results" aria-busy={pending || state.sessionStatus === 'connecting'}>
       <div className="notebook-content">
