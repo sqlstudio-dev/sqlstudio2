@@ -33,6 +33,8 @@ along with this program; if not, write to the Free Software Foundation, Inc.,
     <BaseOutputPath>../../build/host-tests/bin/</BaseOutputPath>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../windows/AssistantPipe.cs" Link="AssistantPipe.cs" />
+    <Content Include="../../backend/assistant_helper.py" Link="backend/assistant_helper.py" CopyToOutputDirectory="PreserveNewest" />
     <Compile Include="../windows/WindowGeometry.cs" Link="WindowGeometry.cs" />
     <Compile Include="../windows/WorkspaceStore.cs" Link="WorkspaceStore.cs" />
   </ItemGroup>

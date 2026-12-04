@@ -26,6 +26,7 @@
 #include <webkit/webkit.h>
 #include <string.h>
 #include "settings.h"
+#include "assistant.h"
 
 #define APPLICATION_ID "com.endlesscontrol.desktop"
 
@@ -126,6 +127,7 @@ static void activate(GtkApplication *application, gpointer user_data) {
 
     gchar *page_uri = use_development_url ? g_strdup(development_url) : g_filename_to_uri(page_path, NULL, NULL);
     trusted_page = g_strdup(page_uri);
+    assistant_attach(GTK_WINDOW(window), web_view, web_root, is_trusted);
     gtk_window_set_child(GTK_WINDOW(window), GTK_WIDGET(web_view));
     main_window = GTK_WINDOW(window);
     g_object_add_weak_pointer(G_OBJECT(window), (gpointer *)&main_window);

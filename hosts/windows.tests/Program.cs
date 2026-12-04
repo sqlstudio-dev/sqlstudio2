@@ -40,9 +40,41 @@ internal static class Program
     {
         GeometryTests();
         WorkspaceTests();
+        AssistantTests().GetAwaiter().GetResult();
         if (_failures > 0) return 1;
-        Console.WriteLine("PASS: window geometry, disconnected displays and workspace.json.");
+        Console.WriteLine("PASS: window geometry, workspace.json and isolated assistant pipes.");
         return 0;
+    }
+
+    private static async Task AssistantTests()
+    {
+        var previous = Environment.GetEnvironmentVariable("ENDLESS_ASSISTANT_TEST_PROVIDER");
+        Environment.SetEnvironmentVariable("ENDLESS_ASSISTANT_TEST_PROVIDER", "1");
+        try
+        {
+            using var first = new AssistantPipe();
+            using var second = new AssistantPipe();
+            static async Task<JsonNode> Send(AssistantPipe pipe, string op, object args)
+            {
+                var frame = System.Text.Json.JsonSerializer.Serialize(new { id = "test", op, args });
+                return JsonNode.Parse(await pipe.RequestAsync(frame))!;
+            }
+            var target = new { kind = "model", workspace = "tab", document = "model" };
+            var opened = await Send(first, "open", new { provider = "fixture", target });
+            var session = opened["events"]![0]!["session"]!.GetValue<string>();
+            var start = await Send(first, "start", new { session, target, revision = 0, prompt = "hello" });
+            var read = start["events"]![1]!;
+            var turn = read["turn"]!.GetValue<string>();
+            var call = read["call"]!.GetValue<string>();
+            var answer = new { session, turn, call, target, summary = "Example" };
+            var refused = await Send(second, "toolResult", answer);
+            Check(refused["error"]!.GetValue<string>() == "unknown_session", "A different window cannot answer this call.");
+            var suggestion = await Send(first, "toolResult", answer);
+            Check(suggestion["events"]![0]!["type"]!.GetValue<string>() == "proposal", "The owning window receives a proposal.");
+            var cancelled = await Send(first, "cancel", new { target, session, turn });
+            Check(cancelled["events"]![0]!["status"]!.GetValue<string>() == "cancelled", "Cancellation completes a pending turn.");
+        }
+        finally { Environment.SetEnvironmentVariable("ENDLESS_ASSISTANT_TEST_PROVIDER", previous); }
     }
 
     // The main window's remembered geometry, on displays that come and go.

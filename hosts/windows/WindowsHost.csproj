@@ -32,6 +32,7 @@ along with this program; if not, write to the Free Software Foundation, Inc.,
   </PropertyGroup>
 
   <ItemGroup>
+    <Content Include="../../backend/assistant_helper.py" Link="backend/assistant_helper.py" CopyToOutputDirectory="PreserveNewest" />
     <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.3595.46" />
     <Content Include="..\..\web\dist\**\*">
       <Link>web\dist\%(RecursiveDir)%(Filename)%(Extension)</Link>

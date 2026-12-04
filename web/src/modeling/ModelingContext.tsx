@@ -22,7 +22,8 @@
  * 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
-import { createContext, useContext, useEffect, useMemo, useReducer, useRef, useState, type ReactNode } from 'react';
+import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type ReactNode } from 'react';
+import type { TargetBinding } from '../assistant/contract';
 import { modelsApi } from '../api/modelsApi';
 import type { ModelDocument, NewModelRequest, OpenedModel } from '../models/modeling';
 import { initialModelingState, modelingReducer, type ModelingState } from './modelingReducer';
@@ -34,6 +35,7 @@ export const RECOVERY_DELAY_MS = 2000;
 const WORKSPACE_KEY = 'endless.modeling.workspace';
 
 export interface ModelingActions {
+  assistantTarget: (key: string) => TargetBinding | null;
   /** Opens a model file (or shows it when already open); resolves with an error message, or null. */
   open: (path: string) => Promise<string | null>;
   create: (request: NewModelRequest) => Promise<string | null>;
@@ -75,7 +77,15 @@ export function ModelingProvider({ children }: { children: ReactNode }) {
   const [state, dispatch] = useReducer(modelingReducer, initialModelingState);
   const [notices, setNotices] = useState<string[]>([]);
   const latest = useRef(state);
-  useEffect(() => { latest.current = state; }, [state]);
+  const observers = useRef(new Set<() => void>());
+  useLayoutEffect(() => {
+    latest.current = state;
+    for (const listener of observers.current) listener();
+  }, [state]);
+  useLayoutEffect(() => () => {
+    latest.current = initialModelingState;
+    for (const listener of observers.current) listener();
+  }, []);
 
   // Reopen the models that were open last time, once (Strict Mode runs effects twice).
   const restored = useRef(false);
@@ -117,6 +127,15 @@ export function ModelingProvider({ children }: { children: ReactNode }) {
   const actions = useMemo<ModelingActions>(() => {
     const tab = (key: string) => latest.current.tabs.find((item) => item.key === key);
     return {
+      assistantTarget: key => {
+        const current = tab(key);
+        if (!current) return null;
+        return {
+          target: { kind: 'model', workspace: key, document: current.document.model.id },
+          revision: () => tab(key)?.editRevision ?? null,
+          subscribe: callback => { observers.current.add(callback); return () => { observers.current.delete(callback); }; },
+        };
+      },
       open: async (path) => {
         try { dispatch({ type: 'MODEL_OPENED', key: crypto.randomUUID(), opened: await modelsApi.open(path) }); return null; }
         catch (error) { return message(error, 'The model could not be opened.'); }

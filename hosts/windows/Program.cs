@@ -50,6 +50,7 @@ internal sealed partial class MainForm : Form
     // The only origin the web view may show: the packaged app, or a local development server named by
     // ENDLESS_CONTROL_WEB_URL. Navigation anywhere else is blocked or sent to the system browser.
     private Uri? _trustedOrigin;
+    private AssistantPipe _assistant = new();
 
     public MainForm()
     {
@@ -105,9 +106,37 @@ internal sealed partial class MainForm : Form
         try
         {
             await _webView.EnsureCoreWebView2Async();
+            _webView.CoreWebView2.ProcessFailed += (_, failure) =>
+            {
+                if (failure.ProcessFailedKind is CoreWebView2ProcessFailedKind.BrowserProcessExited or CoreWebView2ProcessFailedKind.RenderProcessExited)
+                {
+                    _assistant.Dispose();
+                    _assistant = new();
+                }
+            };
+            _webView.CoreWebView2.WebMessageReceived += async (_, message) =>
+            {
+                if (!IsTrusted(message.Source)) return;
+                string text;
+                try { text = message.TryGetWebMessageAsString(); }
+                catch (ArgumentException) { return; }
+                const string channel = "endless.assistant:";
+                if (!text.StartsWith(channel, StringComparison.Ordinal)) return;
+                var pipe = _assistant;
+                string reply;
+                try { reply = await pipe.RequestAsync(text[channel.Length..]); }
+                catch (Exception) { reply = "{\"error\":\"transport_unavailable\"}"; }
+                if (!IsDisposed && ReferenceEquals(pipe, _assistant) && IsTrusted(_webView.Source?.AbsoluteUri))
+                    _webView.CoreWebView2.PostWebMessageAsString(channel + reply);
+            };
             _webView.CoreWebView2.NavigationStarting += (_, navigation) =>
             {
-                if (IsTrusted(navigation.Uri)) return;
+                if (IsTrusted(navigation.Uri))
+                {
+                    _assistant.Dispose();
+                    _assistant = new();
+                    return;
+                }
                 navigation.Cancel = true;
                 OpenLinkOutside(navigation.Uri);
             };

@@ -30,6 +30,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     private var window: NSWindow?
     private var webView: WKWebView?
     private let settings = HostSettings()
+    private var assistant: AssistantBridge?
     // The page the window shows. Only it (or files beside it) may be shown; anything else goes to the browser or nowhere.
     private var trustedPage: URL?
 
@@ -55,7 +56,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         // The web app is always dark (web/src/console.css); the window and the page background match it.
         NSApp.appearance = NSAppearance(named: .darkAqua)
 
-        let webView = WKWebView(frame: .zero)
+        let root = ProcessInfo.processInfo.environment["ENDLESS_CONTROL_WEB_ROOT"].map { URL(fileURLWithPath: $0) }
+            ?? (pageURL.isFileURL ? pageURL.deletingLastPathComponent() : URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent("web/dist"))
+        let bridge = AssistantBridge(script: root.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("backend/assistant_helper.py"),
+                                     trusted: { [weak self] url in self?.isTrusted(url) == true })
+        assistant = bridge
+        let config = WKWebViewConfiguration()
+        config.userContentController.addScriptMessageHandler(bridge, contentWorld: .page, name: "endlessAssistant")
+        let webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = self
         webView.uiDelegate = self
         webView.underPageBackgroundColor = HostSettings.surface
@@ -74,6 +82,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         window.center()
         window.contentView = webView
         self.window = window
+        NotificationCenter.default.addObserver(self, selector: #selector(windowClosing),
+                                               name: NSWindow.willCloseNotification, object: window)
         // Shown in its saved place, so it never jumps after appearing.
         settings.restore(window)
 
@@ -86,7 +96,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    func applicationWillTerminate(_ notification: Notification) { settings.flush() }
+    @objc private func windowClosing(_ notification: Notification) { assistant?.stop() }
+    func applicationWillTerminate(_ notification: Notification) { assistant?.stop(); settings.flush() }
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) { assistant?.stop() }
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { assistant?.stop() }
 
     // --- trusted page and navigation ---
 

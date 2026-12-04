@@ -34,7 +34,7 @@ export type SessionStatus = 'idle' | 'connecting' | 'ready' | 'error';
 
 interface DocumentBase { id: string; title: string; executions: SqlExecution[] }
 /** A query document: its SQL text and the runs shown for it. */
-export interface QueryDocument extends DocumentBase { kind: 'query'; sql: string }
+export interface QueryDocument extends DocumentBase { kind: 'query'; sql: string; editRevision: number }
 /** A Create Table design; its runs are the statements that created the table. */
 export interface TableDesignDocument extends DocumentBase { kind: 'table'; design: TableDesign }
 /** A document of a workspace. All documents of a workspace share its session. */
@@ -66,7 +66,7 @@ export type SqlWorkspaceAction =
   | { type: 'CLEAR_EXECUTIONS'; documentId: string }
   | { type: 'DEFAULT_SCHEMA_CHANGED'; schema: string | null };
 
-export const emptyDocument = (id: string, title: string, sql = ''): QueryDocument => ({ kind: 'query', id, title, sql, executions: [] });
+export const emptyDocument = (id: string, title: string, sql = ''): QueryDocument => ({ kind: 'query', id, title, sql, editRevision: 0, executions: [] });
 export const tableDesignDocument = (id: string, design: TableDesign): TableDesignDocument =>
   ({ kind: 'table', id, title: designTitle(design), design, executions: [] });
 
@@ -93,6 +93,8 @@ function updateDocument(state: SqlWorkspaceState, documentId: string, update: (d
     if (document.id !== documentId) return document;
     const next = update(document);
     changed = changed || next !== document;
+    if (document.kind === 'query' && next.kind === 'query' && next.sql !== document.sql)
+      return { ...next, editRevision: document.editRevision + 1 };
     return next;
   });
   return changed ? { ...state, documents } : state;

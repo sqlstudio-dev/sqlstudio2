@@ -86,6 +86,14 @@ The output uses relative asset URLs so it can be loaded directly from disk by ea
 
 Run commands from the repository root after building the React app.
 
+### Local agents
+
+Open **Local agents** in the activity rail to see provider availability. The desktop host starts a private Python 3.10+ helper for that window on the first request. Browser users see a desktop-app requirement. Codex and Claude Code currently report **Unavailable**. Subscription sign-in and conversations are scheduled in the [agent implementation plan](doc/sql_editor_task/ai_agent_tasks.md).
+
+Set `ENDLESS_ASSISTANT_PYTHON` to the absolute path of a Python 3.10+ interpreter to override the host default. The helper uses only the standard library. The Windows host copies it into the build output. On macOS and Linux, point `ENDLESS_CONTROL_WEB_ROOT` at the repository's `web/dist` directory so the host can locate `backend/assistant_helper.py`.
+
+For transport tests, `ENDLESS_ASSISTANT_TEST_PROVIDER=1` enables a deterministic provider in the helper. The shared fixture in `tests/fixtures/assistant-session.json` exercises a read request, an edit proposal and cancellation without a provider account.
+
 ### Windows
 
 Requires the .NET 10 SDK and the Microsoft Edge WebView2 Runtime.

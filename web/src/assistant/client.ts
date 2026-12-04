@@ -1,0 +1,123 @@
+import { parseReply, sameTarget, SessionStream, type AgentEvent, type Commands, type Provider, type TargetBinding } from './contract';
+
+type Exchange = (frame: string) => Promise<string>;
+type WindowsBridge = EventTarget & { postMessage(frame: string): void };
+interface Desktop extends Window {
+  chrome?: { webview?: WindowsBridge };
+  webkit?: { messageHandlers?: { endlessAssistant?: { postMessage: Exchange } } };
+  endlessAssistantRequest?: Exchange;
+}
+const channel = 'endless.assistant:';
+const desktopRequired = 'Local agents require the desktop app.';
+
+function nativeExchange(host: Desktop): Exchange | undefined {
+  if (host.endlessAssistantRequest) return host.endlessAssistantRequest;
+  const handler = host.webkit?.messageHandlers?.endlessAssistant;
+  if (handler) return frame => handler.postMessage(frame);
+  const bridge = host.chrome?.webview;
+  if (!bridge) return undefined;
+  return frame => new Promise((resolve, reject) => {
+    const cleanup = () => { clearTimeout(timer); bridge.removeEventListener('message', receive); };
+    const receive = (message: Event) => {
+      const data: unknown = (message as MessageEvent).data;
+      if (typeof data !== 'string' || !data.startsWith(channel)) return;
+      cleanup();
+      resolve(data.slice(channel.length));
+    };
+    const timer = setTimeout(() => { cleanup(); reject(new Error('Assistant host timed out.')); }, 6000);
+    bridge.addEventListener('message', receive);
+    try { bridge.postMessage(channel + frame); } catch (error) { cleanup(); reject(error); }
+  });
+}
+
+/** The native pipe is serial; callers in different tabs may submit requests concurrently. */
+export class AssistantClient {
+  private tail = Promise.resolve();
+  private pending = 0;
+  constructor(private readonly exchange: () => Exchange | undefined = () => nativeExchange(window)) {}
+
+  async request<K extends keyof Commands>(op: K, args: Commands[K]) {
+    const exchange = this.exchange();
+    if (!exchange) throw new Error(desktopRequired);
+    const control = op === 'close' || op === 'cancel';
+    if (this.pending >= (control ? 48 : 16)) throw new Error('Assistant queue is full.');
+    const id = crypto.randomUUID();
+    const frame = JSON.stringify({ id, op, args });
+    if (new TextEncoder().encode(frame).length > 65535) throw new Error('Assistant request too large.');
+    this.pending++;
+    const queued = performance.now();
+    const run = this.tail.then(async () => {
+      if (performance.now() - queued > 6000) throw new Error('Assistant request expired in queue.');
+      return parseReply(await exchange(frame), id);
+    });
+    this.tail = run.then(() => undefined, () => undefined);
+    try { return await run; } finally { this.pending--; }
+  }
+
+  async availability() {
+    if (!this.exchange()) return { providers: [], message: desktopRequired };
+    const { providers } = await this.request('providers', {});
+    if (!providers) throw new Error('Missing provider status.');
+    return { providers, message: null };
+  }
+
+  async open(provider: Provider, binding: TargetBinding) {
+    if (binding.revision() === null) throw new Error('Document closed.');
+    const { events } = await this.request('open', { provider, target: binding.target });
+    const opened = events[0];
+    if (events.length !== 1 || opened?.type !== 'session.opened' || opened.provider !== provider || !sameTarget(binding.target, opened.target))
+      throw new Error('Unexpected assistant target.');
+    const session = new BoundSession(this, binding, opened);
+    if (binding.revision() === null) { await session.close(); throw new Error('Document closed.'); }
+    return session;
+  }
+}
+
+export class BoundSession {
+  private readonly stream: SessionStream;
+  private readonly unsubscribe: () => void;
+  private closing?: Promise<void>;
+  private readonly args: Commands['close'];
+  constructor(private readonly client: AssistantClient, private readonly binding: TargetBinding, opened: AgentEvent) {
+    this.stream = new SessionStream(opened.session);
+    this.stream.receive(opened);
+    this.args = { session: opened.session, target: { ...binding.target } };
+    this.unsubscribe = binding.subscribe(() => {
+      if (binding.revision() === null) void this.close().catch(() => undefined);
+    });
+  }
+
+  private revision() {
+    const rev = this.binding.revision();
+    if (rev === null || this.closing) throw new Error('Document closed.');
+    return rev;
+  }
+
+  private replay(events: AgentEvent[]) { return events.filter(event => this.stream.receive(event)); }
+
+  async start(prompt: string) {
+    return this.replay((await this.client.request('start', { ...this.args, prompt, revision: this.revision() })).events);
+  }
+  async answer(call: string, summary: string) {
+    this.revision();
+    if (call !== this.stream.call || !this.stream.turn) throw new Error('Unknown assistant call.');
+    return this.replay((await this.client.request('toolResult', { ...this.args, turn: this.stream.turn, call, summary })).events);
+  }
+  async resolve(proposal: string, decision: 'accept' | 'reject') {
+    if (proposal !== this.stream.proposal || !this.stream.turn) throw new Error('Unknown proposal.');
+    return this.replay((await this.client.request('resolve', { ...this.args, turn: this.stream.turn, proposal, decision, revision: this.revision() })).events);
+  }
+  async cancel() {
+    if (!this.stream.turn || this.closing) return [];
+    return this.replay((await this.client.request('cancel', { ...this.args, turn: this.stream.turn })).events);
+  }
+  close() {
+    if (!this.closing) {
+      this.unsubscribe();
+      this.closing = this.client.request('close', this.args).then(({ events }) => { this.replay(events); });
+    }
+    return this.closing;
+  }
+}
+
+export const assistantClient = new AssistantClient();

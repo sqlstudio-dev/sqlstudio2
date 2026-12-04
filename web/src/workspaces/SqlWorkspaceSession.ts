@@ -23,6 +23,7 @@
  */
 
 import { sqlApi } from '../api/sqlApi';
+import type { TargetBinding } from '../assistant/contract';
 import { closeSqlSession, executeStatements } from '../actions/sqlWorkspaceActions';
 import type { ConnectionProfile, SqlSession } from '../models/sql';
 import {
@@ -92,6 +93,17 @@ export class SqlWorkspaceSession {
   }
 
   get disposed(): boolean { return this.#disposed; }
+
+  assistantTarget(workspace: string, document: string): TargetBinding {
+    return {
+      target: { kind: this.#state.kind === 'editor' ? 'sql' : 'console', workspace, document },
+      revision: () => {
+        const doc = this.#state.documents.find(item => item.id === document);
+        return !this.#disposed && doc?.kind === 'query' ? doc.editRevision : null;
+      },
+      subscribe: this.subscribe,
+    };
+  }
 
   readonly getState = (): SqlWorkspaceState => this.#state;
 
@@ -241,6 +253,7 @@ export class SqlWorkspaceSession {
     const pending = this.#session;
     this.#session = null;
     void pending?.then((created) => created && closeSqlSession(created));
+    for (const listener of [...this.#listeners]) listener();
     this.#listeners.clear();
   }
 }

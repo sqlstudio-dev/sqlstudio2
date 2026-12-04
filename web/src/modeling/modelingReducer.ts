@@ -27,6 +27,7 @@ import type { ModelDocument, OpenedModel } from '../models/modeling';
 
 /** One open model: the edited document, the document as last saved (for dirty state and revision checks), and its file. */
 export interface ModelTab {
+  editRevision: number;
   key: string;
   path: string;
   document: ModelDocument;
@@ -74,7 +75,7 @@ export function modelingReducer(state: ModelingState, action: ModelingAction): M
       const open = state.tabs.find((tab) => samePath(tab.path, action.opened.path));
       if (open) return { ...state, activeKey: open.key };
       const { path, document, recovery } = action.opened;
-      return { tabs: [...state.tabs, { key: action.key, path, document, saved: document, recovery, past: [], future: [], group: null }], activeKey: action.key };
+      return { tabs: [...state.tabs, { key: action.key, path, document, saved: document, recovery, past: [], future: [], group: null, editRevision: 0 }], activeKey: action.key };
     }
     case 'MODEL_ACTIVATED':
       return action.key === state.activeKey || (action.key !== null && !state.tabs.some((tab) => tab.key === action.key))
@@ -124,6 +125,7 @@ function update(state: ModelingState, key: string, change: (tab: ModelTab) => Mo
     if (tab.key !== key) return tab;
     const next = change(tab);
     changed = changed || next !== tab;
+    if (next.document !== tab.document) return { ...next, editRevision: tab.editRevision + 1 };
     return next;
   });
   return changed ? { ...state, tabs } : state;

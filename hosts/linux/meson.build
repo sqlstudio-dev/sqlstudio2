@@ -30,6 +30,7 @@ executable(
   'endless-control',
   'main.c',
   'settings.c',
+  'assistant.c',
   dependencies: [gtk, webkit, math],
   install: false,
 )
