@@ -1,0 +1,639 @@
+/*
+ * Copyright (c) 2026 dev4fun. All rights reserved.
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License, version 2.0,
+ * as published by the Free Software Foundation.
+ *
+ * This program is designed to work with certain software (including
+ * but not limited to OpenSSL) that is licensed under separate terms, as
+ * designated in a particular file or component or in included license
+ * documentation.  The authors of MySQL hereby grant you an additional
+ * permission to link the program and your derivative works with the
+ * separately licensed software that they have either included with
+ * the program or referenced in the documentation.
+ * This program is distributed in the hope that it will be useful,  but
+ * WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See
+ * the GNU General Public License, version 2.0, for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program; if not, write to the Free Software Foundation, Inc.,
+ * 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+/**
+ * One open migration project as an XState machine.
+ *
+ * Two parallel regions: `wizard` (the step being shown, with the connect and job lifecycles inside their steps) and
+ * `persistence` (saving the project). Navigation permissions are the guards of NEXT / BACK / GOTO, so screens ask the
+ * snapshot (`snapshot.can(...)`) instead of keeping flags of their own.
+ *
+ * Metadata jobs run in the backend. The poller actor only watches a job: leaving a step stops watching, not the job, and
+ * the job reference stays in the project so the step reconciles with the backend when it is shown again (also after a
+ * restart). Results are applied only when they were produced for the current revisions; anything else is stale.
+ * Restoring a project never starts a job or writes to a database.
+ */
+
+import { assign, enqueueActions, fromCallback, fromPromise, setup, type ActorRefFrom, type SnapshotFrom } from 'xstate';
+import { ApiError } from '../api/apiError';
+import { migrationsApi } from '../api/migrationsApi';
+import { sqlApi } from '../api/sqlApi';
+import type {
+  Endpoint, EndpointRole, IntrospectionResult, JobReference, JobRequest, JobStatus, MigrationMode, MigrationProjectDocument,
+  NamespaceStrategy, Revisions, SchemaListResult, ServerProbe, StepId, StoredStepStatus,
+} from '../models/migration';
+import { FINAL_JOB_STATES } from '../models/migration';
+import type { ConnectionProfile, SqlSession } from '../models/sql';
+import {
+  defaultTargetName, endpointReady, introspectionCurrent, invalidateFrom, mappingIssues, mappingsFor, missingRequiredChecks,
+  objectsReady, schemaListCurrent, selectionReady, sourceObjects,
+} from './project';
+import { isStepAvailable, LAST_AVAILABLE_STEP, skipReason, STEPS, stepIndex } from './steps';
+
+export interface LiveSession { sessionId: string; connectionId: string }
+export type JobStep = 'fetch-schemas' | 'reverse-engineer';
+
+export interface MigrationContext {
+  document: MigrationProjectDocument;
+  /** Sessions opened with the user's password in this window; never persisted. */
+  sessions: Record<EndpointRole, LiveSession | null>;
+  connectError: Partial<Record<EndpointRole, string>>;
+  /** The job the current step watches; progress only, results live in the document. */
+  job: JobStatus | null;
+  jobError: string | null;
+  /** Counts document edits; the project is dirty while the count differs from the one last saved. */
+  edits: number;
+  savedEdits: number;
+  saveQueued: boolean;
+  saveError: string | null;
+  /** How often a watched job's status is read, in milliseconds. */
+  pollInterval: number;
+}
+
+export type MigrationEvent =
+  | { type: 'NEXT' } | { type: 'BACK' } | { type: 'GOTO'; step: StepId }
+  | { type: 'SET_MODE'; mode: MigrationMode }
+  | { type: 'CONNECT'; role: EndpointRole; connection: ConnectionProfile; password: string }
+  | { type: 'DISCONNECT'; role: EndpointRole }
+  | { type: 'START_JOB' } | { type: 'CANCEL_JOB' }
+  | { type: 'SET_NAMESPACE_STRATEGY'; strategy: NamespaceStrategy }
+  | { type: 'SELECT_SCHEMAS'; sources: string[]; selected: boolean }
+  | { type: 'RENAME_TARGET'; source: string; target: string }
+  | { type: 'RESET_TARGET'; source: string }
+  | { type: 'SET_OBJECTS_EXCLUDED'; keys: string[]; excluded: boolean }
+  | { type: 'SAVE' }
+  | { type: 'RENAMED'; name: string; revision: number }
+  | { type: 'JOB.STARTED'; step: JobStep; ref: JobReference }
+  | { type: 'JOB.PROGRESS'; job: JobStatus }
+  | { type: 'JOB.FINISHED'; step: JobStep; job: JobStatus; revisions: Revisions }
+  | { type: 'JOB.LOST'; message: string }
+  | { type: 'JOB.ERROR'; message: string };
+
+export interface ConnectInput { role: EndpointRole; connection: ConnectionProfile; password: string }
+export interface ConnectOutput { role: EndpointRole; connection: ConnectionProfile; session: SqlSession; probe: ServerProbe }
+export interface PollerInput { step: JobStep; revisions: Revisions; request?: JobRequest; resumeId?: string; interval: number }
+export interface SaveInput { document: MigrationProjectDocument; edits: number }
+export interface SaveOutput { document: MigrationProjectDocument; edits: number }
+
+const message = (error: unknown, fallback: string) => error instanceof Error && error.message ? error.message : fallback;
+const delay = (ms: number, signal: AbortSignal) => new Promise<void>((resolve, reject) => {
+  const timer = setTimeout(resolve, ms);
+  signal.addEventListener('abort', () => { clearTimeout(timer); reject(signal.reason); }, { once: true });
+});
+
+// -- actors ----------------------------------------------------------------------------------------------------------
+
+/** Opens a session with the user's password and probes its server; a session whose probe fails is closed again. */
+export const connectActor = fromPromise<ConnectOutput, ConnectInput>(async ({ input, signal }) => {
+  const session = await sqlApi.createSession(input.connection.id, input.password);
+  try {
+    signal.throwIfAborted();
+    const probed = await migrationsApi.probe(session.sessionId, input.role, signal);
+    if (probed.type === 'error') throw new Error(probed.error.message);
+    return { role: input.role, connection: input.connection, session, probe: probed.probe };
+  } catch (error) {
+    void sqlApi.closeSession(session.sessionId).catch(() => undefined);
+    throw error;
+  }
+});
+
+/** Starts (or resumes watching) a backend job and reports its progress until it is final. Stopping it stops watching only. */
+export const jobPollerActor = fromCallback<MigrationEvent, PollerInput>(({ sendBack, input }) => {
+  const controller = new AbortController();
+  const { signal } = controller;
+  void (async () => {
+    try {
+      let job: JobStatus;
+      if (input.resumeId) {
+        job = await migrationsApi.job(input.resumeId, false, signal);
+      } else {
+        job = (await migrationsApi.startJob(input.request!, signal)).job;
+        sendBack({ type: 'JOB.STARTED', step: input.step, ref: { id: job.id, key: job.key, startedAt: job.createdAt, revisions: input.revisions } });
+      }
+      while (!FINAL_JOB_STATES.includes(job.status)) {
+        sendBack({ type: 'JOB.PROGRESS', job });
+        await delay(input.interval, signal);
+        job = await migrationsApi.job(job.id, false, signal);
+      }
+      const final = await migrationsApi.job(job.id, true, signal);
+      sendBack({ type: 'JOB.FINISHED', step: input.step, job: final, revisions: input.revisions });
+    } catch (error) {
+      if (signal.aborted) return;
+      if (error instanceof ApiError && error.status === 404 && input.resumeId) sendBack({ type: 'JOB.LOST', message: error.message });
+      else sendBack({ type: 'JOB.ERROR', message: message(error, 'The backend could not run the job.') });
+    }
+  })();
+  return () => controller.abort();
+});
+
+/** Asks the backend to stop a job. The job reports `cancelled` only once it has actually stopped. */
+export const cancelJobActor = fromPromise<void, { jobId: string | undefined }>(async ({ input }) => {
+  if (input.jobId) await migrationsApi.cancelJob(input.jobId);
+});
+
+export const saveProjectActor = fromPromise<SaveOutput, SaveInput>(async ({ input, signal }) => ({
+  document: await migrationsApi.save(input.document.project.id, input.document, input.document.project.revision, signal), edits: input.edits,
+}));
+
+// -- rules -----------------------------------------------------------------------------------------------------------
+
+const withStatus = (steps: MigrationProjectDocument['steps'], step: StepId, status: StoredStepStatus) => ({ ...steps, [step]: status });
+
+/** Whether the outcome of `step` allows going past it. */
+export function stepGate(step: StepId, document: MigrationProjectDocument): boolean {
+  switch (step) {
+    case 'overview': return true;
+    case 'source': return Boolean(document.source?.probe && !missingRequiredChecks(document.source.probe).length);
+    case 'target': return Boolean(document.target?.probe && !missingRequiredChecks(document.target.probe).length);
+    case 'fetch-schemas': return schemaListCurrent(document);
+    case 'schema-selection': return selectionReady(document);
+    case 'reverse-engineer': return introspectionCurrent(document);
+    case 'source-objects': return objectsReady(document);
+    default: return false;
+  }
+}
+
+/** The step NEXT leads to from `step`: the following step the mode does not skip, or `null` at the end. */
+export function nextStep(step: StepId, mode: MigrationMode): StepId | null {
+  return STEPS.slice(stepIndex(step) + 1).find((candidate) => !skipReason(mode, candidate.id))?.id ?? null;
+}
+
+/** Whether every step before `step` that the mode does not skip has passed its gate. */
+export function canReach(step: StepId, document: MigrationProjectDocument): boolean {
+  if (!isStepAvailable(step) || skipReason(document.mode, step)) return false;
+  return STEPS.slice(0, stepIndex(step)).every((candidate) => skipReason(document.mode, candidate.id) || stepGate(candidate.id, document));
+}
+
+const refKeyOf = (step: JobStep) => step === 'fetch-schemas' ? 'fetchSchemas' as const : 'reverseEngineer' as const;
+/** A job reference is current when the revisions its result depends on have not changed since it started. */
+export function refCurrent(ref: JobReference | undefined, revisions: Revisions, step: JobStep): boolean {
+  return Boolean(ref && ref.revisions.source === revisions.source
+    && (step === 'fetch-schemas' ? ref.revisions.target === revisions.target : ref.revisions.selection === revisions.selection));
+}
+const resultFor = (step: JobStep, revisions: Revisions, current: Revisions) => revisions.source === current.source
+  && (step === 'fetch-schemas' ? revisions.target === current.target : revisions.selection === current.selection);
+
+export function pollerInput(context: MigrationContext, step: JobStep): PollerInput {
+  const { document, sessions, pollInterval: interval } = context;
+  const ref = document.jobs[refKeyOf(step)];
+  if (ref && refCurrent(ref, document.revisions, step)) return { step, revisions: ref.revisions, resumeId: ref.id, interval };
+  const { revisions } = document;
+  const source = sessions.source?.sessionId ?? '';
+  const key = (...parts: string[]) => [document.project.id, step, `s${revisions.source}`, `t${revisions.target}`, `x${revisions.selection}`, ...parts].join('/');
+  if (step === 'fetch-schemas') {
+    const target = sessions.target?.sessionId ?? null;
+    return { step, revisions, interval, request: { kind: 'list-schemas', key: key(source, target ?? '-'), sourceSessionId: source, targetSessionId: target } };
+  }
+  const schemas = document.schemaMappings.filter((mapping) => mapping.selected).map((mapping) => mapping.source);
+  return { step, revisions, interval, request: { kind: 'introspect', key: key(source), sourceSessionId: source, schemas } };
+}
+
+/** Keeps the job references that the new revisions still use. */
+const keepCurrentJobs = (document: MigrationProjectDocument): MigrationProjectDocument => {
+  const jobs: MigrationProjectDocument['jobs'] = {};
+  for (const step of ['fetch-schemas', 'reverse-engineer'] as const) {
+    const ref = document.jobs[refKeyOf(step)];
+    if (ref && refCurrent(ref, document.revisions, step)) jobs[refKeyOf(step)] = ref;
+  }
+  return { ...document, jobs };
+};
+
+/** The project after a successful connection test, with the invalidation a change of server implies. */
+export function connectedDocument(document: MigrationProjectDocument, output: ConnectOutput, testedAt: string): MigrationProjectDocument {
+  const { role, connection, probe } = output;
+  const previous = document[role];
+  const endpoint: Endpoint = {
+    connectionId: connection.id, connectionName: connection.name, engine: probe.engine, host: connection.host, port: connection.port,
+    database: connection.database, username: connection.username, probe, testedAt,
+  };
+  const status: StoredStepStatus = missingRequiredChecks(probe).length ? 'failed'
+    : probe.checks.some((check) => check.status !== 'granted') || probe.warnings.length ? 'warning' : 'completed';
+  const changed = !previous?.probe || previous.connectionId !== connection.id || previous.probe.engine !== probe.engine
+    || previous.probe.identity.instance !== probe.identity.instance || previous.probe.identity.database !== probe.identity.database;
+  const next: MigrationProjectDocument = { ...document, [role]: endpoint, steps: withStatus(document.steps, role, status) };
+  if (!changed) return next;
+  if (role === 'source') {
+    // A different source makes every read result and choice after it meaningless.
+    const steps = invalidateFrom(next.steps, 'fetch-schemas');
+    return keepCurrentJobs({ ...next, steps, revisions: { ...document.revisions, source: document.revisions.source + 1 }, schemaList: null,
+      schemaMappings: [], introspection: null, excludedObjects: [] });
+  }
+  // A different target changes the collision checks and target names; the source objects read stay valid.
+  const steps = { ...next.steps };
+  for (const step of ['fetch-schemas', 'schema-selection'] as const) if (steps[step] && steps[step] !== 'pending') steps[step] = 'invalidated';
+  return keepCurrentJobs({ ...next, steps: invalidateFrom(steps, 'migration'), revisions: { ...document.revisions, target: document.revisions.target + 1 },
+    schemaList: null });
+}
+
+/** The project after the user selected or deselected source schemas: the objects read before no longer match. */
+export function selectedDocument(document: MigrationProjectDocument, sources: string[], selected: boolean): MigrationProjectDocument {
+  const schemaMappings = document.schemaMappings.map((mapping) => sources.includes(mapping.source) ? { ...mapping, selected } : mapping);
+  if (schemaMappings.every((mapping, index) => mapping.selected === document.schemaMappings[index].selected)) return document;
+  return keepCurrentJobs({ ...document, schemaMappings, revisions: { ...document.revisions, selection: document.revisions.selection + 1 },
+    steps: invalidateFrom(document.steps, 'reverse-engineer') });
+}
+
+/** The project after a job of `step` finished for the current revisions. */
+export function jobResultDocument(document: MigrationProjectDocument, step: JobStep, job: JobStatus, revisions: Revisions): MigrationProjectDocument {
+  const { [refKeyOf(step)]: _finished, ...jobs } = document.jobs;
+  void _finished;
+  // A cancelled run changes nothing but forgetting the job.
+  if (job.status === 'cancelled') return { ...document, jobs };
+  const succeeded = job.status === 'completed' || job.status === 'completed-with-warnings';
+  const status: StoredStepStatus = job.status === 'completed' ? 'completed' : job.status === 'completed-with-warnings' ? 'warning' : 'failed';
+  const base = { ...document, jobs, steps: withStatus(document.steps, step, status) };
+  if (!succeeded) return base;
+  const fetchedAt = job.finishedAt ?? new Date().toISOString();
+  const resultStatus = job.status as 'completed' | 'completed-with-warnings';
+  if (step === 'fetch-schemas') {
+    const listed = { ...base, schemaList: { source: revisions.source, target: revisions.target, fetchedAt, result: job.result as SchemaListResult,
+      status: resultStatus } };
+    return { ...listed, schemaMappings: mappingsFor(listed) };
+  }
+  const result = job.result as IntrospectionResult;
+  // Exclusions of objects that still exist are kept; the others are dropped with the objects.
+  const known = new Set(result.schemas.flatMap(sourceObjects).map((item) => item.key));
+  return { ...base, steps: invalidateFrom(base.steps, 'source-objects'), introspection: { source: revisions.source, selection: revisions.selection,
+    fetchedAt, result, status: resultStatus }, excludedObjects: document.excludedObjects.filter((key) => known.has(key)) };
+}
+
+/** Only the revision and time of a save are taken from the server: edits made while saving stay unsaved. */
+function savedPatch(context: MigrationContext, output: SaveOutput): Partial<MigrationContext> {
+  return {
+    document: { ...context.document, project: { ...context.document.project, revision: output.document.project.revision,
+      modifiedAt: output.document.project.modifiedAt } },
+    savedEdits: output.edits, saveError: null,
+  };
+}
+
+// -- machine ---------------------------------------------------------------------------------------------------------
+
+const AVAILABLE_STEPS = STEPS.filter((step) => isStepAvailable(step.id)).map((step) => step.id);
+
+export const migrationMachine = setup({
+  types: {
+    context: {} as MigrationContext,
+    events: {} as MigrationEvent,
+    input: {} as { document: MigrationProjectDocument; pollInterval?: number },
+  },
+  actors: { connect: connectActor, jobPoller: jobPollerActor, cancelJob: cancelJobActor, saveProject: saveProjectActor },
+  guards: {
+    canGoNext: ({ context }, params: { step: StepId }) => {
+      const next = nextStep(params.step, context.document.mode);
+      return Boolean(next && isStepAvailable(next) && stepGate(params.step, context.document));
+    },
+    canGoTo: ({ context, event }, params: { step: StepId }) =>
+      event.type === 'GOTO' && event.step === params.step && canReach(params.step, context.document),
+    isCurrentStep: ({ context }, params: { step: StepId }) => context.document.currentStep === params.step,
+    connectingRole: ({ event }, params: { role: EndpointRole }) => event.type === 'CONNECT' && event.role === params.role,
+    jobPending: ({ context }, params: { step: JobStep }) =>
+      refCurrent(context.document.jobs[refKeyOf(params.step)], context.document.revisions, params.step),
+    resultCurrent: ({ context }, params: { step: JobStep }) =>
+      params.step === 'fetch-schemas' ? schemaListCurrent(context.document) : introspectionCurrent(context.document),
+    canStartJob: ({ context }, params: { step: JobStep }) => {
+      const { document, sessions } = context;
+      if (!endpointReady(document.source, sessions.source?.connectionId)) return false;
+      if (params.step === 'fetch-schemas') return endpointReady(document.target, sessions.target?.connectionId);
+      return schemaListCurrent(document) && selectionReady(document);
+    },
+    finishedForCurrentRevisions: ({ context, event }, params: { outcome: 'succeeded' | 'cancelled' | 'failed' }) =>
+      event.type === 'JOB.FINISHED' && resultFor(event.step, event.revisions, context.document.revisions)
+      && params.outcome === (event.job.status === 'completed' || event.job.status === 'completed-with-warnings' ? 'succeeded'
+        : event.job.status === 'cancelled' ? 'cancelled' : 'failed'),
+    dirty: ({ context }) => context.edits !== context.savedEdits,
+    saveQueued: ({ context }) => context.saveQueued,
+  },
+  actions: {
+    /**
+     * The one way the project document changes: replaces it, counts the edit, and cancels backend jobs whose results the
+     * new revisions no longer use (they only read, but they hold the session).
+     */
+    commit: enqueueActions(({ context, enqueue }, params: { document: MigrationProjectDocument }) => {
+      if (params.document === context.document) return;
+      for (const [key, ref] of Object.entries(context.document.jobs)) {
+        const kept = params.document.jobs[key as keyof MigrationProjectDocument['jobs']];
+        const step: JobStep = key === 'fetchSchemas' ? 'fetch-schemas' : 'reverse-engineer';
+        if (ref && !kept && !refCurrent(ref, params.document.revisions, step)) {
+          enqueue(() => { void migrationsApi.cancelJob(ref.id).catch(() => undefined); });
+        }
+      }
+      enqueue.assign({ document: params.document, edits: context.edits + 1 });
+    }),
+    requestSave: enqueueActions(({ enqueue }) => enqueue.raise({ type: 'SAVE' })),
+    clearJob: assign({ job: null, jobError: null }),
+    closeSession: (_, params: { sessionId: string | undefined }) => {
+      if (params.sessionId) void sqlApi.closeSession(params.sessionId).catch(() => undefined);
+    },
+    setSession: assign(({ context }, params: { role: EndpointRole; session: LiveSession | null }) => ({
+      sessions: { ...context.sessions, [params.role]: params.session },
+    })),
+    setConnectError: assign(({ context }, params: { role: EndpointRole; error: string | undefined }) => ({
+      connectError: { ...context.connectError, [params.role]: params.error },
+    })),
+    trackJob: assign({ job: (_, params: { job: JobStatus }) => params.job }),
+    setJobError: assign({ jobError: (_, params: { message: string }) => params.message }),
+    savedProject: assign(({ context }, params: { output: SaveOutput }) => savedPatch(context, params.output)),
+    saveFailed: assign({ saveError: (_, params: { error: unknown }) => message(params.error, 'The project could not be saved.') }),
+  },
+}).createMachine({
+  id: 'migration',
+  type: 'parallel',
+  context: ({ input }) => ({
+    document: input.document, sessions: { source: null, target: null }, connectError: {}, job: null, jobError: null,
+    edits: 0, savedEdits: 0, saveQueued: false, saveError: null, pollInterval: input.pollInterval ?? 400,
+  }),
+  states: {
+    wizard: {
+      initial: 'restoring',
+      on: {
+        GOTO: AVAILABLE_STEPS.map((step) => ({ guard: { type: 'canGoTo' as const, params: { step } }, target: `.${step}` })),
+        SET_MODE: { actions: [{ type: 'commit', params: ({ context, event }) => ({ document: { ...context.document, mode: event.mode } }) }, 'requestSave'] },
+        DISCONNECT: { actions: [
+          { type: 'closeSession', params: ({ context, event }) => ({ sessionId: context.sessions[event.role]?.sessionId }) },
+          { type: 'setSession', params: ({ event }) => ({ role: event.role, session: null }) },
+        ] },
+        RENAMED: { actions: assign(({ context, event }) => ({
+          document: { ...context.document, project: { ...context.document.project, name: event.name, revision: event.revision } },
+        })) },
+      },
+      states: {
+        // A restored project shows its last step. Nothing is started: jobs are only reconciled when their step is entered.
+        restoring: {
+          always: [
+            ...AVAILABLE_STEPS.map((step) => ({ guard: { type: 'isCurrentStep' as const, params: { step } }, target: step })),
+            { target: LAST_AVAILABLE_STEP },
+          ],
+        },
+        overview: {
+          entry: { type: 'commit', params: ({ context }) => ({ document: atStep(context.document, 'overview') }) },
+          on: { NEXT: { guard: { type: 'canGoNext', params: { step: 'overview' } }, target: 'source', actions: 'requestSave' } },
+        },
+        source: {
+          entry: { type: 'commit', params: ({ context }) => ({ document: atStep(context.document, 'source') }) },
+          initial: 'idle',
+          states: {
+            idle: { on: { CONNECT: { guard: { type: 'connectingRole', params: { role: 'source' } }, target: 'connecting' } } },
+            connecting: {
+              entry: { type: 'setConnectError', params: { role: 'source', error: undefined } },
+              invoke: {
+                src: 'connect',
+                input: ({ event }) => connectInput(event),
+                onDone: { target: 'idle', actions: [
+                  { type: 'closeSession', params: ({ context, event }) => ({ sessionId: replacedSession(context.sessions.source, event.output) }) },
+                  { type: 'commit', params: ({ context, event }) => ({ document: connectedDocument(context.document, event.output, new Date().toISOString()) }) },
+                  { type: 'setSession', params: ({ event }) => ({ role: 'source', session: liveSession(event.output) }) },
+                  'requestSave',
+                ] },
+                onError: { target: 'idle', actions: { type: 'setConnectError',
+                  params: ({ event }) => ({ role: 'source', error: message(event.error, 'The connection could not be tested.') }) } },
+              },
+            },
+          },
+          on: {
+            NEXT: { guard: { type: 'canGoNext', params: { step: 'source' } }, target: 'target', actions: 'requestSave' },
+            BACK: 'overview',
+          },
+        },
+        target: {
+          entry: { type: 'commit', params: ({ context }) => ({ document: atStep(context.document, 'target') }) },
+          initial: 'idle',
+          states: {
+            idle: { on: { CONNECT: { guard: { type: 'connectingRole', params: { role: 'target' } }, target: 'connecting' } } },
+            connecting: {
+              entry: { type: 'setConnectError', params: { role: 'target', error: undefined } },
+              invoke: {
+                src: 'connect',
+                input: ({ event }) => connectInput(event),
+                onDone: { target: 'idle', actions: [
+                  { type: 'closeSession', params: ({ context, event }) => ({ sessionId: replacedSession(context.sessions.target, event.output) }) },
+                  { type: 'commit', params: ({ context, event }) => ({ document: connectedDocument(context.document, event.output, new Date().toISOString()) }) },
+                  { type: 'setSession', params: ({ event }) => ({ role: 'target', session: liveSession(event.output) }) },
+                  'requestSave',
+                ] },
+                onError: { target: 'idle', actions: { type: 'setConnectError',
+                  params: ({ event }) => ({ role: 'target', error: message(event.error, 'The connection could not be tested.') }) } },
+              },
+            },
+          },
+          on: {
+            NEXT: { guard: { type: 'canGoNext', params: { step: 'target' } }, target: 'fetch-schemas', actions: 'requestSave' },
+            BACK: 'source',
+          },
+        },
+        'fetch-schemas': {
+          entry: [{ type: 'commit', params: ({ context }) => ({ document: atStep(context.document, 'fetch-schemas') }) }, 'clearJob'],
+          initial: 'checking',
+          states: {
+            checking: {
+              always: [
+                { guard: { type: 'jobPending', params: { step: 'fetch-schemas' } }, target: 'running' },
+                { guard: { type: 'resultCurrent', params: { step: 'fetch-schemas' } }, target: 'done' },
+                // Listing schemas only reads catalogs, so entering the step starts it when both connections are live.
+                { guard: { type: 'canStartJob', params: { step: 'fetch-schemas' } }, target: 'running' },
+                { target: 'idle' },
+              ],
+            },
+            idle: {}, done: {}, failed: {},
+            running: {
+              initial: 'active',
+              invoke: { src: 'jobPoller', input: ({ context }) => pollerInput(context, 'fetch-schemas') },
+              states: {
+                active: { on: { CANCEL_JOB: 'cancelling' } },
+                cancelling: { invoke: { src: 'cancelJob', input: ({ context }) => ({ jobId: context.job?.id ?? context.document.jobs.fetchSchemas?.id }),
+                  onError: { actions: { type: 'setJobError', params: ({ event }) => ({ message: message(event.error, 'The cancel request failed.') }) } } } },
+              },
+              on: {
+                // One job per step: a second start while one is being started or watched is ignored.
+                START_JOB: { actions: [] },
+                'JOB.STARTED': { actions: [{ type: 'commit', params: ({ context, event }) => ({ document: { ...context.document,
+                  jobs: { ...context.document.jobs, fetchSchemas: event.ref } } }) }, 'requestSave'] },
+                'JOB.PROGRESS': { actions: { type: 'trackJob', params: ({ event }) => ({ job: event.job }) } },
+                'JOB.FINISHED': [
+                  { guard: { type: 'finishedForCurrentRevisions', params: { outcome: 'succeeded' } }, target: 'done', actions: [
+                    { type: 'trackJob', params: ({ event }) => ({ job: event.job }) },
+                    { type: 'commit', params: ({ context, event }) => ({ document: jobResultDocument(context.document, 'fetch-schemas', event.job, event.revisions) }) },
+                    'requestSave'] },
+                  { guard: { type: 'finishedForCurrentRevisions', params: { outcome: 'cancelled' } }, target: 'idle', actions: [
+                    { type: 'trackJob', params: ({ event }) => ({ job: event.job }) },
+                    { type: 'commit', params: ({ context, event }) => ({ document: jobResultDocument(context.document, 'fetch-schemas', event.job, event.revisions) }) },
+                    'requestSave'] },
+                  { guard: { type: 'finishedForCurrentRevisions', params: { outcome: 'failed' } }, target: 'failed', actions: [
+                    { type: 'trackJob', params: ({ event }) => ({ job: event.job }) },
+                    { type: 'setJobError', params: ({ event }) => ({ message: jobFailure(event.job) }) },
+                    { type: 'commit', params: ({ context, event }) => ({ document: jobResultDocument(context.document, 'fetch-schemas', event.job, event.revisions) }) },
+                    'requestSave'] },
+                  // A result for revisions that changed meanwhile is stale: it is dropped and the step offers a new run.
+                  { target: 'idle', actions: [{ type: 'commit', params: ({ context }) => ({ document: keepCurrentJobs(context.document) }) }, 'clearJob'] },
+                ],
+                'JOB.LOST': { target: 'failed', actions: [
+                  { type: 'setJobError', params: ({ event }) => ({ message: `Interrupted. ${event.message} Run it again.` }) },
+                  { type: 'commit', params: ({ context }) => ({ document: lostJobDocument(context.document, 'fetch-schemas') }) }, 'requestSave'] },
+                'JOB.ERROR': { target: 'failed', actions: { type: 'setJobError', params: ({ event }) => ({ message: event.message }) } },
+              },
+            },
+          },
+          on: {
+            START_JOB: { guard: { type: 'canStartJob', params: { step: 'fetch-schemas' } }, target: '.running', actions: 'clearJob' },
+            NEXT: { guard: { type: 'canGoNext', params: { step: 'fetch-schemas' } }, target: 'schema-selection', actions: 'requestSave' },
+            BACK: 'target',
+          },
+        },
+        'schema-selection': {
+          entry: { type: 'commit', params: ({ context }) => ({ document: atStep(context.document, 'schema-selection') }) },
+          on: {
+            NEXT: { guard: { type: 'canGoNext', params: { step: 'schema-selection' } }, target: 'reverse-engineer', actions: [
+              { type: 'commit', params: ({ context }) => ({ document: { ...context.document, steps: withStatus(context.document.steps, 'schema-selection',
+                mappingIssues(context.document).some((issue) => issue.severity === 'warning') ? 'warning' : 'completed') } }) },
+              'requestSave'] },
+            BACK: 'fetch-schemas',
+            SET_NAMESPACE_STRATEGY: { actions: { type: 'commit', params: ({ context, event }) => {
+              const changed = { ...context.document, namespaceStrategy: event.strategy };
+              return { document: { ...changed, schemaMappings: changed.schemaMappings.map((mapping) =>
+                mapping.targetEdited ? mapping : { ...mapping, target: defaultTargetName(mapping.source, changed) }) } };
+            } } },
+            SELECT_SCHEMAS: { actions: { type: 'commit', params: ({ context, event }) => ({ document: selectedDocument(context.document, event.sources, event.selected) }) } },
+            RENAME_TARGET: { actions: { type: 'commit', params: ({ context, event }) => ({ document: { ...context.document,
+              schemaMappings: context.document.schemaMappings.map((mapping) => mapping.source === event.source
+                ? { ...mapping, target: event.target, targetEdited: true } : mapping),
+              steps: invalidateFrom(context.document.steps, 'migration') } }) } },
+            RESET_TARGET: { actions: { type: 'commit', params: ({ context, event }) => ({ document: { ...context.document,
+              schemaMappings: context.document.schemaMappings.map((mapping) => mapping.source === event.source
+                ? { ...mapping, target: defaultTargetName(mapping.source, context.document), targetEdited: false } : mapping) } }) } },
+          },
+        },
+        'reverse-engineer': {
+          entry: [{ type: 'commit', params: ({ context }) => ({ document: atStep(context.document, 'reverse-engineer') }) }, 'clearJob'],
+          initial: 'checking',
+          states: {
+            checking: {
+              always: [
+                { guard: { type: 'jobPending', params: { step: 'reverse-engineer' } }, target: 'running' },
+                { guard: { type: 'resultCurrent', params: { step: 'reverse-engineer' } }, target: 'done' },
+                { guard: { type: 'canStartJob', params: { step: 'reverse-engineer' } }, target: 'running' },
+                { target: 'idle' },
+              ],
+            },
+            idle: {}, done: {}, failed: {},
+            running: {
+              initial: 'active',
+              invoke: { src: 'jobPoller', input: ({ context }) => pollerInput(context, 'reverse-engineer') },
+              states: {
+                active: { on: { CANCEL_JOB: 'cancelling' } },
+                cancelling: { invoke: { src: 'cancelJob', input: ({ context }) => ({ jobId: context.job?.id ?? context.document.jobs.reverseEngineer?.id }),
+                  onError: { actions: { type: 'setJobError', params: ({ event }) => ({ message: message(event.error, 'The cancel request failed.') }) } } } },
+              },
+              on: {
+                // One job per step: a second start while one is being started or watched is ignored.
+                START_JOB: { actions: [] },
+                'JOB.STARTED': { actions: [{ type: 'commit', params: ({ context, event }) => ({ document: { ...context.document,
+                  jobs: { ...context.document.jobs, reverseEngineer: event.ref } } }) }, 'requestSave'] },
+                'JOB.PROGRESS': { actions: { type: 'trackJob', params: ({ event }) => ({ job: event.job }) } },
+                'JOB.FINISHED': [
+                  { guard: { type: 'finishedForCurrentRevisions', params: { outcome: 'succeeded' } }, target: 'done', actions: [
+                    { type: 'trackJob', params: ({ event }) => ({ job: event.job }) },
+                    { type: 'commit', params: ({ context, event }) => ({ document: jobResultDocument(context.document, 'reverse-engineer', event.job, event.revisions) }) },
+                    'requestSave'] },
+                  { guard: { type: 'finishedForCurrentRevisions', params: { outcome: 'cancelled' } }, target: 'idle', actions: [
+                    { type: 'trackJob', params: ({ event }) => ({ job: event.job }) },
+                    { type: 'commit', params: ({ context, event }) => ({ document: jobResultDocument(context.document, 'reverse-engineer', event.job, event.revisions) }) },
+                    'requestSave'] },
+                  { guard: { type: 'finishedForCurrentRevisions', params: { outcome: 'failed' } }, target: 'failed', actions: [
+                    { type: 'trackJob', params: ({ event }) => ({ job: event.job }) },
+                    { type: 'setJobError', params: ({ event }) => ({ message: jobFailure(event.job) }) },
+                    { type: 'commit', params: ({ context, event }) => ({ document: jobResultDocument(context.document, 'reverse-engineer', event.job, event.revisions) }) },
+                    'requestSave'] },
+                  { target: 'idle', actions: [{ type: 'commit', params: ({ context }) => ({ document: keepCurrentJobs(context.document) }) }, 'clearJob'] },
+                ],
+                'JOB.LOST': { target: 'failed', actions: [
+                  { type: 'setJobError', params: ({ event }) => ({ message: `Interrupted. ${event.message} Run it again.` }) },
+                  { type: 'commit', params: ({ context }) => ({ document: lostJobDocument(context.document, 'reverse-engineer') }) }, 'requestSave'] },
+                'JOB.ERROR': { target: 'failed', actions: { type: 'setJobError', params: ({ event }) => ({ message: event.message }) } },
+              },
+            },
+          },
+          on: {
+            START_JOB: { guard: { type: 'canStartJob', params: { step: 'reverse-engineer' } }, target: '.running', actions: 'clearJob' },
+            NEXT: { guard: { type: 'canGoNext', params: { step: 'reverse-engineer' } }, target: 'source-objects', actions: 'requestSave' },
+            BACK: 'schema-selection',
+          },
+        },
+        'source-objects': {
+          entry: { type: 'commit', params: ({ context }) => ({ document: atStep(context.document, 'source-objects') }) },
+          on: {
+            // The conversion step is not available in this build, so the guard keeps NEXT closed here.
+            NEXT: { guard: { type: 'canGoNext', params: { step: 'source-objects' } } },
+            BACK: 'reverse-engineer',
+            SET_OBJECTS_EXCLUDED: { actions: { type: 'commit', params: ({ context, event }) => {
+              const excluded = new Set(context.document.excludedObjects);
+              for (const key of event.keys) if (event.excluded) excluded.add(key); else excluded.delete(key);
+              return { document: { ...context.document, excludedObjects: [...excluded].sort(),
+                steps: invalidateFrom(withStatus(context.document.steps, 'source-objects', 'completed'), 'migration') } };
+            } } },
+          },
+        },
+      },
+    },
+    persistence: {
+      initial: 'idle',
+      states: {
+        idle: { on: { SAVE: { guard: 'dirty', target: 'saving' } } },
+        saving: {
+          entry: assign({ saveQueued: false }),
+          on: { SAVE: { actions: assign({ saveQueued: true }) } },
+          invoke: {
+            src: 'saveProject',
+            input: ({ context }) => ({ document: context.document, edits: context.edits }),
+            onDone: [
+              { guard: 'saveQueued', target: 'saving', reenter: true, actions: { type: 'savedProject', params: ({ event }) => ({ output: event.output }) } },
+              { target: 'idle', actions: { type: 'savedProject', params: ({ event }) => ({ output: event.output }) } },
+            ],
+            onError: { target: 'failed', actions: { type: 'saveFailed', params: ({ event }) => ({ error: event.error }) } },
+          },
+        },
+        failed: { on: { SAVE: 'saving' } },
+      },
+    },
+  },
+});
+
+/** The project showing `step`; the same document when it already does, so entering a step is not an edit. */
+const atStep = (document: MigrationProjectDocument, step: StepId) => document.currentStep === step ? document : { ...document, currentStep: step };
+
+function connectInput(event: MigrationEvent): ConnectInput {
+  if (event.type !== 'CONNECT') throw new Error('Connecting needs a CONNECT event.');
+  return { role: event.role, connection: event.connection, password: event.password };
+}
+const liveSession = (output: ConnectOutput): LiveSession => ({ sessionId: output.session.sessionId, connectionId: output.connection.id });
+const replacedSession = (previous: LiveSession | null, output: ConnectOutput) =>
+  previous && previous.sessionId !== output.session.sessionId ? previous.sessionId : undefined;
+const jobFailure = (job: JobStatus) =>
+  job.status === 'completed' || job.status === 'completed-with-warnings' ? '' : job.error ?? `The job ended ${job.status}.`;
+function lostJobDocument(document: MigrationProjectDocument, step: JobStep): MigrationProjectDocument {
+  const { [refKeyOf(step)]: _lost, ...jobs } = document.jobs;
+  void _lost;
+  return { ...document, jobs, steps: withStatus(document.steps, step, 'failed') };
+}
+
+export type MigrationActor = ActorRefFrom<typeof migrationMachine>;
+export type MigrationSnapshot = SnapshotFrom<typeof migrationMachine>;

@@ -26,7 +26,7 @@ import re
 from typing import Any
 
 from app.plugins.base import (ConnectorPlugin, MetadataPage, MetadataRequest, TimeSeriesQuerySpec, UnsupportedCapabilityError,
-                              is_read_only_statement, strip_statement)
+                              is_read_only_statement, privilege_check, strip_statement)
 from app.plugins.sqlserver_designer import SqlServerDesigner
 
 try:
@@ -40,6 +40,20 @@ else:
 #: DB-API type codes reported by pymssql.
 _TYPE_NAMES = {1: ("STRING", "string"), 2: ("BINARY", "binary"), 3: ("NUMBER", "number"), 4: ("DATETIME", "timestamp"), 5: ("DECIMAL", "number")}
 #: Permission denied on an object, database or statement; login cannot open the database.
+_SYSTEM_SCHEMAS = frozenset({"sys", "information_schema", "guest"})
+#: Database permissions the migration wizard checks with HAS_PERMS_BY_NAME, per role: (id, label, permission, required).
+_MIGRATION_PERMISSIONS = {
+    "source": (("select", "Read table data (SELECT)", "SELECT", True),
+               ("view-definition", "Read view and routine definitions (VIEW DEFINITION)", "VIEW DEFINITION", False)),
+    "target": (("create-table", "Create tables (CREATE TABLE)", "CREATE TABLE", True),
+               ("create-schema", "Create schemas (CREATE SCHEMA)", "CREATE SCHEMA", False),
+               ("alter", "Alter schemas and add deferred keys (ALTER)", "ALTER", True),
+               ("insert", "Insert rows (INSERT)", "INSERT", True),
+               ("references", "Create foreign keys (REFERENCES)", "REFERENCES", False),
+               ("create-view", "Create views (CREATE VIEW)", "CREATE VIEW", False),
+               ("create-procedure", "Create procedures (CREATE PROCEDURE)", "CREATE PROCEDURE", False),
+               ("create-function", "Create functions (CREATE FUNCTION)", "CREATE FUNCTION", False)),
+}
 ACCESS_DENIED = {229, 230, 262, 297, 300, 916, 4060}
 #: DB-Lib errors for a broken connection: write failed, read failed, DBPROCESS dead, unexpected EOF.
 CONNECTION_LOST = {20006, 20009, 20047, 20017}
@@ -288,6 +302,57 @@ class SqlServerConnector(ConnectorPlugin):
         filtered = [item for item in items if (request.filter or "").lower() in item["name"].lower()]
         rest = filtered[request.offset:]
         return MetadataPage(items=rest[:request.limit], has_more=len(rest) > request.limit)
+
+    # -- migration ----------------------------------------------------------------------------------------------------
+
+    def migration_support(self) -> bool:
+        return True
+
+    def migration_system_schemas(self) -> frozenset[str]:
+        return _SYSTEM_SCHEMAS
+
+    def migration_probe(self, connection: Any, role: str) -> dict[str, Any]:
+        (server_name, machine, instance, database, login, user, sysadmin, collation, updateability, version,
+         edition) = _rows(connection, "SELECT @@SERVERNAME, CAST(SERVERPROPERTY('MachineName') AS nvarchar(128)), "
+                                      "CAST(SERVERPROPERTY('InstanceName') AS nvarchar(128)), DB_NAME(), SUSER_SNAME(), USER_NAME(), "
+                                      "IS_SRVROLEMEMBER('sysadmin'), CAST(DATABASEPROPERTYEX(DB_NAME(), 'Collation') AS nvarchar(128)), "
+                                      "CAST(DATABASEPROPERTYEX(DB_NAME(), 'Updateability') AS nvarchar(32)), "
+                                      "CAST(SERVERPROPERTY('ProductVersion') AS nvarchar(128)), CAST(SERVERPROPERTY('Edition') AS nvarchar(128))", ())[0]
+        wanted = _MIGRATION_PERMISSIONS["target" if role == "target" else "source"]
+        columns = ", ".join("HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', %s)" for _ in wanted)
+        granted = _rows(connection, f"SELECT {columns}", tuple(item[2] for item in wanted))[0]
+        checks = [privilege_check(check_id, label, None if value is None else bool(value), required)
+                  for (check_id, label, _, required), value in zip(wanted, granted)]
+        notes = []
+        if role == "target" and str(updateability or "").upper() == "READ_ONLY":
+            checks.append(privilege_check("writable", "Database accepts writes", False, True, "The database is READ_ONLY."))
+        if sysadmin:
+            notes.append("The login is a member of sysadmin.")
+        return {"identity": {"instance": str(server_name or machine), "machine": str(machine or ""), "instanceName": str(instance or ""),
+                             "user": str(login), "databaseUser": str(user), "database": database},
+                "settings": {"version": str(version), "edition": str(edition or ""), "collation": str(collation or ""),
+                             "updateability": str(updateability or "")},
+                "checks": checks, "notes": notes}
+
+    def migration_object_definition(self, connection: Any, schema: str, kind: str, name: str) -> str | None:
+        if kind not in ("view", "procedure", "function"):
+            raise ValueError(f"Unknown object kind {kind!r}.")
+        # NULL when the login lacks VIEW DEFINITION or the module is encrypted.
+        rows = _rows(connection, "SELECT OBJECT_DEFINITION(OBJECT_ID(QUOTENAME(%s) + N'.' + QUOTENAME(%s)))", (schema, name))
+        return rows[0][0] if rows else None
+
+    def migration_check_constraints(self, connection: Any, schema: str, table: str) -> list[dict[str, Any]]:
+        rows = _rows(connection, "SELECT cc.name, cc.definition, cc.is_disabled FROM sys.check_constraints cc "
+                                 "JOIN sys.objects o ON o.object_id = cc.parent_object_id JOIN sys.schemas s ON s.schema_id = o.schema_id "
+                                 "WHERE s.name = %s AND o.name = %s ORDER BY cc.name", (schema, table))
+        return [{"name": name, "expression": definition, "enabled": not disabled} for name, definition, disabled in rows]
+
+    def migration_sequences(self, connection: Any, schema: str) -> list[dict[str, Any]]:
+        rows = _rows(connection, "SELECT q.name, TYPE_NAME(q.user_type_id), CAST(q.start_value AS nvarchar(64)), CAST(q.increment AS nvarchar(64)), "
+                                 "CAST(q.minimum_value AS nvarchar(64)), CAST(q.maximum_value AS nvarchar(64)), q.is_cycling "
+                                 "FROM sys.sequences q JOIN sys.schemas s ON s.schema_id = q.schema_id WHERE s.name = %s ORDER BY q.name", (schema,))
+        return [{"name": name, "dataType": data_type, "start": start, "increment": increment, "minimum": minimum, "maximum": maximum,
+                 "cycle": bool(cycle)} for name, data_type, start, increment, minimum, maximum, cycle in rows]
 
     def metadata_failure(self, error: BaseException) -> str:
         code = error.args[0] if pymssql is not None and isinstance(error, pymssql.Error) and error.args else None

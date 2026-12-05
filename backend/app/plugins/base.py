@@ -107,6 +107,12 @@ def is_read_only_statement(sql: str) -> bool:
     return any(body.startswith(keyword) and not body[len(keyword):len(keyword) + 1].isalnum() for keyword in _READ_ONLY_KEYWORDS)
 
 
+def privilege_check(check_id: str, label: str, granted: bool | None, required: bool, detail: str = "") -> dict[str, Any]:
+    """One row of a migration probe's ``checks``; ``granted=None`` means the login's privileges could not be established."""
+    status = "unknown" if granted is None else "granted" if granted else "missing"
+    return {"id": check_id, "label": label, "status": status, "required": required, "detail": detail}
+
+
 class ConnectorPlugin(ABC):
     #: Stable identifier stored in connection.json as the connection ``type``.
     id: str = ""
@@ -199,10 +205,40 @@ class ConnectorPlugin(ABC):
         """
         return ()
 
+    # -- optional database migration ---------------------------------------------------------------------------------
+
+    def migration_support(self) -> bool:
+        """Whether the migration wizard can use this engine as a source or target (:meth:`migration_probe` is implemented)."""
+        return False
+
+    def migration_system_schemas(self) -> frozenset[str]:
+        """Schemas the server owns; the wizard lists them but does not select them by default. Compared case-insensitively."""
+        return frozenset()
+
+    def migration_probe(self, connection: Any, role: str) -> dict[str, Any]:
+        """Identity and privileges of the connected login for the migration wizard; ``role`` is ``source`` or ``target``.
+
+        Runs read-only catalog queries only. Returns ``{"identity": {...}, "settings": {...}, "checks": [...], "notes": [...]}``
+        where each check is ``{"id", "label", "status": "granted" | "missing" | "unknown", "required": bool}``.
+        """
+        raise UnsupportedCapabilityError(f"{self.name} connections cannot take part in a migration.")
+
+    def migration_object_definition(self, connection: Any, schema: str, kind: str, name: str) -> str | None:
+        """The source text of a view, procedure or function (``kind``), or ``None`` when the login may not read it."""
+        raise UnsupportedCapabilityError(f"{self.name} connections cannot read object definitions.")
+
+    def migration_check_constraints(self, connection: Any, schema: str, table: str) -> list[dict[str, Any]]:
+        """CHECK constraints of a table (``{"name", "expression", "enabled"}``), which table designer drafts do not carry."""
+        return []
+
+    def migration_sequences(self, connection: Any, schema: str) -> list[dict[str, Any]]:
+        """Sequence objects of a schema (``{"name", "dataType", "start", "increment", "minimum", "maximum", "cycle"}``)."""
+        return []
+
     def to_json(self) -> dict[str, Any]:
         reason = self.availability()
         return {"id": self.id, "name": self.name, "defaultPort": self.default_port, "watermark": self.watermark,
                 "driver": self.driver, "aliases": list(self.aliases), "available": reason is None, "unavailableReason": reason,
                 "capabilities": self.visualization_capabilities(), "schemaBrowser": self.schema_browser(),
                 "tableDesigner": self.table_designer() is not None, "sqlDialect": self.sql_dialect,
-                "modelingVersions": list(self.modeling_versions())}
+                "modelingVersions": list(self.modeling_versions()), "migration": self.migration_support()}

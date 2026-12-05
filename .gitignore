@@ -33,6 +33,7 @@ backend/.venv/
 backend/connection.json
 backend/connection.json.tmp
 backend/modeling.json
+backend/migration-projects/
 backend/modeling.json.tmp
 backend/model-recovery/
 __pycache__/

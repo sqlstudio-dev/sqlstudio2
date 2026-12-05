@@ -181,3 +181,14 @@ def designer_rename(session: SqlSession, schema: str, table: str, new_name: str,
         return {"type": "plan", "issues": [], "statements": statements, "script": designer.script(statements),
                 "warnings": [{"severity": "caution", "message": f"Code and views that use {table} must be updated to the new name."}]}
     return _respond(build)
+
+
+def session_designer(session: SqlSession, lock_timeout: float = LOCK_TIMEOUT_SECONDS) -> tuple[TableDesigner, DesignerContext]:
+    """The session's table designer and its discovered server context; raises :class:`DesignerUnavailable`."""
+    designer = _designer(session)
+    return designer, _context(session, designer, False, lock_timeout)
+
+
+def run_locked(session: SqlSession, read: Callable[[], T], lock_timeout: float = LOCK_TIMEOUT_SECONDS) -> T:
+    """Runs ``read`` on the session's connection under its lock; driver errors become :class:`DesignerUnavailable`."""
+    return _locked(session, lock_timeout, read)

@@ -21,13 +21,15 @@
     "@lezer/highlight": "1.2.5",
     "@replit/codemirror-minimap": "0.5.2",
     "@vitejs/plugin-react": "latest",
+    "@xstate/react": "6.1.0",
     "@xyflow/react": "12.12.1",
     "lucide-react": "^0.468.0",
     "react": "latest",
     "react-dom": "latest",
     "sql-formatter": "15.10.0",
     "uplot": "^1.6.32",
-    "vite": "latest"
+    "vite": "latest",
+    "xstate": "5.33.4"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.3.3",

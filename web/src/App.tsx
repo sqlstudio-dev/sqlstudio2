@@ -23,7 +23,7 @@
  */
 
 import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
-import { Bot, Braces, Infinity as InfinityIcon, LayoutGrid } from 'lucide-react';
+import { ArrowRightLeft, Bot, Braces, Infinity as InfinityIcon, LayoutGrid } from 'lucide-react';
 import { AgentsPanel, type CurrentTarget } from './components/agents/AgentsPanel';
 import { modelTarget } from './assistant/modelTarget';
 import type { AgentTarget } from './assistant/targets';
@@ -44,10 +44,12 @@ import { pluginFor } from './reducers/connectionsReducer';
 import { activeQueryDocument } from './reducers/sqlWorkspaceReducer';
 import { dialectFor } from './sql/dialects';
 
-/** The two independent workspaces of the activity rail. Each keeps its tabs and state while the other is shown. */
-type Area = 'connections' | 'modeling';
+/** The independent workspaces of the activity rail. Each keeps its tabs and state while another is shown. */
+type Area = 'connections' | 'modeling' | 'migration';
 // The Modeling screens load the first time Modeling is shown.
 const ModelingWorkspace = lazy(() => import('./components/modeling/ModelingWorkspace').then((module) => ({ default: module.ModelingWorkspace })));
+// The Migration screens load the first time Migration is shown.
+const MigrationWorkspace = lazy(() => import('./components/migration/MigrationWorkspace').then((module) => ({ default: module.MigrationWorkspace })));
 const AREA_KEY = 'endless.workspace.area';
 /** The application menus; App supplies each command's state. The SQL editor and model views keep their own key bindings. */
 const MENUS: readonly Menu[] = [
@@ -55,12 +57,15 @@ const MENUS: readonly Menu[] = [
   { label: 'Edit', items: [{ label: 'Settings…', command: 'settings', shortcut: 'Ctrl+,' }] },
   { label: 'View', items: [
     { label: 'Connections', command: 'show-connections' }, { label: 'Database Modeling', command: 'show-modeling' },
+    { label: 'Database Migration', command: 'show-migration' },
     { label: 'Agents', command: 'toggle-agents', check: true }, 'separator',
     { label: 'Word Wrap', command: 'word-wrap', check: true }, { label: 'Minimap', command: 'minimap', check: true },
     { label: 'Show Whitespace', command: 'show-whitespace', check: true },
   ] },
 ];
-const storedArea = (): Area => { try { return localStorage.getItem(AREA_KEY) === 'modeling' ? 'modeling' : 'connections'; } catch { return 'connections'; } };
+const storedArea = (): Area => {
+  try { const area = localStorage.getItem(AREA_KEY); return area === 'modeling' || area === 'migration' ? area : 'connections'; } catch { return 'connections'; }
+};
 
 export default function App() {
   const { tabs, activeId } = useWorkspaceTabs();
@@ -122,6 +127,7 @@ export default function App() {
       settings: { enabled: true, run: () => setSettingsOpen(true) },
       'show-connections': { enabled: true, run: () => { setArea('connections'); workspaces.showManagement(); } },
       'show-modeling': { enabled: true, run: () => setArea('modeling') },
+      'show-migration': { enabled: true, run: () => setArea('migration') },
       'toggle-agents': { enabled: true, checked: agents === 'shown', run: () => setAgents(agents === 'shown' ? 'hidden' : 'shown') },
       'word-wrap': toggle('wordWrap'), minimap: toggle('minimap'), 'show-whitespace': toggle('showWhitespace'),
     };
@@ -141,11 +147,19 @@ export default function App() {
         aria-pressed={area === 'connections' && !active} onClick={showConnections}><LayoutGrid size={19} aria-hidden="true" /></button>
       <button type="button" className={`rail-action${area === 'modeling' ? ' active' : ''}`} aria-label="Database Modeling" title="Database Modeling"
         aria-pressed={area === 'modeling'} onClick={() => setArea('modeling')}><ModelingIcon /></button>
+      <button type="button" className={`rail-action${area === 'migration' ? ' active' : ''}`} aria-label="Database Migration" title="Database Migration"
+        aria-pressed={area === 'migration'} onClick={() => setArea('migration')}><ArrowRightLeft size={19} aria-hidden="true" /></button>
       <button type="button" className={`rail-action${agents === 'shown' ? ' active' : ''}`} aria-label="Agents" title="Agents"
         aria-pressed={agents === 'shown'} aria-controls="agents-panel" onClick={() => setAgents(agents === 'shown' ? 'hidden' : 'shown')}><Bot size={19} /></button>
       <div className="rail-spacer" /><div className="user-mark" aria-hidden="true">EC</div>
     </aside>
-    {area === 'modeling' ? <section className="workspace-shell">
+    {area === 'migration' ? <section className="workspace-shell">
+      <header className="window-bar">
+        <div className="breadcrumbs"><span>WORKSPACE</span><b>/</b><strong>Migration</strong></div>
+        <div className="window-meta"><ArrowRightLeft size={14} /><span>MIGRATION</span><i />MySQL · SQL Server</div>
+      </header>
+      <Suspense fallback={<p className="connections-loading" role="status">Loading Migration…</p>}><MigrationWorkspace /></Suspense>
+    </section> : area === 'modeling' ? <section className="workspace-shell">
       <header className="window-bar">
         <div className="breadcrumbs"><span>WORKSPACE</span><b>/</b>{model
           ? <><button type="button" className="breadcrumb-link" onClick={() => modeling.actions.activate(null)}>Modeling</button><b>/</b><strong>{model.document.model.name}</strong></>

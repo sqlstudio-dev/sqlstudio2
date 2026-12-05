@@ -88,7 +88,7 @@ describe('Connections home', () => {
     const rail = screen.getByRole('complementary', { name: 'Workspace' });
     const brand = within(rail).getByRole('img', { name: 'Endless Editor' });
     expect(brand.querySelector('svg.lucide-infinity')).toBeTruthy();
-    expect(within(rail).getAllByRole('button').map((button) => button.getAttribute('aria-label'))).toEqual(['Connections', 'Database Modeling', 'Agents']);
+    expect(within(rail).getAllByRole('button').map((button) => button.getAttribute('aria-label'))).toEqual(['Connections', 'Database Modeling', 'Database Migration', 'Agents']);
     const toggle = within(rail).getByRole('button', { name: 'Connections' });
     expect(toggle.getAttribute('aria-pressed')).toBe('true');
     await openTile();

@@ -68,6 +68,8 @@ export interface ConnectorPlugin {
   tableDesigner?: boolean;
   /** Dialect of the SQL the editor generates for this engine; null when it has none. */
   sqlDialect?: 'mysql' | 'tsql' | null;
+  /** The migration wizard can use this engine as a source or target. */
+  migration?: boolean;
 }
 export type TimeSeriesAggregation = 'avg' | 'sum' | 'min' | 'max' | 'count';
 export interface TimeSeriesQueryRequest {

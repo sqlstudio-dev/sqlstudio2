@@ -26,7 +26,7 @@
 from typing import Any
 
 from app.plugins.base import (ConnectorPlugin, MetadataPage, MetadataRequest, TimeSeriesQuerySpec, is_read_only_statement, like_pattern,
-                              strip_statement)
+                              privilege_check, strip_statement)
 from app.plugins.mysql_designer import MySqlDesigner
 
 try:
@@ -51,6 +51,7 @@ KINDS = {
 
 
 #: Privilege errors: database, table, column, global privilege and routine access denied.
+_SYSTEM_SCHEMAS = frozenset({"mysql", "information_schema", "performance_schema", "sys"})
 ACCESS_DENIED = {1044, 1045, 1142, 1143, 1227, 1370}
 #: The server went away or the connection broke.
 CONNECTION_LOST = {2006, 2013, 2055}
@@ -230,6 +231,101 @@ class MySqlConnector(ConnectorPlugin):
         return tuple({"id": version, "label": label} for version, label in (
             ("mysql-8.4", "MySQL 8.4 LTS"), ("mysql-8.0", "MySQL 8.0"), ("mysql-5.7", "MySQL 5.7"),
             ("mariadb-11.4", "MariaDB 11.4"), ("mariadb-10.11", "MariaDB 10.11"), ("mariadb-10.6", "MariaDB 10.6")))
+
+    # -- migration ----------------------------------------------------------------------------------------------------
+
+    def migration_support(self) -> bool:
+        return True
+
+    def migration_system_schemas(self) -> frozenset[str]:
+        return _SYSTEM_SCHEMAS
+
+    def migration_probe(self, connection: Any, role: str) -> dict[str, Any]:
+        (hostname, port, current_user, database, version, version_comment, lower_case, charset, collation, packet,
+         sql_mode) = _rows(connection, "SELECT @@hostname, @@port, CURRENT_USER(), DATABASE(), VERSION(), @@version_comment, "
+                                       "@@lower_case_table_names, @@character_set_server, @@collation_server, @@max_allowed_packet, "
+                                       "@@SESSION.sql_mode", ())[0]
+        notes: list[str] = []
+        try:
+            instance = str(_rows(connection, "SELECT @@server_uuid", ())[0][0])
+        except pymysql.Error:  # MariaDB has no server UUID; host and port identify the instance instead.
+            instance = f"{hostname}:{port}"
+        user, _, host = str(current_user).rpartition("@")
+        grantee = f"'{user}'@'{host}'"
+        granted: set[str] | None
+        schema_level: dict[str, set[str]] = {}
+        try:
+            granted = {str(row[0]).upper() for row in _rows(
+                connection, "SELECT PRIVILEGE_TYPE FROM INFORMATION_SCHEMA.USER_PRIVILEGES WHERE GRANTEE = %s", (grantee,))}
+            for schema, privilege in _rows(connection, "SELECT TABLE_SCHEMA, PRIVILEGE_TYPE FROM INFORMATION_SCHEMA.SCHEMA_PRIVILEGES "
+                                                       "WHERE GRANTEE = %s", (grantee,)):
+                schema_level.setdefault(str(schema), set()).add(str(privilege).upper())
+        except pymysql.Error as error:
+            granted = None
+            notes.append(f"The login's privileges could not be read ({self.error_details(error)['message']}).")
+        notes.append("Privileges granted through roles are not listed by INFORMATION_SCHEMA; a missing check may still be granted by a role.")
+
+        def check(check_id: str, label: str, privilege: str, required: bool) -> dict[str, Any]:
+            if granted is None:
+                return privilege_check(check_id, label, None, required)
+            if privilege in granted:
+                return privilege_check(check_id, label, True, required, "Granted on all schemas.")
+            schemas = sorted(name for name, privileges in schema_level.items() if privilege in privileges)
+            if schemas:
+                return privilege_check(check_id, label, None, required, "Granted on " + ", ".join(schemas[:8]) + ("…" if len(schemas) > 8 else "") + " only.")
+            return privilege_check(check_id, label, False, required)
+
+        if role == "source":
+            checks = [check("select", "Read table data (SELECT)", "SELECT", True),
+                      check("show-view", "Read view definitions (SHOW VIEW)", "SHOW VIEW", False),
+                      check("routines", "Read routine definitions (SHOW_ROUTINE or SELECT)", "SHOW_ROUTINE", False)]
+        else:
+            checks = [check("create", "Create databases and tables (CREATE)", "CREATE", True),
+                      check("insert", "Insert rows (INSERT)", "INSERT", True),
+                      check("alter", "Add deferred keys (ALTER)", "ALTER", False),
+                      check("index", "Create indexes (INDEX)", "INDEX", False),
+                      check("references", "Create foreign keys (REFERENCES)", "REFERENCES", False),
+                      check("create-view", "Create views (CREATE VIEW)", "CREATE VIEW", False),
+                      check("create-routine", "Create routines (CREATE ROUTINE)", "CREATE ROUTINE", False),
+                      check("trigger", "Create triggers (TRIGGER)", "TRIGGER", False)]
+        if granted and "ALL PRIVILEGES" in granted:
+            checks = [{**item, "status": "granted", "detail": "ALL PRIVILEGES"} for item in checks]
+        return {"identity": {"instance": instance, "hostname": str(hostname), "port": int(port), "user": str(current_user),
+                             "database": database},
+                "settings": {"version": str(version), "versionComment": str(version_comment or ""), "lowerCaseTableNames": int(lower_case),
+                             "characterSet": str(charset), "collation": str(collation), "maxAllowedPacket": int(packet),
+                             "sqlMode": str(sql_mode or "")},
+                "checks": checks, "notes": notes}
+
+    def migration_object_definition(self, connection: Any, schema: str, kind: str, name: str) -> str | None:
+        statement, column = {"view": ("SHOW CREATE VIEW", "Create View"), "procedure": ("SHOW CREATE PROCEDURE", "Create Procedure"),
+                             "function": ("SHOW CREATE FUNCTION", "Create Function")}[kind]
+        with connection.cursor(Cursor) as cursor:
+            # No parameters: PyMySQL would otherwise %-format the statement, and quoted names may contain %.
+            cursor.execute(f"{statement} {quote(schema)}.{quote(name)}")
+            names = [item[0] for item in cursor.description or ()]
+            row = cursor.fetchone()
+        # MySQL returns NULL for routine text when the login is not the definer and lacks SHOW_ROUTINE.
+        return _text(dict(zip(names, row)).get(column)) if row else None
+
+    def migration_check_constraints(self, connection: Any, schema: str, table: str) -> list[dict[str, Any]]:
+        query = ("SELECT tc.CONSTRAINT_NAME, cc.CHECK_CLAUSE, {enforced} FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS tc "
+                 "JOIN INFORMATION_SCHEMA.CHECK_CONSTRAINTS cc ON cc.CONSTRAINT_SCHEMA = tc.CONSTRAINT_SCHEMA "
+                 "AND cc.CONSTRAINT_NAME = tc.CONSTRAINT_NAME WHERE tc.TABLE_SCHEMA = %s AND tc.TABLE_NAME = %s "
+                 "AND tc.CONSTRAINT_TYPE = 'CHECK' ORDER BY tc.CONSTRAINT_NAME")
+        rows: list[tuple[Any, ...]] = []
+        # MySQL 8.0.16+ reports ENFORCED; MariaDB lacks that column (1054); MySQL before 8.0.16 has no CHECK_CONSTRAINTS (1109).
+        for enforced in ("tc.ENFORCED", "'YES'"):
+            try:
+                rows = _rows(connection, query.format(enforced=enforced), (schema, table))
+                break
+            except pymysql.Error as error:
+                code = error.args[0] if error.args else None
+                if code == 1109:
+                    return []
+                if code != 1054:
+                    raise
+        return [{"name": name, "expression": expression, "enabled": str(enforced or "YES").upper() != "NO"} for name, expression, enforced in rows]
 
     def metadata_failure(self, error: BaseException) -> str:
         code = error.args[0] if pymysql is not None and isinstance(error, pymysql.Error) and error.args else None

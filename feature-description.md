@@ -78,6 +78,18 @@ Each result set offers **Data Grid**, **Time Series**, **Statistics**, and **Vis
 - Sample rate and selected-range summary.
 - Statistics calculated from the selected, aggregated dataset before rendering downsampling.
 
+### Database migration (steps 01–07)
+
+- A **Database Migration** activity-bar item with its own sidebar: new, open, rename, duplicate and delete projects, recent projects and execution history.
+- Projects open in workspace tabs, each with isolated state; projects are versioned JSON files and never contain passwords.
+- A reusable wizard (grouped step list, step header, progress, persistent footer) driven by an XState machine; all 15 Workbench-style steps are listed in their five groups.
+- Modes: schema and data, schema only, data only, and SQL script export; steps a mode does not use are shown as skipped with the reason.
+- Source and target selection for MySQL / MariaDB and SQL Server in any direction: connection test, server version, capabilities, identity and privilege checks; same-server targets are detected.
+- Fetch Schemas List and Reverse Engineer Source run as backend jobs with progress, log, cancellation, retry and reconciliation after reopening.
+- Schema selection with search, explicit target names, SQL Server database.schema → MySQL naming strategies and collision checks.
+- Source object selection by schema and kind, with counts, foreign-key dependencies and unreadable or cross-dialect objects marked.
+- Steps 08–15 (conversion, manual editing, target creation, data transfer and report) are not implemented yet; the wizard cannot proceed past Source Objects.
+
 ## Shipped connectors
 
 | Database | Driver / transport | Time-series charts | Polling | Incremental fetch | Server bucketing | Cancellation |
