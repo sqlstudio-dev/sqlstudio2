@@ -33,14 +33,16 @@ import { sqlApi } from '../src/api/sqlApi';
 import { MigrationProjectView } from '../src/components/migration/MigrationProjectView';
 import { WizardSidebar } from '../src/components/wizard/Wizard';
 import type {
-  IntrospectionResult, JobStatus, MigrationProjectDocument, SchemaListResult, ServerProbe,
+  ConversionResult, ConvertedObject, ExecutionState, IntrospectionResult, JobStatus, MigrationProjectDocument, PreflightResult, SchemaListResult, ServerProbe,
 } from '../src/models/migration';
 import type { ConnectionProfile } from '../src/models/sql';
 import {
-  canReach, connectedDocument, migrationMachine, nextStep, type ConnectOutput, type MigrationEvent, type PollerInput, type SaveInput, type SaveOutput,
+  canReach, connectedDocument, migrationMachine, nextStep, type ConnectOutput, type ConvertInput, type ConvertOutput as ConvertOutput2, type ExecutionInput,
+  type MigrationEvent, type PollerInput, type PreflightInput, type PreflightOutput, type SaveInput, type SaveOutput,
 } from '../src/migration/migrationMachine';
 import {
-  defaultTargetName, includedObjects, invalidateFrom, mappingIssues, missingDependencies, objectKey, readProject, ProjectFormatError,
+  conversionCurrent, conversionInputs, conversionRequest, defaultTargetName, includedObjects, invalidateFrom, mappingIssues, missingDependencies,
+  approvalCurrent, objectKey, readProject, ProjectFormatError, retryItems, withOverride,
 } from '../src/migration/project';
 import { skipReason } from '../src/migration/steps';
 
@@ -100,14 +102,41 @@ function configured(): MigrationProjectDocument {
       { source: 'mysql', target: 'mysql', selected: false, targetEdited: false }] };
 }
 
+const converted = (name: string, overrides: Partial<ConvertedObject> = {}): ConvertedObject => ({
+  key: objectKey('shop', 'table', name), kind: 'table', routineKind: null, schema: 'shop', name, targetSchema: 'shop', targetName: name,
+  status: 'converted', blocking: false, excluded: false, overridden: null, messages: [], sourceSql: `CREATE TABLE ${name} (id int)`,
+  targetSql: [`CREATE TABLE [shop].[${name}] ([id] INT NOT NULL)`], dependsOn: [], draft: null, basis: 'b1',
+  columns: [{ id: 'c1', name: 'id', sourceType: 'INT UNSIGNED', targetType: 'BIGINT', lossy: false, review: false, notes: ['INT UNSIGNED becomes BIGINT.'] }],
+  ...overrides,
+});
+/** A conversion of the INTROSPECTION fixture; `blocked` objects make the plan incomplete. */
+function conversionResult(objects: ConvertedObject[] = [converted('orders'), converted('customers')]): ConversionResult {
+  const blocked = objects.filter((item) => item.blocking && !item.excluded).map((item) => item.key);
+  return {
+    target: { product: 'SQL Server', version: '16.0', dialect: 'tsql', live: false }, objects,
+    plan: { phases: [{ id: 'tables', label: 'Tables', items: objects.filter((item) => !item.blocking && !item.excluded)
+      .map((item) => ({ key: item.key, label: `shop.${item.name}`, statements: item.targetSql })) }], script: '-- Tables', fingerprint: 'f'.repeat(64),
+    blocked, complete: !blocked.length },
+    summary: { converted: objects.length },
+  };
+}
+/** A project that read its objects (steps 01-07 done), ready to convert. */
+const readied = (currentStep: MigrationProjectDocument['currentStep']): MigrationProjectDocument => ({
+  ...configured(), currentStep, introspection: { source: 0, selection: 0, fetchedAt: '', result: INTROSPECTION, status: 'completed' },
+});
+
 const job = (overrides: Partial<JobStatus>): JobStatus => ({
   id: 'job-1', kind: 'list-schemas', key: 'k', status: 'running', createdAt: '2026-12-01T10:00:00Z', finishedAt: null, elapsedMs: 5,
   progress: { completed: 0, total: 2, current: null }, warnings: 0, errors: 0, log: [], error: null, ...overrides,
 });
 
 /** The machine with every outside effect replaced, and a record of what it asked for. */
-function harness(document: MigrationProjectDocument, options: { saveFails?: boolean } = {}) {
+function harness(document: MigrationProjectDocument, options: { saveFails?: boolean; convert?: (input: ConvertInput) => Promise<ConversionResult>;
+  preflight?: PreflightResult } = {}) {
   const pollers: { input: PollerInput; sendBack: (event: MigrationEvent) => void; stopped: boolean }[] = [];
+  const conversions: ConvertInput[] = [];
+  const runs: { input: ExecutionInput; sendBack: (event: MigrationEvent) => void; stopped: boolean }[] = [];
+  const executionCancels: (string | undefined)[] = [];
   const saves: SaveInput[] = [];
   const cancels: (string | undefined)[] = [];
   const machine = migrationMachine.provide({
@@ -122,6 +151,18 @@ function harness(document: MigrationProjectDocument, options: { saveFails?: bool
         return () => { entry.stopped = true; };
       }),
       cancelJob: fromPromise<void, { jobId: string | undefined }>(async ({ input }) => { cancels.push(input.jobId); }),
+      preflight: fromPromise<PreflightOutput, PreflightInput>(async ({ input }) => ({ fingerprint: input.fingerprint,
+        result: options.preflight ?? preflightResult() })),
+      execution: fromCallback<MigrationEvent, ExecutionInput>(({ input, sendBack }) => {
+        const entry = { input, sendBack, stopped: false };
+        runs.push(entry);
+        return () => { entry.stopped = true; };
+      }),
+      cancelExecution: fromPromise<void, { id: string | undefined }>(async ({ input }) => { executionCancels.push(input.id); }),
+      convert: fromPromise<ConvertOutput2, ConvertInput>(async ({ input }) => {
+        conversions.push(input);
+        return { result: await (options.convert ?? (async () => conversionResult()))(input), inputs: input.inputs };
+      }),
       saveProject: fromPromise<SaveOutput, SaveInput>(async ({ input }) => {
         saves.push(input);
         if (options.saveFails) throw new Error('The project was saved elsewhere since it was opened.');
@@ -130,7 +171,7 @@ function harness(document: MigrationProjectDocument, options: { saveFails?: bool
     },
   });
   const actor = createActor(machine, { input: { document } }).start();
-  return { actor, pollers, saves, cancels };
+  return { actor, pollers, saves, cancels, conversions, runs, executionCancels };
 }
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 const connectBoth = async (actor: ReturnType<typeof harness>['actor']) => {
@@ -155,7 +196,9 @@ describe('migration project rules', () => {
     const document = blank();
     expect(document.mode).toBe('schema-and-data');
     expect(document.currentStep).toBe('overview');
-    expect(document.revisions).toEqual({ source: 0, target: 0, selection: 0 });
+    expect(document.revisions).toEqual({ source: 0, target: 0, selection: 0, overrides: 0 });
+    expect(document.conversion).toBeNull();
+    expect(document.overrides).toEqual({});
     expect(readProject({ ...document, currentStep: 'warp', steps: { overview: 'done', source: 'completed' } }).steps).toEqual({ source: 'completed' });
     expect(() => readProject({ ...document, version: 2 })).toThrow(ProjectFormatError);
     expect(() => readProject({ format: 'endless.sqlmodel' })).toThrow(ProjectFormatError);
@@ -366,13 +409,149 @@ describe('migration machine', () => {
     failing.actor.stop();
   });
 
-  it('keeps NEXT closed at the last step this build implements', () => {
-    const document = { ...configured(), currentStep: 'source-objects' as const,
-      introspection: { source: 0, selection: 0, fetchedAt: '', result: INTROSPECTION, status: 'completed' as const } };
-    const { actor } = harness(document);
-    expect(actor.getSnapshot().can({ type: 'NEXT' })).toBe(false);
+  it('converts on entering Migration and opens Manual Editing', async () => {
+    const { actor, conversions } = harness(readied('source-objects'));
     actor.send({ type: 'SET_OBJECTS_EXCLUDED', keys: [objectKey('shop', 'table', 'orders')], excluded: true });
     expect(actor.getSnapshot().context.document.excludedObjects).toEqual([objectKey('shop', 'table', 'orders')]);
+    actor.send({ type: 'NEXT' });
+    expect(actor.getSnapshot().matches({ wizard: { migration: 'converting' } })).toBe(true);
+    await settle();
+    expect(actor.getSnapshot().matches({ wizard: { migration: 'done' } })).toBe(true);
+    expect(conversions).toHaveLength(1);
+    // Only included, readable objects are sent: orders is excluded, audit could not be read, v_secret has no definition.
+    const [schema] = conversions[0].request.schemas as { tables: { name: string }[]; views: unknown[] }[];
+    expect(schema.tables.map((table) => table.name)).toEqual(['customers']);
+    expect(schema.views).toEqual([]);
+    expect(conversionCurrent(actor.getSnapshot().context.document)).toBe(true);
+    actor.send({ type: 'NEXT' });
+    expect(actor.getSnapshot().context.document.currentStep).toBe('manual-editing');
+    expect(actor.getSnapshot().can({ type: 'NEXT' })).toBe(true);  // the plan is complete, so Target Creation Options opens
+    actor.stop();
+  });
+});
+
+describe('conversion (steps 08-09)', () => {
+  it('reconverts when the inputs change during a conversion and drops the stale result', async () => {
+    let release!: () => void;
+    const first = new Promise<void>((resolve) => { release = resolve; });
+    let calls = 0;
+    const { actor, conversions } = harness(readied('migration'), { convert: async () => {
+      calls += 1;
+      if (calls === 1) await first;
+      return conversionResult();
+    } });
+    expect(actor.getSnapshot().matches({ wizard: { migration: 'converting' } })).toBe(true);
+    actor.send({ type: 'GOTO', step: 'source-objects' });
+    actor.send({ type: 'SET_OBJECTS_EXCLUDED', keys: [objectKey('shop', 'table', 'orders')], excluded: true });
+    actor.send({ type: 'NEXT' });
+    release();
+    await settle(); await settle();
+    expect(conversions.length).toBeGreaterThanOrEqual(2);
+    const document = actor.getSnapshot().context.document;
+    expect(document.conversion?.inputs).toBe(conversionInputs(document));
+    actor.stop();
+  });
+
+  it('reports a failed conversion and converts again on request', async () => {
+    let fail = true;
+    const { actor } = harness(readied('migration'), { convert: async () => { if (fail) throw new Error('The target designer is unavailable.'); return conversionResult(); } });
+    await settle();
+    expect(actor.getSnapshot().matches({ wizard: { migration: 'failed' } })).toBe(true);
+    expect(actor.getSnapshot().context.convertError).toMatch(/unavailable/);
+    fail = false;
+    actor.send({ type: 'CONVERT' });
+    await settle();
+    expect(actor.getSnapshot().matches({ wizard: { migration: 'done' } })).toBe(true);
+    expect(actor.getSnapshot().context.convertError).toBeNull();
+    actor.stop();
+  });
+
+  it('sends edits with every conversion, keeps them and needs blockers resolved', async () => {
+    const blocker = converted('audit', { status: 'unsupported', blocking: true, targetSql: [] });
+    const { actor, conversions } = harness(readied('migration'), { convert: async (input) => {
+      const excluded = Boolean((input.request.overrides[blocker.key] ?? {}).excluded);
+      return conversionResult([converted('orders'), { ...blocker, excluded, blocking: !excluded }]);
+    } });
+    await settle();
+    expect(actor.getSnapshot().can({ type: 'NEXT' })).toBe(true);
+    actor.send({ type: 'NEXT' });
+    expect(actor.getSnapshot().context.document.conversion?.result.plan.complete).toBe(false);
+    actor.send({ type: 'SET_OVERRIDE', key: blocker.key, change: { excluded: true } });
+    expect(actor.getSnapshot().matches({ wizard: { 'manual-editing': 'converting' } })).toBe(true);
+    await settle();
+    expect(conversions.at(-1)!.request.overrides[blocker.key]).toMatchObject({ excluded: true });
+    expect(actor.getSnapshot().context.document.conversion?.result.plan.complete).toBe(true);
+    actor.send({ type: 'SET_OVERRIDE', key: objectKey('shop', 'table', 'orders'), change: { sql: 'CREATE TABLE x (id int)' } });
+    await settle();
+    expect(conversions.at(-1)!.request.overrides[objectKey('shop', 'table', 'orders')]).toMatchObject({ sql: 'CREATE TABLE x (id int)' });
+    actor.send({ type: 'RESET_OVERRIDE', key: objectKey('shop', 'table', 'orders') });
+    await settle();
+    expect(actor.getSnapshot().context.document.overrides[objectKey('shop', 'table', 'orders')]).toBeUndefined();
+    expect(actor.getSnapshot().context.document.overrides[blocker.key]).toMatchObject({ excluded: true });
+    actor.stop();
+  });
+
+  it('restores a current conversion without converting, and a new source discards conversion and edits', () => {
+    const document = readied('manual-editing');
+    const withEdit = withOverride(document, objectKey('shop', 'table', 'orders'), { sql: 'CREATE TABLE x (id int)' });
+    const stored = { ...withEdit, conversion: { inputs: conversionInputs(withEdit), convertedAt: '', result: conversionResult() } };
+    const { actor, conversions } = harness(stored);
+    expect(actor.getSnapshot().matches({ wizard: { 'manual-editing': 'done' } })).toBe(true);
+    expect(conversions).toHaveLength(0);
+    expect(actor.getSnapshot().context.edits).toBe(0);
+    actor.stop();
+    const output = { role: 'source' as const, connection: connection('other'), probe: probe('mysql', 'uuid-c'),
+      session: { sessionId: 's', connectionId: 'other', name: '', host: '', port: 0, username: '', type: 'mysql' } };
+    const moved = connectedDocument(stored, output, 'now');
+    expect(moved.conversion).toBeNull();
+    expect(moved.overrides).toEqual({});
+    const otherDialect = connectedDocument(stored, { ...output, role: 'target', connection: connection('tgt2', 'sqlserver'),
+      probe: probe('sqlserver', 'uuid-d', 'Target') }, 'now');
+    expect(otherDialect.overrides).toEqual({});
+    expect(conversionCurrent(otherDialect)).toBe(false);
+  });
+
+  it('builds the request from included objects, mappings and edits', () => {
+    const document = withOverride({ ...readied('migration'), schemaMappings: [{ source: 'shop', target: 'shop_copy', selected: true, targetEdited: true }] },
+      'k', { excluded: true });
+    const request = conversionRequest(document, { source: { sessionId: 's1', connectionId: 'src' }, target: { sessionId: 't1', connectionId: 'elsewhere' } });
+    expect(request.mappings).toEqual([{ source: 'shop', target: 'shop_copy' }]);
+    expect(request.source.sessionId).toBe('s1');
+    expect(request.target.sessionId).toBeNull();
+    expect(request.existingTargetSchemas).toEqual(['archive']);
+    expect(request.overrides).toEqual({ k: { draft: undefined, sql: undefined, excluded: true, basis: null } });
+    expect(document.revisions.overrides).toBe(1);
+    expect(withOverride(document, 'k', { excluded: false }).overrides).toEqual({});
+  });
+
+  it('shows statuses, column mappings and the plan', async () => {
+    const lossy = converted('customers', { status: 'warning', messages: [{ severity: 'warning', message: 'notes: LONGTEXT holds up to 4 GB.' }],
+      columns: [{ id: 'c1', name: 'notes', sourceType: 'LONGTEXT', targetType: 'NVARCHAR(MAX)', lossy: true, review: true, notes: ['LONGTEXT holds up to 4 GB.'] }] });
+    const { actor } = harness(readied('migration'), { convert: async () => conversionResult([converted('orders'), lossy]) });
+    await settle();
+    render(<MigrationProjectView actor={actor} onClose={() => undefined} />);
+    expect(screen.getByText(/1 object\(s\), 1 statement\(s\)|2 object\(s\), 2 statement\(s\)/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Show details of shop.customers' }));
+    expect(screen.getByText('NVARCHAR(MAX)')).toBeTruthy();
+    expect(screen.getByText('possible data loss')).toBeTruthy();
+    expect((screen.getByRole('button', { name: 'Next' }) as HTMLButtonElement).disabled).toBe(false);
+    actor.stop();
+  });
+
+  it('excludes objects and replaces their SQL in Manual Editing', async () => {
+    const blocker = converted('audit', { status: 'unsupported', blocking: true, targetSql: [],
+      messages: [{ severity: 'error', message: 'Views are not converted between MySQL and SQL Server.' }] });
+    const { actor, conversions } = harness(readied('manual-editing'), { convert: async () => conversionResult([converted('orders'), blocker]) });
+    await settle();
+    render(<MigrationProjectView actor={actor} onClose={() => undefined} />);
+    expect(screen.getAllByText(/1 object\(s\) still block the plan/).length).toBeGreaterThan(0);
+    expect(screen.getByText('Views are not converted between MySQL and SQL Server.')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: /Write manual SQL/ }));
+    expect(screen.getByText(/runs exactly as written/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    fireEvent.click(screen.getByRole('button', { name: /Exclude/ }));
+    await settle();
+    expect(conversions.at(-1)!.request.overrides[blocker.key]).toMatchObject({ excluded: true });
     actor.stop();
   });
 });
@@ -426,8 +605,9 @@ describe('migration screens', () => {
     expect(screen.getByText('2 of 4 objects included')).toBeTruthy();
     fireEvent.click(screen.getByRole('checkbox', { name: 'Include shop.customers' }));
     expect(screen.getByText(/shop\.orders → shop\.customers/)).toBeTruthy();
-    expect((screen.getByRole('button', { name: 'Next' }) as HTMLButtonElement).disabled).toBe(true);
-    expect(screen.getAllByText(/not available in this build/).length).toBeGreaterThan(0);
+    expect((screen.getByRole('button', { name: 'Next' }) as HTMLButtonElement).disabled).toBe(false);
+    const nav = screen.getByRole('navigation', { name: 'Migration task list' });
+    expect(within(nav).getByRole('button', { name: /Data Transfer Setup/ }).getAttribute('title')).toMatch(/not available in this build/);
     actor.stop();
   });
 
@@ -450,5 +630,169 @@ describe('migration screens', () => {
     fireEvent.click(screen.getByRole('radio', { name: /SQL script export/ }));
     await waitFor(() => expect(migrationsApi.save).toHaveBeenCalled());
     fireEvent.click(screen.getByRole('button', { name: 'Close Orders' }));
+  });
+});
+
+// -- target creation (steps 10-12) ---------------------------------------------------------------------------------------
+
+const preflightResult = (existing: string[] = [], problems: string[] = []): PreflightResult => ({
+  identity: { instance: 'uuid-tgt', database: null }, problems, checks: [], existing, unknown: [], checkedAt: '2099-01-01T00:00:00.000Z',
+});
+/** A converted, ready plan at `step`, with the target tested; `live` adds the target session in the harness. */
+function planned(step: MigrationProjectDocument['currentStep'], patch: Partial<MigrationProjectDocument> = {}): MigrationProjectDocument {
+  const base = { ...readied(step), target: endpoint('tgt', probe('mysql', 'uuid-tgt')), ...patch };
+  return { ...base, conversion: { inputs: conversionInputs(base), convertedAt: '', result: conversionResult() } };
+}
+const connectTarget = async (actor: ReturnType<typeof harness>['actor'], step: MigrationProjectDocument['currentStep']) => {
+  actor.send({ type: 'GOTO', step: 'target' });
+  actor.send({ type: 'CONNECT', role: 'target', connection: connection('tgt'), password: 'pw' });
+  await settle();
+  actor.send({ type: 'GOTO', step });
+};
+const ORDERS = objectKey('shop', 'table', 'orders');
+const executionState = (status: ExecutionState['status'], items: ExecutionState['items'] = []): ExecutionState => ({
+  id: 'exec-1', status, counts: { succeeded: 1 }, items, startedAt: '2026-12-01T10:00:00.000Z', finishedAt: '2026-12-01T10:01:00.000Z',
+});
+
+describe('target creation (steps 10-12)', () => {
+  it('approves only a checked plan, and edits or option changes void the approval', async () => {
+    const { actor } = harness(planned('target-options'), { preflight: preflightResult([ORDERS]) });
+    expect(actor.getSnapshot().can({ type: 'PREFLIGHT' })).toBe(false);  // no live target yet
+    await connectTarget(actor, 'target-options');
+    expect(actor.getSnapshot().context.document.currentStep).toBe('target-options');
+    actor.send({ type: 'PREFLIGHT' });
+    await settle();
+    expect(actor.getSnapshot().context.document.preflight?.result.existing).toEqual([ORDERS]);
+    // An existing object with the default "stop" policy cannot be approved.
+    expect(actor.getSnapshot().can({ type: 'APPROVE', drops: [] })).toBe(false);
+    actor.send({ type: 'SET_CREATION_OPTIONS', patch: { existing: 'drop' } });
+    expect(actor.getSnapshot().can({ type: 'APPROVE', drops: [] })).toBe(false);  // drops must name exactly the existing objects
+    actor.send({ type: 'APPROVE', drops: [ORDERS] });
+    expect(approvalCurrent(actor.getSnapshot().context.document)).toBe(true);
+    expect(actor.getSnapshot().context.document.approval?.drops).toEqual([ORDERS]);
+    expect(actor.getSnapshot().can({ type: 'NEXT' })).toBe(true);
+    actor.send({ type: 'SET_CREATION_OPTIONS', patch: { verify: false } });
+    expect(actor.getSnapshot().context.document.approval).toBeNull();
+    actor.send({ type: 'SET_CREATION_OPTIONS', patch: { existing: 'skip' } });
+    actor.send({ type: 'APPROVE', drops: [] });
+    const approved = actor.getSnapshot().context.document;
+    expect(approvalCurrent(approved)).toBe(true);
+    // A different plan (an edit converted again) is not the approved one.
+    const edited = { ...approved, conversion: { ...approved.conversion!, result: { ...approved.conversion!.result,
+      plan: { ...approved.conversion!.result.plan, fingerprint: 'e'.repeat(64) } } } };
+    expect(approvalCurrent(edited)).toBe(false);
+    actor.stop();
+  });
+
+  it('never starts on entry or restore, starts once when asked, and records the outcome', async () => {
+    const document = planned('target-options');
+    const { actor, runs, executionCancels } = harness(document);
+    await connectTarget(actor, 'target-options');
+    actor.send({ type: 'PREFLIGHT' });
+    await settle();
+    actor.send({ type: 'APPROVE', drops: [] });
+    actor.send({ type: 'NEXT' });
+    expect(actor.getSnapshot().context.document.currentStep).toBe('create-schemas');
+    expect(runs).toHaveLength(0);
+    actor.send({ type: 'START_EXECUTION' });
+    actor.send({ type: 'START_EXECUTION' });
+    expect(runs).toHaveLength(1);
+    const [run] = runs;
+    expect(run.input.start).toMatchObject({ mode: 'schema-and-data', approvedFingerprint: 'f'.repeat(64), confirmedDrops: [], only: null,
+      options: { existing: 'fail', errors: 'stop', verify: true }, expected: { instance: 'uuid-tgt' } });
+    run.sendBack({ type: 'EXEC.STARTED', ref: { id: 'exec-1', key: run.input.start!.key, fingerprint: 'f'.repeat(64), startedAt: '', status: null } });
+    expect(actor.getSnapshot().context.document.execution?.id).toBe('exec-1');
+    actor.send({ type: 'CANCEL_EXECUTION' });
+    await settle();
+    expect(executionCancels).toEqual(['exec-1']);
+    // Reopening while it runs resumes watching the same execution; it never starts another.
+    const reopened = harness(actor.getSnapshot().context.document);
+    expect(reopened.runs).toHaveLength(1);
+    expect(reopened.runs[0].input).toMatchObject({ resumeId: 'exec-1' });
+    expect(reopened.runs[0].input.start).toBeUndefined();
+    reopened.actor.stop();
+    run.sendBack({ type: 'EXEC.FINISHED', state: executionState('partially-applied') });
+    const finished = actor.getSnapshot().context.document;
+    expect(finished.execution?.status).toBe('partially-applied');
+    expect(finished.executions.map((record) => [record.kind, record.status])).toEqual([['create-target', 'partially-applied']]);
+    expect(finished.steps['create-schemas']).toBe('failed');
+    expect(actor.getSnapshot().can({ type: 'NEXT' })).toBe(true);
+    actor.stop();
+  });
+
+  it('never executes in SQL export mode', () => {
+    const { actor, runs } = harness(planned('create-schemas', { mode: 'sql-export' }));
+    actor.send({ type: 'START_EXECUTION' });
+    expect(runs).toHaveLength(0);
+    expect(skipReason('sql-export', 'create-results')).toMatch(/executes nothing/);
+    actor.stop();
+  });
+
+  it('retries only what did not apply, after checking the target again', async () => {
+    const items: ExecutionState['items'] = [
+      { id: 'tables:a', key: 'a', phase: 'tables', label: 'shop.a', kind: 'table', manual: false, statements: [], status: 'succeeded', results: [], verification: null, reason: null },
+      { id: 'tables:b', key: 'b', phase: 'tables', label: 'shop.b', kind: 'table', manual: false, statements: [], status: 'failed', results: [], verification: null, reason: 'x' },
+      { id: 'foreign-keys:b', key: 'b', phase: 'foreign-keys', label: 'shop.b', kind: 'table', manual: false, statements: [], status: 'skipped', results: [],
+        verification: null, reason: 'Depends on objects that failed: b.' },
+      { id: 'views:v', key: 'v', phase: 'views', label: 'shop.v', kind: 'view', manual: false, statements: [], status: 'uncertain', results: [], verification: null, reason: null },
+      { id: 'drop:c', key: 'c', phase: 'drop', label: 'Drop c', kind: 'drop', manual: false, statements: [], status: 'failed', results: [], verification: null, reason: null },
+    ];
+    expect(retryItems(items)).toEqual(['tables:b', 'foreign-keys:b', 'views:v']);
+    const base = planned('target-options');
+    const finishedAt = '2026-12-01T10:01:00.000Z';
+    const document: MigrationProjectDocument = { ...base, creation: { existing: 'skip', errors: 'stop', verify: true },
+      execution: { id: 'exec-1', key: 'k', fingerprint: 'f'.repeat(64), startedAt: '', status: 'failed' },
+      executions: [{ id: 'exec-1', kind: 'create-target', status: 'failed', startedAt: '', finishedAt }],
+      preflight: { fingerprint: 'f'.repeat(64), result: { ...preflightResult(), checkedAt: '2026-12-01T09:00:00.000Z' } } };
+    const { actor, runs } = harness(document);
+    await connectTarget(actor, 'target-options');
+    actor.send({ type: 'APPROVE', drops: [] });
+    actor.send({ type: 'GOTO', step: 'create-results' });
+    expect(actor.getSnapshot().context.document.currentStep).toBe('create-results');
+    runs.at(-1)!.sendBack({ type: 'EXEC.FINISHED', state: executionState('failed', items) });
+    expect(actor.getSnapshot().can({ type: 'RETRY_EXECUTION', only: ['tables:b'] })).toBe(false);  // checked before the run finished
+    actor.send({ type: 'PREFLIGHT' });
+    await settle();
+    expect(actor.getSnapshot().can({ type: 'RETRY_EXECUTION', only: ['tables:b'] })).toBe(true);
+    actor.send({ type: 'RETRY_EXECUTION', only: ['tables:b', 'foreign-keys:b'] });
+    expect(actor.getSnapshot().context.document.currentStep).toBe('create-schemas');
+    expect(runs.at(-1)!.input.start).toMatchObject({ only: ['tables:b', 'foreign-keys:b'], retryOf: 'exec-1' });
+    actor.stop();
+  });
+
+  it('asks for the target name before approving drops', async () => {
+    const { actor } = harness(planned('target-options', { creation: { existing: 'drop', errors: 'stop', verify: true } }), { preflight: preflightResult([ORDERS]) });
+    await connectTarget(actor, 'target-options');
+    actor.send({ type: 'PREFLIGHT' });
+    await settle();
+    render(<MigrationProjectView actor={actor} onClose={() => undefined} />);
+    expect(screen.getByText(/they will be dropped after a separate confirmation/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('checkbox', { name: /I reviewed the plan/ }));
+    fireEvent.click(screen.getByRole('button', { name: /Approve the plan/ }));
+    const confirm = screen.getByRole('button', { name: 'Approve dropping these objects' }) as HTMLButtonElement;
+    expect(confirm.disabled).toBe(true);
+    fireEvent.change(screen.getByRole('textbox', { name: 'Type uuid-tgt to confirm' }), { target: { value: 'uuid-tgt' } });
+    fireEvent.click(confirm);
+    expect(actor.getSnapshot().context.document.approval?.drops).toEqual([ORDERS]);
+    expect(screen.getByRole('heading', { name: /Approved/ })).toBeTruthy();
+    actor.stop();
+  });
+
+  it('shows per-statement results', async () => {
+    const document: MigrationProjectDocument = { ...planned('create-results'),
+      execution: { id: 'exec-1', key: 'k', fingerprint: 'f'.repeat(64), startedAt: '', status: 'partially-applied' } };
+    const { actor, runs } = harness(document);
+    runs[0].sendBack({ type: 'EXEC.FINISHED', state: executionState('partially-applied', [
+      { id: 'tables:o', key: ORDERS, phase: 'tables', label: 'shop.orders', kind: 'table', manual: false, statements: ['CREATE TABLE o'],
+        status: 'failed', reason: 'Table exists', verification: null,
+        results: [{ index: 0, sql: 'CREATE TABLE o', status: 'failed', startedAt: 'x', durationMs: 4, error: 'Table exists' }] },
+    ]) });
+    render(<MigrationProjectView actor={actor} onClose={() => undefined} />);
+    expect(screen.getByText('Partially applied')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Show statements of shop.orders' }));
+    expect(screen.getByText('CREATE TABLE o')).toBeTruthy();
+    expect(screen.getAllByText('Table exists').length).toBeGreaterThan(0);
+    expect(screen.getByRole('button', { name: /Retry 1/ })).toBeTruthy();
+    actor.stop();
   });
 });

@@ -989,3 +989,65 @@ button.editor-tab { padding-right:14px; }
 .migration-object-group h4 { display:flex; align-items:center; gap:6px; margin:8px 0 4px; font-size:12px; }
 .migration-object-group .migration-table td p { margin:0; }
 @media (max-width:760px) { .migration-sidebar { flex-basis:200px; } .wizard-sidebar-pane { width:180px !important; } .migration-object-group { padding-left:10px; } }
+
+/* Migration steps 08-09: conversion results, plan and manual editing. */
+.conversion-badge { display:inline-flex; align-items:center; gap:4px; padding:1px 7px; border:1px solid var(--st-border); border-radius:9px; font-size:11px; white-space:nowrap; }
+.conversion-converted { color:var(--wizard-ok); }
+.conversion-warning { color:var(--wizard-warn); }
+.conversion-unsupported, .conversion-failed { color:var(--wizard-fail); border-color:var(--wizard-fail); }
+.conversion-manually-resolved { color:var(--st-accent-text); }
+.conversion-excluded { color:var(--st-muted); }
+.conversion-summary { display:flex; flex-wrap:wrap; gap:6px; margin:10px 0; }
+.conversion-filter { display:inline-flex; align-items:center; gap:6px; height:28px; padding:0 9px; border:1px solid var(--st-border); border-radius:4px;
+  color:var(--st-text); background:var(--st-panel); font-size:11px; cursor:pointer; }
+.conversion-filter.active { border-color:var(--st-accent); background:var(--st-selected); }
+.conversion-messages { margin:4px 0 8px; padding:0; list-style:none; }
+.conversion-messages li { display:flex; gap:6px; align-items:flex-start; margin:2px 0; }
+.conversion-messages li svg { flex:none; margin-top:3px; }
+.conversion-messages .message-error { color:var(--wizard-fail); }
+.conversion-messages .message-warning { color:var(--wizard-warn); }
+.conversion-messages .message-info { color:var(--st-muted); }
+.conversion-columns { margin-top:6px; }
+.conversion-columns tr.lossy td:nth-child(3) { color:var(--wizard-fail); }
+.conversion-columns tr.review td:nth-child(3) { color:var(--wizard-warn); }
+.conversion-columns td p { margin:0; }
+.migration-badge.lossy { border-color:var(--wizard-fail); color:var(--wizard-fail); }
+.conversion-details > td { background:var(--st-panel); }
+.conversion-plan { margin-top:18px; }
+.conversion-plan h3 { margin:0 0 4px; font-size:13px; }
+.conversion-phases { margin:8px 0; padding-left:20px; }
+.migration-sql { display:flex; height:320px; min-height:160px; margin:8px 0; overflow:hidden; border:1px solid var(--st-border); border-radius:3px; resize:vertical; }
+.migration-sql > * { flex:1; min-width:0; }
+.migration-editing-body { display:grid; grid-template-columns:minmax(220px, 300px) minmax(0, 1fr); gap:14px; align-items:start; }
+.migration-editing-list ul { max-height:60vh; margin:0; padding:0; overflow:auto; border:1px solid var(--st-border); border-radius:3px; list-style:none; }
+.migration-edit-item { display:flex; width:100%; align-items:center; justify-content:space-between; gap:8px; padding:6px 9px; border:0;
+  border-bottom:1px solid var(--st-border); color:var(--st-text); background:transparent; font:12px var(--font-sans); text-align:left; cursor:pointer; }
+.migration-edit-item span:first-child { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.migration-edit-item.active { background:var(--st-selected); }
+.migration-edit-item:focus-visible { outline:1px solid var(--st-accent); outline-offset:-1px; }
+.migration-object-editor { min-width:0; padding:10px 12px; border:1px solid var(--st-border); border-radius:4px; }
+.migration-object-editor > header { display:flex; flex-wrap:wrap; justify-content:space-between; gap:8px; }
+.migration-object-editor h3 { margin:0 0 4px; font-size:13px; overflow-wrap:anywhere; }
+.migration-tabs { display:flex; gap:2px; margin-top:10px; border-bottom:1px solid var(--st-border); }
+.migration-tabs button { padding:6px 11px; border:0; border-bottom:2px solid transparent; color:var(--st-muted); background:transparent; font-size:12px; cursor:pointer; }
+.migration-tabs button.active { border-bottom-color:var(--st-accent); color:var(--st-text); }
+.migration-tab-panel { padding-top:8px; }
+.migration-editor-panel { width:min(1180px, calc(100vw - 32px)); max-height:calc(100vh - 32px); }
+.migration-table-editor { display:flex; min-height:60vh; flex-direction:column; }
+@media (max-width:760px) { .migration-editing-body { grid-template-columns:1fr; } }
+
+/* Migration steps 10-12: options, approval, execution and results. */
+.migration-mode.destructive.selected { border-color:var(--wizard-fail); }
+.migration-approval { margin-top:14px; padding:12px 14px; border:1px solid var(--st-border); border-left:3px solid var(--wizard-warn); border-radius:4px; }
+.migration-approval.approved { border-left-color:var(--wizard-ok); }
+.migration-approval h3 { display:flex; align-items:center; gap:6px; margin:0 0 6px; font-size:13px; }
+.migration-approval .migration-inline { margin:8px 0; }
+.migration-drop-list { max-height:240px; margin:8px 0; padding:8px 8px 8px 26px; overflow:auto; border:1px solid var(--st-border); border-radius:3px;
+  font:12px 'IBM Plex Mono', monospace; }
+.execution-status { display:inline-block; padding:0 6px; border:1px solid var(--st-border); border-radius:8px; font-size:11px; }
+.status-succeeded, .status-passed { color:var(--wizard-ok); }
+.status-failed, .status-uncertain, .status-cancelled { color:var(--wizard-fail); border-color:var(--wizard-fail); }
+.status-skipped, .status-deferred, .status-not-run { color:var(--wizard-warn); }
+.execution-statements { margin:0; padding-left:18px; }
+.execution-statements pre, .conversion-details pre { max-height:200px; margin:4px 0; padding:6px 8px; overflow:auto; border:1px solid var(--st-border);
+  border-radius:3px; background:var(--st-surface); font:11px 'IBM Plex Mono', monospace; white-space:pre-wrap; }

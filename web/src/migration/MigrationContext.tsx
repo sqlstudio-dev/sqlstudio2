@@ -99,10 +99,14 @@ export function MigrationProvider({ children }: { children: ReactNode }) {
   const close = useCallback((id: string) => {
     const actor = actors.current.get(id);
     if (actor) {
-      const { sessions } = actor.getSnapshot().context;
+      const { sessions, document } = actor.getSnapshot().context;
+      // A running execution uses the target session in the backend: closing the tab must not cut it off.
+      const executing = document.execution !== null && document.execution.status === null;
       actor.stop();
       actors.current.delete(id);
-      for (const session of Object.values(sessions)) if (session) void sqlApi.closeSession(session.sessionId).catch(() => undefined);
+      for (const [role, session] of Object.entries(sessions)) {
+        if (session && !(executing && role === 'target')) void sqlApi.closeSession(session.sessionId).catch(() => undefined);
+      }
     }
     dispatch({ type: 'closed', id });
   }, []);

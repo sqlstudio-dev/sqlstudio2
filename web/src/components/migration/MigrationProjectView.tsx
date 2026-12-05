@@ -27,12 +27,17 @@ import { ArrowLeft, ArrowRight, Save } from 'lucide-react';
 import { useSelector } from '@xstate/react';
 import type { MigrationProjectDocument, StepId } from '../../models/migration';
 import { canReach, nextStep, stepGate, type MigrationActor, type MigrationSnapshot } from '../../migration/migrationMachine';
-import { endpointReady, introspectionCurrent, mappingIssues, missingRequiredChecks, schemaListCurrent } from '../../migration/project';
+import { approvalProblems, conversionCurrent, endpointReady, introspectionCurrent, mappingIssues, missingRequiredChecks, schemaListCurrent } from '../../migration/project';
 import { isStepAvailable, skipReason, STEP_GROUPS, stepInfo, UNAVAILABLE_REASON } from '../../migration/steps';
 import { Modal } from '../ui/Modal';
 import { WizardFooter, WizardLayout, WizardSidebar, WizardStep, type WizardGroup, type WizardStatus } from '../wizard/Wizard';
 import { ConnectionStep } from './ConnectionStep';
+import { ConversionStep, isConverting } from './ConversionStep';
+import { CreateResultsStep } from './CreateResultsStep';
+import { CreateSchemasStep, isExecuting } from './CreateSchemasStep';
+import { TargetOptionsStep } from './TargetOptionsStep';
 import { JobStepView } from './JobStepView';
+import { ManualEditingStep } from './ManualEditingStep';
 import { OverviewStep } from './OverviewStep';
 import { SchemaSelectionStep } from './SchemaSelectionStep';
 import { SourceObjectsStep } from './SourceObjectsStep';
@@ -58,6 +63,11 @@ export function nextBlockedReason(step: StepId, document: MigrationProjectDocume
     case 'schema-selection': return mappingIssues(document).find((issue) => issue.severity === 'error')?.message ?? 'Select at least one schema.';
     case 'reverse-engineer': return 'Read the selected schemas first.';
     case 'source-objects': return 'Select at least one object that could be read.';
+    case 'migration': return 'Convert the objects first.';
+    case 'manual-editing': return conversionCurrent(document)
+      ? `${document.conversion?.result.plan.blocked.length ?? 0} object(s) still block the plan; resolve or exclude them.` : 'Convert the objects first.';
+    case 'target-options': return approvalProblems(document)[0] ?? 'Approve the plan for its current content and options.';
+    case 'create-schemas': return 'Start the run and wait for it to finish.';
     default: return null;
   }
 }
@@ -68,14 +78,15 @@ function displayStatus(step: StepId, document: MigrationProjectDocument, running
   const stored = document.steps[step];
   // A result whose inputs changed is shown as needing work even if the step once completed.
   if ((step === 'fetch-schemas' && stored && stored !== 'failed' && !schemaListCurrent(document))
-    || (step === 'reverse-engineer' && stored && stored !== 'failed' && !introspectionCurrent(document))) return 'invalidated';
+    || (step === 'reverse-engineer' && stored && stored !== 'failed' && !introspectionCurrent(document))
+    || (step === 'migration' && stored && stored !== 'failed' && !conversionCurrent(document))) return 'invalidated';
   return stored ?? 'pending';
 }
 
 /** One open project as a wizard. `onClose` asks to close it (the owner confirms when needed). */
 export function MigrationProjectView({ actor, onClose }: { actor: MigrationActor; onClose: () => void }) {
   const document = useSelector(actor, (snapshot) => snapshot.context.document);
-  const running = useSelector(actor, isJobRunning);
+  const running = useSelector(actor, (snapshot) => isJobRunning(snapshot) || isConverting(snapshot) || isExecuting(snapshot));
   const canBack = useSelector(actor, (snapshot) => snapshot.can({ type: 'BACK' }));
   const canNext = useSelector(actor, (snapshot) => snapshot.can({ type: 'NEXT' }));
   const dirty = useSelector(actor, (snapshot) => snapshot.context.edits !== snapshot.context.savedEdits);
@@ -119,6 +130,11 @@ export function MigrationProjectView({ actor, onClose }: { actor: MigrationActor
           ready={endpointReady(document.source, sessions.source?.connectionId) && (step !== 'fetch-schemas' || endpointReady(document.target, sessions.target?.connectionId))} />}
         {step === 'schema-selection' && <SchemaSelectionStep actor={actor} />}
         {step === 'source-objects' && <SourceObjectsStep actor={actor} />}
+        {step === 'migration' && <ConversionStep actor={actor} />}
+        {step === 'manual-editing' && <ManualEditingStep actor={actor} />}
+        {step === 'target-options' && <TargetOptionsStep actor={actor} />}
+        {step === 'create-schemas' && <CreateSchemasStep actor={actor} />}
+        {step === 'create-results' && <CreateResultsStep actor={actor} />}
       </WizardStep>
     </WizardLayout>
   </>;
@@ -128,6 +144,7 @@ export function MigrationProjectView({ actor, onClose }: { actor: MigrationActor
 export function CloseProjectDialog({ actor, onCancel, onClose }: { actor: MigrationActor; onCancel: () => void; onClose: () => void }) {
   const name = useSelector(actor, (snapshot) => snapshot.context.document.project.name);
   const running = useSelector(actor, isJobRunning);
+  const executing = useSelector(actor, isExecuting);
   const dirty = useSelector(actor, (snapshot) => snapshot.context.edits !== snapshot.context.savedEdits);
   const saveAndClose = () => {
     actor.send({ type: 'SAVE' });
@@ -137,7 +154,9 @@ export function CloseProjectDialog({ actor, onCancel, onClose }: { actor: Migrat
     });
   };
   return <Modal title={`Close ${name}?`} onClose={onCancel}
-    description={running
+    description={executing
+      ? 'Objects are being created on the target. The run continues in the backend after closing, and its target session stays open; reopen the project to see the results.'
+      : running
       ? 'A metadata job is running. Closing ends the database sessions of this project, which stops the job; its partial results are discarded.'
       : 'The project has changes that are not saved.'}>
     <div className="dialog-actions">
@@ -151,5 +170,5 @@ export function CloseProjectDialog({ actor, onCancel, onClose }: { actor: Migrat
 /** Whether closing `actor`'s project needs confirmation. */
 export const needsCloseConfirmation = (actor: MigrationActor) => {
   const snapshot = actor.getSnapshot();
-  return isJobRunning(snapshot) || snapshot.context.edits !== snapshot.context.savedEdits;
+  return isJobRunning(snapshot) || isExecuting(snapshot) || snapshot.context.edits !== snapshot.context.savedEdits;
 };

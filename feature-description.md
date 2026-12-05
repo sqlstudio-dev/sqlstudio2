@@ -78,7 +78,7 @@ Each result set offers **Data Grid**, **Time Series**, **Statistics**, and **Vis
 - Sample rate and selected-range summary.
 - Statistics calculated from the selected, aggregated dataset before rendering downsampling.
 
-### Database migration (steps 01–07)
+### Database migration (steps 01–12)
 
 - A **Database Migration** activity-bar item with its own sidebar: new, open, rename, duplicate and delete projects, recent projects and execution history.
 - Projects open in workspace tabs, each with isolated state; projects are versioned JSON files and never contain passwords.
@@ -88,7 +88,13 @@ Each result set offers **Data Grid**, **Time Series**, **Statistics**, and **Vis
 - Fetch Schemas List and Reverse Engineer Source run as backend jobs with progress, log, cancellation, retry and reconciliation after reopening.
 - Schema selection with search, explicit target names, SQL Server database.schema → MySQL naming strategies and collision checks.
 - Source object selection by schema and kind, with counts, foreign-key dependencies and unreadable or cross-dialect objects marked.
-- Steps 08–15 (conversion, manual editing, target creation, data transfer and report) are not implemented yet; the wizard cannot proceed past Source Objects.
+- Migration (step 08): converts every chosen object for the target without executing anything: per-dialect type mapping with possible data loss and review flags, identity, defaults, indexes, CHECK constraints (ENUM becomes a CHECK on SQL Server), and foreign keys remapped to the target namespaces. The target's table designer validates and writes the SQL, using its live catalog when connected or its version offline.
+- A deterministic plan: schemas, sequences, tables, deferred foreign keys (cycles included), views, routines, triggers. Views and routines are retargeted within one dialect; between MySQL and SQL Server they, and triggers, are unsupported until written by hand or excluded.
+- Manual Editing (step 09): edit converted tables in the table designer, write or replace target SQL (marked as running exactly as written), exclude objects and reset edits. Edits are kept when converting again and flagged when the source changed after they were made.
+- Target Creation Options (step 10): what happens with existing objects (stop by default, keep and skip, or drop and recreate), stop or continue on errors, and catalog verification; a target check of identity, privileges and existing planned objects; and an explicit approval of exactly this plan and these options. Any edit or option change voids it. Dropping needs a separate confirmation that lists every object and requires typing the target's name.
+- Create Schemas (step 11): runs only when started. The backend checks the target again right before the first write, runs statements one at a time with progress, cancels the running statement on the server, and records every statement in a durable journal. Statements that completed stay applied; nothing is rolled back. Manual SQL is split as the dialect's tools split it (GO batches, DELIMITER). Schema-and-data migrations defer foreign keys and triggers until after the data transfer. SQL script export only saves or copies the script and never executes.
+- Create Target Results (step 12): per object and statement status, duration, errors and verification, read from the journal, and a retry of only what did not take effect after the target is checked again. Executions the backend was running when it stopped are reported as interrupted, with the uncertain statement marked, and are never replayed. Executions are listed in the Migration history.
+- Steps 13–15 (data transfer and the migration report) are not implemented yet; the wizard cannot proceed past Create Target Results.
 
 ## Shipped connectors
 

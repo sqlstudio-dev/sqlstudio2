@@ -63,9 +63,9 @@ export const stepIndex = (id: StepId) => STEPS.findIndex((step) => step.id === i
  * The last step this build implements. The steps after it (conversion, creation, transfer and reporting) are listed with
  * their place in the workflow but cannot be entered; the wizard says so instead of showing a mock screen.
  */
-export const LAST_AVAILABLE_STEP: StepId = 'source-objects';
+export const LAST_AVAILABLE_STEP: StepId = 'create-results';
 export const isStepAvailable = (id: StepId) => stepIndex(id) <= stepIndex(LAST_AVAILABLE_STEP);
-export const UNAVAILABLE_REASON = 'Conversion, target creation, data transfer and reporting are not available in this build yet.';
+export const UNAVAILABLE_REASON = 'Data transfer and the migration report are not available in this build yet.';
 
 export const MODE_LABELS: Record<MigrationMode, string> = {
   'schema-and-data': 'Schema and data',

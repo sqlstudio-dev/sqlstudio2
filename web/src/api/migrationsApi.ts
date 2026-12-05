@@ -23,8 +23,9 @@
  */
 
 import { ApiError } from './apiError';
+import type { CapabilitiesResponse, PlanResponse, TableDraft } from '../models/tableDesigner';
 import type {
-  ExecutionHistoryRecord, JobRequest, JobStatus, MigrationHomeData, MigrationProjectDocument, ProbeResponse, EndpointRole,
+  ConversionResult, CreationOptions, ExecutionHistoryRecord, ExecutionState, MigrationMode, PlanPhase, PreflightResult, JobRequest, JobStatus, MigrationHomeData, MigrationProjectDocument, ProbeResponse, EndpointRole,
 } from '../models/migration';
 
 const apiBase = (import.meta.env.VITE_API_URL ?? 'http://127.0.0.1:8000').replace(/\/$/, '');
@@ -58,4 +59,34 @@ export const migrationsApi = {
   job: <R>(id: string, withResult: boolean, signal?: AbortSignal) =>
     request<JobStatus<R>>(`/jobs/${encodeURIComponent(id)}${withResult ? '?result=true' : ''}`, 'GET', undefined, signal),
   cancelJob: (id: string) => request<JobStatus>(`/jobs/${encodeURIComponent(id)}/cancel`, 'POST'),
+  /** Converts source objects for the target and plans their creation. Runs nothing. */
+  convert: (body: ConvertRequest, signal?: AbortSignal) => request<ConversionResult>('/convert', 'POST', body, signal),
+  targetCapabilities: (target: EndpointSpec) => request<CapabilitiesResponse>('/designer/capabilities', 'POST', { target }),
+  /** Validates an edited target table and returns its SQL. Runs nothing. */
+  targetPlan: (target: EndpointSpec, draft: TableDraft, references: TableDraft[], signal?: AbortSignal) =>
+    request<PlanResponse>('/designer/plan', 'POST', { target, draft, references }, signal),
+  /** The target's identity, privileges and existing planned objects. Reads catalogs only. */
+  preflight: (body: { sessionId: string; expected: TargetIdentity; phases: PlanPhase[] }, signal?: AbortSignal) =>
+    request<PreflightResult>('/preflight', 'POST', body, signal),
+  /** Runs an approved plan on the target. The backend checks the target again before the first write. */
+  startExecution: (body: ExecuteRequest, signal?: AbortSignal) =>
+    request<{ created: boolean; execution: ExecutionState }>('/executions', 'POST', body, signal),
+  execution: (id: string, signal?: AbortSignal) => request<ExecutionState>(`/executions/${encodeURIComponent(id)}`, 'GET', undefined, signal),
+  cancelExecution: (id: string) => request<ExecutionState>(`/executions/${encodeURIComponent(id)}/cancel`, 'POST'),
 };
+
+export interface TargetIdentity { instance: string; database?: string | null }
+export interface ExecuteRequest {
+  key: string; projectId: string; sessionId: string; mode: MigrationMode; expected: TargetIdentity; phases: PlanPhase[];
+  approvedFingerprint: string; options: CreationOptions; confirmedDrops: string[]; only?: string[] | null; retryOf?: string | null;
+}
+
+/** A server by what its probe reported, with its live session when one is open. */
+export interface EndpointSpec { engine: string; product: string; versionNumbers: number[]; sessionId?: string | null }
+export interface ConvertRequest {
+  source: EndpointSpec; target: EndpointSpec;
+  mappings: { source: string; target: string }[];
+  schemas: unknown[];
+  existingTargetSchemas: string[];
+  overrides: Record<string, { draft?: TableDraft; sql?: string; excluded?: boolean; basis?: string | null }>;
+}

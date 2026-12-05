@@ -39,15 +39,17 @@ import { assign, enqueueActions, fromCallback, fromPromise, setup, type ActorRef
 import { ApiError } from '../api/apiError';
 import { migrationsApi } from '../api/migrationsApi';
 import { sqlApi } from '../api/sqlApi';
+import type { ConvertRequest, ExecuteRequest } from '../api/migrationsApi';
 import type {
-  Endpoint, EndpointRole, IntrospectionResult, JobReference, JobRequest, JobStatus, MigrationMode, MigrationProjectDocument,
-  NamespaceStrategy, Revisions, SchemaListResult, ServerProbe, StepId, StoredStepStatus,
+  Approval, ConversionResult, CreationOptions, Endpoint, ExecutionReference, ExecutionState, PlanPhase, PreflightResult, EndpointRole, IntrospectionResult, JobReference, JobRequest, JobStatus, MigrationMode, MigrationProjectDocument,
+  NamespaceStrategy, ObjectOverride, Revisions, SchemaListResult, ServerProbe, StepId, StoredStepStatus,
 } from '../models/migration';
-import { FINAL_JOB_STATES } from '../models/migration';
+import { FINAL_EXECUTION_STATUSES, FINAL_JOB_STATES } from '../models/migration';
 import type { ConnectionProfile, SqlSession } from '../models/sql';
 import {
-  defaultTargetName, endpointReady, introspectionCurrent, invalidateFrom, mappingIssues, mappingsFor, missingRequiredChecks,
-  objectsReady, schemaListCurrent, selectionReady, sourceObjects,
+  approvalCurrent, approvalProblems, conversionCurrent, conversionInputs, conversionReady, conversionRequest, defaultTargetName, dropsToConfirm,
+  executeRequest, executionFinished, optionsKey, planFingerprint, preflightCurrent, endpointReady, introspectionCurrent, invalidateFrom,
+  mappingIssues, mappingsFor, missingRequiredChecks, objectsReady, schemaListCurrent, selectionReady, sourceObjects, withOverride,
 } from './project';
 import { isStepAvailable, LAST_AVAILABLE_STEP, skipReason, STEPS, stepIndex } from './steps';
 
@@ -67,6 +69,13 @@ export interface MigrationContext {
   savedEdits: number;
   saveQueued: boolean;
   saveError: string | null;
+  convertError: string | null;
+  preflightError: string | null;
+  /** The watched or last loaded execution, as the backend's journal reports it. */
+  executionState: ExecutionState | null;
+  executionError: string | null;
+  /** Items a requested retry runs, and the execution it retries; set until the backend accepts the start. */
+  retry: { only: string[]; of: string } | null;
   /** How often a watched job's status is read, in milliseconds. */
   pollInterval: number;
 }
@@ -83,7 +92,21 @@ export type MigrationEvent =
   | { type: 'RESET_TARGET'; source: string }
   | { type: 'SET_OBJECTS_EXCLUDED'; keys: string[]; excluded: boolean }
   | { type: 'SAVE' }
+  | { type: 'CONVERT' }
+  | { type: 'SET_OVERRIDE'; key: string; change: Partial<Omit<ObjectOverride, 'editedAt'>> }
+  | { type: 'RESET_OVERRIDE'; key: string }
   | { type: 'RENAMED'; name: string; revision: number }
+  | { type: 'SET_CREATION_OPTIONS'; patch: Partial<CreationOptions> }
+  | { type: 'PREFLIGHT' }
+  | { type: 'APPROVE'; drops: string[] }
+  | { type: 'REVOKE_APPROVAL' }
+  | { type: 'START_EXECUTION' }
+  | { type: 'CANCEL_EXECUTION' }
+  | { type: 'RETRY_EXECUTION'; only: string[] }
+  | { type: 'EXEC.STARTED'; ref: ExecutionReference }
+  | { type: 'EXEC.PROGRESS'; state: ExecutionState }
+  | { type: 'EXEC.FINISHED'; state: ExecutionState }
+  | { type: 'EXEC.ERROR'; message: string }
   | { type: 'JOB.STARTED'; step: JobStep; ref: JobReference }
   | { type: 'JOB.PROGRESS'; job: JobStatus }
   | { type: 'JOB.FINISHED'; step: JobStep; job: JobStatus; revisions: Revisions }
@@ -93,6 +116,11 @@ export type MigrationEvent =
 export interface ConnectInput { role: EndpointRole; connection: ConnectionProfile; password: string }
 export interface ConnectOutput { role: EndpointRole; connection: ConnectionProfile; session: SqlSession; probe: ServerProbe }
 export interface PollerInput { step: JobStep; revisions: Revisions; request?: JobRequest; resumeId?: string; interval: number }
+export interface ConvertInput { request: ConvertRequest; inputs: string }
+export interface ConvertOutput { result: ConversionResult; inputs: string }
+export interface PreflightInput { sessionId: string; expected: { instance: string; database?: string | null }; phases: PlanPhase[]; fingerprint: string }
+export interface PreflightOutput { fingerprint: string; result: PreflightResult }
+export interface ExecutionInput { start?: ExecuteRequest; resumeId?: string; fingerprint: string; interval: number }
 export interface SaveInput { document: MigrationProjectDocument; edits: number }
 export interface SaveOutput { document: MigrationProjectDocument; edits: number }
 
@@ -152,6 +180,50 @@ export const cancelJobActor = fromPromise<void, { jobId: string | undefined }>(a
   if (input.jobId) await migrationsApi.cancelJob(input.jobId);
 });
 
+/** Converts the chosen objects for the target (step 08). Reads catalogs only; nothing is executed. */
+export const convertActor = fromPromise<ConvertOutput, ConvertInput>(async ({ input, signal }) => ({
+  result: await migrationsApi.convert(input.request, signal), inputs: input.inputs,
+}));
+
+/** Checks the target for the plan: identity, privileges, existing objects. Reads catalogs only. */
+export const preflightActor = fromPromise<PreflightOutput, PreflightInput>(async ({ input, signal }) => ({
+  fingerprint: input.fingerprint,
+  result: await migrationsApi.preflight({ sessionId: input.sessionId, expected: input.expected, phases: input.phases }, signal),
+}));
+
+/**
+ * Starts an approved execution, or resumes watching one, until its journal reports a final status. Stopping the actor stops
+ * watching only: the backend keeps running the statements and keeps their journal.
+ */
+export const executionActor = fromCallback<MigrationEvent, ExecutionInput>(({ sendBack, input }) => {
+  const controller = new AbortController();
+  const { signal } = controller;
+  void (async () => {
+    try {
+      let id = input.resumeId;
+      if (!id) {
+        const started = await migrationsApi.startExecution(input.start!, signal);
+        id = started.execution.id;
+        sendBack({ type: 'EXEC.STARTED', ref: { id, key: input.start!.key, fingerprint: input.fingerprint, startedAt: new Date().toISOString(),
+          status: null, retryOf: input.start!.retryOf ?? null } });
+      }
+      for (;;) {
+        const state = await migrationsApi.execution(id, signal);
+        if (FINAL_EXECUTION_STATUSES.includes(state.status)) { sendBack({ type: 'EXEC.FINISHED', state }); return; }
+        sendBack({ type: 'EXEC.PROGRESS', state });
+        await delay(input.interval, signal);
+      }
+    } catch (error) {
+      if (!signal.aborted) sendBack({ type: 'EXEC.ERROR', message: message(error, 'The execution could not be started or read.') });
+    }
+  })();
+  return () => controller.abort();
+});
+
+export const cancelExecutionActor = fromPromise<void, { id: string | undefined }>(async ({ input }) => {
+  if (input.id) await migrationsApi.cancelExecution(input.id);
+});
+
 export const saveProjectActor = fromPromise<SaveOutput, SaveInput>(async ({ input, signal }) => ({
   document: await migrationsApi.save(input.document.project.id, input.document, input.document.project.revision, signal), edits: input.edits,
 }));
@@ -170,6 +242,11 @@ export function stepGate(step: StepId, document: MigrationProjectDocument): bool
     case 'schema-selection': return selectionReady(document);
     case 'reverse-engineer': return introspectionCurrent(document);
     case 'source-objects': return objectsReady(document);
+    case 'migration': return conversionCurrent(document);
+    case 'manual-editing': return conversionReady(document);
+    case 'target-options': return document.mode === 'sql-export' ? conversionReady(document) : approvalCurrent(document);
+    case 'create-schemas': return document.mode === 'sql-export' ? conversionReady(document) : executionFinished(document);
+    case 'create-results': return executionFinished(document);
     default: return false;
   }
 }
@@ -237,13 +314,15 @@ export function connectedDocument(document: MigrationProjectDocument, output: Co
     // A different source makes every read result and choice after it meaningless.
     const steps = invalidateFrom(next.steps, 'fetch-schemas');
     return keepCurrentJobs({ ...next, steps, revisions: { ...document.revisions, source: document.revisions.source + 1 }, schemaList: null,
-      schemaMappings: [], introspection: null, excludedObjects: [] });
+      schemaMappings: [], introspection: null, excludedObjects: [], conversion: null, overrides: {} });
   }
   // A different target changes the collision checks and target names; the source objects read stay valid.
   const steps = { ...next.steps };
   for (const step of ['fetch-schemas', 'schema-selection'] as const) if (steps[step] && steps[step] !== 'pending') steps[step] = 'invalidated';
+  // Edits are written for the target's dialect; another dialect makes them meaningless.
+  const overrides = previous?.probe?.dialect === probe.dialect ? document.overrides : {};
   return keepCurrentJobs({ ...next, steps: invalidateFrom(steps, 'migration'), revisions: { ...document.revisions, target: document.revisions.target + 1 },
-    schemaList: null });
+    schemaList: null, overrides });
 }
 
 /** The project after the user selected or deselected source schemas: the objects read before no longer match. */
@@ -297,7 +376,8 @@ export const migrationMachine = setup({
     events: {} as MigrationEvent,
     input: {} as { document: MigrationProjectDocument; pollInterval?: number },
   },
-  actors: { connect: connectActor, jobPoller: jobPollerActor, cancelJob: cancelJobActor, saveProject: saveProjectActor },
+  actors: { connect: connectActor, jobPoller: jobPollerActor, cancelJob: cancelJobActor, saveProject: saveProjectActor, convert: convertActor,
+    preflight: preflightActor, execution: executionActor, cancelExecution: cancelExecutionActor },
   guards: {
     canGoNext: ({ context }, params: { step: StepId }) => {
       const next = nextStep(params.step, context.document.mode);
@@ -322,6 +402,19 @@ export const migrationMachine = setup({
       && params.outcome === (event.job.status === 'completed' || event.job.status === 'completed-with-warnings' ? 'succeeded'
         : event.job.status === 'cancelled' ? 'cancelled' : 'failed'),
     dirty: ({ context }) => context.edits !== context.savedEdits,
+    conversionCurrent: ({ context }) => conversionCurrent(context.document),
+    canConvert: ({ context }) => Boolean(context.document.source?.probe && context.document.target?.probe && objectsReady(context.document)),
+    sameInputs: ({ context }, params: { inputs: string }) => params.inputs === conversionInputs(context.document),
+    canPreflight: ({ context }) => conversionReady(context.document) && liveTarget(context) !== null,
+    samePlan: ({ context }, params: { fingerprint: string }) => params.fingerprint === planFingerprint(context.document),
+    canApprove: ({ context, event }) => event.type === 'APPROVE' && !approvalProblems(context.document).length
+      && JSON.stringify([...event.drops].sort()) === JSON.stringify([...dropsToConfirm(context.document)].sort()),
+    executionPending: ({ context }) => Boolean(context.document.execution && context.document.execution.status === null
+      && context.document.execution.fingerprint === planFingerprint(context.document)),
+    executionFinished: ({ context }) => executionFinished(context.document),
+    canStartExecution: ({ context }) => context.document.mode !== 'sql-export' && approvalCurrent(context.document) && liveTarget(context) !== null,
+    canRetry: ({ context, event }) => event.type === 'RETRY_EXECUTION' && event.only.length > 0 && context.document.mode !== 'sql-export'
+      && approvalCurrent(context.document) && liveTarget(context) !== null && checkedAfterExecution(context.document),
     saveQueued: ({ context }) => context.saveQueued,
   },
   actions: {
@@ -355,13 +448,19 @@ export const migrationMachine = setup({
     setJobError: assign({ jobError: (_, params: { message: string }) => params.message }),
     savedProject: assign(({ context }, params: { output: SaveOutput }) => savedPatch(context, params.output)),
     saveFailed: assign({ saveError: (_, params: { error: unknown }) => message(params.error, 'The project could not be saved.') }),
+    setConvertError: assign({ convertError: (_, params: { message: string | null }) => params.message }),
+    setPreflightError: assign({ preflightError: (_, params: { message: string | null }) => params.message }),
+    setExecutionState: assign({ executionState: (_, params: { state: ExecutionState | null }) => params.state }),
+    setExecutionError: assign({ executionError: (_, params: { message: string | null }) => params.message }),
+    setRetry: assign({ retry: (_, params: { retry: { only: string[]; of: string } | null }) => params.retry }),
   },
 }).createMachine({
   id: 'migration',
   type: 'parallel',
   context: ({ input }) => ({
     document: input.document, sessions: { source: null, target: null }, connectError: {}, job: null, jobError: null,
-    edits: 0, savedEdits: 0, saveQueued: false, saveError: null, pollInterval: input.pollInterval ?? 400,
+    edits: 0, savedEdits: 0, saveQueued: false, saveError: null, convertError: null, preflightError: null, executionState: null, executionError: null,
+    retry: null, pollInterval: input.pollInterval ?? 400,
   }),
   states: {
     wizard: {
@@ -581,8 +680,7 @@ export const migrationMachine = setup({
         'source-objects': {
           entry: { type: 'commit', params: ({ context }) => ({ document: atStep(context.document, 'source-objects') }) },
           on: {
-            // The conversion step is not available in this build, so the guard keeps NEXT closed here.
-            NEXT: { guard: { type: 'canGoNext', params: { step: 'source-objects' } } },
+            NEXT: { guard: { type: 'canGoNext', params: { step: 'source-objects' } }, target: 'migration', actions: 'requestSave' },
             BACK: 'reverse-engineer',
             SET_OBJECTS_EXCLUDED: { actions: { type: 'commit', params: ({ context, event }) => {
               const excluded = new Set(context.document.excludedObjects);
@@ -590,6 +688,197 @@ export const migrationMachine = setup({
               return { document: { ...context.document, excludedObjects: [...excluded].sort(),
                 steps: invalidateFrom(withStatus(context.document.steps, 'source-objects', 'completed'), 'migration') } };
             } } },
+          },
+        },
+        migration: {
+          entry: { type: 'commit', params: ({ context }) => ({ document: atStep(context.document, 'migration') }) },
+          initial: 'checking',
+          states: {
+            checking: {
+              always: [
+                { guard: 'conversionCurrent', target: 'done' },
+                // Converting reads nothing from a database and writes nothing, so entering the step converts.
+                { guard: 'canConvert', target: 'converting' },
+                { target: 'idle' },
+              ],
+            },
+            idle: {}, done: {}, failed: {},
+            converting: {
+              invoke: {
+                src: 'convert',
+                input: ({ context }) => ({ request: conversionRequest(context.document, context.sessions), inputs: conversionInputs(context.document) }),
+                onDone: [
+                  { guard: { type: 'sameInputs', params: ({ event }) => ({ inputs: event.output.inputs }) }, target: 'done', actions: [
+                    { type: 'commit', params: ({ context, event }) => ({ document: convertedDocument(context.document, event.output) }) },
+                    { type: 'setConvertError', params: { message: null } }, 'requestSave'] },
+                  // The inputs changed while converting (an edit, an exclusion): convert again.
+                  { target: 'converting', reenter: true },
+                ],
+                onError: { target: 'failed', actions: { type: 'setConvertError',
+                  params: ({ event }) => ({ message: message(event.error, 'The objects could not be converted.') }) } },
+              },
+            },
+          },
+          on: {
+            CONVERT: { guard: 'canConvert', target: '.converting', reenter: true },
+            NEXT: { guard: { type: 'canGoNext', params: { step: 'migration' } }, target: 'manual-editing', actions: 'requestSave' },
+            BACK: 'source-objects',
+          },
+        },
+        'manual-editing': {
+          entry: { type: 'commit', params: ({ context }) => ({ document: atStep(context.document, 'manual-editing') }) },
+          initial: 'checking',
+          states: {
+            checking: {
+              always: [
+                { guard: 'conversionCurrent', target: 'done' },
+                // Converting reads nothing from a database and writes nothing, so entering the step converts.
+                { guard: 'canConvert', target: 'converting' },
+                { target: 'idle' },
+              ],
+            },
+            idle: {}, done: {}, failed: {},
+            converting: {
+              invoke: {
+                src: 'convert',
+                input: ({ context }) => ({ request: conversionRequest(context.document, context.sessions), inputs: conversionInputs(context.document) }),
+                onDone: [
+                  { guard: { type: 'sameInputs', params: ({ event }) => ({ inputs: event.output.inputs }) }, target: 'done', actions: [
+                    { type: 'commit', params: ({ context, event }) => ({ document: convertedDocument(context.document, event.output) }) },
+                    { type: 'setConvertError', params: { message: null } }, 'requestSave'] },
+                  // The inputs changed while converting (an edit, an exclusion): convert again.
+                  { target: 'converting', reenter: true },
+                ],
+                onError: { target: 'failed', actions: { type: 'setConvertError',
+                  params: ({ event }) => ({ message: message(event.error, 'The objects could not be converted.') }) } },
+              },
+            },
+          },
+          on: {
+            CONVERT: { guard: 'canConvert', target: '.converting', reenter: true },
+            // Every edit is converted and validated again at once; the results replace the previous ones.
+            SET_OVERRIDE: [
+              { guard: 'canConvert', target: '.converting', reenter: true,
+                actions: { type: 'commit', params: ({ context, event }) => ({ document: withOverride(context.document, event.key, event.change) }) } },
+              { actions: { type: 'commit', params: ({ context, event }) => ({ document: withOverride(context.document, event.key, event.change) }) } },
+            ],
+            RESET_OVERRIDE: [
+              { guard: 'canConvert', target: '.converting', reenter: true,
+                actions: { type: 'commit', params: ({ context, event }) => ({ document: withOverride(context.document, event.key, null) }) } },
+              { actions: { type: 'commit', params: ({ context, event }) => ({ document: withOverride(context.document, event.key, null) }) } },
+            ],
+            NEXT: { guard: { type: 'canGoNext', params: { step: 'manual-editing' } }, target: 'target-options', actions: 'requestSave' },
+            BACK: 'migration',
+          },
+        },
+        'target-options': {
+          entry: { type: 'commit', params: ({ context }) => ({ document: atStep(context.document, 'target-options') }) },
+          initial: 'idle',
+          states: {
+            idle: {},
+            checking: {
+              invoke: {
+                src: 'preflight',
+                input: ({ context }) => preflightInput(context),
+                onDone: [
+                  { guard: { type: 'samePlan', params: ({ event }) => ({ fingerprint: event.output.fingerprint }) }, target: 'idle', actions: [
+                    { type: 'commit', params: ({ context, event }) => ({ document: { ...context.document,
+                      preflight: { fingerprint: event.output.fingerprint, result: event.output.result } } }) },
+                    { type: 'setPreflightError', params: { message: null } }, 'requestSave'] },
+                  { target: 'idle' },
+                ],
+                onError: { target: 'idle', actions: { type: 'setPreflightError', params: ({ event }) => ({ message: message(event.error, 'The target could not be checked.') }) } },
+              },
+            },
+          },
+          on: {
+            // Changing an option voids the approval: it was given for the old options.
+            SET_CREATION_OPTIONS: { actions: [{ type: 'commit', params: ({ context, event }) => ({ document: { ...context.document,
+              creation: { ...context.document.creation, ...event.patch }, approval: null } }) }, 'requestSave'] },
+            PREFLIGHT: { guard: 'canPreflight', target: '.checking' },
+            APPROVE: { guard: 'canApprove', actions: [{ type: 'commit', params: ({ context, event }) => ({ document: { ...context.document,
+              approval: approvalFor(context.document, event.drops) } }) }, 'requestSave'] },
+            REVOKE_APPROVAL: { actions: [{ type: 'commit', params: ({ context }) => ({ document: { ...context.document, approval: null } }) }, 'requestSave'] },
+            NEXT: { guard: { type: 'canGoNext', params: { step: 'target-options' } }, target: 'create-schemas', actions: 'requestSave' },
+            BACK: 'manual-editing',
+          },
+        },
+        'create-schemas': {
+          entry: [{ type: 'commit', params: ({ context }) => ({ document: atStep(context.document, 'create-schemas') }) },
+            { type: 'setExecutionError', params: { message: null } }],
+          initial: 'checking',
+          states: {
+            checking: {
+              always: [
+                // An execution that was running when the project closed is watched again; nothing is started on entry.
+                { guard: 'executionPending', target: 'watching' },
+                { target: 'idle' },
+              ],
+            },
+            idle: {},
+            watching: {
+              initial: 'active',
+              invoke: { src: 'execution', input: ({ context }) => executionInput(context) },
+              states: {
+                active: { on: { CANCEL_EXECUTION: 'cancelling' } },
+                cancelling: { invoke: { src: 'cancelExecution', input: ({ context }) => ({ id: context.document.execution?.id }),
+                  onError: { actions: { type: 'setExecutionError', params: ({ event }) => ({ message: message(event.error, 'The cancel request failed.') }) } } } },
+              },
+              on: {
+                // One execution at a time: a second start while one is starting or running is ignored.
+                START_EXECUTION: { actions: [] },
+                'EXEC.STARTED': { actions: [{ type: 'setRetry', params: { retry: null } },
+                  { type: 'commit', params: ({ context, event }) => ({ document: { ...context.document, execution: event.ref } }) }, 'requestSave'] },
+                'EXEC.PROGRESS': { actions: { type: 'setExecutionState', params: ({ event }) => ({ state: event.state }) } },
+                'EXEC.FINISHED': { target: 'idle', actions: [{ type: 'setExecutionState', params: ({ event }) => ({ state: event.state }) },
+                  { type: 'commit', params: ({ context, event }) => ({ document: finishedDocument(context.document, event.state) }) }, 'requestSave'] },
+                'EXEC.ERROR': { target: 'idle', actions: [{ type: 'setRetry', params: { retry: null } },
+                  { type: 'setExecutionError', params: ({ event }) => ({ message: event.message }) }] },
+              },
+            },
+          },
+          on: {
+            START_EXECUTION: { guard: 'canStartExecution', target: '.watching', actions: { type: 'setExecutionError', params: { message: null } } },
+            NEXT: { guard: { type: 'canGoNext', params: { step: 'create-schemas' } }, target: 'create-results', actions: 'requestSave' },
+            BACK: 'target-options',
+          },
+        },
+        'create-results': {
+          entry: { type: 'commit', params: ({ context }) => ({ document: atStep(context.document, 'create-results') }) },
+          initial: 'loading',
+          states: {
+            loading: {
+              // The journal in the backend is the record of what happened; it is read, never recomputed here.
+              invoke: { src: 'execution', input: ({ context }) => ({ resumeId: context.document.execution?.id, fingerprint: context.document.execution?.fingerprint ?? '',
+                interval: context.pollInterval }) },
+              on: {
+                'EXEC.FINISHED': { target: 'idle', actions: { type: 'setExecutionState', params: ({ event }) => ({ state: event.state }) } },
+                'EXEC.PROGRESS': { actions: { type: 'setExecutionState', params: ({ event }) => ({ state: event.state }) } },
+                'EXEC.ERROR': { target: 'idle', actions: { type: 'setExecutionError', params: ({ event }) => ({ message: event.message }) } },
+              },
+            },
+            idle: {},
+            checking: {
+              invoke: {
+                src: 'preflight',
+                input: ({ context }) => preflightInput(context),
+                onDone: [
+                  { guard: { type: 'samePlan', params: ({ event }) => ({ fingerprint: event.output.fingerprint }) }, target: 'idle', actions: [
+                    { type: 'commit', params: ({ context, event }) => ({ document: { ...context.document,
+                      preflight: { fingerprint: event.output.fingerprint, result: event.output.result } } }) },
+                    { type: 'setPreflightError', params: { message: null } }, 'requestSave'] },
+                  { target: 'idle' },
+                ],
+                onError: { target: 'idle', actions: { type: 'setPreflightError', params: ({ event }) => ({ message: message(event.error, 'The target could not be checked.') }) } },
+              },
+            },
+          },
+          on: {
+            PREFLIGHT: { guard: 'canPreflight', target: '.checking' },
+            // A retry runs only what did not take effect, after the target was checked again, and asks the backend to skip nothing else.
+            RETRY_EXECUTION: { guard: 'canRetry', target: '#migration.wizard.create-schemas.watching',
+              actions: { type: 'setRetry', params: ({ context, event }) => ({ retry: { only: event.only, of: context.document.execution!.id } }) } },
+            BACK: 'create-schemas',
           },
         },
       },
@@ -616,6 +905,58 @@ export const migrationMachine = setup({
     },
   },
 });
+
+function liveTarget(context: MigrationContext): string | null {
+  const session = context.sessions.target;
+  return session && session.connectionId === context.document.target?.connectionId ? session.sessionId : null;
+}
+
+function preflightInput(context: MigrationContext): PreflightInput {
+  const { document } = context;
+  const identity = document.target!.probe!.identity;
+  return { sessionId: liveTarget(context)!, expected: { instance: identity.instance, database: identity.database ?? null },
+    phases: document.conversion!.result.plan.phases, fingerprint: planFingerprint(document)! };
+}
+
+function approvalFor(document: MigrationProjectDocument, drops: string[]): Approval {
+  return { fingerprint: planFingerprint(document)!, optionsKey: optionsKey(document.creation), approvedAt: new Date().toISOString(), drops: [...drops].sort() };
+}
+
+function executionInput(context: MigrationContext): ExecutionInput {
+  const { document } = context;
+  const fingerprint = planFingerprint(document)!;
+  if (document.execution && document.execution.status === null && document.execution.fingerprint === fingerprint) {
+    return { resumeId: document.execution.id, fingerprint, interval: context.pollInterval };
+  }
+  const retry = context.retry;
+  return { start: executeRequest(document, liveTarget(context)!, retry?.only ?? null, retry?.of ?? null), fingerprint, interval: context.pollInterval };
+}
+
+/** The target was checked after the last execution finished: a retry starts from what the target really has. */
+function checkedAfterExecution(document: MigrationProjectDocument): boolean {
+  const finished = document.executions.find((record) => record.id === document.execution?.id)?.finishedAt;
+  return Boolean(preflightCurrent(document) && finished && document.preflight!.result.checkedAt > finished);
+}
+
+/** The project after an execution finished: its outcome in the history and on the steps. */
+function finishedDocument(document: MigrationProjectDocument, state: ExecutionState): MigrationProjectDocument {
+  const reference = document.execution && document.execution.id === state.id ? document.execution
+    : { id: state.id, key: state.id, fingerprint: state.fingerprint ?? '', startedAt: state.startedAt ?? '', status: null };
+  const record = { id: state.id, kind: 'create-target', status: state.status, startedAt: state.startedAt ?? reference.startedAt,
+    finishedAt: state.finishedAt ?? new Date().toISOString(), fingerprint: reference.fingerprint, counts: state.counts, retryOf: state.retryOf ?? null };
+  const outcome: StoredStepStatus = state.status === 'completed' ? 'completed' : state.status === 'completed-with-warnings' ? 'warning' : 'failed';
+  return { ...document, execution: { ...reference, status: state.status },
+    executions: [...document.executions.filter((item) => item.id !== state.id), record],
+    steps: { ...document.steps, 'create-schemas': outcome, 'create-results': outcome } };
+}
+
+/** The project with a conversion's result, and the step outcome it implies. */
+function convertedDocument(document: MigrationProjectDocument, output: ConvertOutput): MigrationProjectDocument {
+  const { result } = output;
+  const attention = !result.plan.complete || result.objects.some((item) => !item.excluded && item.status === 'warning');
+  return { ...document, conversion: { inputs: output.inputs, convertedAt: new Date().toISOString(), result },
+    steps: withStatus(document.steps, 'migration', attention ? 'warning' : 'completed') };
+}
 
 /** The project showing `step`; the same document when it already does, so entering a step is not an edit. */
 const atStep = (document: MigrationProjectDocument, step: StepId) => document.currentStep === step ? document : { ...document, currentStep: step };

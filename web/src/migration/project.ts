@@ -28,8 +28,9 @@
  * permissions have one definition.
  */
 
+import type { ConvertRequest, EndpointSpec, ExecuteRequest } from '../api/migrationsApi';
 import type {
-  Endpoint, IntrospectedSchema, MigrationMode, MigrationProjectDocument, NamespaceStrategy, SchemaMapping, ServerProbe, StepId,
+  CreationOptions, Endpoint, ExecutionItem, IntrospectedSchema, MigrationMode, MigrationProjectDocument, NamespaceStrategy, ObjectOverride, SchemaMapping, ServerProbe, StepId,
   StoredStepStatus,
 } from '../models/migration';
 import { STEP_IDS } from '../models/migration';
@@ -45,6 +46,13 @@ const pick = <T extends string>(value: unknown, allowed: readonly T[], fallback:
 const count = (value: unknown) => typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : 0;
 
 export class ProjectFormatError extends Error {}
+
+export const DEFAULT_CREATION: CreationOptions = { existing: 'fail', errors: 'stop', verify: true };
+function readCreation(value: unknown): CreationOptions {
+  if (!isRecord(value)) return DEFAULT_CREATION;
+  return { existing: pick(value.existing, ['fail', 'skip', 'drop'] as const, 'fail'), errors: pick(value.errors, ['stop', 'continue'] as const, 'stop'),
+    verify: value.verify !== false };
+}
 
 /**
  * A stored project as this version uses it. Fields a newer or older writer left out get their defaults; a document
@@ -78,13 +86,26 @@ export function readProject(data: unknown): MigrationProjectDocument {
     steps,
     source: isRecord(data.source) ? data.source as unknown as Endpoint : null,
     target: isRecord(data.target) ? data.target as unknown as Endpoint : null,
-    revisions: { source: count(revisions.source), target: count(revisions.target), selection: count(revisions.selection) },
+    revisions: { source: count(revisions.source), target: count(revisions.target), selection: count(revisions.selection),
+      overrides: count(revisions.overrides) },
     schemaList: isRecord(data.schemaList) ? data.schemaList as unknown as MigrationProjectDocument['schemaList'] : null,
     namespaceStrategy: pick(data.namespaceStrategy, STRATEGIES, 'schema'),
     schemaMappings: mappings.map((item) => ({ source: item.source, target: item.target, selected: Boolean(item.selected),
       targetEdited: Boolean(item.targetEdited) })),
     introspection: isRecord(data.introspection) ? data.introspection as unknown as MigrationProjectDocument['introspection'] : null,
     excludedObjects: Array.isArray(data.excludedObjects) ? data.excludedObjects.filter((key): key is string => typeof key === 'string') : [],
+    conversion: isRecord(data.conversion) && typeof data.conversion.inputs === 'string' && isRecord(data.conversion.result)
+      ? data.conversion as unknown as MigrationProjectDocument['conversion'] : null,
+    overrides: isRecord(data.overrides) ? Object.fromEntries(Object.entries(data.overrides).filter(([, value]) => isRecord(value))) as
+      Record<string, ObjectOverride> : {},
+    creation: readCreation(data.creation),
+    preflight: isRecord(data.preflight) && typeof data.preflight.fingerprint === 'string' && isRecord(data.preflight.result)
+      ? data.preflight as unknown as MigrationProjectDocument['preflight'] : null,
+    approval: isRecord(data.approval) && typeof data.approval.fingerprint === 'string' && typeof data.approval.optionsKey === 'string'
+      ? { ...data.approval as unknown as NonNullable<MigrationProjectDocument['approval']>,
+        drops: Array.isArray(data.approval.drops) ? data.approval.drops.filter((key): key is string => typeof key === 'string') : [] } : null,
+    execution: isRecord(data.execution) && typeof data.execution.id === 'string' && typeof data.execution.fingerprint === 'string'
+      ? data.execution as unknown as MigrationProjectDocument['execution'] : null,
     jobs: isRecord(data.jobs) ? data.jobs as MigrationProjectDocument['jobs'] : {},
     executions: Array.isArray(data.executions) ? data.executions as MigrationProjectDocument['executions'] : [],
   };
@@ -264,4 +285,112 @@ export function invalidateFrom(steps: MigrationProjectDocument['steps'], from: S
     if (status && status !== 'pending') next[step.id] = 'invalidated';
   }
   return next;
+}
+
+// -- conversion (steps 08-09) ---------------------------------------------------------------------------------------
+
+/** What a conversion depends on. A stored conversion is current only while this is unchanged. */
+export function conversionInputs(document: MigrationProjectDocument): string {
+  const { source, target, selection, overrides } = document.revisions;
+  const mappings = document.schemaMappings.filter((mapping) => mapping.selected).map((mapping) => [mapping.source, mapping.target]);
+  return JSON.stringify([source, target, selection, overrides, document.target?.connectionId ?? null, mappings, document.excludedObjects]);
+}
+
+export const conversionCurrent = (document: MigrationProjectDocument) =>
+  Boolean(document.conversion && introspectionCurrent(document) && document.conversion.inputs === conversionInputs(document));
+
+/** The conversion can be passed: it is current and nothing blocks the plan. */
+export const conversionReady = (document: MigrationProjectDocument) => conversionCurrent(document) && Boolean(document.conversion?.result.plan.complete);
+
+const endpointSpec = (endpoint: Endpoint, session: { sessionId: string; connectionId: string } | null): EndpointSpec => ({
+  engine: endpoint.probe!.engine, product: endpoint.probe!.product, versionNumbers: endpoint.probe!.versionNumbers,
+  sessionId: session && session.connectionId === endpoint.connectionId ? session.sessionId : null,
+});
+
+/** The convert request: the objects chosen in Source Objects, the namespace mapping, and the manual edits. */
+export function conversionRequest(document: MigrationProjectDocument,
+  sessions: { source: { sessionId: string; connectionId: string } | null; target: { sessionId: string; connectionId: string } | null }): ConvertRequest {
+  if (!document.source?.probe || !document.target?.probe || !document.introspection) throw new Error('Connect, select and read the source first.');
+  const included = new Set(includedObjects(document).map((item) => item.key));
+  const schemas = document.introspection.result.schemas.map((schema) => ({
+    name: schema.name,
+    tables: schema.tables.filter((table) => included.has(objectKey(schema.name, 'table', table.name)))
+      .map((table) => ({ name: table.name, definition: table.definition, checks: table.checks ?? [] })),
+    views: schema.views.filter((view) => included.has(objectKey(schema.name, 'view', view.name)))
+      .map((view) => ({ name: view.name, kind: view.kind, definition: view.definition ?? null })),
+    routines: schema.routines.filter((routine) => included.has(objectKey(schema.name, 'routine', routine.name)))
+      .map((routine) => ({ name: routine.name, kind: routine.kind, definition: routine.definition ?? null })),
+    sequences: schema.sequences,
+  }));
+  return {
+    source: endpointSpec(document.source, sessions.source), target: endpointSpec(document.target, sessions.target),
+    mappings: document.schemaMappings.filter((mapping) => mapping.selected).map((mapping) => ({ source: mapping.source, target: mapping.target })),
+    schemas, existingTargetSchemas: (document.schemaList?.result.target?.schemas ?? []).map((schema) => schema.name),
+    overrides: Object.fromEntries(Object.entries(document.overrides).map(([key, value]) => [key,
+      { draft: value.draft, sql: value.sql, excluded: value.excluded, basis: value.basis ?? null }])),
+  };
+}
+
+/** The project with `override` merged into the edit of `key` (an empty edit is removed). */
+export function withOverride(document: MigrationProjectDocument, key: string, change: Partial<ObjectOverride> | null): MigrationProjectDocument {
+  const overrides = { ...document.overrides };
+  if (change === null) delete overrides[key];
+  else {
+    const merged: ObjectOverride = { ...overrides[key], ...change, editedAt: new Date().toISOString() };
+    for (const field of ['draft', 'sql', 'excluded'] as const) if (merged[field] === undefined || merged[field] === false) delete merged[field];
+    if (merged.draft === undefined && merged.sql === undefined && !merged.excluded) delete overrides[key]; else overrides[key] = merged;
+  }
+  return { ...document, overrides, revisions: { ...document.revisions, overrides: document.revisions.overrides + 1 } };
+}
+
+// -- target creation (steps 10-12) -------------------------------------------------------------------------------------
+
+export const optionsKey = (options: CreationOptions) => JSON.stringify([options.existing, options.errors, options.verify]);
+export const planFingerprint = (document: MigrationProjectDocument) => document.conversion?.result.plan.fingerprint ?? null;
+
+/** The stored target check is for the plan as it is now. */
+export const preflightCurrent = (document: MigrationProjectDocument) =>
+  conversionReady(document) && Boolean(document.preflight && document.preflight.fingerprint === planFingerprint(document));
+
+/** Why the plan cannot be approved now; empty when it can. */
+export function approvalProblems(document: MigrationProjectDocument): string[] {
+  if (!conversionReady(document)) return ['Convert the objects and resolve or exclude everything that blocks the plan (steps 08-09).'];
+  if (!preflightCurrent(document)) return ['Check the target for this plan first.'];
+  const result = document.preflight!.result;
+  const problems = [...result.problems];
+  if (result.existing.length && document.creation.existing === 'fail') {
+    problems.push(`${result.existing.length} planned object(s) already exist on the target. Choose to skip them or to drop and recreate them.`);
+  }
+  return problems;
+}
+
+/** The approval is for exactly this plan and these options, and the target check still holds. */
+export function approvalCurrent(document: MigrationProjectDocument): boolean {
+  const approval = document.approval;
+  return Boolean(approval && approval.fingerprint === planFingerprint(document) && approval.optionsKey === optionsKey(document.creation)
+    && !approvalProblems(document).length);
+}
+
+/** Objects the approval allows to be dropped: the existing ones, under the drop policy only. */
+export const dropsToConfirm = (document: MigrationProjectDocument) =>
+  document.creation.existing === 'drop' && preflightCurrent(document) ? document.preflight!.result.existing : [];
+
+export const executionFinished = (document: MigrationProjectDocument) =>
+  Boolean(document.execution?.status && document.execution.fingerprint === planFingerprint(document));
+
+/** Items worth running again: what failed, did not run, or may not have run. */
+export const retryItems = (items: ExecutionItem[]) =>
+  items.filter((item) => item.phase !== 'drop' && ['failed', 'not-run', 'uncertain', 'pending'].includes(item.status)
+    || (item.status === 'skipped' && (item.reason ?? '').startsWith('Depends on'))).map((item) => item.id);
+
+/** The request that runs the approved plan; `only` limits it to some items (a retry). */
+export function executeRequest(document: MigrationProjectDocument, sessionId: string, only: string[] | null, retryOf: string | null): ExecuteRequest {
+  const approval = document.approval!;
+  const identity = document.target!.probe!.identity;
+  const attempt = document.executions.filter((record) => record.kind === 'create-target').length + 1;
+  return {
+    key: [document.project.id, 'create', approval.fingerprint, approval.approvedAt, attempt].join('/'), projectId: document.project.id, sessionId,
+    mode: document.mode, expected: { instance: identity.instance, database: identity.database ?? null }, phases: document.conversion!.result.plan.phases,
+    approvedFingerprint: approval.fingerprint, options: document.creation, confirmedDrops: approval.drops, only, retryOf,
+  };
 }

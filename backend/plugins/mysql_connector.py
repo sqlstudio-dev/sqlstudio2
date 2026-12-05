@@ -325,7 +325,9 @@ class MySqlConnector(ConnectorPlugin):
                     return []
                 if code != 1054:
                     raise
-        return [{"name": name, "expression": expression, "enabled": str(enforced or "YES").upper() != "NO"} for name, expression, enforced in rows]
+        # MySQL 8 reports the clause with its quotes escaped (_utf8mb4\'x\'); MariaDB reports it as written.
+        return [{"name": name, "expression": str(expression).replace("\\'", "'"), "enabled": str(enforced or "YES").upper() != "NO"}
+                for name, expression, enforced in rows]
 
     def metadata_failure(self, error: BaseException) -> str:
         code = error.args[0] if pymysql is not None and isinstance(error, pymysql.Error) and error.args else None
