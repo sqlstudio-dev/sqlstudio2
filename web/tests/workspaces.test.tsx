@@ -29,7 +29,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '../src/App';
 import { AppProviders } from '../src/AppProviders';
 import { reloadEditorSettings } from '../src/editor/persistence';
-import { sqlApi } from '../src/api/sqlApi';
+import { sqlApi, type AdministrationSample } from '../src/api/sqlApi';
+import { AdministrationContent } from '../src/components/sql-editor/Administration';
 import type { ConnectionProfile, ConnectorPlugin, SqlExecution, SqlExecutionResponse, SqlSession } from '../src/models/sql';
 import { tabLabels, type WorkspaceId, type WorkspaceTab } from '../src/models/workspace';
 import { connectionsReducer, initialConnectionsState } from '../src/reducers/connectionsReducer';
@@ -38,6 +39,7 @@ import { initialWorkspaceTabsState, workspaceTabsReducer } from '../src/reducers
 
 vi.mock('../src/api/sqlApi', () => ({ sqlApi: {
   listPlugins: vi.fn(), listConnections: vi.fn(), createConnection: vi.fn(), updateConnection: vi.fn(), deleteConnection: vi.fn(), importConnections: vi.fn(),
+  administrationCatalog: vi.fn(), administrationPage: vi.fn(),
   createSession: vi.fn(), execute: vi.fn(), closeSession: vi.fn(),
 } }));
 
@@ -92,6 +94,12 @@ beforeEach(() => {
   // Saved documents, editor settings and tree state must not leak between tests.
   localStorage.clear();
   reloadEditorSettings();
+  vi.mocked(sqlApi.administrationCatalog).mockResolvedValue([
+    { id: 'server-status', group: 'Management', kind: 'metrics', label: 'Server Status' },
+    { id: 'dashboard', group: 'Performance', kind: 'planned', label: 'Dashboard' },
+  ]);
+  vi.mocked(sqlApi.administrationPage).mockResolvedValue({ sampledAt: '2026-12-06T10:00:00Z',
+    metrics: [{ label: 'Hostname', value: 'server-one', unit: '', restriction: '' }] });
   vi.mocked(sqlApi.listPlugins).mockResolvedValue(plugins);
   vi.mocked(sqlApi.listConnections).mockResolvedValue([profile(), profile({ id: 'c2', name: 'analytics', default: false })]);
   let sessions = 0;
@@ -377,6 +385,34 @@ describe('Workspace tabs', () => {
 });
 
 describe('SQL Editor states', () => {
+  it('filters a client connection sample locally and retains the filter on refresh', async () => {
+    const table = { columns: ['ID', 'User'], rows: [[12, 'writer'], [34, 'reader']], truncated: false, scope: 'Visible sessions' };
+    vi.mocked(sqlApi.administrationPage).mockResolvedValue({ sampledAt: '2026-12-06T10:00:00Z', table });
+    render(<AdministrationContent session="active" page={{ id: 'client-connections', kind: 'table', label: 'Client Connections', group: 'Management' }} />);
+    await screen.findByText('reader');
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Filter rows' }), { target: { value: 'READ' } });
+    expect(screen.queryByText('writer')).toBeNull();
+    expect(screen.getByText('reader')).toBeTruthy();
+    expect(sqlApi.administrationPage).toHaveBeenCalledTimes(1);
+    vi.mocked(sqlApi.administrationPage).mockResolvedValueOnce({ sampledAt: '2026-12-06T10:01:00Z', table: { ...table, rows: [] } });
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    await screen.findByText('No matching rows.');
+  });
+
+  it('ignores a late administration sample after changing sessions', async () => {
+    let finish!: (sample: AdministrationSample) => void;
+    vi.mocked(sqlApi.administrationPage).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const page = { id: 'status', label: 'Database status', group: 'Management', kind: 'metrics' } as const;
+    const view = render(<AdministrationContent session="old" page={page} />);
+    await waitFor(() => expect(sqlApi.administrationPage).toHaveBeenCalledWith('old', 'status', expect.anything()));
+    view.rerender(<AdministrationContent session="new" page={page} />);
+    await screen.findByText('server-one');
+    await act(async () => finish({ sampledAt: '2026-12-05T00:00:00Z',
+      metrics: [{ label: 'Hostname', value: 'old-host', restriction: '', unit: '' }] }));
+    expect(screen.queryByText('old-host')).toBeNull();
+    expect(screen.getByText('server-one')).toBeTruthy();
+  });
+
   it('switches navigator tabs and administration views while retaining SQL and results', async () => {
     mount();
     await openFromTile('SQL Editor');
@@ -389,13 +425,22 @@ describe('SQL Editor states', () => {
     schemas.focus();
     fireEvent.keyDown(schemas, { key: 'ArrowRight' });
     expect(navigator.getByRole('tab', { name: 'Administration' }).getAttribute('aria-selected')).toBe('true');
-    fireEvent.click(navigator.getByRole('button', { name: 'Server Status Unavailable' }));
+    const statusButton = await navigator.findByRole('button', { name: 'Server Status' });
+    const dashboard = navigator.getByRole<HTMLButtonElement>('button', { name: /Dashboard.*Planned/ });
+    expect(dashboard.disabled).toBe(true);
+    expect(dashboard.querySelector('path')?.getAttribute('d')).not.toBe(statusButton.querySelector('path')?.getAttribute('d'));
+    fireEvent.click(statusButton);
     expect(screen.getByRole('heading', { name: 'Server Status' })).toBeTruthy();
-    expect(screen.getByText('This feature is not available yet')).toBeTruthy();
+    await screen.findByText('server-one');
+    vi.mocked(sqlApi.administrationPage).mockResolvedValueOnce({ sampledAt: '2026-12-06T10:01:00Z',
+      metrics: [{ label: 'Uptime', value: 65, unit: 'seconds', restriction: '' }] });
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    await screen.findByText('65 seconds');
+    expect(sqlApi.administrationPage).toHaveBeenCalledTimes(2);
     expect(screen.queryByRole('textbox', { name: 'SQL editor' })).toBeNull();
     fireEvent.keyDown(window, { key: 'Enter', ctrlKey: true });
     expect(sqlApi.execute).toHaveBeenCalledTimes(1);
-    fireEvent.click(tab('Query 1'));
+    fireEvent.keyDown(tab('Administration — Server Status'), { key: 'Home' });
     expect(editorText()).toBe('SELECT retained');
     expect(screen.getByText('from s1')).toBeTruthy();
     fireEvent.click(tab('Administration — Server Status'));
@@ -422,6 +467,7 @@ describe('SQL Editor states', () => {
   });
 
   it('keeps the navigator out of Endless Console and adapts administration to the engine', async () => {
+    vi.mocked(sqlApi.administrationCatalog).mockResolvedValue([{ id: 'roles', label: 'Roles and Privileges', group: 'Access', kind: 'metrics' }]);
     vi.mocked(sqlApi.listConnections).mockResolvedValue([profile({ type: 'postgresql' })]);
     mount();
     await openFromTile('Endless Console');
@@ -429,9 +475,8 @@ describe('SQL Editor states', () => {
     expect(screen.queryByRole('complementary', { name: 'SQL Editor navigator' })).toBeNull();
     await openFromTile('SQL Editor');
     fireEvent.click(tab('Administration'));
-    expect(screen.getByRole('button', { name: 'Roles and Privileges Unavailable' })).toBeTruthy();
-    expect(screen.queryByRole('button', { name: 'Performance Schema Setup Unavailable' })).toBeNull();
-    expect(screen.queryByRole('button', { name: 'Startup / Shutdown Unavailable' })).toBeNull();
+    expect(await screen.findByRole('button', { name: 'Roles and Privileges' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Server Status' })).toBeNull();
   });
 
   it('shows loading, then a query error, and lets the user correct and rerun', async () => {

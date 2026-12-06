@@ -214,7 +214,7 @@ function segment(node: SchemaNode): string[] {
 
 export type SchemaAction =
   | 'set-default' | 'refresh' | 'copy-name' | 'copy-qualified' | 'create-table' | 'create-view' | 'create-procedure' | 'create-function'
-  | 'select-rows' | 'select-all' | 'edit-data' | 'show-ddl' | 'copy-select' | 'insert-name' | 'column-details'
+  | 'table-export' | 'select-rows' | 'select-all' | 'edit-data' | 'show-ddl' | 'copy-select' | 'insert-name' | 'column-details'
   | 'show-definition' | 'insert-template' | 'alter-table' | 'alter-column' | 'drop' | 'show-create' | 'copy-ddl' | 'rename-table';
 
 export interface MenuEntry { action: SchemaAction; label: string; disabled?: string; separatorBefore?: boolean }
@@ -257,13 +257,16 @@ export interface MenuOptions {
   previewLimit: number; isDefaultSchema: boolean; busy: boolean; dialect?: SqlDialect;
   /** The plugin has a table designer: tables are altered in it, and their DDL and renames come from the plugin. */
   designer?: boolean;
+  tableExport?: boolean;
 }
 
 export function menuFor(node: SchemaNode, options: MenuOptions): MenuEntry[] {
   const busy = options.busy ? 'A query is running in this tab.' : undefined;
   const target = dropTargetFor(node);
   const drop: MenuEntry[] = target ? [{ action: 'drop', label: `Drop ${DROP_LABELS[target.kind]}…`, disabled: busy, separatorBefore: true }] : [];
-  return [...entriesFor(node, options, busy), ...drop];
+  const wizard: MenuEntry[] = node.type === 'table' && options.tableExport
+    ? [{ action: 'table-export', label: 'Table Data Export Wizard…', disabled: busy }] : [];
+  return [...entriesFor(node, options, busy), ...wizard, ...drop];
 }
 
 function entriesFor(node: SchemaNode, options: MenuOptions, busy: string | undefined): MenuEntry[] {

@@ -72,6 +72,7 @@ export interface ConnectorPlugin {
   unavailableReason: string | null; capabilities?: VisualizationCapabilities;
   /** The backend can list schemas and objects for this engine (POST /api/sessions/{id}/metadata). */
   schemaBrowser?: boolean;
+  exportPage?: string | null;
   /** The plugin declares data types and generates DDL for the Create Table designer. */
   tableDesigner?: boolean;
   /** Dialect of the SQL the editor generates for this engine; null when it has none. */

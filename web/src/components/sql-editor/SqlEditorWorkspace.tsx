@@ -23,7 +23,8 @@
  */
 
 import { lazy, Suspense, useId, useReducer, useRef, useState, type KeyboardEvent } from 'react';
-import { Database, FileCode2, Plus, Settings2, Table2, X } from 'lucide-react';
+import { Database, FileCode2, Plus, Table2, X } from 'lucide-react';
+import { AdministrationIcon } from './AdministrationIcon';
 import { useConnections } from '../../hooks/useConnections';
 import { useSqlWorkspace } from '../../hooks/useWorkspaces';
 import { pluginFor } from '../../reducers/connectionsReducer';
@@ -34,6 +35,7 @@ import { SchemaExplorer, type ExplorerActions, type RevealRequest } from '../sch
 import { Modal } from '../ui/Modal';
 import { SqlEditor } from './SqlEditor';
 import type { CodeEditorHandle } from './CodeEditor';
+import { AdministrationContent, useAdministrationCatalog } from './Administration';
 import { WorkspaceToolbar } from '../workspace/WorkspaceToolbar';
 
 // The designer is loaded the first time a table design is shown.
@@ -63,16 +65,6 @@ function layoutReducer(state: EditorLayout, action: LayoutAction): EditorLayout 
   }
 }
 
-const mysqlAdministration = [
-  { title: 'Management', items: ['Server Status', 'Client Connections', 'Users and Privileges', 'Status and System Variables', 'Data Export', 'Data Import/Restore'] },
-  { title: 'Instance', items: ['Startup / Shutdown', 'Server Logs', 'Options File'] },
-  { title: 'Performance', items: ['Dashboard', 'Performance Reports', 'Performance Schema Setup'] },
-];
-const postgresAdministration = [
-  { title: 'Management', items: ['Server Status', 'Client Connections', 'Roles and Privileges', 'Server Settings', 'Data Export', 'Data Import/Restore'] },
-  { title: 'Performance', items: ['Dashboard', 'Performance Reports'] },
-];
-
 /** Keyboard navigation is local to each tab list, never the outer workspace tabs. */
 function moveTab(event: KeyboardEvent<HTMLDivElement>) {
   const tabs = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
@@ -97,6 +89,7 @@ export function SqlEditorWorkspace() {
   const { state: { plugins } } = useConnections();
   const plugin = pluginFor(plugins, state.connection);
   const schemaBrowser = plugin?.schemaBrowser === true;
+  const [exportSource, setExportSource] = useState<{ schema: string; table: string }>();
   const dialect = dialectFor(plugin);
   const [reveal, setReveal] = useState<RevealRequest | null>(null);
   const active = activeDocument(state);
@@ -133,6 +126,11 @@ export function SqlEditorWorkspace() {
     },
   });
   const explorerActions: ExplorerActions = {
+    exportTable: plugin?.exportPage ? (schema, table) => {
+      setExportSource({ schema, table });
+      dispatch({ type: 'navigate', tab: 'administration' });
+      dispatch({ type: 'open-administration', page: plugin.exportPage! });
+    } : undefined,
     // A new document each time, so explorer actions never overwrite SQL the user wrote.
     openQuery: (sql, run) => {
       const documentId = workspace.openDocument(sql);
@@ -161,10 +159,11 @@ export function SqlEditorWorkspace() {
   };
   const id = useId();
   const connection = state.connection;
-  const engine = connection?.type.toLowerCase();
-  const groups = engine === 'mysql' || engine === 'mariadb' ? mysqlAdministration
-    : engine === 'postgresql' || engine === 'postgres' || engine === 'timescaledb' ? postgresAdministration
-    : [{ title: 'Management', items: ['Server Status'] }];
+  const sessionId = state.session?.sessionId;
+  const catalog = useAdministrationCatalog(layout.navigator === 'administration' || layout.administration ? sessionId : undefined);
+  const pages = catalog.data ?? [];
+  const selectedPage = pages.find(page => page.id === layout.administration);
+  const viewingAdministration = layout.view === 'administration' && !!selectedPage;
 
   return <div className="sql-editor-workspace" ref={containerRef}>
     <aside className="editor-navigator" style={{ width: layout.width }} aria-label="SQL Editor navigator">
@@ -182,13 +181,17 @@ export function SqlEditorWorkspace() {
           </>}
       </section>
       <section className="navigator-content" role="tabpanel" id={`${id}-administration-panel`} aria-labelledby={`${id}-administration-tab`} hidden={layout.navigator !== 'administration'}>
-        {groups.map((group) => <section className="administration-group" key={group.title}>
-          <h2>{group.title}</h2>
-          {group.items.map((page) => <button type="button" key={page}
-            className={layout.view === 'administration' && layout.administration === page ? 'selected' : ''}
-            aria-current={layout.view === 'administration' && layout.administration === page ? 'page' : undefined}
-            onClick={() => dispatch({ type: 'open-administration', page })}>
-            <Settings2 size={14} /><span>{page}</span>{' '}<small>Unavailable</small>
+        {!sessionId ? <p>Connect to a server to view administration.</p>
+          : catalog.error ? <div role="alert">{catalog.error} <button onClick={catalog.refresh}>Retry</button></div>
+          : !catalog.data ? <p role="status">Loading administration…</p>
+          : !pages.length ? <p>This connector has no administration pages.</p> : null}
+        {[...new Set(pages.map(page => page.group))].map(group => <section className="administration-group" key={group}>
+          <h2>{group}</h2>
+          {pages.filter(page => page.group === group).map(page => <button type="button" key={page.id} disabled={page.kind === 'planned'}
+            className={viewingAdministration && selectedPage?.id === page.id ? 'selected' : ''}
+            aria-current={viewingAdministration && selectedPage?.id === page.id ? 'page' : undefined}
+            onClick={() => { setExportSource(undefined); dispatch({ type: 'open-administration', page: page.id }); }}>
+            <AdministrationIcon page={page.id} /><span>{page.label}</span>{page.kind === 'planned' && <small>Planned</small>}
           </button>)}
         </section>)}
       </section>
@@ -224,7 +227,7 @@ export function SqlEditorWorkspace() {
       <div className="editor-document-bar">
       <div className="editor-document-tabs" role="tablist" aria-label="SQL Editor documents" onKeyDown={moveTab}>
         {state.documents.map((document) => {
-          const selected = layout.view === 'query' && document.id === state.activeDocumentId;
+          const selected = !viewingAdministration && document.id === state.activeDocumentId;
           const running = document.executions.some((execution) => execution.status === 'pending');
           return <div className="administration-document-tab" key={document.id}>
             <button ref={document.id === state.activeDocumentId ? queryTabRef : undefined} type="button" role="tab" id={`${id}-query-tab-${document.id}`}
@@ -237,11 +240,11 @@ export function SqlEditorWorkspace() {
               title={running ? 'A query is running in this document.' : `Close ${document.title}`} onClick={() => requestClose(document)}><X size={12} /></button>
           </div>;
         })}
-        {layout.administration && <div className="administration-document-tab">
+        {selectedPage && <div className="administration-document-tab">
           <button type="button" role="tab" id={`${id}-admin-document-tab`} aria-controls={`${id}-admin-document-panel`}
             aria-selected={layout.view === 'administration'} tabIndex={layout.view === 'administration' ? 0 : -1}
             onClick={() => { if (layout.administration) dispatch({ type: 'open-administration', page: layout.administration }); }}>
-            <Settings2 size={14} /> Administration — {layout.administration}
+            <AdministrationIcon page={selectedPage.id} /> Administration — {selectedPage.label}
           </button>
           <button type="button" className="editor-tab-close" aria-label="Close administration view"
             onClick={() => { dispatch({ type: 'close-administration' }); queryTabRef.current?.focus(); }}><X size={12} /></button>
@@ -249,7 +252,7 @@ export function SqlEditorWorkspace() {
       </div>
       <button type="button" className="icon-button" aria-label="New query" title="New query" onClick={() => { workspace.openDocument(); showQuery(); }}><Plus size={14} /></button>
       </div>
-      {layout.view === 'query'
+      {!viewingAdministration || !sessionId
         ? <div className="editor-document-panel" role="tabpanel" id={`${id}-query-panel`} aria-labelledby={`${id}-query-tab-${state.activeDocumentId}`}>
           {/* The query editor stays mounted behind a design so every query document keeps its undo history. */}
           <div className="editor-document-view" hidden={active.kind !== 'query'}><SqlEditor editorRef={editorRef} /></div>
@@ -262,20 +265,7 @@ export function SqlEditorWorkspace() {
           <WorkspaceToolbar>{null}</WorkspaceToolbar>
           <main className="administration-page">
             <span className="administration-eyebrow">Administration / {connection?.name}</span>
-            <h1>{layout.administration}</h1>
-            <div className="administration-unavailable" role="status"><Settings2 size={24} />
-              <div><strong>This feature is not available yet</strong>
-                <p>{layout.administration} is not implemented for this connection. No administrative action has been performed.</p></div>
-            </div>
-            <h2>Connection profile</h2>
-            <dl className="administration-details">
-              <dt>Name</dt><dd>{connection?.name}</dd>
-              <dt>Engine</dt><dd>{connection?.type}</dd>
-              <dt>Host</dt><dd>{connection?.host}</dd>
-              <dt>Port</dt><dd>{connection?.port}</dd>
-              <dt>User</dt><dd>{connection?.username || 'Not specified'}</dd>
-            </dl>
-            <p className="administration-note">These are saved connection details. Server health and metrics are not available.</p>
+            <AdministrationContent key={JSON.stringify([sessionId, selectedPage.id, exportSource])} session={sessionId} page={selectedPage} name={connection?.name} source={exportSource} />
           </main>
         </div>}
     </div>

@@ -4,6 +4,7 @@ from plugins.mysql_connector import MySqlConnector
 
 
 class MariaDBConnector(MySqlConnector):
+    administration = None
     id = "mariadb"
     name = "MariaDB"
     watermark = "mariadb"

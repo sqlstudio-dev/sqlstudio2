@@ -40,6 +40,7 @@ import { Modal } from '../ui/Modal';
 import { SchemaIcon } from './SchemaIcon';
 
 export interface ExplorerActions {
+  exportTable?: (schema: string, table: string) => void;
   /**
    * Opens a new query document with `sql` (keeping existing documents); runs it through the normal pipeline when `run`.
    * Settles when the run has finished, so callers can refresh what it changed.
@@ -256,6 +257,9 @@ export function SchemaExplorer({ workspace, store, actions, dialect = mysqlDiale
         if (action === 'create-table' && actions.designTable) actions.designTable(node.schema);
         else void actions.openQuery(dialect.createTemplate(action.slice('create-'.length) as 'table' | 'view' | 'procedure' | 'function', node.schema), false);
         break;
+      case 'table-export':
+        if (node.type === 'table') actions.exportTable?.(node.schema, node.name);
+        break;
       case 'select-rows':
         if (node.type === 'table' || node.type === 'view') void actions.openQuery(dialect.selectRows(node.schema, node.name, settings.previewLimit), true);
         break;
@@ -399,7 +403,7 @@ export function SchemaExplorer({ workspace, store, actions, dialect = mysqlDiale
         })}
       </ul>}
     {menu && <ContextMenu label={`${menu.row.label} actions`}
-      items={menuFor(menu.row.node, { previewLimit: settings.previewLimit, busy, dialect, designer: Boolean(actions.alterTable),
+      items={menuFor(menu.row.node, { previewLimit: settings.previewLimit, busy, dialect, designer: Boolean(actions.alterTable), tableExport: Boolean(actions.exportTable),
         isDefaultSchema: menu.row.node.type === 'schema' && menu.row.node.schema === state.defaultSchema })
         .map((entry) => ({ id: entry.action, label: entry.label, disabled: entry.disabled, separatorBefore: entry.separatorBefore }))}
       x={menu.x} y={menu.y}

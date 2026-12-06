@@ -42,7 +42,43 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return body as T;
 }
 
+export interface AdministrationPage {
+  id: string;
+  group: string;
+  label: string;
+  kind: 'metrics' | 'table' | 'server' | 'variables' | 'dashboard' | 'instrumentation' | 'export' | 'planned';
+}
+
+export interface AdministrationTable {
+  columns: string[];
+  rows: (string | number | null)[][];
+  scope: string;
+  truncated: boolean;
+}
+
+export type AdministrationSample = { sampledAt: string; table: AdministrationTable } | {
+  sampledAt: string;
+  metrics: { label: string; value: string | number | null; unit: string; restriction: string }[];
+}
+
 export const sqlApi = {
+  configureInstrumentation: (session: string, action: string) => request<{ applied: boolean }>(
+    '/api/sessions/' + encodeURIComponent(session) + '/administration/performance-schema',
+    { method: 'POST', body: JSON.stringify({ action }) }),
+  exportData: async (session: string, options: Record<string, unknown>, signal: AbortSignal) => {
+    const response = await fetch(apiBase + '/api/sessions/' + encodeURIComponent(session) + '/administration/export', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(options), signal,
+    });
+    if (!response.ok) {
+      const body = await response.json().catch(() => null);
+      throw new Error(typeof body?.detail === 'string' ? body.detail : 'Could not export the selected objects.');
+    }
+    return response.blob();
+  },
+  administrationCatalog: (session: string, signal: AbortSignal) => request<AdministrationPage[]>(
+    '/api/sessions/' + encodeURIComponent(session) + '/administration', { signal }),
+  administrationPage: (session: string, page: string, signal: AbortSignal) => request<AdministrationSample>(
+    '/api/sessions/' + encodeURIComponent(session) + '/administration/pages/' + encodeURIComponent(page), { signal }),
   listPlugins: () => request<ConnectorPlugin[]>('/api/plugins'),
   listConnections: () => request<ConnectionProfile[]>('/api/connections'),
   createConnection: (input: ConnectionInput) => request<ConnectionProfile>('/api/connections', { method: 'POST', body: JSON.stringify(input) }),

@@ -24,6 +24,8 @@
 """MySQL / MariaDB connector plugin backed by PyMySQL."""
 
 import ssl
+import shutil
+from app.plugins.administration import AdministrationPage, AdministrationTable, Metric
 from typing import Any
 
 from app.plugins.parameters import CONNECT_TIMEOUT, Parameter
@@ -138,7 +140,164 @@ def literal(value: str) -> str:
     return "'" + value.replace("\\", "\\\\").replace("'", "''") + "'"
 
 
+class MySqlAdministration:
+    pages = (
+        AdministrationPage("server-status", "Server Status", "Management", "server"),
+        AdministrationPage("client-connections", "Client Connections", "Management", "table"),
+        AdministrationPage("users-privileges", "Users and Privileges", "Management", "planned"),
+        AdministrationPage("status-variables", "Status and System Variables", "Management", "variables"),
+        AdministrationPage("data-export", "Data Export", "Management", "export"),
+        AdministrationPage("data-import", "Data Import/Restore", "Management", "planned"),
+        AdministrationPage("startup-shutdown", "Startup / Shutdown", "Instance", "planned"),
+        AdministrationPage("server-logs", "Server Logs", "Instance", "planned"),
+        AdministrationPage("options-file", "Options File", "Instance", "planned"),
+        AdministrationPage("dashboard", "Dashboard", "Performance", "dashboard"),
+        AdministrationPage("performance-reports", "Performance Reports", "Performance", "planned"),
+        AdministrationPage("performance-schema", "Performance Schema Setup", "Performance", "instrumentation"),
+    )
+
+    def configure_instrumentation(self, connection: Any, action: str) -> None:
+        with connection.cursor(Cursor) as cursor:
+            if action in {"enable", "disable"}:
+                value = "YES" if action == "enable" else "NO"
+                cursor.execute("UPDATE performance_schema.setup_instruments SET ENABLED=%s, TIMED=%s", (value, value))
+                cursor.execute("UPDATE performance_schema.setup_consumers SET ENABLED=%s", (value,))
+            elif action == "reset":
+                cursor.execute("CALL sys.ps_setup_reset_to_default(FALSE)")
+            elif action == "clear":
+                for event in ("statements", "stages", "waits", "transactions"):
+                    for suffix in ("history", "history_long"):
+                        cursor.execute(f"TRUNCATE TABLE performance_schema.events_{event}_{suffix}")
+            else:
+                raise ValueError("Unknown instrumentation action.")
+
+    def _client_connections(self, connection: Any) -> AdministrationTable:
+        limit = 200
+        columns = "ID, USER, HOST, DB, COMMAND, TIME, STATE"
+        with connection.cursor(Cursor) as cursor:
+            cursor.execute("SELECT @@performance_schema")
+            source = "information_schema.processlist"
+            if cursor.fetchone()[0]:
+                source = "performance_schema.processlist"
+            try:
+                cursor.execute(f"SELECT {columns} FROM {source} ORDER BY ID LIMIT %s", (limit + 1,))
+            except pymysql.Error as error:
+                # Older servers and restricted accounts may only expose the information schema list.
+                if source != "performance_schema.processlist" or error.args[0] not in {1044, 1142, 1146}:
+                    raise
+                cursor.execute(f"SELECT {columns} FROM information_schema.processlist ORDER BY ID LIMIT %s", (limit + 1,))
+            sample = cursor.fetchmany(limit + 1)
+        return AdministrationTable(
+            ("ID", "User", "Host", "Database", "Command", "Time (seconds)", "State"),
+            [[_text(value) for value in row] for row in sample[:limit]],
+            "Sessions visible to this account. The PROCESS privilege allows visibility across users.",
+            len(sample) > limit,
+        )
+
+    def read(self, connection: Any, page_id: str) -> list[Metric] | AdministrationTable:
+        if page_id == "client-connections":
+            return self._client_connections(connection)
+        if page_id == "status-variables":
+            rows = []
+            truncated = False
+            with connection.cursor() as cursor:
+                for scope in ("GLOBAL", "SESSION"):
+                    for kind in ("STATUS", "VARIABLES"):
+                        cursor.execute(f"SHOW {scope} {kind}")
+                        batch = cursor.fetchmany(2049)
+                        truncated |= len(batch) > 2048
+                        rows.extend([scope, kind, _text(k), _text(v)] for k, v in batch[:2048])
+            return AdministrationTable(("Scope", "Type", "Name", "Value"), rows, "", truncated)
+        if page_id == "performance-schema":
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT @@performance_schema")
+                if not cursor.fetchone()[0]:
+                    return AdministrationTable(("Type", "Name", "Enabled"), [], "Disabled on this server", False)
+                cursor.execute("SELECT 'Consumer', NAME, ENABLED FROM performance_schema.setup_consumers "
+                               "UNION ALL SELECT 'Instrument', NAME, ENABLED FROM performance_schema.setup_instruments "
+                               "ORDER BY 1, 2 LIMIT 4097")
+                rows = cursor.fetchmany(4097)
+            return AdministrationTable(("Type", "Name", "Enabled"),
+                                       [[_text(v) for v in row] for row in rows[:4096]], "Enabled on this server", len(rows) > 4096)
+        if page_id == "data-export":
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE FROM information_schema.tables "
+                               "WHERE TABLE_SCHEMA NOT IN ('information_schema','mysql','performance_schema','sys') "
+                               "ORDER BY TABLE_SCHEMA, TABLE_NAME LIMIT 5001")
+                rows = cursor.fetchmany(5001)
+            requirement = "" if shutil.which("mysqldump") else "SQL and project exports require mysqldump on the API host's PATH."
+            return AdministrationTable(("Schema", "Object", "Type"), [[_text(v) for v in row] for row in rows[:5000]], requirement, len(rows) > 5000)
+        if page_id not in {"server-status", "dashboard"}:
+            raise ValueError("Unknown administration page.")
+        metrics = []
+        variables = (
+            ("version", "Server version", ""), ("hostname", "Hostname", ""), ("port", "Port", ""),
+            ("socket", "Socket", ""), ("version_comment", "Edition", ""), ("version_compile_os", "Compiled for", ""),
+            ("version_compile_machine", "Architecture", ""), ("basedir", "Base directory", ""),
+            ("datadir", "Data directory", ""), ("plugin_dir", "Plugins directory", ""),
+            ("tmpdir", "Temporary directory", ""), ("performance_schema", "Performance Schema", ""),
+            ("log_bin", "Binary logging", ""), ("event_scheduler", "Event scheduler", ""),
+            ("tls_version", "TLS protocols", ""), ("innodb_doublewrite", "Doublewrite buffer", ""),
+            ("max_connections", "Connection limit", ""),
+        )
+        counters = (
+            ("uptime", "Uptime", "seconds"), ("threads_connected", "Connected threads", "threads"),
+            ("bytes_received", "Incoming bytes", "bytes"), ("bytes_sent", "Outgoing bytes", "bytes"),
+            ("com_select", "Selects", "statements"), ("com_insert", "Inserts", "statements"),
+            ("com_update", "Updates", "statements"), ("com_delete", "Deletes", "statements"),
+            ("innodb_data_reads", "Disk reads", "reads"), ("innodb_data_writes", "Disk writes", "writes"),
+            ("innodb_buffer_pool_pages_total", "Buffer pool pages", "pages"),
+            ("innodb_buffer_pool_pages_free", "Free buffer pages", "pages"),
+            ("table_open_cache_hits", "Table cache hits", "hits"), ("table_open_cache_misses", "Table cache misses", "misses"),
+            ("innodb_os_log_written", "Redo log bytes", "bytes"),
+            ("key_reads", "Key reads", "reads"), ("key_read_requests", "Key read requests", "requests"),
+        )
+        for kind, fields in (("VARIABLES", variables), ("STATUS", counters)):
+            names = ",".join("'" + key + "'" for key, _, _ in fields)
+            query = f"SHOW GLOBAL {kind} WHERE Variable_name IN ({names})"
+            restriction = ""
+            values = {}
+            try:
+                with connection.cursor() as cursor:
+                    cursor.execute(query)
+                    values = {str(_text(key)).lower(): _text(value) for key, value in cursor.fetchmany(len(fields))}
+            except pymysql.Error as error:
+                if not error.args or error.args[0] not in ACCESS_DENIED:
+                    raise
+                restriction = "Access denied for this account"
+            for key, label, unit in fields:
+                value = values.get(key)
+                metrics.append(Metric(label, int(value) if unit and value is not None else value, unit, restriction))
+        if page_id == "server-status":
+            plugins = {"thread_pool": "Thread pool", "audit_log": "Audit log", "mysql_firewall": "Firewall",
+                       "validate_password": "Password validation plugin", "authentication_windows": "Windows authentication",
+                       "rpl_semi_sync_source": "Semisynchronous source plugin", "daemon_memcached": "Memcached plugin"}
+            try:
+                with connection.cursor(Cursor) as cursor:
+                    placeholders = ",".join(["%s"] * len(plugins))
+                    cursor.execute("SELECT PLUGIN_NAME, PLUGIN_STATUS FROM information_schema.plugins "
+                                   f"WHERE PLUGIN_NAME IN ({placeholders})", tuple(plugins))
+                    installed = {str(_text(k)).lower(): _text(v) for k, v in cursor.fetchmany(len(plugins))}
+                metrics.extend(Metric(label, installed.get(key, "Not installed")) for key, label in plugins.items())
+            except pymysql.Error as error:
+                if error.args[0] not in ACCESS_DENIED:
+                    raise
+                metrics.extend(Metric(label, None, restriction="Access denied") for label in plugins.values())
+            try:
+                with connection.cursor(Cursor) as cursor:
+                    cursor.execute("SELECT DISTINCT VARIABLE_PATH FROM performance_schema.variables_info "
+                                   "WHERE VARIABLE_PATH IS NOT NULL AND VARIABLE_PATH <> '' ORDER BY VARIABLE_PATH LIMIT 16")
+                    paths = [str(_text(row[0])) for row in cursor.fetchmany(16)]
+                metrics.append(Metric("Configuration files", ", ".join(paths) if paths else None))
+            except pymysql.Error as error:
+                if error.args[0] not in ACCESS_DENIED | {1054, 1109, 1146}:
+                    raise
+                metrics.append(Metric("Configuration files", None, restriction="Access denied" if error.args[0] in ACCESS_DENIED else "Unavailable"))
+        return metrics
+
+
 class MySqlConnector(ConnectorPlugin):
+    administration = MySqlAdministration()
     connection_parameters = (CONNECT_TIMEOUT,
                              Parameter("read_timeout", "Read timeout (seconds)", 1, 3600),
                              Parameter("write_timeout", "Write timeout (seconds)", 1, 3600),

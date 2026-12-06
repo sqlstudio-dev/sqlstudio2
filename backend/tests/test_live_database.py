@@ -22,6 +22,8 @@
 
 """Opt-in checks using only connection-local variables and temporary tables."""
 import os
+import csv
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -32,11 +34,47 @@ from app.database.session_manager import SessionManager
 from app.plugins.loader import load_plugins
 from app.plugins.base import MetadataRequest
 from app.services.metadata_service import fetch_metadata
+from app.services.mysql_export import ExportRequest, create_export
 from app.services.sql_executor import execute_sql
 
 
 @unittest.skipUnless(os.getenv("SQL_LIVE_TEST") == "1", "Set SQL_LIVE_TEST=1 to test the configured database")
 class LiveDatabaseTests(unittest.TestCase):
+    def test_mysql_administration_version(self) -> None:
+        config = DatabaseConnectionConfig.from_environment()
+        with tempfile.TemporaryDirectory() as directory:
+            store = ConnectionStore(Path(directory) / "connection.json")
+            profile = store.add(config.seed_profile())
+            session = SessionManager(store, load_plugins(), config.result_limit).create(profile.id, config.password)
+            try:
+                if session.plugin.id != "mysql":
+                    self.skipTest("Requires a MySQL session")
+                metrics = session.plugin.administration.read(session.connection, "server-status")
+                version = next(metric.value for metric in metrics if metric.label == "Server version")
+                self.assertEqual(version, execute_sql(session, "SELECT VERSION()")["rows"][0][0])
+                connections = session.plugin.administration.read(session.connection, "client-connections")
+                if not connections.truncated:
+                    own_id = execute_sql(session, "SELECT CONNECTION_ID()")["rows"][0][0]
+                    self.assertIn(own_id, [row[0] for row in connections.rows])
+                self.assertLessEqual(len(connections.rows), 200)
+                provider = session.plugin.administration
+                variables = provider.read(session.connection, "status-variables")
+                self.assertIn(["GLOBAL", "VARIABLES", "version", version], variables.rows)
+                dashboard = provider.read(session.connection, "dashboard")
+                self.assertIsInstance(next(m.value for m in dashboard if m.label == "Incoming bytes"), int)
+                self.assertEqual(provider.read(session.connection, "data-export").columns[0], "Schema")
+                with session.connection.cursor() as cursor:
+                    cursor.execute("CREATE TEMPORARY TABLE admin_export_test (id INT, label VARCHAR(50))")
+                    cursor.execute("INSERT INTO admin_export_test VALUES (1, 'value,quoted')")
+                options = dict(schema_name=profile.database, objects=["admin_export_test"], columns=["label", "id"])
+                path = create_export(session, ExportRequest(format="json", **options), Path(directory))
+                self.assertEqual(json.loads(path.read_text(encoding="utf-8")), [{"id": 1, "label": "value,quoted"}])
+                path = create_export(session, ExportRequest(format="csv", **options), Path(directory))
+                with path.open(encoding="utf-8", newline="") as file:
+                    self.assertEqual(list(csv.reader(file)), [["label", "id"], ["value,quoted", "1"]])
+            finally:
+                session.close()
+
     def test_session_results_and_transactions(self):
         config = DatabaseConnectionConfig.from_environment()
         with tempfile.TemporaryDirectory() as directory:

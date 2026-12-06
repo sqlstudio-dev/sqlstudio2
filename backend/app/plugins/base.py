@@ -32,6 +32,7 @@ from abc import ABC, abstractmethod
 from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any, Callable
 
+from app.plugins.administration import AdministrationProvider
 from app.plugins.parameters import Parameter
 
 if TYPE_CHECKING:
@@ -116,6 +117,7 @@ def privilege_check(check_id: str, label: str, granted: bool | None, required: b
 
 
 class ConnectorPlugin(ABC):
+    administration: AdministrationProvider | None = None
     connection_parameters: tuple[Parameter, ...] = ()
 
     def driver_options(self, values: dict[str, str]) -> dict[str, str | int | bool]:
@@ -259,5 +261,6 @@ class ConnectorPlugin(ABC):
                 "parameters": [asdict(param) for param in self.connection_parameters],
                 "driver": self.driver, "aliases": list(self.aliases), "available": reason is None, "unavailableReason": reason,
                 "capabilities": self.visualization_capabilities(), "schemaBrowser": self.schema_browser(),
+                "exportPage": next((p.id for p in self.administration.pages if p.kind == "export"), None) if self.administration else None,
                 "tableDesigner": self.table_designer() is not None, "sqlDialect": self.sql_dialect,
                 "modelingVersions": list(self.modeling_versions()), "migration": self.migration_support()}

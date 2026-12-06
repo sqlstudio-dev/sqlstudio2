@@ -20,7 +20,18 @@
 # along with this program; if not, write to the Free Software Foundation, Inc.,
 # 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
 
+from datetime import datetime, timezone
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Literal
+from pydantic import BaseModel
+
 from fastapi import APIRouter, HTTPException, Response
+from starlette.background import BackgroundTask
+from starlette.responses import FileResponse
+from app.services.mysql_export import ExportError, ExportRequest, create_export
+from app.database.session import SqlSession
+from app.plugins.administration import AdministrationPage, AdministrationTable
 from starlette.concurrency import run_in_threadpool
 
 from app.database.session_manager import ProfileChangedError, SessionManager, UnknownConnectionError, UnsupportedEngineError
@@ -30,6 +41,10 @@ from app.plugins.base import MetadataRequest, TimeSeriesQuerySpec, UnsupportedCa
 from app.services.metadata_service import fetch_metadata
 from app.services.sql_executor import execute_sql
 from app.services.table_designer_service import designer_capabilities, designer_ddl, designer_definition, designer_plan, designer_rename
+
+
+class InstrumentationChange(BaseModel):
+    action: Literal["enable", "disable", "reset", "clear"]
 
 
 def create_sql_router(session_manager: SessionManager) -> APIRouter:
@@ -101,6 +116,92 @@ def create_sql_router(session_manager: SessionManager) -> APIRouter:
         except ValueError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
         return {"sql": sql, "result": await run_in_threadpool(execute_sql, session, sql, spec.limit)}
+
+    def administration_session(session_id: str) -> SqlSession:
+        session = session_manager.get(session_id)
+        if session is None or session.closed:
+            raise HTTPException(404, "Session closed. Reconnect to view administration.")
+        return session
+
+    @router.get("/{session_id}/administration")
+    def administration_catalog(session_id: str) -> tuple[AdministrationPage, ...]:
+        provider = administration_session(session_id).plugin.administration
+        return provider.pages if provider else ()
+
+    @router.post("/{session_id}/administration/export")
+    def download_export(session_id: str, request: ExportRequest) -> FileResponse:
+        session = administration_session(session_id)
+        if not session.lock.acquire(timeout=2):
+            raise HTTPException(409, "Session busy. Try again after the running query finishes.")
+        directory = None
+        try:
+            if session.closed:
+                raise HTTPException(404, "Session closed. Reconnect to export.")
+            directory = TemporaryDirectory()
+            path = create_export(session, request, Path(directory.name))
+            return FileResponse(path, filename=path.name, background=BackgroundTask(directory.cleanup))
+        except Exception as error:
+            if directory is not None:
+                directory.cleanup()
+            if isinstance(error, HTTPException):
+                raise
+            if isinstance(error, ExportError):
+                raise HTTPException(400, str(error)) from error
+            raise HTTPException(502, "Export failed. Check source access and available disk space.") from error
+        finally:
+            session.lock.release()
+
+    @router.post("/{session_id}/administration/performance-schema")
+    def configure_instrumentation(session_id: str, request: InstrumentationChange) -> dict[str, bool]:
+        session = administration_session(session_id)
+        configure = getattr(session.plugin.administration, "configure_instrumentation", None)
+        if configure is None:
+            raise HTTPException(404, "Instrumentation setup is unavailable.")
+        if not session.lock.acquire(timeout=2):
+            raise HTTPException(409, "Session busy. Try again after the running query finishes.")
+        try:
+            if session.closed:
+                raise HTTPException(404, "Session closed.")
+            # Use a separate connection: TRUNCATE must never commit a query tab's transaction.
+            p = session.profile
+            db = session.plugin.connect(p.host, p.port, p.username, session.password, p.database, **p.transport_kwargs(session.plugin))
+            try:
+                configure(db, request.action)
+            finally:
+                session.plugin.close(db)
+        except HTTPException:
+            raise
+        except Exception as error:
+            denied = session.plugin.metadata_failure(error) == "unauthorized"
+            raise HTTPException(403 if denied else 502, "Change did not finish. Refresh to inspect the current settings and check account privileges.") from error
+        finally:
+            session.lock.release()
+        return {"applied": True}
+
+    @router.get("/{session_id}/administration/pages/{page_id}")
+    def administration_page(session_id: str, page_id: str) -> dict[str, object]:
+        session = administration_session(session_id)
+        provider = session.plugin.administration
+        if provider is None or not any(page.id == page_id and page.kind != "planned" for page in provider.pages):
+            raise HTTPException(404, "This connector does not provide that administration page.")
+        if not session.lock.acquire(timeout=2):
+            raise HTTPException(409, "Session busy. Refresh after the running query finishes.")
+        try:
+            if session.closed:
+                raise HTTPException(404, "Session closed. Reconnect to view administration.")
+            try:
+                sample = provider.read(session.connection, page_id)
+            except Exception as error:
+                reason = session.plugin.metadata_failure(error)
+                if reason == "unauthorized":
+                    raise HTTPException(403, "This account cannot read this administration page.") from error
+                if reason == "disconnected":
+                    raise HTTPException(503, "Connection lost. Reconnect to view administration.") from error
+                raise HTTPException(502, "Could not read this administration page. Try refreshing.") from error
+            key = "table" if isinstance(sample, AdministrationTable) else "metrics"
+            return {"sampledAt": datetime.now(timezone.utc), key: sample}
+        finally:
+            session.lock.release()
 
     @router.post("/{session_id}/metadata")
     async def metadata(session_id: str, request: MetadataRequestModel) -> dict[str, object]:
