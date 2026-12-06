@@ -36,6 +36,10 @@ class UnsupportedEngineError(LookupError):
     pass
 
 
+class ProfileChangedError(ValueError):
+    pass
+
+
 class SessionManager:
     def __init__(self, store: ConnectionStore, plugins: PluginRegistry, result_limit: int = 1000, time_series_limit: int = 100_000) -> None:
         self._store = store
@@ -45,10 +49,15 @@ class SessionManager:
         self._sessions: dict[str, SqlSession] = {}
         self._lock = RLock()
 
-    def create(self, connection_id: str, password: str = "") -> SqlSession:
+    def create(self, connection_id: str, password: str = "",
+               expected_endpoint: tuple[str, str, int, str, str] | None = None) -> SqlSession:
         profile = self._store.get(connection_id)
         if profile is None:
             raise UnknownConnectionError(f"Connection {connection_id} does not exist.")
+        if expected_endpoint is not None and expected_endpoint != (
+            profile.type, profile.host, profile.port, profile.username, profile.database
+        ):
+            raise ProfileChangedError("Connection details have changed. Open the updated profile and enter credentials again.")
         plugin = self._plugins.for_type(profile.type)
         if plugin is None:
             raise UnsupportedEngineError(f"No connector plugin is loaded for {profile.type} connections.")

@@ -23,54 +23,64 @@
  */
 
 import { useState, type FormEvent } from 'react';
-import type { ConnectionInput, ConnectorPlugin } from '../../models/sql';
+import type { ConnectionInput, ConnectionProfile, ConnectorPlugin } from '../../models/sql';
+import { databaseLabel, isFileEngine, usesToken } from '../../models/connectionFields';
 import { Modal } from '../ui/Modal';
 
-interface AddConnectionDialogProps { plugins: ConnectorPlugin[]; onSubmit: (input: ConnectionInput) => Promise<unknown>; onClose: () => void }
+interface AddConnectionDialogProps { profile?: ConnectionProfile; plugins: ConnectorPlugin[]; onSubmit: (input: ConnectionInput) => Promise<unknown>; onClose: () => void }
 
-export function AddConnectionDialog({ plugins, onSubmit, onClose }: AddConnectionDialogProps) {
-  const first = plugins.find((plugin) => plugin.available) ?? plugins[0];
-  const [form, setForm] = useState<ConnectionInput>({ name: '', type: first?.id ?? '', host: '127.0.0.1', port: first?.defaultPort ?? 0, username: '', database: '' });
+export function AddConnectionDialog({ plugins, profile, onSubmit, onClose }: AddConnectionDialogProps) {
+  const first = plugins.find((plugin) => plugin.available && plugin.id === 'mysql') ?? plugins.find((plugin) => plugin.available) ?? plugins[0];
+  const [form, setForm] = useState<ConnectionInput>(profile ? {
+    name: profile.name, type: profile.type, host: profile.host, port: profile.port, username: profile.username, database: profile.database,
+  } : { name: '', type: first?.id ?? '', host: '127.0.0.1', port: first?.defaultPort ?? 0, username: '', database: '' });
   const [portEdited, setPortEdited] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
-  const selected = plugins.find((plugin) => plugin.id === form.type);
+  const selected = plugins.find((plugin) => plugin.id === form.type || plugin.aliases.includes(form.type));
+  const local = isFileEngine(form.type);
+  const tokenAuth = usesToken(form.type);
+  const needsDatabase = local || ['h2', 'influxdb', 'oracle', 'databricks'].includes(form.type);
+  const suggestedName = `${selected?.name ?? form.type} @ ${local ? form.database : form.host}`;
   const update = (patch: Partial<ConnectionInput>) => setForm((current) => ({ ...current, ...patch }));
   const selectEngine = (type: string) => {
     const plugin = plugins.find((item) => item.id === type);
-    update({ type, ...(portEdited || !plugin ? {} : { port: plugin.defaultPort }) });
+    const changingTransport = local !== isFileEngine(type);
+    if (changingTransport) setPortEdited(false);
+    update({ type, ...(changingTransport ? { database: '' } : {}),
+      ...((portEdited && !changingTransport) || !plugin ? {} : { port: plugin.defaultPort }) });
   };
   const submit = async (event: FormEvent) => {
     event.preventDefault();
     if (saving) return;
     setSaving(true); setError(null);
-    try { await onSubmit({ ...form, name: form.name.trim() || `${selected?.name ?? form.type} @ ${form.host}` }); onClose(); }
+    try { await onSubmit({ ...form, host: local ? 'localhost' : form.host, username: local || tokenAuth ? '' : form.username, name: form.name.trim() || suggestedName.slice(0, 120) }); onClose(); }
     catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not save the connection.'); }
     finally { setSaving(false); }
   };
 
-  return <Modal title="Add connection" description="Connection details are saved to connection.json. Passwords are requested when you connect." onClose={onClose}>
+  return <Modal title={profile ? 'Edit connection' : 'Add connection'} description="Connection details are saved to connection.json. Passwords are requested when you connect." onClose={onClose}>
     <form className="dialog-form" onSubmit={submit} noValidate>
       <label>Database engine
-        <select value={form.type} onChange={(event) => selectEngine(event.target.value)} required>
+        <select disabled={!!profile} value={selected?.id ?? form.type} onChange={(event) => selectEngine(event.target.value)} required>
           {plugins.length === 0 && <option value="">No connector plugins loaded</option>}
           {plugins.map((plugin) => <option key={plugin.id} value={plugin.id} disabled={!plugin.available}>{plugin.name}{plugin.available ? '' : ' (driver missing)'}</option>)}
         </select>
       </label>
       {selected && !selected.available && <p className="form-note warning-text">{selected.unavailableReason ?? `Install ${selected.driver} to enable ${selected.name}.`}</p>}
-      <label>Name<input value={form.name} placeholder={selected ? `${selected.name} @ ${form.host}` : 'Connection name'} maxLength={120} onChange={(event) => update({ name: event.target.value })} /></label>
-      <div className="form-row">
-        <label>Host<input value={form.host} required maxLength={255} onChange={(event) => update({ host: event.target.value })} /></label>
+      <label>Name<input value={form.name} placeholder={selected ? suggestedName : 'Connection name'} maxLength={120} onChange={(event) => update({ name: event.target.value })} /></label>
+      {!local && <div className="form-row">
+        <label>{form.type === 'snowflake' ? 'Account identifier' : 'Host'}<input value={form.host} required maxLength={255} onChange={(event) => update({ host: event.target.value })} /></label>
         <label>Port<input type="number" min={1} max={65535} value={form.port || ''} required onChange={(event) => { setPortEdited(true); update({ port: Number(event.target.value) }); }} /></label>
-      </div>
+      </div>}
       <div className="form-row">
-        <label>Username<input value={form.username} maxLength={128} autoComplete="off" onChange={(event) => update({ username: event.target.value })} /></label>
-        <label>{form.type === 'postgresql' || form.type === 'questdb' ? 'Database' : 'Default schema'}<input value={form.database} placeholder={form.type === 'questdb' ? 'qdb' : undefined} maxLength={128} onChange={(event) => update({ database: event.target.value })} /></label>
+        {!local && !tokenAuth && <label>Username<input value={form.username} maxLength={128} autoComplete="off" onChange={(event) => update({ username: event.target.value })} /></label>}
+        <label>{databaseLabel(form.type)}<input value={form.database} placeholder={local ? 'Path on the backend computer' : form.type === 'databricks' ? '/sql/1.0/warehouses/…' : form.type === 'questdb' ? 'qdb' : undefined} maxLength={4096} onChange={(event) => update({ database: event.target.value })} /></label>
       </div>
       {error && <p className="form-error" role="alert">{error}</p>}
       <div className="dialog-actions">
         <button type="button" className="secondary-button" onClick={onClose}>Cancel</button>
-        <button type="submit" className="run-button" disabled={saving || !selected?.available || !form.host.trim() || !(form.port >= 1 && form.port <= 65535)}>{saving ? 'Saving…' : 'Save connection'}</button>
+        <button type="submit" className="run-button" disabled={saving || !selected?.available || (needsDatabase && !form.database.trim()) || (!local && (!form.host.trim() || !(form.port >= 1 && form.port <= 65535)))}>{saving ? 'Saving…' : 'Save connection'}</button>
       </div>
     </form>
   </Modal>;

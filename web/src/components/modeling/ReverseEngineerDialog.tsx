@@ -76,7 +76,7 @@ export function ReverseEngineerDialog({ engines, onOpen, onClose }: {
     if (!profile || !version || !name.trim()) return;
     void work('Connecting and reading schemas…', async (signal) => {
       setPassword('');
-      const session = await sqlApi.createSession(profile.connection.id, password);
+      const session = await sqlApi.createSession(profile.connection.id, password, profile.connection);
       if (signal.aborted) {
         await sqlApi.closeSession(session.sessionId);
         return;

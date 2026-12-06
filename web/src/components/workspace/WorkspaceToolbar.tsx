@@ -24,6 +24,7 @@
 
 import type { ReactNode } from 'react';
 import { RotateCw } from 'lucide-react';
+import { connectionEndpoint } from '../../models/connectionFields';
 import { useConnections } from '../../hooks/useConnections';
 import { useSqlWorkspace } from '../../hooks/useWorkspaces';
 import { pluginFor } from '../../reducers/connectionsReducer';
@@ -38,7 +39,7 @@ export function WorkspaceToolbar({ children }: { children: ReactNode }) {
   return <header className="console-toolbar"><div className="toolbar-left">
     <span className={`connection-led ${state.sessionStatus}`} />
     <div className="connection-label"><strong>{connection?.name ?? 'SQL session'}</strong>
-      <span>{connection ? `${connection.username ? connection.username + '@' : ''}${connection.host}:${connection.port} · ${engine}` : 'Database session'}</span></div>
+      <span>{connection ? `${connection.username ? connection.username + '@' : ''}${connectionEndpoint(connection)} · ${engine}` : 'Database session'}</span></div>
     <span className={`session-chip ${state.sessionStatus}`}>{chip}</span>
     {profileRemoved && <span className="session-chip error" title="The saved connection was removed. This session keeps working until the tab is closed.">PROFILE REMOVED</span>}
   </div><div className="toolbar-actions">

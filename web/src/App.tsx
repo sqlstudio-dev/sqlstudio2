@@ -36,6 +36,7 @@ import { ModelingIcon } from './components/modeling/ModelingIcon';
 import { WorkspaceTabs, MANAGEMENT_TAB, panelElementId, tabElementId } from './components/workspace/WorkspaceTabs';
 import { WorkspaceView } from './components/workspace/WorkspaceView';
 import { updateEditorSettings, useEditorSettings, type ThemePreference } from './editor/persistence';
+import { connectionEndpoint } from './models/connectionFields';
 import { useConnections } from './hooks/useConnections';
 import { useWorkspaceActions, useWorkspaceTabs } from './hooks/useWorkspaces';
 import { tabLabels } from './models/workspace';
@@ -182,7 +183,7 @@ export default function App() {
         <div className="breadcrumbs"><span>WORKSPACE</span><b>/</b>{active
           ? <><button type="button" className="breadcrumb-link" onClick={workspaces.showManagement}>Connections</button><b>/</b><strong>{label}</strong></>
           : <strong>Connections</strong>}</div>
-        <div className="window-meta"><Braces size={14} /><span>SQL</span><i />{active ? `${active.connection.host}:${active.connection.port}` : 'Local development'}</div>
+        <div className="window-meta"><Braces size={14} /><span>SQL</span><i />{active ? connectionEndpoint(active.connection) : 'Local development'}</div>
       </header>
       <WorkspaceTabs />
       {active && session

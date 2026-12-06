@@ -42,15 +42,36 @@ def create_connections_router(store: ConnectionStore, plugins: PluginRegistry) -
     async def list_connections() -> list[dict[str, object]]:
         return [profile.to_json() for profile in await run_in_threadpool(store.list)]
 
-    @router.post("/connections", status_code=201)
-    async def add_connection(request: ConnectionCreateRequest) -> dict[str, object]:
+    def profile_from(request: ConnectionCreateRequest, connection_id: str) -> ConnectionProfile:
         plugin = plugins.for_type(request.type)
         if plugin is None:
             raise HTTPException(status_code=400, detail=f"No connector plugin is loaded for '{request.type}'.")
-        profile = ConnectionProfile(id=str(uuid4()), name=request.name.strip(), type=request.type.lower(),
-                                    host=request.host.strip(), port=request.port, username=request.username.strip(),
-                                    database=request.database.strip())
+        file_based = plugin.id in {"sqlite", "duckdb", "access"}
+        if (request.port == 0) != file_based:
+            raise HTTPException(status_code=422, detail="File profiles use port zero. Server profiles require a positive port.")
+        if not file_based and not request.host.strip():
+            raise HTTPException(status_code=422, detail="A server connection requires a host or account identifier.")
+        if (file_based or plugin.id in {"influxdb", "oracle", "h2", "databricks"}) and not request.database.strip():
+            field = {"oracle": "service name", "databricks": "warehouse HTTP path"}.get(plugin.id, "database path" if file_based else "database name")
+            raise HTTPException(status_code=422, detail=f"{plugin.name} requires a {field}.")
+        return ConnectionProfile(id=connection_id, name=request.name.strip(), type=request.type.lower(),
+                                 host="localhost" if file_based else request.host.strip(), port=request.port,
+                                 username=request.username.strip(), database=request.database.strip())
+
+    @router.post("/connections", status_code=201)
+    async def add_connection(request: ConnectionCreateRequest) -> dict[str, object]:
+        profile = profile_from(request, str(uuid4()))
         await run_in_threadpool(store.add, profile)
+        return profile.to_json()
+
+    @router.put("/connections/{connection_id}")
+    async def edit_connection(connection_id: str, request: ConnectionCreateRequest) -> dict[str, object]:
+        try:
+            profile = await run_in_threadpool(store.update, profile_from(request, connection_id))
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        if profile is None:
+            raise HTTPException(status_code=404, detail="Connection not found.")
         return profile.to_json()
 
     @router.delete("/connections/{connection_id}", status_code=204)

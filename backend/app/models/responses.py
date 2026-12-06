@@ -38,6 +38,7 @@ class SqlExecuteRequest(BaseModel):
 class SessionCreateRequest(BaseModel):
     connectionId: str = Field(min_length=1, max_length=200)
     password: str = Field(default="", max_length=1024)
+    expectedEndpoint: tuple[str, str, int, str, str] | None = None
 
 
 class SqlSessionResponse(BaseModel):
@@ -55,9 +56,9 @@ class ConnectionCreateRequest(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     type: str = Field(min_length=1, max_length=40)
     host: str = Field(min_length=1, max_length=255)
-    port: int = Field(ge=1, le=65535)
+    port: int = Field(ge=0, le=65535)
     username: str = Field(default="", max_length=128)
-    database: str = Field(default="", max_length=128)
+    database: str = Field(default="", max_length=4096)
 
 
 class ConnectionImportRequest(BaseModel):

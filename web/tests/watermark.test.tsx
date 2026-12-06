@@ -25,6 +25,7 @@
 import { cleanup, render } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ConnectionTile } from '../src/components/connections/ConnectionTile';
+import mariaLogo from '../src/assets/watermarks/mariadb.svg';
 import { Watermark } from '../src/components/connections/Watermark';
 import type { ConnectionProfile, ConnectorPlugin } from '../src/models/sql';
 
@@ -32,9 +33,10 @@ afterEach(cleanup);
 
 describe('Connection watermarks', () => {
   it.each([
-    ['mysql', 'mysql'], ['mariadb', 'mysql'], ['dolphin', 'mysql'],
+    ['mysql', 'mysql'], ['mariadb', 'mariadb'], ['dolphin', 'mysql'],
     ['postgresql', 'postgresql'], ['postgres', 'postgresql'], ['elephant', 'postgresql'],
     ['mssql', 'mssql'], ['sqlserver', 'mssql'],
+    ['Oracle', 'oracle'],
     ['questdb', 'questdb'], ['quest', 'questdb'], ['QuestDB', 'questdb'],
     ['influxdb', 'influxdb'], ['influx', 'influxdb'], ['InfluxDB', 'influxdb'],
     ['timescaledb', 'timescaledb'], ['timescale', 'timescaledb'], ['TimescaleDB', 'timescaledb'],
@@ -43,7 +45,7 @@ describe('Connection watermarks', () => {
   ])('renders %s with the %s logo', (kind, logo) => {
     const { container } = render(<Watermark kind={kind} />);
     const image = container.querySelector('img');
-    expect(image?.getAttribute('src')).toBe(`/src/assets/watermarks/${logo}.png`);
+    expect(image?.getAttribute('src')).toBe(logo === 'mariadb' ? mariaLogo : `/src/assets/watermarks/${logo}.png`);
     expect(image?.getAttribute('alt')).toBe('');
     expect(image?.getAttribute('aria-hidden')).toBe('true');
     expect(image?.getAttribute('draggable')).toBe('false');
@@ -51,7 +53,7 @@ describe('Connection watermarks', () => {
     if (kind === 'unknown-engine') expect(image?.classList.contains('watermark-database')).toBe(true);
   });
 
-  it.each(['questdb', 'influxdb', 'timescaledb', 'clickhouse'])('uses the %s connection type when no plugin is loaded', (type) => {
+  it.each(['questdb', 'influxdb', 'timescaledb', 'clickhouse', 'oracle'])('uses the %s connection type when no plugin is loaded', (type) => {
     const connection: ConnectionProfile = {
       id: type, name: type, type, host: 'localhost', port: 9000, username: '', database: '',
       default: false, lastConnected: null, options: {},

@@ -157,7 +157,7 @@ export class SqlWorkspaceSession {
     const password = this.#password;
     this.#connecting = true;
     this.#dispatch({ type: 'SESSION_CREATE_REQUEST' });
-    this.#session = sqlApi.createSession(this.#connection.id, password).then(
+    this.#session = sqlApi.createSession(this.#connection.id, password, this.#connection).then(
       (created) => {
         if (current !== this.#generation) {
           // The workspace closed while connecting: nobody will use this session.

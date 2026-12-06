@@ -37,6 +37,7 @@ export type ConnectionsAction =
   | { type: 'CONNECTIONS_LOAD_SUCCESS'; connections: ConnectionProfile[]; plugins: ConnectorPlugin[] }
   | { type: 'CONNECTIONS_LOAD_FAILURE'; message: string }
   | { type: 'CONNECTION_ADDED'; connection: ConnectionProfile }
+  | { type: 'CONNECTION_UPDATED'; connection: ConnectionProfile }
   | { type: 'CONNECTIONS_IMPORTED'; connections: ConnectionProfile[] }
   | { type: 'CONNECTION_REMOVED'; id: string }
   | { type: 'CONNECTION_USED'; id: string; at: number };
@@ -45,6 +46,8 @@ export const initialConnectionsState: ConnectionsState = { connections: [], plug
 
 export function connectionsReducer(state: ConnectionsState, action: ConnectionsAction): ConnectionsState {
   switch (action.type) {
+    case 'CONNECTION_UPDATED':
+      return { ...state, connections: state.connections.map((item) => item.id === action.connection.id ? action.connection : item) };
     case 'CONNECTIONS_LOAD_REQUEST': return { ...state, status: 'loading', error: null };
     case 'CONNECTIONS_LOAD_SUCCESS': return { connections: action.connections, plugins: action.plugins, status: 'ready', error: null };
     case 'CONNECTIONS_LOAD_FAILURE': return { ...state, status: 'error', error: action.message };

@@ -127,6 +127,24 @@ class ConnectionStore:
                 self.save()
             return added
 
+    def update(self, profile: ConnectionProfile) -> ConnectionProfile | None:
+        """Replace editable fields while preserving identity, options and usage history."""
+        with self._lock:
+            for index, current in enumerate(self.list()):
+                if current.id == profile.id:
+                    updated = replace(current, name=profile.name, host=profile.host, port=profile.port,
+                                      username=profile.username, database=profile.database)
+                    if current.type != profile.type:
+                        raise ValueError("The engine of an existing profile cannot be changed.")
+                    self._connections[index] = updated
+                    try:
+                        self.save()
+                    except OSError:
+                        self._connections[index] = current
+                        raise
+                    return updated
+            return None
+
     def remove(self, connection_id: str) -> bool:
         with self._lock:
             before = len(self.list())

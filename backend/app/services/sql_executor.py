@@ -38,7 +38,7 @@ def execute_sql(session: SqlSession, sql: str, row_limit: int | None = None) -> 
         try:
             if session.closed:
                 raise SessionClosedError("Database session is closed. Reload to start a new session.")
-            cursor = session.connection.cursor()
+            cursor = plugin.query_cursor(session.connection)
             cursor.execute(sql)
             while True:
                 result_started = perf_counter()
@@ -62,7 +62,7 @@ def execute_sql(session: SqlSession, sql: str, row_limit: int | None = None) -> 
                               executionTimeMs=round((perf_counter() - result_started) * 1000, 2))
                 results.append(result)
                 # CALL may produce multiple result sets; consume and display all.
-                if not cursor.nextset():
+                if not plugin.next_result(cursor):
                     break
         except SessionClosedError as exc:
             error = {"message": str(exc), "code": None, "sqlState": None}
@@ -70,7 +70,7 @@ def execute_sql(session: SqlSession, sql: str, row_limit: int | None = None) -> 
             error = plugin.error_details(exc) or {"message": "Database execution failed unexpectedly.",
                                                   "code": None, "sqlState": None}
         finally:
-            if cursor is not None:
+            if cursor is not None and cursor is not session.connection:
                 try:
                     cursor.close()
                 except Exception:

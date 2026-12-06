@@ -46,9 +46,13 @@ export const sqlApi = {
   listPlugins: () => request<ConnectorPlugin[]>('/api/plugins'),
   listConnections: () => request<ConnectionProfile[]>('/api/connections'),
   createConnection: (input: ConnectionInput) => request<ConnectionProfile>('/api/connections', { method: 'POST', body: JSON.stringify(input) }),
+  updateConnection: (id: string, input: ConnectionInput) => request<ConnectionProfile>('/api/connections/' + encodeURIComponent(id), { method: 'PUT', body: JSON.stringify(input) }),
   deleteConnection: (id: string) => request<void>('/api/connections/' + encodeURIComponent(id), { method: 'DELETE' }),
   importConnections: (xml: string) => request<ConnectionImportResult>('/api/connections/import', { method: 'POST', body: JSON.stringify({ xml }) }),
-  createSession: (connectionId: string, password: string) => request<SqlSession>('/api/sessions', { method: 'POST', body: JSON.stringify({ connectionId, password }) }),
+  createSession: (connectionId: string, password: string, profile?: ConnectionProfile) => request<SqlSession>('/api/sessions', {
+    method: 'POST', body: JSON.stringify({ connectionId, password,
+      expectedEndpoint: profile && [profile.type, profile.host, profile.port, profile.username, profile.database] }),
+  }),
   closeSession: (id: string) => request<void>('/api/sessions/' + encodeURIComponent(id), { method: 'DELETE', keepalive: true }),
   execute: (sessionId: string, sql: string, signal?: AbortSignal) => request<SqlExecutionResponse>(
     '/api/sessions/' + encodeURIComponent(sessionId) + '/execute', { method: 'POST', body: JSON.stringify({ sql }), signal },

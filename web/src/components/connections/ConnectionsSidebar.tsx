@@ -29,6 +29,7 @@ import { useWorkspaceActions } from '../../hooks/useWorkspaces';
 import type { ConnectionProfile } from '../../models/sql';
 import { toolLabels, workspaceTools, type WorkspaceTool } from '../../models/workspace';
 import { LoadingProgress } from '../ui/LoadingProgress';
+import { connectionEndpoint } from '../../models/connectionFields';
 import { ConnectDialog } from './ConnectDialog';
 import { groupByEngine } from './groupByEngine';
 import { TreeActionsMenu } from './TreeActionsMenu';
@@ -159,13 +160,13 @@ export function ConnectionsSidebar({ id, hidden }: { id: string; hidden: boolean
                 const row = rows.find((item) => item.key === key)!;
                 const isSelected = connection.id === selected?.id;
                 return <li key={connection.id} role="treeitem" aria-level={2} aria-selected={isSelected} aria-label={connection.name}
-                  aria-description={`${connection.host}:${connection.port}`} aria-haspopup="menu" tabIndex={tabStop === key ? 0 : -1}
+                  aria-description={connectionEndpoint(connection)} aria-haspopup="menu" tabIndex={tabStop === key ? 0 : -1}
                   ref={(element) => { if (element) items.current.set(key, element); else items.current.delete(key); }}
                   onKeyDown={(event) => onKeyDown(event, row)} onClick={(event) => onClick(event, row)}
                   onFocus={(event) => { if (event.target === event.currentTarget) setFocusedKey(key); }}
                   onContextMenu={(event) => { event.preventDefault(); event.stopPropagation(); setFocusedKey(key); openMenu(connection, event.currentTarget, { x: event.clientX, y: event.clientY }); }}>
                   <div className={`tree-row tree-connection${isSelected ? ' selected' : ''}`}><Database size={13} aria-hidden="true" />
-                    <span>{connection.name}</span><small>{connection.host}:{connection.port}</small></div>
+                    <span>{connection.name}</span><small>{connectionEndpoint(connection)}</small></div>
                 </li>;
               })}
             </ul>}

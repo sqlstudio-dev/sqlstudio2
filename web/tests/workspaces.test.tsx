@@ -37,7 +37,7 @@ import { activeDocument, emptyDocument, initialSqlWorkspaceState, isBusy, sqlWor
 import { initialWorkspaceTabsState, workspaceTabsReducer } from '../src/reducers/workspaceTabsReducer';
 
 vi.mock('../src/api/sqlApi', () => ({ sqlApi: {
-  listPlugins: vi.fn(), listConnections: vi.fn(), createConnection: vi.fn(), deleteConnection: vi.fn(), importConnections: vi.fn(),
+  listPlugins: vi.fn(), listConnections: vi.fn(), createConnection: vi.fn(), updateConnection: vi.fn(), deleteConnection: vi.fn(), importConnections: vi.fn(),
   createSession: vi.fn(), execute: vi.fn(), closeSession: vi.fn(),
 } }));
 
@@ -181,7 +181,7 @@ describe('Connection tile menu', () => {
     expect(screen.queryByRole('dialog')).toBeNull();
     expect(sqlApi.createSession).not.toHaveBeenCalled();
     expect(document.activeElement).toBe(screen.getByRole('menuitem', { name: 'Open in Endless Console' }));
-    fireEvent.keyDown(document.activeElement!, { key: 'End' });
+    fireEvent.keyDown(document.activeElement!, { key: 'ArrowDown' });
     expect(document.activeElement).toBe(screen.getByRole('menuitem', { name: 'Open in SQL Editor' }));
     fireEvent.keyDown(document.activeElement!, { key: 'Enter' });
     expect(screen.queryByRole('menu')).toBeNull();
@@ -189,6 +189,24 @@ describe('Connection tile menu', () => {
     expect(document.activeElement).toBe(trigger);
     expect(sqlApi.createSession).not.toHaveBeenCalled();
     expect(screen.queryByRole('tab', { name: 'SQL: test' })).toBeNull();
+  });
+
+  it('edits an existing file profile without asking for network credentials', async () => {
+    const saved = profile({ type: 'sqlite', host: 'localhost', port: 0, username: '', database: 'before.sqlite' });
+    vi.mocked(sqlApi.listConnections).mockResolvedValue([saved]);
+    vi.mocked(sqlApi.listPlugins).mockResolvedValue([{ ...plugins[0], id: 'sqlite', name: 'SQLite', defaultPort: 0 }]);
+    vi.mocked(sqlApi.updateConnection).mockResolvedValue({ ...saved, database: 'after.sqlite' });
+    mount();
+    fireEvent.click(await tile('test'));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Edit connection' }));
+    const dialog = within(screen.getByRole('dialog', { name: 'Edit connection' }));
+    expect(dialog.queryByLabelText('Host')).toBeNull();
+    expect(dialog.queryByLabelText('Username')).toBeNull();
+    fireEvent.change(dialog.getByLabelText('Database file'), { target: { value: 'after.sqlite' } });
+    fireEvent.click(dialog.getByRole('button', { name: 'Save connection' }));
+    await screen.findByText('after.sqlite');
+    expect(sqlApi.updateConnection).toHaveBeenCalledWith(saved.id, expect.objectContaining({ database: 'after.sqlite', port: 0 }));
+    expect(sqlApi.createConnection).not.toHaveBeenCalled();
   });
 
   it('dismisses the menu with Escape or outside pointer without creating a session', async () => {
@@ -310,7 +328,7 @@ describe('Workspace tabs', () => {
     expect((await screen.findByRole('alert')).textContent).toContain('Connection refused');
     fireEvent.click(screen.getByRole('button', { name: 'Reconnect' }));
     await screen.findByText('CONNECTED');
-    expect(sqlApi.createSession).toHaveBeenLastCalledWith('c2', 'wrong');
+    expect(sqlApi.createSession).toHaveBeenLastCalledWith('c2', 'wrong', expect.objectContaining({ id: 'c2' }));
 
     fireEvent.click(tab('SQL: test'));
     expect(editorText()).toBe('SELECT mine');

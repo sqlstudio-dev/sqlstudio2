@@ -147,6 +147,13 @@ class ConnectorPlugin(ABC):
     def warning_count(self, cursor: Any) -> int:
         return 0
 
+    def query_cursor(self, connection: Any) -> Any:
+        """Return a cursor scoped to one statement on the session's connection."""
+        return connection.cursor()
+
+    def next_result(self, cursor: Any) -> bool:
+        return bool(cursor.nextset())
+
     def close(self, connection: Any) -> None:
         try:
             connection.close()

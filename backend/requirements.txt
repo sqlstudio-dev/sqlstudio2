@@ -25,3 +25,12 @@ uvicorn[standard]>=0.34,<1.0
 PyMySQL[rsa]>=1.1.1,<2.0
 psycopg[binary]>=3.2,<4.0
 pymssql>=2.3,<3.0
+oracledb>=2,<27
+clickhouse-driver>=0.2.9,<0.3
+adbc-driver-flightsql>=1.5,<2
+pyarrow>=16
+duckdb>=1.2,<3
+snowflake-connector-python>=3.12,<6
+databricks-sql-connector>=4,<5
+JayDeBeApi>=1.2.3,<2
+pyodbc>=5,<6; sys_platform == "win32"

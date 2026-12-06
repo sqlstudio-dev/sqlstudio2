@@ -43,6 +43,8 @@ from app.plugins.base import ConnectorPlugin, TimeSeriesQuerySpec, UnsupportedCa
 from app.plugins.loader import load_plugins
 from app.services.sql_executor import execute_sql
 
+SHIPPED = ["access", "clickhouse", "databricks", "duckdb", "h2", "influxdb", "mariadb", "mysql", "oracle",
+           "postgresql", "questdb", "snowflake", "sqlite", "sqlserver", "timescaledb"]
 PLUGINS = load_plugins()
 MYSQL = PLUGINS.for_type("mysql")
 PROFILE = ConnectionProfile(id="demo", name="Demo", type="mysql", host="localhost", port=3306, username="root")
@@ -195,13 +197,13 @@ class SqlTests(unittest.TestCase):
 
     def test_plugins_are_loaded_from_connector_files(self):
         ids = sorted(plugin.id for plugin in PLUGINS)
-        self.assertEqual(ids, ["mysql", "postgresql", "questdb", "sqlserver"])
-        self.assertIs(PLUGINS.for_type("mariadb"), MYSQL)
-        self.assertIsNone(PLUGINS.for_type("sqlite"))
+        self.assertEqual(ids, SHIPPED)
+        self.assertEqual(PLUGINS.for_type("mariadb").id, "mariadb")
+        self.assertIsNone(PLUGINS.for_type("unknown"))
         info = {plugin["id"]: plugin for plugin in PLUGINS.to_json()}
         self.assertEqual((info["mysql"]["watermark"], info["mysql"]["defaultPort"]), ("mysql", 3306))
         self.assertEqual((info["postgresql"]["watermark"], info["postgresql"]["defaultPort"]), ("postgresql", 5432))
-        for plugin in info.values():
+        for plugin in (info[key] for key in ("mysql", "postgresql", "questdb", "sqlserver", "mariadb")):
             capabilities = plugin["capabilities"]
             self.assertEqual(capabilities["supportedLiveModes"], ["polling"], plugin["id"])
             self.assertTrue(capabilities["timeBucketing"] and capabilities["incrementalQueries"] and capabilities["queryCancellation"])
@@ -317,13 +319,17 @@ class SqlTests(unittest.TestCase):
         app.include_router(create_connections_router(self.store, PLUGINS))
         with TestClient(app) as client:
             plugins = client.get("/api/plugins").json()
-            self.assertEqual([p["id"] for p in plugins], ["mysql", "postgresql", "questdb", "sqlserver"])
+            self.assertEqual([p["id"] for p in plugins], SHIPPED)
             self.assertEqual(client.get("/api/connections").json(), [])
             payload = {"name": " Local PG ", "type": "postgresql", "host": "db.local", "port": 5432, "username": "app", "database": "shop"}
             created = client.post("/api/connections", json=payload)
             self.assertEqual(created.status_code, 201)
             self.assertEqual((created.json()["name"], created.json()["type"]), ("Local PG", "postgresql"))
-            self.assertEqual(client.post("/api/connections", json={**payload, "type": "oracle"}).status_code, 400)
+            self.assertEqual(client.post("/api/connections", json={**payload, "type": "unknown"}).status_code, 400)
+            for engine in ("oracle", "influxdb"):
+                with self.subTest(engine=engine):
+                    missing_database = {**payload, "type": engine, "database": " "}
+                    self.assertEqual(client.post("/api/connections", json=missing_database).status_code, 422)
             self.assertEqual(client.post("/api/connections", json={**payload, "port": 70000}).status_code, 422)
             imported = client.post("/api/connections/import", json={"xml": SAMPLE_XML}).json()
             self.assertEqual((imported["imported"], imported["duplicates"], imported["skipped"]), (1, 0, 1))

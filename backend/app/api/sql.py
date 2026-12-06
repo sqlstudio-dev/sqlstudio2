@@ -23,7 +23,7 @@
 from fastapi import APIRouter, HTTPException, Response
 from starlette.concurrency import run_in_threadpool
 
-from app.database.session_manager import SessionManager, UnknownConnectionError, UnsupportedEngineError
+from app.database.session_manager import ProfileChangedError, SessionManager, UnknownConnectionError, UnsupportedEngineError
 from app.models.responses import (DesignerCapabilitiesRequest, DesignerPlanRequest, DesignerRenameRequest, DesignerTableRequest, MetadataRequestModel,
                                   SessionCreateRequest, SqlExecuteRequest, SqlSessionResponse, TimeSeriesQueryRequest)
 from app.plugins.base import MetadataRequest, TimeSeriesQuerySpec, UnsupportedCapabilityError
@@ -38,7 +38,9 @@ def create_sql_router(session_manager: SessionManager) -> APIRouter:
     @router.post("", response_model=SqlSessionResponse)
     async def create_session(request: SessionCreateRequest) -> dict[str, object]:
         try:
-            session = await run_in_threadpool(session_manager.create, request.connectionId, request.password)
+            session = await run_in_threadpool(session_manager.create, request.connectionId, request.password, request.expectedEndpoint)
+        except ProfileChangedError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
         except UnknownConnectionError as error:
             raise HTTPException(status_code=404, detail=str(error)) from error
         except UnsupportedEngineError as error:

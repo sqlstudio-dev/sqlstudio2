@@ -50,6 +50,12 @@ export async function removeConnection(id: string, dispatch: Dispatch): Promise<
   dispatch({ type: 'CONNECTION_REMOVED', id });
 }
 
+export async function updateConnection(id: string, input: ConnectionInput, dispatch: Dispatch): Promise<ConnectionProfile> {
+  const connection = await sqlApi.updateConnection(id, input);
+  dispatch({ type: 'CONNECTION_UPDATED', connection });
+  return connection;
+}
+
 export async function importConnections(xml: string, dispatch: Dispatch): Promise<ConnectionImportResult> {
   const result = await sqlApi.importConnections(xml);
   dispatch({ type: 'CONNECTIONS_IMPORTED', connections: result.connections });

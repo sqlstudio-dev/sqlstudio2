@@ -157,7 +157,7 @@ const delay = (ms: number, signal: AbortSignal) => new Promise<void>((resolve, r
 
 /** Opens a session with the user's password and probes its server; a session whose probe fails is closed again. */
 export const connectActor = fromPromise<ConnectOutput, ConnectInput>(async ({ input, signal }) => {
-  const session = await sqlApi.createSession(input.connection.id, input.password);
+  const session = await sqlApi.createSession(input.connection.id, input.password, input.connection);
   try {
     signal.throwIfAborted();
     const probed = await migrationsApi.probe(session.sessionId, input.role, signal);

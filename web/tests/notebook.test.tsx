@@ -214,7 +214,7 @@ describe('SQL notebook', () => {
     await openTile();
     await screen.findByText('CONNECTED');
     expect(sqlApi.createSession).toHaveBeenCalledTimes(1);
-    expect(sqlApi.createSession).toHaveBeenCalledWith('c1', 'pw');
+    expect(sqlApi.createSession).toHaveBeenCalledWith('c1', 'pw', expect.objectContaining({ id: 'c1' }));
     expect(screen.getByText('root@localhost:3306 · MySQL')).toBeTruthy();
     expect(document.activeElement).toBe(screen.getByRole('textbox', { name: 'SQL command' }));
     view.unmount();
@@ -279,7 +279,7 @@ describe('SQL notebook', () => {
     await screen.findByText('Connection refused');
     fireEvent.click(screen.getByRole('button', { name: 'Reconnect' }));
     await screen.findByText('CONNECTED');
-    expect(sqlApi.createSession).toHaveBeenNthCalledWith(2, 'c1', 'secret');
+    expect(sqlApi.createSession).toHaveBeenNthCalledWith(2, 'c1', 'secret', expect.objectContaining({ id: 'c1' }));
     fireEvent.change(screen.getByRole('textbox'), { target: { value: '   ' } });
     fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter', ctrlKey: true });
     expect(sqlApi.execute).not.toHaveBeenCalled();

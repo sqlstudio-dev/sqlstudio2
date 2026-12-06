@@ -26,6 +26,7 @@ import { useRef, useState, type FormEvent } from 'react';
 import { KeyRound } from 'lucide-react';
 import type { ConnectionProfile } from '../../models/sql';
 import { toolLabels, type WorkspaceTool } from '../../models/workspace';
+import { databaseLabel, isFileEngine, usesToken } from '../../models/connectionFields';
 import { Modal } from '../ui/Modal';
 
 interface ConnectDialogProps {
@@ -41,15 +42,17 @@ export function ConnectDialog({ connection, destinations, onConnect, onClose }: 
   // The button that submitted the form; Enter submits with the first (default) one.
   const chosen = useRef<WorkspaceTool>(destinations[0]);
   const submit = (event: FormEvent) => { event.preventDefault(); onConnect(password, chosen.current); };
+  const local = isFileEngine(connection.type);
+  const hasSecret = !['sqlite', 'duckdb'].includes(connection.type);
   const single = destinations.length === 1;
-  return <Modal title={`Connect to ${connection.name}`} description="The password is used for this session only and is never written to disk." onClose={onClose}>
+  return <Modal title={`Connect to ${connection.name}`} description={hasSecret ? "Credentials are used for this session only." : undefined} onClose={onClose}>
     <form className="dialog-form" onSubmit={submit}>
       <dl className="connect-summary">
-        <dt>Server</dt><dd>{connection.host}:{connection.port}</dd>
-        <dt>User</dt><dd>{connection.username || '—'}</dd>
-        <dt>{['postgresql', 'sqlserver', 'mssql'].includes(connection.type) ? 'Database' : 'Schema'}</dt><dd>{connection.database || '—'}</dd>
+        {!local && <><dt>{connection.type === 'snowflake' ? 'Account' : 'Server'}</dt><dd>{connection.host}:{connection.port}</dd></>}
+        {!local && !usesToken(connection.type) && <><dt>User</dt><dd>{connection.username || '—'}</dd></>}
+        <dt>{databaseLabel(connection.type)}</dt><dd>{connection.database || '—'}</dd>
       </dl>
-      <label>Password<input type="password" value={password} autoComplete="current-password" onChange={(event) => setPassword(event.target.value)} /></label>
+      {hasSecret && <label>{usesToken(connection.type) ? 'Access token' : 'Password'}<input type="password" value={password} autoComplete="current-password" onChange={(event) => setPassword(event.target.value)} /></label>}
       <div className="dialog-actions">
         <button type="button" className="secondary-button" onClick={onClose}>Cancel</button>
         {destinations.map((destination, index) => <button key={destination} type="submit"

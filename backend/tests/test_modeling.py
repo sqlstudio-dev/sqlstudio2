@@ -178,7 +178,7 @@ class ApiTests(Folder):
 
     def test_engines_come_from_plugins_and_models_need_no_connection(self):
         home = self.client.get("/api/models").json()
-        self.assertEqual({engine["id"] for engine in home["engines"]}, {"mysql", "sqlserver"})
+        self.assertEqual({engine["id"] for engine in home["engines"]}, {"mysql", "mariadb", "sqlserver"})
         self.assertEqual(home["recents"], [])
         created = self.create()
         self.assertEqual(created.status_code, 201)

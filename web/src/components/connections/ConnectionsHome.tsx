@@ -38,11 +38,12 @@ import { LoadingProgress } from '../ui/LoadingProgress';
 
 /** The welcome and management page: lists, adds, imports and removes saved profiles, and opens them in a tool. */
 export function ConnectionsHome() {
-  const { state, reload, add, remove: removeProfile, importXml } = useConnections();
+  const { state, reload, add, update, remove: removeProfile, importXml } = useConnections();
   const { tabs } = useWorkspaceTabs();
   const workspaces = useWorkspaceActions();
   const [removing, setRemoving] = useState<{ connection: ConnectionProfile; openTabs: number } | null>(null);
   const [adding, setAdding] = useState(false);
+  const [editing, setEditing] = useState<ConnectionProfile | null>(null);
   const [connecting, setConnecting] = useState<{ connection: ConnectionProfile; tool: WorkspaceTool } | null>(null);
   const [menu, setMenu] = useState<{ connection: ConnectionProfile; anchor: HTMLButtonElement } | null>(null);
   const [notice, setNotice] = useState<{ kind: 'info' | 'error'; text: string } | null>(null);
@@ -108,7 +109,10 @@ export function ConnectionsHome() {
       </section>)}
     </div>
     {adding && <AddConnectionDialog plugins={state.plugins} onSubmit={add} onClose={() => setAdding(false)} />}
+    {editing && <AddConnectionDialog plugins={state.plugins} profile={editing}
+      onSubmit={(input) => update(editing.id, input)} onClose={() => setEditing(null)} />}
     {menu && menuBounds && <TreeActionsMenu connection={menu.connection} x={menuBounds.left + 16} y={menuBounds.top + 52}
+      onEdit={() => { setEditing(menu.connection); closeMenu(); }}
       onClose={closeMenu} onChoose={(tool) => { const connection = menu.connection; closeMenu(); setConnecting({ connection, tool }); }} />}
     {connecting && <ConnectDialog connection={connecting.connection} destinations={[connecting.tool]}
       onClose={() => setConnecting(null)}

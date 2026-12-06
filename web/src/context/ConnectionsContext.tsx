@@ -31,6 +31,7 @@ export interface ConnectionsContextValue {
   state: ConnectionsState;
   reload: () => void;
   add: (input: ConnectionInput) => Promise<ConnectionProfile>;
+  update: (id: string, input: ConnectionInput) => Promise<ConnectionProfile>;
   remove: (id: string) => Promise<void>;
   importXml: (xml: string) => Promise<ConnectionImportResult>;
   /** Records that a session was opened, as the backend does on its side. */
@@ -60,13 +61,14 @@ export function ConnectionsProvider({ children }: { children: ReactNode }) {
   }, [reload]);
 
   const add = useCallback((input: ConnectionInput) => actions.addConnection(input, safeDispatch), [safeDispatch]);
+  const update = useCallback((id: string, input: ConnectionInput) => actions.updateConnection(id, input, safeDispatch), [safeDispatch]);
   const remove = useCallback((id: string) => actions.removeConnection(id, safeDispatch), [safeDispatch]);
   const importXml = useCallback((xml: string) => actions.importConnections(xml, safeDispatch), [safeDispatch]);
   const markUsed = useCallback((id: string) => safeDispatch({ type: 'CONNECTION_USED', id, at: Math.floor(Date.now() / 1000) }), [safeDispatch]);
 
   const value = useMemo<ConnectionsContextValue>(
-    () => ({ state, reload, add, remove, importXml, markUsed }),
-    [state, reload, add, remove, importXml, markUsed],
+    () => ({ state, reload, add, update, remove, importXml, markUsed }),
+    [state, reload, add, update, remove, importXml, markUsed],
   );
   return <ConnectionsContext.Provider value={value}>{children}</ConnectionsContext.Provider>;
 }

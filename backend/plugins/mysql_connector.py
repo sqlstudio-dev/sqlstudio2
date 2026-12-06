@@ -140,14 +140,13 @@ class MySqlConnector(ConnectorPlugin):
     default_port = 3306
     watermark = "mysql"
     driver = "PyMySQL"
-    aliases = ("mariadb",)
     sql_dialect = "mysql"
 
     def __init__(self) -> None:
         self._designer = MySqlDesigner(_rows, pymysql.Error) if pymysql else None
 
     def availability(self) -> str | None:
-        return None if pymysql else f"Install PyMySQL to use MySQL connections ({DRIVER_ERROR})."
+        return None if pymysql else f"Install PyMySQL to use {self.name} connections ({DRIVER_ERROR})."
 
     def connect(self, host: str, port: int, username: str, password: str, database: str) -> Any:
         # The streaming cursor lets the executor drain large results in batches.
