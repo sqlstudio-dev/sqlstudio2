@@ -48,6 +48,7 @@ export function ConnectDialog({ connection, destinations, onConnect, onClose }: 
   return <Modal title={`Connect to ${connection.name}`} description={hasSecret ? "Credentials are used for this session only." : undefined} onClose={onClose}>
     <form className="dialog-form" onSubmit={submit}>
       <dl className="connect-summary">
+        {connection.tls && <><dt>Security</dt><dd>Verified TLS required</dd></>}
         {!local && <><dt>{connection.type === 'snowflake' ? 'Account' : 'Server'}</dt><dd>{connection.host}:{connection.port}</dd></>}
         {!local && !usesToken(connection.type) && <><dt>User</dt><dd>{connection.username || '—'}</dd></>}
         <dt>{databaseLabel(connection.type)}</dt><dd>{connection.database || '—'}</dd>

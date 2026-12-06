@@ -50,8 +50,9 @@ export const sqlApi = {
   deleteConnection: (id: string) => request<void>('/api/connections/' + encodeURIComponent(id), { method: 'DELETE' }),
   importConnections: (xml: string) => request<ConnectionImportResult>('/api/connections/import', { method: 'POST', body: JSON.stringify({ xml }) }),
   createSession: (connectionId: string, password: string, profile?: ConnectionProfile) => request<SqlSession>('/api/sessions', {
-    method: 'POST', body: JSON.stringify({ connectionId, password,
-      expectedEndpoint: profile && [profile.type, profile.host, profile.port, profile.username, profile.database] }),
+    method: 'POST', body: JSON.stringify({ connectionId, password, expectedParameters: profile?.parameters,
+      expectedEndpoint: profile && [profile.type, profile.host, profile.port, profile.username, profile.database,
+        ...('tls' in profile ? [profile.tls?.caFile ?? null] : [])] }),
   }),
   closeSession: (id: string) => request<void>('/api/sessions/' + encodeURIComponent(id), { method: 'DELETE', keepalive: true }),
   execute: (sessionId: string, sql: string, signal?: AbortSignal) => request<SqlExecutionResponse>(

@@ -33,6 +33,8 @@ export function AddConnectionDialog({ plugins, profile, onSubmit, onClose }: Add
   const first = plugins.find((plugin) => plugin.available && plugin.id === 'mysql') ?? plugins.find((plugin) => plugin.available) ?? plugins[0];
   const [form, setForm] = useState<ConnectionInput>(profile ? {
     name: profile.name, type: profile.type, host: profile.host, port: profile.port, username: profile.username, database: profile.database,
+    ...(profile.tls ? { tls: profile.tls } : {}),
+    parameters: profile.parameters,
   } : { name: '', type: first?.id ?? '', host: '127.0.0.1', port: first?.defaultPort ?? 0, username: '', database: '' });
   const [portEdited, setPortEdited] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -43,11 +45,19 @@ export function AddConnectionDialog({ plugins, profile, onSubmit, onClose }: Add
   const needsDatabase = local || ['h2', 'influxdb', 'oracle', 'databricks'].includes(form.type);
   const suggestedName = `${selected?.name ?? form.type} @ ${local ? form.database : form.host}`;
   const update = (patch: Partial<ConnectionInput>) => setForm((current) => ({ ...current, ...patch }));
+  const setParameter = (key: string, value: string) => {
+    setForm((current) => {
+      const parameters = { ...current.parameters };
+      if (value === '') delete parameters[key];
+      else parameters[key] = value;
+      return { ...current, parameters };
+    });
+  };
   const selectEngine = (type: string) => {
     const plugin = plugins.find((item) => item.id === type);
     const changingTransport = local !== isFileEngine(type);
     if (changingTransport) setPortEdited(false);
-    update({ type, ...(changingTransport ? { database: '' } : {}),
+    update({ type, tls: undefined, parameters: undefined, ...(changingTransport ? { database: '' } : {}),
       ...((portEdited && !changingTransport) || !plugin ? {} : { port: plugin.defaultPort }) });
   };
   const submit = async (event: FormEvent) => {
@@ -77,6 +87,30 @@ export function AddConnectionDialog({ plugins, profile, onSubmit, onClose }: Add
         {!local && !tokenAuth && <label>Username<input value={form.username} maxLength={128} autoComplete="off" onChange={(event) => update({ username: event.target.value })} /></label>}
         <label>{databaseLabel(form.type)}<input value={form.database} placeholder={local ? 'Path on the backend computer' : form.type === 'databricks' ? '/sql/1.0/warehouses/…' : form.type === 'questdb' ? 'qdb' : undefined} maxLength={4096} onChange={(event) => update({ database: event.target.value })} /></label>
       </div>
+      {selected?.tlsMode === 'configurable' && <>
+        <label className="connection-tls-toggle"><input type="checkbox" checked={!!form.tls}
+          onChange={(event) => update({ tls: event.target.checked ? { caFile: '' } : null })} />
+          Require secure connection (verify certificate and hostname)
+        </label>
+        {form.tls && <label>CA certificate file (optional)<input value={form.tls.caFile} maxLength={4096}
+          placeholder="PEM file on the backend computer" onChange={(event) => update({ tls: { caFile: event.target.value } })} /></label>}
+      </>}
+      {selected?.tlsMode === 'always' && <p className="form-note">This connector uses HTTPS.</p>}
+      {!!selected?.parameters?.length && <details className="connection-parameters" key={selected.id}>
+        <summary>Advanced parameters</summary>
+        <div className="form-row">
+          {selected.parameters.map(({ key, label, minimum, maximum, choices }) => <label key={key}>{label}
+            {choices.length > 0
+              ? <select value={form.parameters?.[key] ?? ''} onChange={(event) => setParameter(key, event.target.value)}>
+                  <option value="">Default</option>
+                  {choices.map((choice) => <option key={choice}>{choice}</option>)}
+                </select>
+              : <input type={minimum === null ? 'text' : 'number'} min={minimum ?? undefined} max={maximum ?? undefined}
+                  maxLength={256} placeholder={minimum === null ? 'Default' : `Default (${minimum}–${maximum})`}
+                  value={form.parameters?.[key] ?? ''} onChange={(event) => setParameter(key, event.target.value)} />}
+          </label>)}
+        </div>
+      </details>}
       {error && <p className="form-error" role="alert">{error}</p>}
       <div className="dialog-actions">
         <button type="button" className="secondary-button" onClick={onClose}>Cancel</button>

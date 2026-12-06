@@ -25,6 +25,7 @@
 import re
 from typing import Any
 
+from app.plugins.parameters import Parameter
 from app.plugins.base import (ConnectorPlugin, MetadataPage, MetadataRequest, TimeSeriesQuerySpec, UnsupportedCapabilityError,
                               is_read_only_statement, privilege_check, strip_statement)
 from app.plugins.sqlserver_designer import SqlServerDesigner
@@ -168,6 +169,7 @@ def column_type(row: dict[str, Any]) -> str:
 
 
 class SqlServerConnector(ConnectorPlugin):
+    connection_parameters = (Parameter("appname", "Application name"),)
     id = "sqlserver"
     name = "SQL Server"
     default_port = 1433
@@ -182,9 +184,9 @@ class SqlServerConnector(ConnectorPlugin):
     def availability(self) -> str | None:
         return None if pymssql else f"Install pymssql to use SQL Server connections ({DRIVER_ERROR})."
 
-    def connect(self, host: str, port: int, username: str, password: str, database: str) -> Any:
+    def connect(self, host: str, port: int, username: str, password: str, database: str, **driver_options: Any) -> Any:
         return pymssql.connect(server=host, port=str(port), user=username, password=password, database=database or "",
-                               login_timeout=8, autocommit=True, appname="Endless Editor")
+                               login_timeout=8, autocommit=True, appname=driver_options.get("appname", "Endless Editor"))
 
     def describe_columns(self, description: Any) -> list[dict[str, Any]]:
         described = []

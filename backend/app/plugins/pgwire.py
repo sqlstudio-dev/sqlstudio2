@@ -24,6 +24,9 @@
 
 from typing import Any
 
+from app.plugins.parameters import CONNECT_TIMEOUT, Parameter
+
+from app.plugins.tls import VerifiedTLS
 from app.plugins.base import ConnectorPlugin
 
 try:
@@ -51,16 +54,28 @@ def literal(value: str) -> str:
 
 
 class PgWireConnector(ConnectorPlugin):
+    connection_parameters = (CONNECT_TIMEOUT, Parameter("application_name", "Application name"),
+                             Parameter("keepalives_idle", "Keepalive idle time (seconds)", 1, 3600),)
+
+    tls_mode = "configurable"
     driver = "psycopg[binary]"
     prepare_threshold: int | None = 5
 
     def availability(self) -> str | None:
         return None if psycopg else f"Install psycopg[binary] to use {self.name} connections ({DRIVER_ERROR})."
 
-    def connect(self, host: str, port: int, username: str, password: str, database: str) -> Any:
+    def connect(self, host: str, port: int, username: str, password: str, database: str, *, tls: VerifiedTLS | None = None,
+                **driver_options: Any) -> Any:
         if psycopg is None:
             raise RuntimeError(self.availability())
         options: dict[str, Any] = {"host": host, "port": port, "user": username, "connect_timeout": 8}
+        options.update(driver_options)
+        if tls is not None:
+            options.update(sslmode="verify-full", gssencmode="disable")
+            if tls.caFile:
+                options["sslrootcert"] = tls.caFile
+            elif psycopg.pq.version() >= 160000:
+                options["sslrootcert"] = "system"
         if password:
             options["password"] = password
         if database:

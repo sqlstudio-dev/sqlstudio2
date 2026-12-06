@@ -36,9 +36,10 @@ class SqlExecuteRequest(BaseModel):
 
 
 class SessionCreateRequest(BaseModel):
+    expectedParameters: dict[str, str] | None = None
     connectionId: str = Field(min_length=1, max_length=200)
     password: str = Field(default="", max_length=1024)
-    expectedEndpoint: tuple[str, str, int, str, str] | None = None
+    expectedEndpoint: tuple[str, str, int, str, str] | tuple[str, str, int, str, str, str | None] | None = None
 
 
 class SqlSessionResponse(BaseModel):
@@ -52,13 +53,20 @@ class SqlSessionResponse(BaseModel):
     type: str
 
 
+class VerifiedTLSRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    caFile: str = Field(default="", max_length=4096)
+
+
 class ConnectionCreateRequest(BaseModel):
+    parameters: dict[str, str] = Field(default_factory=dict, max_length=32)
     name: str = Field(min_length=1, max_length=120)
     type: str = Field(min_length=1, max_length=40)
     host: str = Field(min_length=1, max_length=255)
     port: int = Field(ge=0, le=65535)
     username: str = Field(default="", max_length=128)
     database: str = Field(default="", max_length=4096)
+    tls: VerifiedTLSRequest | None = None
 
 
 class ConnectionImportRequest(BaseModel):

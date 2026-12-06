@@ -3,10 +3,15 @@
 from pathlib import Path
 from typing import Any
 
+from app.plugins.parameters import BOOLEAN, Parameter
+
 from app.plugins.dbapi import DbApiConnector
 
 
 class AccessConnector(DbApiConnector):
+    connection_parameters = (Parameter("readonly", "Read-only connection", choices=BOOLEAN),
+                             Parameter("timeout", "Login timeout (seconds)", 1, 300),)
+
     id = "access"
     name = "Microsoft Access"
     driver = "pyodbc"
@@ -21,7 +26,7 @@ class AccessConnector(DbApiConnector):
             return "Install the Microsoft Access ODBC driver matching the backend architecture."
         return reason
 
-    def connect(self, host: str, port: int, username: str, password: str, database: str) -> Any:
+    def connect(self, host: str, port: int, username: str, password: str, database: str, **driver_options: Any) -> Any:
         def quote(value: str) -> str:
             if "\x00" in value:
                 raise ValueError("Access connection fields cannot contain a null character.")
@@ -33,7 +38,7 @@ class AccessConnector(DbApiConnector):
         settings = f"DRIVER={{{self.odbc_driver}}};DBQ={quote(str(Path(database).resolve()))};"
         if password:
             settings += f"PWD={quote(password)};"
-        return self.api.connect(settings, autocommit=True, timeout=8)
+        return self.api.connect(settings, autocommit=True, **{"timeout": 8, **driver_options})
 
 
 plugin = AccessConnector()

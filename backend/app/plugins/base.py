@@ -29,8 +29,10 @@ startup; the frontend lists loaded plugins as selectable database engines.
 
 import re
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any, Callable
+
+from app.plugins.parameters import Parameter
 
 if TYPE_CHECKING:
     from app.plugins.table_designer import TableDesigner
@@ -114,6 +116,15 @@ def privilege_check(check_id: str, label: str, granted: bool | None, required: b
 
 
 class ConnectorPlugin(ABC):
+    connection_parameters: tuple[Parameter, ...] = ()
+
+    def driver_options(self, values: dict[str, str]) -> dict[str, str | int | bool]:
+        supported = {param.key: param for param in self.connection_parameters}
+        if not isinstance(values, dict) or values.keys() - supported.keys():
+            raise ValueError(f"Unsupported connection parameter for {self.name}.")
+        return {key: supported[key].parse(value) for key, value in values.items()}
+
+    tls_mode: str = "unavailable"
     #: Stable identifier stored in connection.json as the connection ``type``.
     id: str = ""
     #: Human readable engine name used for grouping tiles.
@@ -244,7 +255,8 @@ class ConnectorPlugin(ABC):
 
     def to_json(self) -> dict[str, Any]:
         reason = self.availability()
-        return {"id": self.id, "name": self.name, "defaultPort": self.default_port, "watermark": self.watermark,
+        return {"id": self.id, "name": self.name, "defaultPort": self.default_port, "watermark": self.watermark, "tlsMode": self.tls_mode,
+                "parameters": [asdict(param) for param in self.connection_parameters],
                 "driver": self.driver, "aliases": list(self.aliases), "available": reason is None, "unavailableReason": reason,
                 "capabilities": self.visualization_capabilities(), "schemaBrowser": self.schema_browser(),
                 "tableDesigner": self.table_designer() is not None, "sqlDialect": self.sql_dialect,

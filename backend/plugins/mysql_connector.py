@@ -23,8 +23,12 @@
 
 """MySQL / MariaDB connector plugin backed by PyMySQL."""
 
+import ssl
 from typing import Any
 
+from app.plugins.parameters import CONNECT_TIMEOUT, Parameter
+
+from app.plugins.tls import VerifiedTLS
 from app.plugins.base import (ConnectorPlugin, MetadataPage, MetadataRequest, TimeSeriesQuerySpec, is_read_only_statement, like_pattern,
                               privilege_check, strip_statement)
 from app.plugins.mysql_designer import MySqlDesigner
@@ -135,6 +139,12 @@ def literal(value: str) -> str:
 
 
 class MySqlConnector(ConnectorPlugin):
+    connection_parameters = (CONNECT_TIMEOUT,
+                             Parameter("read_timeout", "Read timeout (seconds)", 1, 3600),
+                             Parameter("write_timeout", "Write timeout (seconds)", 1, 3600),
+                             Parameter("charset", "Character set", choices=("utf8mb4", "utf8", "latin1")),)
+
+    tls_mode = "configurable"
     id = "mysql"
     name = "MySQL"
     default_port = 3306
@@ -148,10 +158,16 @@ class MySqlConnector(ConnectorPlugin):
     def availability(self) -> str | None:
         return None if pymysql else f"Install PyMySQL to use {self.name} connections ({DRIVER_ERROR})."
 
-    def connect(self, host: str, port: int, username: str, password: str, database: str) -> Any:
+    def connect(self, host: str, port: int, username: str, password: str, database: str, *, tls: VerifiedTLS | None = None,
+                **driver_options: Any) -> Any:
         # The streaming cursor lets the executor drain large results in batches.
         options = {"host": host, "port": port, "user": username, "password": password, "database": database or None,
                    "connect_timeout": 8, "charset": "utf8mb4", "autocommit": True, "cursorclass": SSCursor}
+        options.update(driver_options)
+        if tls is not None:
+            if pymysql.VERSION[:3] < (1, 2, 3):
+                raise RuntimeError("Verified TLS requires PyMySQL 1.2.3 or later.")
+            options["ssl"] = tls.context()
         return pymysql.connect(**options)
 
     def describe_columns(self, description: Any) -> list[dict[str, Any]]:
@@ -180,6 +196,9 @@ class MySqlConnector(ConnectorPlugin):
     def cancel(self, connection: Any, host: str, port: int, username: str, password: str) -> bool:
         # KILL QUERY must be sent from a second connection; it aborts the statement, not the session.
         options = {"host": host, "port": port, "user": username, "password": password, "connect_timeout": 5, "autocommit": True}
+        context = getattr(connection, "ctx", None)
+        if isinstance(context, ssl.SSLContext) and context.check_hostname and context.verify_mode == ssl.CERT_REQUIRED:
+            options["ssl"] = context
         killer = pymysql.connect(**options)
         try:
             with killer.cursor() as cursor:

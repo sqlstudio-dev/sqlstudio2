@@ -46,10 +46,16 @@ export interface SqlSession {
   username: string; type: string;
 }
 export interface ConnectionProfile {
+  parameters?: Record<string, string>;
+  tls?: { caFile: string } | null;
   id: string; name: string; type: string; host: string; port: number; username: string; database: string;
   default: boolean; lastConnected: number | null; options: Record<string, string | number | boolean>;
 }
-export interface ConnectionInput { name: string; type: string; host: string; port: number; username: string; database: string }
+export interface ConnectionInput {
+  parameters?: Record<string, string>;
+  name: string; type: string; host: string; port: number; username: string; database: string;
+  tls?: { caFile: string } | null;
+}
 export type LiveQueryMode = 'none' | 'polling' | 'streaming';
 export interface VisualizationCapabilities {
   timeSeries: boolean; supportedLiveModes: LiveQueryMode[]; serverSideAggregation: boolean; timeBucketing: boolean;
@@ -60,6 +66,8 @@ export const noVisualizationCapabilities: VisualizationCapabilities = {
   incrementalQueries: false, latestValueQueries: false, queryCancellation: false,
 };
 export interface ConnectorPlugin {
+  parameters?: { key: string; label: string; minimum: number | null; maximum: number | null; choices: string[] }[];
+  tlsMode?: 'configurable' | 'always' | 'unavailable';
   id: string; name: string; defaultPort: number; watermark: string; driver: string; aliases: string[]; available: boolean;
   unavailableReason: string | null; capabilities?: VisualizationCapabilities;
   /** The backend can list schemas and objects for this engine (POST /api/sessions/{id}/metadata). */

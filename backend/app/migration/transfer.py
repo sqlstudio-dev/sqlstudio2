@@ -641,7 +641,8 @@ class Transfer:
     def open(session: SqlSession) -> Any:
         """A connection of its own, so the copy never shares the wizard's or another worker's session."""
         profile = session.profile
-        return session.plugin.connect(profile.host, profile.port, profile.username, session.password, profile.database)
+        return session.plugin.connect(profile.host, profile.port, profile.username, session.password, profile.database,
+                                      **profile.transport_kwargs(session.plugin))
 
     @staticmethod
     def close(plugin: ConnectorPlugin, connection: Any) -> None:

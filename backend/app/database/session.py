@@ -49,7 +49,7 @@ class SqlSession:
     @classmethod
     def connect(cls, session_id: str, profile: ConnectionProfile, plugin: ConnectorPlugin, password: str,
                 result_limit: int) -> "SqlSession":
-        connection = plugin.connect(profile.host, profile.port, profile.username, password, profile.database)
+        connection = plugin.connect(profile.host, profile.port, profile.username, password, profile.database, **profile.transport_kwargs(plugin))
         return cls(session_id=session_id, connection=connection, profile=profile, plugin=plugin, result_limit=result_limit,
                    password=password)
 

@@ -25,11 +25,16 @@
 from datetime import datetime, timezone
 from typing import Any
 
+from app.plugins.parameters import CONNECT_TIMEOUT
+
+from app.plugins.tls import VerifiedTLS
 from app.plugins.base import AGGREGATIONS, TimeSeriesQuerySpec, is_read_only_statement, strip_statement
 from app.plugins.pgwire import PgWireConnector, literal, quote
 
 
 class QuestDbConnector(PgWireConnector):
+    connection_parameters = (CONNECT_TIMEOUT,)
+
     id = "questdb"
     name = "QuestDB"
     default_port = 8812
@@ -37,8 +42,9 @@ class QuestDbConnector(PgWireConnector):
     aliases = ("quest",)
     prepare_threshold = None
 
-    def connect(self, host: str, port: int, username: str, password: str, database: str) -> Any:
-        connection = super().connect(host, port, username, password, database or "qdb")
+    def connect(self, host: str, port: int, username: str, password: str, database: str, *, tls: VerifiedTLS | None = None,
+                **driver_options: Any) -> Any:
+        connection = super().connect(host, port, username, password, database or "qdb", tls=tls, **driver_options)
         from psycopg.abc import Buffer
         from psycopg.types.datetime import TimestampBinaryLoader, TimestampLoader
 

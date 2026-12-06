@@ -50,13 +50,16 @@ class SessionManager:
         self._lock = RLock()
 
     def create(self, connection_id: str, password: str = "",
-               expected_endpoint: tuple[str, str, int, str, str] | None = None) -> SqlSession:
+               expected_endpoint: tuple[str, str, int, str, str] | tuple[str, str, int, str, str, str | None] | None = None,
+               expected_parameters: dict[str, str] | None = None) -> SqlSession:
         profile = self._store.get(connection_id)
         if profile is None:
             raise UnknownConnectionError(f"Connection {connection_id} does not exist.")
-        if expected_endpoint is not None and expected_endpoint != (
-            profile.type, profile.host, profile.port, profile.username, profile.database
-        ):
+        endpoint = (profile.type, profile.host, profile.port, profile.username, profile.database)
+        if expected_parameters is not None and expected_parameters != profile.parameters:
+            raise ProfileChangedError("Connection parameters have changed. Open the updated profile to connect again.")
+        if expected_endpoint is not None and (expected_endpoint[:5] != endpoint or
+                (len(expected_endpoint) == 6 and expected_endpoint[5] != (profile.tls.caFile if profile.tls else None))):
             raise ProfileChangedError("Connection details have changed. Open the updated profile and enter credentials again.")
         plugin = self._plugins.for_type(profile.type)
         if plugin is None:

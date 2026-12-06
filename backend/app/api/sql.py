@@ -38,7 +38,8 @@ def create_sql_router(session_manager: SessionManager) -> APIRouter:
     @router.post("", response_model=SqlSessionResponse)
     async def create_session(request: SessionCreateRequest) -> dict[str, object]:
         try:
-            session = await run_in_threadpool(session_manager.create, request.connectionId, request.password, request.expectedEndpoint)
+            session = await run_in_threadpool(session_manager.create, request.connectionId, request.password,
+                                              request.expectedEndpoint, request.expectedParameters)
         except ProfileChangedError as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
         except UnknownConnectionError as error:

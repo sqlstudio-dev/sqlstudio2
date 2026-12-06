@@ -6,10 +6,14 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from app.plugins.parameters import BOOLEAN, Parameter
+
 from app.plugins.dbapi import DbApiConnector
 
 
 class H2Connector(DbApiConnector):
+    connection_parameters = (Parameter("IFEXISTS", "Require an existing database", choices=BOOLEAN),)
+
     id = "h2"
     name = "H2"
     driver = "JayDeBeApi"
@@ -38,10 +42,13 @@ class H2Connector(DbApiConnector):
             return "Install a JVM matching the backend architecture and set JAVA_HOME."
         return None
 
-    def connect(self, host: str, port: int, username: str, password: str, database: str) -> Any:
+    def connect(self, host: str, port: int, username: str, password: str, database: str, **driver_options: Any) -> Any:
         if not re.fullmatch(r"[a-zA-Z0-9._-]+|\[[a-fA-F0-9:]+\]", host) or not database or ";" in database:
             raise ValueError("Invalid H2 TCP host or database path.")
-        return self.api.connect("org.h2.Driver", f"jdbc:h2:tcp://{host}:{port}/{database}",
+        url = f"jdbc:h2:tcp://{host}:{port}/{database}"
+        if driver_options.get("IFEXISTS"):
+            url += ";IFEXISTS=TRUE"
+        return self.api.connect("org.h2.Driver", url,
                                 [username, password], str(self.driver_jar()))
 
 

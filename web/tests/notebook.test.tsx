@@ -65,6 +65,37 @@ beforeEach(() => {
 afterEach(async () => { cleanup(); await new Promise((resolve) => setTimeout(resolve, 0)); });
 
 describe('Connections home', () => {
+  it('clears engine-specific options on engine change and saves the selected options', async () => {
+    vi.mocked(sqlApi.listPlugins).mockResolvedValue([
+      { ...plugins[0], parameters: [{ key: 'read_timeout', label: 'Read timeout (seconds)', minimum: 1, maximum: 3600, choices: [] }] },
+      { ...plugins[1], parameters: [{ key: 'application_name', label: 'Application name', minimum: null, maximum: null, choices: [] }] },
+    ]);
+    vi.mocked(sqlApi.createConnection).mockResolvedValue(profile({ id: 'advanced' }));
+    mount();
+    fireEvent.click(await screen.findByRole('button', { name: 'Add connection' }));
+    const dialog = within(screen.getByRole('dialog'));
+    fireEvent.click(dialog.getByText('Advanced parameters'));
+    fireEvent.change(dialog.getByLabelText('Read timeout (seconds)'), { target: { value: '12' } });
+    fireEvent.change(dialog.getByLabelText('Database engine'), { target: { value: 'postgresql' } });
+    fireEvent.click(dialog.getByText('Advanced parameters'));
+    fireEvent.change(dialog.getByLabelText('Application name'), { target: { value: 'Analyst' } });
+    fireEvent.click(dialog.getByRole('button', { name: 'Save connection' }));
+    await waitFor(() => expect(sqlApi.createConnection).toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'postgresql', parameters: { application_name: 'Analyst' } })));
+  });
+  it('saves verified TLS and its private CA for a compatible engine', async () => {
+    vi.mocked(sqlApi.listPlugins).mockResolvedValue([{ ...plugins[0], tlsMode: 'configurable' }, plugins[1]]);
+    vi.mocked(sqlApi.createConnection).mockResolvedValue(profile({ id: 'secure' }));
+    mount();
+    fireEvent.click(await screen.findByRole('button', { name: 'Add connection' }));
+    const dialog = within(screen.getByRole('dialog'));
+    const requireTLS = () => dialog.getByRole('checkbox', { name: /Require secure connection/ });
+    fireEvent.click(requireTLS());
+    fireEvent.change(dialog.getByLabelText('CA certificate file (optional)'), { target: { value: 'ca.pem' } });
+    fireEvent.click(dialog.getByRole('button', { name: 'Save connection' }));
+    await waitFor(() => expect(sqlApi.createConnection).toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'mysql', tls: { caFile: 'ca.pem' } })));
+  });
   it.each(['success', 'failure'])('shows connection placeholders until loading finishes with %s', async (outcome) => {
     let finish!: (value: ConnectionProfile[]) => void;
     let fail!: (error: Error) => void;

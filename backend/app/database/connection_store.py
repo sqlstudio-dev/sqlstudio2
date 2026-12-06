@@ -31,6 +31,9 @@ from threading import RLock
 from typing import Any
 from uuid import uuid4
 
+from app.plugins.tls import VerifiedTLS
+from app.plugins.base import ConnectorPlugin
+
 STORE_VERSION = 1
 
 
@@ -46,6 +49,14 @@ class ConnectionProfile:
     default: bool = False
     lastConnected: int | None = None
     options: dict[str, Any] = field(default_factory=dict)
+    tls: VerifiedTLS | None = None
+    parameters: dict[str, str] = field(default_factory=dict)
+
+    def transport_kwargs(self, plugin: ConnectorPlugin) -> dict[str, Any]:
+        kwargs: dict[str, Any] = plugin.driver_options(self.parameters) if self.parameters else {}
+        if self.tls is not None:
+            kwargs["tls"] = self.tls
+        return kwargs
 
     @classmethod
     def from_json(cls, data: dict[str, Any]) -> "ConnectionProfile":
@@ -56,6 +67,8 @@ class ConnectionProfile:
             database=str(data.get("database") or ""), default=bool(data.get("default", False)),
             lastConnected=int(data["lastConnected"]) if data.get("lastConnected") else None,
             options={k: v for k, v in dict(data.get("options") or {}).items() if "password" not in k.lower()},
+            tls=VerifiedTLS(**data["tls"]) if data.get("tls") is not None else None,
+            parameters=data.get("parameters", {}),
         )
 
     def to_json(self) -> dict[str, Any]:
@@ -127,13 +140,16 @@ class ConnectionStore:
                 self.save()
             return added
 
-    def update(self, profile: ConnectionProfile) -> ConnectionProfile | None:
+    def update(self, profile: ConnectionProfile, *, update_tls: bool = True,
+               update_parameters: bool = True) -> ConnectionProfile | None:
         """Replace editable fields while preserving identity, options and usage history."""
         with self._lock:
             for index, current in enumerate(self.list()):
                 if current.id == profile.id:
                     updated = replace(current, name=profile.name, host=profile.host, port=profile.port,
-                                      username=profile.username, database=profile.database)
+                                      username=profile.username, database=profile.database,
+                                      tls=profile.tls if update_tls else current.tls,
+                                      parameters=profile.parameters if update_parameters else current.parameters)
                     if current.type != profile.type:
                         raise ValueError("The engine of an existing profile cannot be changed.")
                     self._connections[index] = updated

@@ -218,6 +218,10 @@
 .dialog-form label { display:flex; flex-direction:column; gap:5px; color:var(--c-cccccc); font-size:10px; font-weight:600; letter-spacing:.3px; text-transform:uppercase; }
 .dialog-form input,.dialog-form select { height:30px; padding:0 9px; border:1px solid var(--c-3f3f46); border-radius:3px; color:var(--c-d4d4d4); background:var(--c-1e1e1e); font:12px 'IBM Plex Sans','Segoe UI',sans-serif; }
 .dialog-form input:focus-visible,.dialog-form select:focus-visible { outline:1px solid var(--st-accent); outline-offset:0; border-color:var(--st-accent); }
+.dialog-form label.connection-tls-toggle { display:flex; flex-direction:row; align-items:center; gap:8px; }
+.dialog-form .connection-tls-toggle input { width:16px; height:16px; accent-color:var(--st-accent); }
+.connection-parameters summary { cursor:pointer; font-weight:600; }
+.connection-parameters .form-row { margin-top:10px; }
 .form-row { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:12px; }
 .form-note { margin:-4px 0 0; font:10px 'IBM Plex Mono',monospace; }
 .form-error { margin:0; padding:8px 10px; border:1px solid var(--c-633a35); border-radius:3px; color:var(--c-f48771); background:var(--c-241a19); font-size:11px; }
