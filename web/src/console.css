@@ -1051,3 +1051,14 @@ button.editor-tab { padding-right:14px; }
 .execution-statements { margin:0; padding-left:18px; }
 .execution-statements pre, .conversion-details pre { max-height:200px; margin:4px 0; padding:6px 8px; overflow:auto; border:1px solid var(--st-border);
   border-radius:3px; background:var(--st-surface); font:11px 'IBM Plex Mono', monospace; white-space:pre-wrap; }
+
+/* Migration steps 13-14: data transfer. */
+.migration-transfer-options { display:grid; grid-template-columns:repeat(auto-fill, minmax(200px, 1fr)); gap:8px 16px; margin:14px 0; padding:10px 12px;
+  border:1px solid var(--st-border); border-radius:4px; }
+.migration-transfer-options legend { font-weight:600; }
+.migration-transfer-options > label:not(.migration-inline) { display:flex; flex-direction:column; gap:3px; color:var(--st-muted); font-size:11px; }
+.migration-transfer-options input[type="number"], .migration-transfer-options select { height:26px; padding:0 6px; border:1px solid var(--st-border);
+  border-radius:3px; color:var(--st-text); background:var(--st-input); font-size:12px; }
+.migration-transfer-options .migration-inline, .migration-transfer-options p { grid-column:1 / -1; }
+.status-running { color:var(--wizard-run); }
+.status-interrupted { color:var(--wizard-fail); border-color:var(--wizard-fail); }

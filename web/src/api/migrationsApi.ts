@@ -25,7 +25,8 @@
 import { ApiError } from './apiError';
 import type { CapabilitiesResponse, PlanResponse, TableDraft } from '../models/tableDesigner';
 import type {
-  ConversionResult, CreationOptions, ExecutionHistoryRecord, ExecutionState, MigrationMode, PlanPhase, PreflightResult, JobRequest, JobStatus, MigrationHomeData, MigrationProjectDocument, ProbeResponse, EndpointRole,
+  ConversionResult, CreationOptions, ExecutionHistoryRecord, ExecutionState, MigrationMode, PlanPhase, PreflightResult, TransferOptions,
+  TransferState, TransferTablePlan, JobRequest, JobStatus, MigrationHomeData, MigrationProjectDocument, ProbeResponse, EndpointRole,
 } from '../models/migration';
 
 const apiBase = (import.meta.env.VITE_API_URL ?? 'http://127.0.0.1:8000').replace(/\/$/, '');
@@ -73,7 +74,25 @@ export const migrationsApi = {
     request<{ created: boolean; execution: ExecutionState }>('/executions', 'POST', body, signal),
   execution: (id: string, signal?: AbortSignal) => request<ExecutionState>(`/executions/${encodeURIComponent(id)}`, 'GET', undefined, signal),
   cancelExecution: (id: string) => request<ExecutionState>(`/executions/${encodeURIComponent(id)}/cancel`, 'POST'),
+  /** Both sides of every table to copy: column mapping, stable key, target rows and what blocks it. Reads only. */
+  analyzeTransfer: (body: { sourceSessionId: string; targetSessionId: string; tables: TransferTableRequest[] }, signal?: AbortSignal) =>
+    request<{ tables: TransferTablePlan[]; fingerprint: string }>('/transfer/analyze', 'POST', body, signal),
+  startTransfer: (body: StartTransferRequest, signal?: AbortSignal) =>
+    request<{ created: boolean; execution: { id: string; status: string } }>('/transfers', 'POST', body, signal),
+  transfer: (id: string, signal?: AbortSignal) => request<TransferState>(`/transfers/${encodeURIComponent(id)}`, 'GET', undefined, signal),
+  cancelTransfer: (id: string) => request<TransferState>(`/transfers/${encodeURIComponent(id)}/cancel`, 'POST'),
 };
+
+export interface TransferTableRequest {
+  key: string; source: { schema: string; name: string }; target: { schema: string; name: string };
+  columns: { source: string; target: string }[] | null; estimatedRows: number | null;
+}
+export interface DeferredItem { id: string; key: string; phase: string; label: string; kind: string; statements: string[] }
+export interface StartTransferRequest {
+  key: string; projectId: string; sourceSessionId: string; targetSessionId: string;
+  expected: { source: TargetIdentity; target: TargetIdentity }; tables: TransferTableRequest[]; approvedFingerprint: string;
+  options: TransferOptions; confirmedTruncate: string[]; deferred: DeferredItem[]; resumeOf: string | null;
+}
 
 export interface TargetIdentity { instance: string; database?: string | null }
 export interface ExecuteRequest {

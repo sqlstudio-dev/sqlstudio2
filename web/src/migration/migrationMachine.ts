@@ -39,16 +39,18 @@ import { assign, enqueueActions, fromCallback, fromPromise, setup, type ActorRef
 import { ApiError } from '../api/apiError';
 import { migrationsApi } from '../api/migrationsApi';
 import { sqlApi } from '../api/sqlApi';
-import type { ConvertRequest, ExecuteRequest } from '../api/migrationsApi';
+import type { ConvertRequest, ExecuteRequest, StartTransferRequest, TransferTableRequest } from '../api/migrationsApi';
 import type {
-  Approval, ConversionResult, CreationOptions, Endpoint, ExecutionReference, ExecutionState, PlanPhase, PreflightResult, EndpointRole, IntrospectionResult, JobReference, JobRequest, JobStatus, MigrationMode, MigrationProjectDocument,
+  Approval, ConversionResult, CreationOptions, Endpoint, ExecutionReference, ExecutionState, PlanPhase, PreflightResult, TransferAnalysis,
+  TransferOptions, TransferState, EndpointRole, IntrospectionResult, JobReference, JobRequest, JobStatus, MigrationMode, MigrationProjectDocument,
   NamespaceStrategy, ObjectOverride, Revisions, SchemaListResult, ServerProbe, StepId, StoredStepStatus,
 } from '../models/migration';
 import { FINAL_EXECUTION_STATUSES, FINAL_JOB_STATES } from '../models/migration';
 import type { ConnectionProfile, SqlSession } from '../models/sql';
 import {
   approvalCurrent, approvalProblems, conversionCurrent, conversionInputs, conversionReady, conversionRequest, defaultTargetName, dropsToConfirm,
-  executeRequest, executionFinished, optionsKey, planFingerprint, preflightCurrent, endpointReady, introspectionCurrent, invalidateFrom,
+  executeRequest, executionFinished, optionsKey, planFingerprint, preflightCurrent, transferApprovalCurrent, transferFinished,
+  transferInputs, transferOptionsKey, transferProblems, transferRequest, transferTables, truncateToConfirm, endpointReady, introspectionCurrent, invalidateFrom,
   mappingIssues, mappingsFor, missingRequiredChecks, objectsReady, schemaListCurrent, selectionReady, sourceObjects, withOverride,
 } from './project';
 import { isStepAvailable, LAST_AVAILABLE_STEP, skipReason, STEPS, stepIndex } from './steps';
@@ -76,6 +78,12 @@ export interface MigrationContext {
   executionError: string | null;
   /** Items a requested retry runs, and the execution it retries; set until the backend accepts the start. */
   retry: { only: string[]; of: string } | null;
+  analyzeError: string | null;
+  /** The watched or last loaded transfer, as the backend's journal reports it. */
+  transferState: TransferState | null;
+  transferError: string | null;
+  /** The transfer a requested resume continues; set until the backend accepts the start. */
+  resumeOf: string | null;
   /** How often a watched job's status is read, in milliseconds. */
   pollInterval: number;
 }
@@ -107,6 +115,18 @@ export type MigrationEvent =
   | { type: 'EXEC.PROGRESS'; state: ExecutionState }
   | { type: 'EXEC.FINISHED'; state: ExecutionState }
   | { type: 'EXEC.ERROR'; message: string }
+  | { type: 'SET_TRANSFER_OPTIONS'; patch: Partial<TransferOptions> }
+  | { type: 'SET_TRANSFER_EXCLUDED'; keys: string[]; excluded: boolean }
+  | { type: 'ANALYZE_TRANSFER' }
+  | { type: 'APPROVE_TRANSFER'; truncate: string[] }
+  | { type: 'REVOKE_TRANSFER_APPROVAL' }
+  | { type: 'START_TRANSFER' }
+  | { type: 'RESUME_TRANSFER' }
+  | { type: 'CANCEL_TRANSFER' }
+  | { type: 'TRANSFER.STARTED'; ref: ExecutionReference }
+  | { type: 'TRANSFER.PROGRESS'; state: TransferState }
+  | { type: 'TRANSFER.FINISHED'; state: TransferState }
+  | { type: 'TRANSFER.ERROR'; message: string }
   | { type: 'JOB.STARTED'; step: JobStep; ref: JobReference }
   | { type: 'JOB.PROGRESS'; job: JobStatus }
   | { type: 'JOB.FINISHED'; step: JobStep; job: JobStatus; revisions: Revisions }
@@ -121,6 +141,9 @@ export interface ConvertOutput { result: ConversionResult; inputs: string }
 export interface PreflightInput { sessionId: string; expected: { instance: string; database?: string | null }; phases: PlanPhase[]; fingerprint: string }
 export interface PreflightOutput { fingerprint: string; result: PreflightResult }
 export interface ExecutionInput { start?: ExecuteRequest; resumeId?: string; fingerprint: string; interval: number }
+export interface AnalyzeInput { sourceSessionId: string; targetSessionId: string; tables: TransferTableRequest[]; inputs: string }
+export interface AnalyzeOutput { inputs: string; analysis: TransferAnalysis }
+export interface TransferInput { start?: StartTransferRequest; resumeId?: string; fingerprint: string; interval: number }
 export interface SaveInput { document: MigrationProjectDocument; edits: number }
 export interface SaveOutput { document: MigrationProjectDocument; edits: number }
 
@@ -224,6 +247,43 @@ export const cancelExecutionActor = fromPromise<void, { id: string | undefined }
   if (input.id) await migrationsApi.cancelExecution(input.id);
 });
 
+/** Reads both sides of every table to copy. Nothing is written. */
+export const analyzeTransferActor = fromPromise<AnalyzeOutput, AnalyzeInput>(async ({ input, signal }) => {
+  const result = await migrationsApi.analyzeTransfer({ sourceSessionId: input.sourceSessionId, targetSessionId: input.targetSessionId,
+    tables: input.tables }, signal);
+  return { inputs: input.inputs, analysis: { inputs: input.inputs, analyzedAt: new Date().toISOString(), ...result } };
+});
+
+/** Starts an approved transfer, or resumes watching one, until its journal reports a final status. Stopping only stops watching. */
+export const transferActor = fromCallback<MigrationEvent, TransferInput>(({ sendBack, input }) => {
+  const controller = new AbortController();
+  const { signal } = controller;
+  void (async () => {
+    try {
+      let id = input.resumeId;
+      if (!id) {
+        const started = await migrationsApi.startTransfer(input.start!, signal);
+        id = started.execution.id;
+        sendBack({ type: 'TRANSFER.STARTED', ref: { id, key: input.start!.key, fingerprint: input.fingerprint, startedAt: new Date().toISOString(),
+          status: null, retryOf: input.start!.resumeOf } });
+      }
+      for (;;) {
+        const state = await migrationsApi.transfer(id, signal);
+        if (FINAL_EXECUTION_STATUSES.includes(state.status)) { sendBack({ type: 'TRANSFER.FINISHED', state }); return; }
+        sendBack({ type: 'TRANSFER.PROGRESS', state });
+        await delay(input.interval, signal);
+      }
+    } catch (error) {
+      if (!signal.aborted) sendBack({ type: 'TRANSFER.ERROR', message: message(error, 'The transfer could not be started or read.') });
+    }
+  })();
+  return () => controller.abort();
+});
+
+export const cancelTransferActor = fromPromise<void, { id: string | undefined }>(async ({ input }) => {
+  if (input.id) await migrationsApi.cancelTransfer(input.id);
+});
+
 export const saveProjectActor = fromPromise<SaveOutput, SaveInput>(async ({ input, signal }) => ({
   document: await migrationsApi.save(input.document.project.id, input.document, input.document.project.revision, signal), edits: input.edits,
 }));
@@ -247,6 +307,8 @@ export function stepGate(step: StepId, document: MigrationProjectDocument): bool
     case 'target-options': return document.mode === 'sql-export' ? conversionReady(document) : approvalCurrent(document);
     case 'create-schemas': return document.mode === 'sql-export' ? conversionReady(document) : executionFinished(document);
     case 'create-results': return executionFinished(document);
+    case 'transfer-setup': return transferApprovalCurrent(document);
+    case 'bulk-transfer': return transferFinished(document);
     default: return false;
   }
 }
@@ -377,11 +439,29 @@ export const migrationMachine = setup({
     input: {} as { document: MigrationProjectDocument; pollInterval?: number },
   },
   actors: { connect: connectActor, jobPoller: jobPollerActor, cancelJob: cancelJobActor, saveProject: saveProjectActor, convert: convertActor,
-    preflight: preflightActor, execution: executionActor, cancelExecution: cancelExecutionActor },
+    preflight: preflightActor, execution: executionActor, cancelExecution: cancelExecutionActor, analyzeTransfer: analyzeTransferActor,
+    transfer: transferActor, cancelTransfer: cancelTransferActor },
   guards: {
     canGoNext: ({ context }, params: { step: StepId }) => {
       const next = nextStep(params.step, context.document.mode);
       return Boolean(next && isStepAvailable(next) && stepGate(params.step, context.document));
+    },
+    canGoNextTo: ({ context }, params: { step: StepId; to: StepId }) =>
+      nextStep(params.step, context.document.mode) === params.to && isStepAvailable(params.to) && stepGate(params.step, context.document),
+    dataOnly: ({ context }) => context.document.mode === 'data-only',
+    canAnalyzeTransfer: ({ context }) => transferTables(context.document).length > 0 && liveSource(context) !== null && liveTarget(context) !== null,
+    sameTransferInputs: ({ context }, params: { inputs: string }) => params.inputs === transferInputs(context.document),
+    canApproveTransfer: ({ context, event }) => event.type === 'APPROVE_TRANSFER' && !transferProblems(context.document).length
+      && JSON.stringify([...event.truncate].sort()) === JSON.stringify([...truncateToConfirm(context.document)].sort()),
+    transferPending: ({ context }) => Boolean(context.document.transfer && context.document.transfer.status === null
+      && context.document.transfer.fingerprint === context.document.transferAnalysis?.fingerprint),
+    canStartTransfer: ({ context }) => (context.document.mode === 'schema-and-data' || context.document.mode === 'data-only')
+      && transferApprovalCurrent(context.document) && liveSource(context) !== null && liveTarget(context) !== null,
+    canResumeTransfer: ({ context }) => {
+      const reference = context.document.transfer;
+      return Boolean(reference?.status && ['partially-applied', 'cancelled', 'interrupted', 'failed'].includes(reference.status)
+        && reference.fingerprint === context.document.transferAnalysis?.fingerprint)
+        && transferApprovalCurrent(context.document) && liveSource(context) !== null && liveTarget(context) !== null;
     },
     canGoTo: ({ context, event }, params: { step: StepId }) =>
       event.type === 'GOTO' && event.step === params.step && canReach(params.step, context.document),
@@ -453,6 +533,10 @@ export const migrationMachine = setup({
     setExecutionState: assign({ executionState: (_, params: { state: ExecutionState | null }) => params.state }),
     setExecutionError: assign({ executionError: (_, params: { message: string | null }) => params.message }),
     setRetry: assign({ retry: (_, params: { retry: { only: string[]; of: string } | null }) => params.retry }),
+    setAnalyzeError: assign({ analyzeError: (_, params: { message: string | null }) => params.message }),
+    setTransferState: assign({ transferState: (_, params: { state: TransferState | null }) => params.state }),
+    setTransferError: assign({ transferError: (_, params: { message: string | null }) => params.message }),
+    setResumeOf: assign({ resumeOf: (_, params: { id: string | null }) => params.id }),
   },
 }).createMachine({
   id: 'migration',
@@ -460,7 +544,7 @@ export const migrationMachine = setup({
   context: ({ input }) => ({
     document: input.document, sessions: { source: null, target: null }, connectError: {}, job: null, jobError: null,
     edits: 0, savedEdits: 0, saveQueued: false, saveError: null, convertError: null, preflightError: null, executionState: null, executionError: null,
-    retry: null, pollInterval: input.pollInterval ?? 400,
+    retry: null, analyzeError: null, transferState: null, transferError: null, resumeOf: null, pollInterval: input.pollInterval ?? 400,
   }),
   states: {
     wizard: {
@@ -680,7 +764,11 @@ export const migrationMachine = setup({
         'source-objects': {
           entry: { type: 'commit', params: ({ context }) => ({ document: atStep(context.document, 'source-objects') }) },
           on: {
-            NEXT: { guard: { type: 'canGoNext', params: { step: 'source-objects' } }, target: 'migration', actions: 'requestSave' },
+            NEXT: [
+              // Data only: rows go into existing tables, so the object steps are skipped.
+              { guard: { type: 'canGoNextTo', params: { step: 'source-objects', to: 'transfer-setup' } }, target: 'transfer-setup', actions: 'requestSave' },
+              { guard: { type: 'canGoNextTo', params: { step: 'source-objects', to: 'migration' } }, target: 'migration', actions: 'requestSave' },
+            ],
             BACK: 'reverse-engineer',
             SET_OBJECTS_EXCLUDED: { actions: { type: 'commit', params: ({ context, event }) => {
               const excluded = new Set(context.document.excludedObjects);
@@ -878,7 +966,89 @@ export const migrationMachine = setup({
             // A retry runs only what did not take effect, after the target was checked again, and asks the backend to skip nothing else.
             RETRY_EXECUTION: { guard: 'canRetry', target: '#migration.wizard.create-schemas.watching',
               actions: { type: 'setRetry', params: ({ context, event }) => ({ retry: { only: event.only, of: context.document.execution!.id } }) } },
+            NEXT: { guard: { type: 'canGoNextTo', params: { step: 'create-results', to: 'transfer-setup' } }, target: 'transfer-setup', actions: 'requestSave' },
             BACK: 'create-schemas',
+          },
+        },
+        'transfer-setup': {
+          entry: { type: 'commit', params: ({ context }) => ({ document: atStep(context.document, 'transfer-setup') }) },
+          initial: 'idle',
+          states: {
+            idle: {},
+            analyzing: {
+              invoke: {
+                src: 'analyzeTransfer',
+                input: ({ context }) => ({ sourceSessionId: liveSource(context)!, targetSessionId: liveTarget(context)!,
+                  tables: transferTables(context.document), inputs: transferInputs(context.document) }),
+                onDone: [
+                  { guard: { type: 'sameTransferInputs', params: ({ event }) => ({ inputs: event.output.inputs }) }, target: 'idle', actions: [
+                    { type: 'commit', params: ({ context, event }) => ({ document: { ...context.document, transferAnalysis: event.output.analysis } }) },
+                    { type: 'setAnalyzeError', params: { message: null } }, 'requestSave'] },
+                  { target: 'idle' },
+                ],
+                onError: { target: 'idle', actions: { type: 'setAnalyzeError', params: ({ event }) => ({ message: message(event.error, 'The tables could not be analyzed.') }) } },
+              },
+            },
+          },
+          on: {
+            // An approval was given for the old options or tables; it does not carry over.
+            SET_TRANSFER_OPTIONS: { actions: [{ type: 'commit', params: ({ context, event }) => ({ document: { ...context.document,
+              transferOptions: { ...context.document.transferOptions, ...event.patch }, transferApproval: null } }) }, 'requestSave'] },
+            SET_TRANSFER_EXCLUDED: { actions: [{ type: 'commit', params: ({ context, event }) => {
+              const excluded = new Set(context.document.transferExcluded);
+              for (const key of event.keys) if (event.excluded) excluded.add(key); else excluded.delete(key);
+              return { document: { ...context.document, transferExcluded: [...excluded].sort(), transferApproval: null } };
+            } }, 'requestSave'] },
+            ANALYZE_TRANSFER: { guard: 'canAnalyzeTransfer', target: '.analyzing' },
+            APPROVE_TRANSFER: { guard: 'canApproveTransfer', actions: [{ type: 'commit', params: ({ context, event }) => ({ document: { ...context.document,
+              transferApproval: { fingerprint: context.document.transferAnalysis!.fingerprint, optionsKey: transferOptionsKey(context.document.transferOptions),
+                approvedAt: new Date().toISOString(), truncate: [...event.truncate].sort() } } }) }, 'requestSave'] },
+            REVOKE_TRANSFER_APPROVAL: { actions: [{ type: 'commit', params: ({ context }) => ({ document: { ...context.document, transferApproval: null } }) }, 'requestSave'] },
+            NEXT: { guard: { type: 'canGoNext', params: { step: 'transfer-setup' } }, target: 'bulk-transfer', actions: 'requestSave' },
+            BACK: [{ guard: 'dataOnly', target: 'source-objects' }, { target: 'create-results' }],
+          },
+        },
+        'bulk-transfer': {
+          entry: [{ type: 'commit', params: ({ context }) => ({ document: atStep(context.document, 'bulk-transfer') }) },
+            { type: 'setTransferError', params: { message: null } }],
+          initial: 'checking',
+          states: {
+            checking: {
+              always: [
+                // A transfer that was running when the project closed is watched again; nothing starts on entry.
+                { guard: 'transferPending', target: 'watching' },
+                { target: 'idle' },
+              ],
+            },
+            idle: {},
+            watching: {
+              initial: 'active',
+              invoke: { src: 'transfer', input: ({ context }) => transferInput(context) },
+              states: {
+                active: { on: { CANCEL_TRANSFER: 'cancelling' } },
+                cancelling: { invoke: { src: 'cancelTransfer', input: ({ context }) => ({ id: context.document.transfer?.id }),
+                  onError: { actions: { type: 'setTransferError', params: ({ event }) => ({ message: message(event.error, 'The cancel request failed.') }) } } } },
+              },
+              on: {
+                START_TRANSFER: { actions: [] },
+                RESUME_TRANSFER: { actions: [] },
+                'TRANSFER.STARTED': { actions: [{ type: 'setResumeOf', params: { id: null } },
+                  { type: 'commit', params: ({ context, event }) => ({ document: { ...context.document, transfer: event.ref } }) }, 'requestSave'] },
+                'TRANSFER.PROGRESS': { actions: { type: 'setTransferState', params: ({ event }) => ({ state: event.state }) } },
+                'TRANSFER.FINISHED': { target: 'idle', actions: [{ type: 'setTransferState', params: ({ event }) => ({ state: event.state }) },
+                  { type: 'commit', params: ({ context, event }) => ({ document: transferredDocument(context.document, event.state) }) }, 'requestSave'] },
+                'TRANSFER.ERROR': { target: 'idle', actions: [{ type: 'setResumeOf', params: { id: null } },
+                  { type: 'setTransferError', params: ({ event }) => ({ message: event.message }) }] },
+              },
+            },
+          },
+          on: {
+            START_TRANSFER: { guard: 'canStartTransfer', target: '.watching', actions: { type: 'setTransferError', params: { message: null } } },
+            // Resuming continues after the committed batches of the last run; the backend reconciles an uncertain batch first.
+            RESUME_TRANSFER: { guard: 'canResumeTransfer', target: '.watching', actions: [{ type: 'setTransferError', params: { message: null } },
+              { type: 'setResumeOf', params: ({ context }) => ({ id: context.document.transfer!.id }) }] },
+            NEXT: { guard: { type: 'canGoNext', params: { step: 'bulk-transfer' } } },
+            BACK: 'transfer-setup',
           },
         },
       },
@@ -905,6 +1075,33 @@ export const migrationMachine = setup({
     },
   },
 });
+
+function liveSource(context: MigrationContext): string | null {
+  const session = context.sessions.source;
+  return session && session.connectionId === context.document.source?.connectionId ? session.sessionId : null;
+}
+
+function transferInput(context: MigrationContext): TransferInput {
+  const { document } = context;
+  const fingerprint = document.transferAnalysis!.fingerprint;
+  if (document.transfer && document.transfer.status === null && document.transfer.fingerprint === fingerprint) {
+    return { resumeId: document.transfer.id, fingerprint, interval: context.pollInterval };
+  }
+  return { start: transferRequest(document, { source: liveSource(context)!, target: liveTarget(context)! }, context.resumeOf), fingerprint,
+    interval: context.pollInterval };
+}
+
+/** The project after a transfer finished: its outcome in the history and on the steps. */
+function transferredDocument(document: MigrationProjectDocument, state: TransferState): MigrationProjectDocument {
+  const reference = document.transfer && document.transfer.id === state.id ? document.transfer
+    : { id: state.id, key: state.id, fingerprint: document.transferAnalysis?.fingerprint ?? '', startedAt: state.startedAt ?? '', status: null };
+  const record = { id: state.id, kind: 'transfer', status: state.status, startedAt: state.startedAt ?? reference.startedAt,
+    finishedAt: state.finishedAt ?? new Date().toISOString(), fingerprint: reference.fingerprint, counts: state.counts, retryOf: state.resumeOf ?? null };
+  const outcome: StoredStepStatus = state.status === 'completed' ? 'completed' : state.status === 'completed-with-warnings' ? 'warning' : 'failed';
+  return { ...document, transfer: { ...reference, status: state.status },
+    executions: [...document.executions.filter((item) => item.id !== state.id), record],
+    steps: { ...document.steps, 'transfer-setup': outcome === 'failed' ? document.steps['transfer-setup'] ?? 'completed' : 'completed', 'bulk-transfer': outcome } };
+}
 
 function liveTarget(context: MigrationContext): string | null {
   const session = context.sessions.target;

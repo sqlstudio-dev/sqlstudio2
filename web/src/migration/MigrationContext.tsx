@@ -102,10 +102,12 @@ export function MigrationProvider({ children }: { children: ReactNode }) {
       const { sessions, document } = actor.getSnapshot().context;
       // A running execution uses the target session in the backend: closing the tab must not cut it off.
       const executing = document.execution !== null && document.execution.status === null;
+      const transferring = document.transfer !== null && document.transfer.status === null;
       actor.stop();
       actors.current.delete(id);
       for (const [role, session] of Object.entries(sessions)) {
-        if (session && !(executing && role === 'target')) void sqlApi.closeSession(session.sessionId).catch(() => undefined);
+        // A running transfer checks both servers through their sessions; they stay open while it runs.
+        if (session && !((executing && role === 'target') || transferring)) void sqlApi.closeSession(session.sessionId).catch(() => undefined);
       }
     }
     dispatch({ type: 'closed', id });

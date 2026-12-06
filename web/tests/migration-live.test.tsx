@@ -23,7 +23,7 @@
  */
 
 /**
- * Opt-in live run of migration steps 01-12: the real state machine, its real actors and a running backend.
+ * Opt-in live run of migration steps 01-14: the real state machine, its real actors and a running backend.
  *
  *   MIGRATION_LIVE_API=1 VITE_API_URL=http://127.0.0.1:8000 MIGRATION_LIVE_PASSWORD=... \
  *   MIGRATION_LIVE_PAIRS="mysql-a>mssql-b:shop;mssql-a>mysql-b:dbo" npx vitest run tests/migration-live.test.tsx
@@ -78,7 +78,7 @@ async function dropTestNamespaces(document: MigrationProjectDocument, connection
   }
 }
 
-describe.skipIf(!live)('migration steps 01-12 against a live backend', () => {
+describe.skipIf(!live)('migration steps 01-14 against a live backend', () => {
   for (const pair of pairs) {
     it(`${pair.source} -> ${pair.target}`, async () => {
       const connections = await sqlApi.listConnections();
@@ -91,8 +91,8 @@ describe.skipIf(!live)('migration steps 01-12 against a live backend', () => {
       const actor = createActor(migrationMachine, { input: { document, pollInterval: 100 } }).start();
       const run = Math.random().toString(36).slice(2, 8);
       try {
-        // Schema only: every object, keys and triggers included, is created and verified now.
-        actor.send({ type: 'SET_MODE', mode: 'schema-only' });
+        // Schema and data: objects are created with their keys deferred, rows are copied, then the keys are added.
+        actor.send({ type: 'SET_MODE', mode: 'schema-and-data' });
         actor.send({ type: 'NEXT' });
         for (const role of ['source', 'target'] as const) {
           expect(step(actor)).toBe(role);
@@ -159,15 +159,47 @@ describe.skipIf(!live)('migration steps 01-12 against a live backend', () => {
         const executed = await waitFor(actor, (snapshot) => (snapshot.matches({ wizard: { 'create-schemas': 'idle' } })
           && Boolean(snapshot.context.document.execution?.status)) || Boolean(snapshot.context.executionError), { timeout: TIMEOUT });
         expect(executed.context.executionError).toBeNull();
-        expect(executed.context.document.execution!.status).toBe('completed');
+        expect(executed.context.document.execution!.status).toBe('completed-with-warnings');  // keys and triggers deferred
 
         // 12 Create Target Results: read back from the backend's journal.
         actor.send({ type: 'NEXT' });
         const results = await waitFor(actor, (snapshot) => snapshot.matches({ wizard: { 'create-results': 'idle' } }), { timeout: TIMEOUT });
         const state = results.context.executionState!;
-        expect(state.items.every((item) => item.status === 'succeeded')).toBe(true);
+        expect(state.items.every((item) => item.status === 'succeeded' || item.status === 'deferred')).toBe(true);
         expect(state.verification!.failed).toBe(0);
         expect(state.verification!.passed).toBeGreaterThan(0);
+
+        // 13 Data Transfer Setup: analyze both sides, then approve the copy with checksums.
+        actor.send({ type: 'NEXT' });
+        expect(step(actor)).toBe('transfer-setup');
+        actor.send({ type: 'SET_TRANSFER_OPTIONS', patch: { checksum: true, batchRows: 500 } });
+        actor.send({ type: 'ANALYZE_TRANSFER' });
+        const analyzed = await waitFor(actor, (snapshot) => snapshot.matches({ wizard: { 'transfer-setup': 'idle' } })
+          && Boolean(snapshot.context.document.transferAnalysis || snapshot.context.analyzeError), { timeout: TIMEOUT });
+        expect(analyzed.context.analyzeError).toBeNull();
+        const tables = analyzed.context.document.transferAnalysis!.tables;
+        expect(tables.length).toBeGreaterThan(0);
+        // Tables the target cannot take (a column type the wizard does not copy) are left out, as a user would.
+        const blocked = tables.filter((table) => table.errors.length).map((table) => table.key);
+        if (blocked.length) {
+          actor.send({ type: 'SET_TRANSFER_EXCLUDED', keys: blocked, excluded: true });
+          actor.send({ type: 'ANALYZE_TRANSFER' });
+          await waitFor(actor, (snapshot) => snapshot.matches({ wizard: { 'transfer-setup': 'idle' } }), { timeout: TIMEOUT });
+        }
+        actor.send({ type: 'APPROVE_TRANSFER', truncate: [] });
+        actor.send({ type: 'NEXT' });
+        expect(step(actor)).toBe('bulk-transfer');
+
+        // 14 Bulk Data Transfer: started explicitly; rows, deferred keys and checksums verified.
+        actor.send({ type: 'START_TRANSFER' });
+        const copied = await waitFor(actor, (snapshot) => (snapshot.matches({ wizard: { 'bulk-transfer': 'idle' } })
+          && Boolean(snapshot.context.document.transfer?.status)) || Boolean(snapshot.context.transferError), { timeout: TIMEOUT });
+        expect(copied.context.transferError).toBeNull();
+        const transferred = copied.context.transferState!;
+        expect(['completed', 'completed-with-warnings']).toContain(transferred.status);
+        expect(transferred.tables.every((table) => table.status === 'succeeded')).toBe(true);
+        expect(transferred.tables.flatMap((table) => table.checks).filter((check) => check.status === 'failed')).toEqual([]);
+        expect(transferred.items.every((item) => item.status === 'succeeded')).toBe(true);
         actor.send({ type: 'SAVE' });
         const saved = await waitFor(actor, (snapshot) => snapshot.matches({ persistence: 'idle' })
           && snapshot.context.edits === snapshot.context.savedEdits, { timeout: TIMEOUT });
@@ -177,8 +209,8 @@ describe.skipIf(!live)('migration steps 01-12 against a live backend', () => {
         const reopened = readProject(await migrationsApi.open(document.project.id));
         expect(JSON.stringify(reopened)).not.toContain(password);
         const restored = createActor(migrationMachine, { input: { document: reopened } }).start();
-        expect(restored.getSnapshot().context.document.currentStep).toBe('create-results');
-        expect(restored.getSnapshot().context.document.executions).toHaveLength(1);
+        expect(restored.getSnapshot().context.document.currentStep).toBe('bulk-transfer');
+        expect(restored.getSnapshot().context.document.executions.map((record) => record.kind)).toEqual(['create-target', 'transfer']);
         expect(restored.getSnapshot().context.edits).toBe(0);
         expect(includedObjects(restored.getSnapshot().context.document).length).toBe(includedObjects(saved.context.document).length);
         restored.send({ type: 'GOTO', step: 'reverse-engineer' });

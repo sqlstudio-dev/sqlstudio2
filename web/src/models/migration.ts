@@ -129,7 +129,10 @@ export interface ConvertedObject {
   /** Fingerprint of the generated draft; an edited draft records the one it started from. */
   basis: string | null;
 }
-export interface PlanItem { key: string; label: string; statements: string[]; manual?: boolean; note?: string }
+export interface PlanItem {
+  key: string; label: string; statements: string[]; manual?: boolean; note?: string;
+  kind?: string; routineKind?: string | null; schema?: string; name?: string; dependsOn?: string[]; constraints?: string[];
+}
 export interface PlanPhase { id: 'schemas' | 'sequences' | 'tables' | 'foreign-keys' | 'views' | 'routines' | 'triggers'; label: string; items: PlanItem[] }
 export interface ConversionResult {
   target: { product: string; version: string; dialect: string; live: boolean };
@@ -181,6 +184,32 @@ export interface ExecutionState {
   items: ExecutionItem[]; verification?: { passed: number; failed: number; unavailable: number } | null; retryOf?: string | null;
   progress?: { completed: number; total: number | null; current: string | null }; log?: JobLogEntry[];
 }
+export type RowPolicy = 'fail' | 'append' | 'skip' | 'upsert' | 'truncate';
+export interface TransferOptions {
+  batchRows: number; batchBytes: number; concurrency: number; existingRows: RowPolicy; preserveIdentity: boolean; checksum: boolean; errors: ErrorPolicy;
+}
+export interface TransferColumn { source: string; target: string; sourceType: string | null; targetType: string | null; identity: boolean }
+/** One table's copy as analyzed on both servers (POST /api/migrations/transfer/analyze). */
+export interface TransferTablePlan {
+  key: string; label: string; source: { schema: string; name: string }; target: { schema: string; name: string }; columns: TransferColumn[];
+  keys: string[]; estimatedRows: number | null; targetRows: number | null; dependsOn: string[]; errors: string[]; warnings: string[];
+}
+export interface TransferAnalysis { inputs: string; analyzedAt: string; fingerprint: string; tables: TransferTablePlan[] }
+export interface TransferApproval { fingerprint: string; optionsKey: string; approvedAt: string; truncate: string[] }
+export interface TransferCheck { check: 'rows' | 'checksum' | 'identity'; status: 'passed' | 'failed' | 'skipped' | 'unavailable'; detail: string | null }
+export interface TransferTableState {
+  key: string; label: string; status: 'pending' | 'running' | 'succeeded' | 'failed' | 'skipped' | 'not-run' | 'interrupted'; rows: number; skipped: number;
+  bytes: number; batches: number; estimatedRows: number | null; error: string | null; checks: TransferCheck[]; uncertain: number | null;
+  resumedFrom: unknown; readRows?: number; seconds?: number; consistency: string | null;
+}
+/** A transfer as its backend journal records it. */
+export interface TransferState {
+  id: string; kind: 'transfer'; status: ExecutionStatus; startedAt?: string; finishedAt?: string | null; error?: string | null; resumeOf?: string | null;
+  tables: TransferTableState[]; items: ExecutionItem[]; rows: number; bytes?: number; estimatedRows?: number | null; elapsedMs?: number | null;
+  consistency?: { mode: string; scope: string } | null; verification?: { passed: number; failed: number; skipped: number; unavailable: number } | null;
+  counts: Record<string, number>; progress?: { completed: number; total: number | null; current: string | null }; log?: JobLogEntry[];
+}
+
 /** The execution the project started last; the backend's journal holds its details. */
 export interface ExecutionReference { id: string; key: string; fingerprint: string; startedAt: string; status: ExecutionStatus | null; retryOf?: string | null }
 
@@ -210,6 +239,13 @@ export interface MigrationProjectDocument {
   preflight: PreflightSnapshot | null;
   approval: Approval | null;
   execution: ExecutionReference | null;
+  /** Data transfer (steps 13-14). */
+  transferOptions: TransferOptions;
+  /** Tables left out of the copy, by object key. */
+  transferExcluded: string[];
+  transferAnalysis: TransferAnalysis | null;
+  transferApproval: TransferApproval | null;
+  transfer: ExecutionReference | null;
   jobs: { fetchSchemas?: JobReference; reverseEngineer?: JobReference };
   executions: ExecutionRecord[];
 }

@@ -28,9 +28,9 @@
  * permissions have one definition.
  */
 
-import type { ConvertRequest, EndpointSpec, ExecuteRequest } from '../api/migrationsApi';
+import type { ConvertRequest, DeferredItem, EndpointSpec, ExecuteRequest, StartTransferRequest, TransferTableRequest } from '../api/migrationsApi';
 import type {
-  CreationOptions, Endpoint, ExecutionItem, IntrospectedSchema, MigrationMode, MigrationProjectDocument, NamespaceStrategy, ObjectOverride, SchemaMapping, ServerProbe, StepId,
+  CreationOptions, Endpoint, ExecutionItem, TransferOptions, IntrospectedSchema, MigrationMode, MigrationProjectDocument, NamespaceStrategy, ObjectOverride, SchemaMapping, ServerProbe, StepId,
   StoredStepStatus,
 } from '../models/migration';
 import { STEP_IDS } from '../models/migration';
@@ -46,6 +46,23 @@ const pick = <T extends string>(value: unknown, allowed: readonly T[], fallback:
 const count = (value: unknown) => typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : 0;
 
 export class ProjectFormatError extends Error {}
+
+export const DEFAULT_TRANSFER: TransferOptions = {
+  batchRows: 1000, batchBytes: 8 * 1024 * 1024, concurrency: 1, existingRows: 'fail', preserveIdentity: true, checksum: false, errors: 'stop',
+};
+const bounded = (value: unknown, min: number, max: number, fallback: number) =>
+  typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max ? value : fallback;
+function readTransferOptions(value: unknown): TransferOptions {
+  if (!isRecord(value)) return DEFAULT_TRANSFER;
+  return {
+    batchRows: bounded(value.batchRows, 1, 100_000, DEFAULT_TRANSFER.batchRows),
+    batchBytes: bounded(value.batchBytes, 64 * 1024, 512 * 1024 * 1024, DEFAULT_TRANSFER.batchBytes),
+    concurrency: bounded(value.concurrency, 1, 8, 1),
+    existingRows: pick(value.existingRows, ['fail', 'append', 'skip', 'upsert', 'truncate'] as const, 'fail'),
+    preserveIdentity: value.preserveIdentity !== false, checksum: value.checksum === true,
+    errors: pick(value.errors, ['stop', 'continue'] as const, 'stop'),
+  };
+}
 
 export const DEFAULT_CREATION: CreationOptions = { existing: 'fail', errors: 'stop', verify: true };
 function readCreation(value: unknown): CreationOptions {
@@ -106,6 +123,14 @@ export function readProject(data: unknown): MigrationProjectDocument {
         drops: Array.isArray(data.approval.drops) ? data.approval.drops.filter((key): key is string => typeof key === 'string') : [] } : null,
     execution: isRecord(data.execution) && typeof data.execution.id === 'string' && typeof data.execution.fingerprint === 'string'
       ? data.execution as unknown as MigrationProjectDocument['execution'] : null,
+    transferOptions: readTransferOptions(data.transferOptions),
+    transferExcluded: Array.isArray(data.transferExcluded) ? data.transferExcluded.filter((key): key is string => typeof key === 'string') : [],
+    transferAnalysis: isRecord(data.transferAnalysis) && typeof data.transferAnalysis.inputs === 'string' && Array.isArray(data.transferAnalysis.tables)
+      ? data.transferAnalysis as unknown as MigrationProjectDocument['transferAnalysis'] : null,
+    transferApproval: isRecord(data.transferApproval) && typeof data.transferApproval.fingerprint === 'string'
+      ? { ...data.transferApproval as unknown as NonNullable<MigrationProjectDocument['transferApproval']>,
+        truncate: Array.isArray(data.transferApproval.truncate) ? data.transferApproval.truncate.filter((key): key is string => typeof key === 'string') : [] } : null,
+    transfer: isRecord(data.transfer) && typeof data.transfer.id === 'string' ? data.transfer as unknown as MigrationProjectDocument['transfer'] : null,
     jobs: isRecord(data.jobs) ? data.jobs as MigrationProjectDocument['jobs'] : {},
     executions: Array.isArray(data.executions) ? data.executions as MigrationProjectDocument['executions'] : [],
   };
@@ -392,5 +417,95 @@ export function executeRequest(document: MigrationProjectDocument, sessionId: st
     key: [document.project.id, 'create', approval.fingerprint, approval.approvedAt, attempt].join('/'), projectId: document.project.id, sessionId,
     mode: document.mode, expected: { instance: identity.instance, database: identity.database ?? null }, phases: document.conversion!.result.plan.phases,
     approvedFingerprint: approval.fingerprint, options: document.creation, confirmedDrops: approval.drops, only, retryOf,
+  };
+}
+
+// -- data transfer (steps 13-14) -----------------------------------------------------------------------------------------
+
+/**
+ * The tables to copy, before exclusions. After target creation: the converted tables, with the column mapping the
+ * conversion made (by column id). Data only: the chosen source tables into tables of the same name in the mapped namespace.
+ */
+export function transferCandidates(document: MigrationProjectDocument): TransferTableRequest[] {
+  const sources = new Map((document.introspection?.result.schemas ?? []).flatMap((schema) => schema.tables.map((table) =>
+    [objectKey(schema.name, 'table', table.name), { schema: schema.name, table }] as const)));
+  if (document.mode === 'data-only') {
+    const targets = new Map(document.schemaMappings.filter((mapping) => mapping.selected).map((mapping) => [mapping.source, mapping.target]));
+    return includedObjects(document).filter((item) => item.kind === 'table').map((item) => ({
+      key: item.key, source: { schema: item.schema, name: item.name }, target: { schema: targets.get(item.schema) ?? item.schema, name: item.name },
+      columns: null, estimatedRows: sources.get(item.key)?.table.estimatedRows ?? null,
+    }));
+  }
+  return (document.conversion?.result.objects ?? []).filter((item) => item.kind === 'table' && !item.excluded && !item.blocking && item.draft)
+    .map((item) => {
+      const source = sources.get(item.key);
+      const sourceColumns = new Map(source?.table.definition?.columns.map((column) => [column.id, column.name]) ?? []);
+      const columns = item.draft!.columns.filter((column) => sourceColumns.has(column.id))
+        .map((column) => ({ source: sourceColumns.get(column.id)!, target: column.name }));
+      return { key: item.key, source: { schema: item.schema, name: item.name }, target: { schema: item.targetSchema, name: item.targetName },
+        columns, estimatedRows: source?.table.estimatedRows ?? null };
+    });
+}
+
+export const transferTables = (document: MigrationProjectDocument) =>
+  transferCandidates(document).filter((table) => !document.transferExcluded.includes(table.key));
+
+/** What an analysis depends on; a stored analysis is current only while this is unchanged. */
+export const transferInputs = (document: MigrationProjectDocument) =>
+  JSON.stringify([document.mode, document.revisions.source, document.revisions.target, transferTables(document)]);
+
+export const transferAnalysisCurrent = (document: MigrationProjectDocument) =>
+  Boolean(document.transferAnalysis && document.transferAnalysis.inputs === transferInputs(document));
+
+export const transferOptionsKey = (options: TransferOptions) => JSON.stringify(Object.entries(options).sort());
+
+/** Why the copy cannot be approved now; empty when it can. */
+export function transferProblems(document: MigrationProjectDocument): string[] {
+  if (!transferTables(document).length) return ['Choose at least one table to copy.'];
+  if (!transferAnalysisCurrent(document)) return ['Analyze the tables first.'];
+  const problems: string[] = [];
+  const policy = document.transferOptions.existingRows;
+  for (const table of document.transferAnalysis!.tables) {
+    if (table.errors.length) problems.push(`${table.label}: ${table.errors[0]} Exclude the table or fix it.`);
+    else if (policy === 'fail' && table.targetRows) problems.push(`${table.label} already has ${table.targetRows.toLocaleString()} rows; choose what happens to existing rows.`);
+    else if ((policy === 'skip' || policy === 'upsert') && !table.keys.length) problems.push(`${table.label} has no stable key, which "${policy}" needs.`);
+  }
+  return problems;
+}
+
+export function transferApprovalCurrent(document: MigrationProjectDocument): boolean {
+  const approval = document.transferApproval;
+  return Boolean(approval && approval.fingerprint === document.transferAnalysis?.fingerprint && approval.optionsKey === transferOptionsKey(document.transferOptions)
+    && !transferProblems(document).length);
+}
+
+/** Tables the truncate policy empties: every table being copied, all of them confirmed by name. */
+export const truncateToConfirm = (document: MigrationProjectDocument) =>
+  document.transferOptions.existingRows === 'truncate' ? transferTables(document).map((table) => table.key) : [];
+
+export const transferFinished = (document: MigrationProjectDocument) => Boolean(document.transfer?.status
+  && document.transfer.fingerprint === document.transferAnalysis?.fingerprint);
+
+/** Foreign keys and triggers that target creation deferred until after the copy (schema and data migrations only). */
+export function deferredItems(document: MigrationProjectDocument): DeferredItem[] {
+  if (document.mode !== 'schema-and-data' || !document.conversion) return [];
+  const copied = new Set(transferTables(document).map((table) => table.key));
+  return document.conversion.result.plan.phases.filter((phase) => phase.id === 'foreign-keys' || phase.id === 'triggers')
+    // Keys and triggers of copied tables; triggers written by hand (their own objects) always.
+    .flatMap((phase) => phase.items.filter((item) => copied.has(item.key) || item.kind === 'trigger').map((item) => ({
+      id: `${phase.id}:${item.key}`, key: item.key, phase: phase.id, label: item.label, kind: item.kind ?? 'table', statements: item.statements,
+    })));
+}
+
+/** The request that copies the approved tables; `resumeOf` continues an earlier run from its committed batches. */
+export function transferRequest(document: MigrationProjectDocument, sessions: { source: string; target: string }, resumeOf: string | null): StartTransferRequest {
+  const approval = document.transferApproval!;
+  const identity = (endpoint: Endpoint) => ({ instance: endpoint.probe!.identity.instance, database: endpoint.probe!.identity.database ?? null });
+  const attempt = document.executions.filter((record) => record.kind === 'transfer').length + 1;
+  return {
+    key: [document.project.id, 'transfer', approval.fingerprint, approval.approvedAt, attempt].join('/'), projectId: document.project.id,
+    sourceSessionId: sessions.source, targetSessionId: sessions.target, expected: { source: identity(document.source!), target: identity(document.target!) },
+    tables: transferTables(document), approvedFingerprint: approval.fingerprint, options: document.transferOptions, confirmedTruncate: approval.truncate,
+    deferred: deferredItems(document), resumeOf,
   };
 }

@@ -14,7 +14,7 @@ from starlette.concurrency import run_in_threadpool
 
 from app.database.session import SqlSession
 from app.database.session_manager import SessionManager
-from app.migration import conversion, discovery, execution
+from app.migration import conversion, discovery, execution, transfer
 from app.migration.execution import ExecutionRefused, ExecutionStore
 from app.migration.jobs import FINAL_STATUSES, JobConflict, JobRunner
 from app.migration.projects import ProjectError, ProjectStore
@@ -156,6 +156,76 @@ class ExecuteRequest(BaseModel):
     #: Plan item ids to run (a retry); all items when absent.
     only: list[str] | None = Field(default=None, max_length=100_000)
     retryOf: str | None = Field(default=None, max_length=64)
+
+
+class TableEndpoint(BaseModel):
+    schema_name: str = Field(alias="schema", min_length=1, max_length=512)
+    name: str = Field(min_length=1, max_length=512)
+
+
+class ColumnPair(BaseModel):
+    source: str = Field(min_length=1, max_length=512)
+    target: str = Field(min_length=1, max_length=512)
+
+
+class TransferTable(BaseModel):
+    key: str = Field(min_length=1, max_length=2000)
+    source: TableEndpoint
+    target: TableEndpoint
+    #: Source column → target column; by name when absent.
+    columns: list[ColumnPair] | None = Field(default=None, max_length=4096)
+    estimatedRows: int | None = None
+
+    def plain(self) -> dict[str, Any]:
+        return {"key": self.key, "source": {"schema": self.source.schema_name, "name": self.source.name},
+                "target": {"schema": self.target.schema_name, "name": self.target.name}, "estimatedRows": self.estimatedRows,
+                "columns": [pair.model_dump() for pair in self.columns] if self.columns is not None else None}
+
+
+class AnalyzeRequest(BaseModel):
+    sourceSessionId: str = Field(min_length=1, max_length=64)
+    targetSessionId: str = Field(min_length=1, max_length=64)
+    tables: list[TransferTable] = Field(min_length=1, max_length=20_000)
+
+
+class TransferOptions(BaseModel):
+    batchRows: int = Field(default=1000, ge=1, le=100_000)
+    batchBytes: int = Field(default=8 * 1024 * 1024, ge=64 * 1024, le=512 * 1024 * 1024)
+    concurrency: int = Field(default=1, ge=1, le=8)
+    existingRows: Literal["fail", "append", "skip", "upsert", "truncate"] = "fail"
+    preserveIdentity: bool = True
+    checksum: bool = False
+    errors: Literal["stop", "continue"] = "stop"
+
+
+class Identities(BaseModel):
+    source: TargetIdentity
+    target: TargetIdentity
+
+
+class DeferredItem(BaseModel):
+    id: str = Field(min_length=1, max_length=2100)
+    key: str = Field(max_length=2000)
+    phase: str = Field(max_length=32)
+    label: str = Field(max_length=2000)
+    kind: str = Field(default="table", max_length=32)
+    statements: list[str] = Field(max_length=1000)
+
+
+class StartTransferRequest(BaseModel):
+    key: str = Field(min_length=1, max_length=300)
+    projectId: str = Field(min_length=1, max_length=64)
+    sourceSessionId: str = Field(min_length=1, max_length=64)
+    targetSessionId: str = Field(min_length=1, max_length=64)
+    expected: Identities
+    tables: list[TransferTable] = Field(min_length=1, max_length=20_000)
+    approvedFingerprint: str = Field(min_length=64, max_length=64)
+    options: TransferOptions
+    #: Tables the user confirmed may be emptied (truncate and copy); nothing else is ever emptied.
+    confirmedTruncate: list[str] = Field(default_factory=list, max_length=20_000)
+    #: Foreign keys and triggers deferred by target creation, created after the rows are copied.
+    deferred: list[DeferredItem] = Field(default_factory=list, max_length=20_000)
+    resumeOf: str | None = Field(default=None, max_length=64)
 
 
 def create_migrations_router(store: ProjectStore, sessions: SessionManager, jobs: JobRunner, plugins: PluginRegistry,
@@ -374,6 +444,105 @@ def create_migrations_router(store: ProjectStore, sessions: SessionManager, jobs
             except Exception:  # noqa: BLE001 - the cooperative cancel still stops before the next statement
                 pass
         return await run_in_threadpool(summary, execution_id)
+
+    @router.post("/transfer/analyze")
+    async def analyze_transfer(request: AnalyzeRequest) -> dict[str, Any]:
+        """Both sides of every table: column mapping, stable key, target rows and what blocks the copy. Reads only."""
+        source, target = live_session(request.sourceSessionId), live_session(request.targetSessionId)
+        try:
+            plans = await run_in_threadpool(transfer.analyze, source, target, [table.plain() for table in request.tables])
+        except DesignerUnavailable as error:
+            raise HTTPException(status_code=409 if error.reason == "busy" else 503, detail=str(error)) from error
+        return {"tables": [plan.to_json() for plan in plans], "fingerprint": transfer.plan_fingerprint(plans)}
+
+    transfers: dict[str, tuple[str, transfer.Transfer]] = {}
+
+    def busy(identity: tuple[str, str]) -> bool:
+        for job_id, work in [*running.values(), *transfers.values()]:
+            status = jobs.status(job_id)
+            if not status or status["status"] in FINAL_STATUSES:
+                continue
+            expected = work.expected.get("target", work.expected) if isinstance(work, transfer.Transfer) else work.expected
+            if (str(expected.get("instance", "")).casefold(), str(expected.get("database") or "").casefold()) == identity:
+                return True
+        return False
+
+    @router.post("/transfers", status_code=202)
+    async def start_transfer(request: StartTransferRequest) -> dict[str, Any]:
+        """Copies the rows of the approved tables. Checks both servers and every table again before the first write."""
+        if request.options.existingRows == "truncate":
+            unconfirmed = {table.key for table in request.tables} - set(request.confirmedTruncate)
+            if unconfirmed and not request.resumeOf:
+                raise HTTPException(status_code=409, detail="Truncating every table must be confirmed: " + ", ".join(sorted(unconfirmed)) + ".")
+        if request.resumeOf:
+            try:
+                previous = journals.read(request.resumeOf)
+            except KeyError as error:
+                raise HTTPException(status_code=404, detail="The transfer to resume is unknown.") from error
+            if not previous or previous[0].get("kind") != "transfer" or previous[0].get("fingerprint") != request.approvedFingerprint:
+                raise HTTPException(status_code=409, detail="Only a transfer of the same approved tables can be resumed.")
+            if previous[-1].get("type") != "end":
+                raise HTTPException(status_code=409, detail="That transfer is still running.")
+        source, target = live_session(request.sourceSessionId), live_session(request.targetSessionId)
+        identity = (request.expected.target.instance.casefold(), (request.expected.target.database or "").casefold())
+        with registry_lock:
+            if request.key in by_key:
+                return {"created": False, "execution": {"id": by_key[request.key], "status": "running"}}
+            if busy(identity):
+                raise HTTPException(status_code=409, detail="Another execution is running against this target. Wait for it to finish.")
+            execution_id = str(uuid4())
+            plans = [transfer.TablePlan(key=table.key, source_schema=table.source.schema_name, source_table=table.source.name,
+                                        target_schema=table.target.schema_name, target_table=table.target.name, estimated_rows=table.estimatedRows,
+                                        columns=[transfer.ColumnPlan(pair.source, pair.target, None, None) for pair in table.columns or []])
+                     for table in request.tables]
+            work = transfer.Transfer(execution_id=execution_id, project_id=request.projectId, source=source, target=target, store=journals,
+                                     plans=plans, fingerprint=request.approvedFingerprint,
+                                     expected={"source": request.expected.source.model_dump(), "target": request.expected.target.model_dump()},
+                                     options=request.options.model_dump(), confirmed_truncate=frozenset(request.confirmedTruncate),
+                                     deferred=[item.model_dump() for item in request.deferred], resume_of=request.resumeOf)
+            try:
+                job, _ = jobs.start("transfer", request.key, [source.session_id, target.session_id], work)
+            except JobConflict as error:
+                raise HTTPException(status_code=409, detail=str(error)) from error
+            transfers[execution_id] = (job.id, work)
+            by_key[request.key] = execution_id
+        return {"created": True, "execution": {"id": execution_id, "status": "running"}}
+
+    def transfer_summary(execution_id: str) -> dict[str, Any]:
+        live = transfers.get(execution_id)
+        job = jobs.get(live[0]) if live else None
+        try:
+            records = journals.read(execution_id)
+        except KeyError as error:
+            if job is not None:
+                return {"id": execution_id, "kind": "transfer", "status": job["status"], "tables": [], "items": [], "counts": {}, "rows": 0}
+            raise HTTPException(status_code=404, detail="Unknown transfer.") from error
+        if not records:
+            return {"id": execution_id, "kind": "transfer", "status": "running", "tables": [], "items": [], "counts": {}, "rows": 0}
+        result = transfer.summarize_transfer(records, job["status"] if job and job["status"] not in FINAL_STATUSES else None, job)
+        if job is not None:
+            result["progress"] = job["progress"]
+            result["log"] = job["log"]
+            if job["status"] == "failed" and result["status"] == "running":
+                result["status"], result["error"] = "failed", job["error"]
+        return result
+
+    @router.get("/transfers/{execution_id}")
+    async def transfer_status(execution_id: str) -> dict[str, Any]:
+        """The transfer as its journal records it: per table rows, batches, checkpoints and verification. Works after restarts."""
+        try:
+            return await run_in_threadpool(transfer_summary, execution_id)
+        except (KeyError, ValueError) as error:
+            raise HTTPException(status_code=404, detail="Unknown transfer.") from error
+
+    @router.post("/transfers/{execution_id}/cancel")
+    async def cancel_transfer(execution_id: str) -> dict[str, Any]:
+        """Stops at the next batch; the batch being written is rolled back, committed batches stay and can be resumed."""
+        live = transfers.get(execution_id)
+        if live is None:
+            raise HTTPException(status_code=404, detail="This transfer is not running in this backend.")
+        jobs.cancel(live[0])
+        return await run_in_threadpool(transfer_summary, execution_id)
 
     @router.get("/jobs/{job_id}")
     async def job_status(job_id: str, result: bool = False) -> dict[str, Any]:

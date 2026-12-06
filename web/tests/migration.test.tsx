@@ -33,16 +33,17 @@ import { sqlApi } from '../src/api/sqlApi';
 import { MigrationProjectView } from '../src/components/migration/MigrationProjectView';
 import { WizardSidebar } from '../src/components/wizard/Wizard';
 import type {
-  ConversionResult, ConvertedObject, ExecutionState, IntrospectionResult, JobStatus, MigrationProjectDocument, PreflightResult, SchemaListResult, ServerProbe,
+  ConversionResult, ConvertedObject, ExecutionState, TransferState, TransferTablePlan, IntrospectionResult, JobStatus, MigrationProjectDocument, PreflightResult, SchemaListResult, ServerProbe,
 } from '../src/models/migration';
 import type { ConnectionProfile } from '../src/models/sql';
 import {
   canReach, connectedDocument, migrationMachine, nextStep, type ConnectOutput, type ConvertInput, type ConvertOutput as ConvertOutput2, type ExecutionInput,
-  type MigrationEvent, type PollerInput, type PreflightInput, type PreflightOutput, type SaveInput, type SaveOutput,
+  type MigrationEvent, type PollerInput, type PreflightInput, type PreflightOutput, type SaveInput, type SaveOutput, type AnalyzeInput, type AnalyzeOutput,
+  type TransferInput,
 } from '../src/migration/migrationMachine';
 import {
   conversionCurrent, conversionInputs, conversionRequest, defaultTargetName, includedObjects, invalidateFrom, mappingIssues, missingDependencies,
-  approvalCurrent, objectKey, readProject, ProjectFormatError, retryItems, withOverride,
+  approvalCurrent, optionsKey, transferApprovalCurrent, transferCandidates, transferInputs, objectKey, readProject, ProjectFormatError, retryItems, withOverride,
 } from '../src/migration/project';
 import { skipReason } from '../src/migration/steps';
 
@@ -132,7 +133,9 @@ const job = (overrides: Partial<JobStatus>): JobStatus => ({
 
 /** The machine with every outside effect replaced, and a record of what it asked for. */
 function harness(document: MigrationProjectDocument, options: { saveFails?: boolean; convert?: (input: ConvertInput) => Promise<ConversionResult>;
-  preflight?: PreflightResult } = {}) {
+  preflight?: PreflightResult; analysis?: { tables: TransferTablePlan[]; fingerprint: string } } = {}) {
+  const transfers: { input: TransferInput; sendBack: (event: MigrationEvent) => void; stopped: boolean }[] = [];
+  const transferCancels: (string | undefined)[] = [];
   const pollers: { input: PollerInput; sendBack: (event: MigrationEvent) => void; stopped: boolean }[] = [];
   const conversions: ConvertInput[] = [];
   const runs: { input: ExecutionInput; sendBack: (event: MigrationEvent) => void; stopped: boolean }[] = [];
@@ -159,6 +162,16 @@ function harness(document: MigrationProjectDocument, options: { saveFails?: bool
         return () => { entry.stopped = true; };
       }),
       cancelExecution: fromPromise<void, { id: string | undefined }>(async ({ input }) => { executionCancels.push(input.id); }),
+      analyzeTransfer: fromPromise<AnalyzeOutput, AnalyzeInput>(async ({ input }) => {
+        const result = options.analysis ?? { tables: input.tables.map((table) => tablePlan(table.key)), fingerprint: 'a'.repeat(64) };
+        return { inputs: input.inputs, analysis: { inputs: input.inputs, analyzedAt: '2026-12-01T00:00:00Z', ...result } };
+      }),
+      transfer: fromCallback<MigrationEvent, TransferInput>(({ input, sendBack }) => {
+        const entry = { input, sendBack, stopped: false };
+        transfers.push(entry);
+        return () => { entry.stopped = true; };
+      }),
+      cancelTransfer: fromPromise<void, { id: string | undefined }>(async ({ input }) => { transferCancels.push(input.id); }),
       convert: fromPromise<ConvertOutput2, ConvertInput>(async ({ input }) => {
         conversions.push(input);
         return { result: await (options.convert ?? (async () => conversionResult()))(input), inputs: input.inputs };
@@ -171,7 +184,7 @@ function harness(document: MigrationProjectDocument, options: { saveFails?: bool
     },
   });
   const actor = createActor(machine, { input: { document } }).start();
-  return { actor, pollers, saves, cancels, conversions, runs, executionCancels };
+  return { actor, pollers, saves, cancels, conversions, runs, executionCancels, transfers, transferCancels };
 }
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 const connectBoth = async (actor: ReturnType<typeof harness>['actor']) => {
@@ -607,7 +620,7 @@ describe('migration screens', () => {
     expect(screen.getByText(/shop\.orders → shop\.customers/)).toBeTruthy();
     expect((screen.getByRole('button', { name: 'Next' }) as HTMLButtonElement).disabled).toBe(false);
     const nav = screen.getByRole('navigation', { name: 'Migration task list' });
-    expect(within(nav).getByRole('button', { name: /Data Transfer Setup/ }).getAttribute('title')).toMatch(/not available in this build/);
+    expect(within(nav).getByRole('button', { name: /Migration Report/ }).getAttribute('title')).toMatch(/not available in this build/);
     actor.stop();
   });
 
@@ -796,3 +809,141 @@ describe('target creation (steps 10-12)', () => {
     actor.stop();
   });
 });
+
+// -- data transfer (steps 13-14) -------------------------------------------------------------------------------------
+
+const tablePlan = (key: string, patch: Partial<TransferTablePlan> = {}): TransferTablePlan => ({
+  key, label: `shop.${JSON.parse(key)[2]}`, source: { schema: 'shop', name: JSON.parse(key)[2] }, target: { schema: 'shop', name: JSON.parse(key)[2] },
+  columns: [], keys: ['id'], estimatedRows: 10, targetRows: 0, dependsOn: [], errors: [], warnings: [], ...patch,
+});
+const ordersDraft = { schema: 'shop', name: 'orders', comment: '', options: {}, indexes: [], foreignKeys: [], triggers: [], partitioning: null,
+  columns: [{ id: 'c1', name: 'order_id', typeId: 'int', params: {}, primaryKey: true, notNull: true, unique: false,
+    default: { kind: 'none' as const, value: '' }, comment: '', attributes: {}, computed: null }] };
+/** A project whose target tables were created (step 12 done) and that is ready for the copy at `step`. */
+function created(step: MigrationProjectDocument['currentStep'], patch: Partial<MigrationProjectDocument> = {}): MigrationProjectDocument {
+  // The same servers the harness connects to, so connecting them is not a change of source or target.
+  const base = planned(step, { source: endpoint('src', probe('mysql', 'uuid-src')), ...patch });
+  const objects = [converted('orders', { draft: ordersDraft })];
+  // Steps 10-12 done: the plan was checked, approved and run, so every earlier step's gate passes.
+  return { ...base, conversion: { ...base.conversion!, result: conversionResult(objects) },
+    preflight: { fingerprint: 'f'.repeat(64), result: preflightResult() },
+    approval: { fingerprint: 'f'.repeat(64), optionsKey: optionsKey(base.creation), approvedAt: '2026-12-01T00:00:00Z', drops: [] },
+    execution: { id: 'exec-1', key: 'k', fingerprint: 'f'.repeat(64), startedAt: '', status: 'completed' } };
+}
+const connectBothFor = async (actor: ReturnType<typeof harness>['actor'], step: MigrationProjectDocument['currentStep']) => {
+  await connectTarget(actor, 'source');
+  actor.send({ type: 'CONNECT', role: 'source', connection: connection('src'), password: 'pw' });
+  await settle();
+  actor.send({ type: 'GOTO', step });
+};
+const transferState = (status: TransferState['status']): TransferState => ({
+  id: 'tx-1', kind: 'transfer', status, rows: 10, counts: {}, items: [], startedAt: '2026-12-01T10:00:00Z', finishedAt: '2026-12-01T10:01:00Z',
+  tables: [{ key: ORDERS, label: 'shop.orders', status: status === 'completed' ? 'succeeded' : 'failed', rows: 10, skipped: 0, bytes: 100, batches: 1,
+    estimatedRows: 20, error: null, checks: [{ check: 'rows', status: 'passed', detail: 'source 10, target 10' }], uncertain: null, resumedFrom: null,
+    consistency: null }],
+});
+
+describe('data transfer (steps 13-14)', () => {
+  it('copies converted tables with the conversion\'s column mapping, and data-only tables by name', () => {
+    const document = created('transfer-setup');
+    const [table] = transferCandidates(document);
+    expect(table).toMatchObject({ key: ORDERS, target: { schema: 'shop', name: 'orders' } });
+    // Column c1 is "id" on the source and was renamed "order_id" in the target draft: the copy follows the conversion's ids.
+    expect(table.columns).toEqual([{ source: 'id', target: 'order_id' }]);
+    const dataOnly = { ...readied('source-objects'), mode: 'data-only' as const,
+      schemaMappings: [{ source: 'shop', target: 'archive', selected: true, targetEdited: true }] };
+    expect(transferCandidates(dataOnly).map((item) => `${item.target.schema}.${item.target.name}`)).toEqual(['archive.orders', 'archive.customers']);
+    expect(transferCandidates(dataOnly)[0].columns).toBeNull();
+    const { actor } = harness(dataOnly);
+    actor.send({ type: 'NEXT' });
+    expect(actor.getSnapshot().context.document.currentStep).toBe('transfer-setup');  // the object steps are skipped
+    actor.send({ type: 'BACK' });
+    expect(actor.getSnapshot().context.document.currentStep).toBe('source-objects');
+    actor.stop();
+  });
+
+  it('approves only an analyzed copy whose rows can go where the options say', async () => {
+    const { actor } = harness(created('transfer-setup'), { analysis: { tables: [tablePlan(ORDERS, { targetRows: 5, keys: [] })], fingerprint: 'a'.repeat(64) } });
+    expect(actor.getSnapshot().can({ type: 'ANALYZE_TRANSFER' })).toBe(false);
+    await connectBothFor(actor, 'transfer-setup');
+    actor.send({ type: 'ANALYZE_TRANSFER' });
+    await settle();
+    expect(actor.getSnapshot().context.document.transferAnalysis?.inputs).toBe(transferInputs(actor.getSnapshot().context.document));
+    expect(actor.getSnapshot().can({ type: 'APPROVE_TRANSFER', truncate: [] })).toBe(false);  // 5 rows already there
+    actor.send({ type: 'SET_TRANSFER_OPTIONS', patch: { existingRows: 'skip' } });
+    expect(actor.getSnapshot().can({ type: 'APPROVE_TRANSFER', truncate: [] })).toBe(false);  // skip needs a key
+    actor.send({ type: 'SET_TRANSFER_OPTIONS', patch: { existingRows: 'truncate' } });
+    expect(actor.getSnapshot().can({ type: 'APPROVE_TRANSFER', truncate: [] })).toBe(false);  // every emptied table must be named
+    actor.send({ type: 'APPROVE_TRANSFER', truncate: [ORDERS] });
+    expect(transferApprovalCurrent(actor.getSnapshot().context.document)).toBe(true);
+    expect(actor.getSnapshot().can({ type: 'NEXT' })).toBe(true);
+    actor.send({ type: 'SET_TRANSFER_OPTIONS', patch: { batchRows: 500 } });
+    expect(actor.getSnapshot().context.document.transferApproval).toBeNull();
+    actor.send({ type: 'APPROVE_TRANSFER', truncate: [ORDERS] });
+    actor.send({ type: 'SET_TRANSFER_EXCLUDED', keys: [ORDERS], excluded: true });
+    expect(actor.getSnapshot().context.document.transferApproval).toBeNull();
+    actor.stop();
+  });
+
+  it('never copies on entry, starts once, resumes watching after a reopen, and resumes a stopped copy', async () => {
+    const { actor, transfers, transferCancels } = harness(created('transfer-setup'));
+    await connectBothFor(actor, 'transfer-setup');
+    actor.send({ type: 'ANALYZE_TRANSFER' });
+    await settle();
+    actor.send({ type: 'APPROVE_TRANSFER', truncate: [] });
+    actor.send({ type: 'NEXT' });
+    expect(actor.getSnapshot().context.document.currentStep).toBe('bulk-transfer');
+    expect(transfers).toHaveLength(0);
+    actor.send({ type: 'START_TRANSFER' });
+    actor.send({ type: 'START_TRANSFER' });
+    expect(transfers).toHaveLength(1);
+    const [run] = transfers;
+    expect(run.input.start).toMatchObject({ approvedFingerprint: 'a'.repeat(64), confirmedTruncate: [], resumeOf: null,
+      options: { existingRows: 'fail', batchRows: 1000, concurrency: 1 }, expected: { source: { instance: 'uuid-src' }, target: { instance: 'uuid-tgt' } } });
+    expect(run.input.start!.tables.map((table) => table.key)).toEqual([ORDERS]);
+    run.sendBack({ type: 'TRANSFER.STARTED', ref: { id: 'tx-1', key: run.input.start!.key, fingerprint: 'a'.repeat(64), startedAt: '', status: null } });
+    actor.send({ type: 'CANCEL_TRANSFER' });
+    await settle();
+    expect(transferCancels).toEqual(['tx-1']);
+    const reopened = harness(actor.getSnapshot().context.document);
+    expect(reopened.transfers[0].input).toMatchObject({ resumeId: 'tx-1' });
+    reopened.actor.stop();
+    run.sendBack({ type: 'TRANSFER.FINISHED', state: transferState('partially-applied') });
+    const finished = actor.getSnapshot().context.document;
+    expect(finished.transfer?.status).toBe('partially-applied');
+    expect(finished.executions.map((record) => [record.kind, record.status])).toEqual([['transfer', 'partially-applied']]);
+    actor.send({ type: 'RESUME_TRANSFER' });
+    expect(transfers.at(-1)!.input.start).toMatchObject({ resumeOf: 'tx-1' });
+    actor.stop();
+  });
+
+  it('never copies rows in schema-only or SQL export migrations', () => {
+    expect(skipReason('schema-only', 'transfer-setup')).toMatch(/no rows/);
+    const { actor, transfers } = harness(created('bulk-transfer', { mode: 'schema-only' }));
+    actor.send({ type: 'START_TRANSFER' });
+    expect(transfers).toHaveLength(0);
+    actor.stop();
+  });
+
+  it('asks for the target name before emptying tables, and shows per-table results', async () => {
+    const { actor } = harness(created('transfer-setup', { transferOptions: { ...created('x').transferOptions, existingRows: 'truncate' } }),
+      { analysis: { tables: [tablePlan(ORDERS, { targetRows: 7 })], fingerprint: 'a'.repeat(64) } });
+    await connectBothFor(actor, 'transfer-setup');
+    actor.send({ type: 'ANALYZE_TRANSFER' });
+    await settle();
+    render(<MigrationProjectView actor={actor} onClose={() => undefined} />);
+    fireEvent.click(screen.getByRole('checkbox', { name: /I reviewed the tables/ }));
+    fireEvent.click(screen.getByRole('button', { name: /Approve the copy/ }));
+    expect(screen.getByText(/shop.orders — 7 rows/)).toBeTruthy();
+    fireEvent.change(screen.getByRole('textbox', { name: 'Type uuid-tgt to confirm' }), { target: { value: 'uuid-tgt' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Approve emptying these tables' }));
+    expect(actor.getSnapshot().context.document.transferApproval?.truncate).toEqual([ORDERS]);
+    cleanup();
+    actor.send({ type: 'NEXT' });
+    actor.send({ type: 'START_TRANSFER' });
+    render(<MigrationProjectView actor={actor} onClose={() => undefined} />);
+    expect(screen.getByRole('button', { name: 'Cancel' })).toBeTruthy();
+    actor.stop();
+  });
+});
+

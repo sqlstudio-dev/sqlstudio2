@@ -78,7 +78,7 @@ Each result set offers **Data Grid**, **Time Series**, **Statistics**, and **Vis
 - Sample rate and selected-range summary.
 - Statistics calculated from the selected, aggregated dataset before rendering downsampling.
 
-### Database migration (steps 01–12)
+### Database migration (steps 01–14)
 
 - A **Database Migration** activity-bar item with its own sidebar: new, open, rename, duplicate and delete projects, recent projects and execution history.
 - Projects open in workspace tabs, each with isolated state; projects are versioned JSON files and never contain passwords.
@@ -94,7 +94,9 @@ Each result set offers **Data Grid**, **Time Series**, **Statistics**, and **Vis
 - Target Creation Options (step 10): what happens with existing objects (stop by default, keep and skip, or drop and recreate), stop or continue on errors, and catalog verification; a target check of identity, privileges and existing planned objects; and an explicit approval of exactly this plan and these options. Any edit or option change voids it. Dropping needs a separate confirmation that lists every object and requires typing the target's name.
 - Create Schemas (step 11): runs only when started. The backend checks the target again right before the first write, runs statements one at a time with progress, cancels the running statement on the server, and records every statement in a durable journal. Statements that completed stay applied; nothing is rolled back. Manual SQL is split as the dialect's tools split it (GO batches, DELIMITER). Schema-and-data migrations defer foreign keys and triggers until after the data transfer. SQL script export only saves or copies the script and never executes.
 - Create Target Results (step 12): per object and statement status, duration, errors and verification, read from the journal, and a retry of only what did not take effect after the target is checked again. Executions the backend was running when it stopped are reported as interrupted, with the uncertain statement marked, and are never replayed. Executions are listed in the Migration history.
-- Steps 13–15 (data transfer and the migration report) are not implemented yet; the wizard cannot proceed past Create Target Results.
+- Data Transfer Setup (step 13): the tables to copy, analyzed on both servers: column mapping (the conversion's, or by name in data-only migrations, which validate the existing target tables), stable key, rows already in the target, and what blocks a table. Options: rows and megabytes per batch, tables in parallel, keeping identity values, row checksums, and what happens to existing rows: only into empty tables (default), append, skip existing keys, insert or update, or empty and copy (confirmed by typing the target's name). An explicit approval binds the tables and options.
+- Bulk Data Transfer (step 14): started explicitly. Rows stream from the source in key order inside a read-only snapshot where the engine offers one, and are written in batches bounded by rows and bytes, each its own transaction, keeping NULLs, empty strings, Unicode, binary values, decimals, large integers, dates and times. Progress per table, speed and estimated time; cancelling keeps the committed batches. A stopped or interrupted copy resumes after its committed batches; a batch whose commit is unknown is checked against the target first, and tables without a stable key cannot resume part-way. Foreign keys and triggers deferred by target creation are created after the rows. Verification compares row counts, optional order-independent checksums of every row, and next identity values.
+- The migration report (step 15) is not implemented yet; the wizard cannot proceed past Bulk Data Transfer.
 
 ## Shipped connectors
 
