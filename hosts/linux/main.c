@@ -87,13 +87,22 @@ static gboolean splash_timeout(gpointer user_data) {
     return G_SOURCE_REMOVE;
 }
 
-/* The page's notice that its splash is painted (web/src/host/bridge.ts); accepted only from the trusted page. */
+/* Follows the page's colour theme (web/src/settings/theme.ts): GTK's dark preference and the page background. */
+static void apply_theme(WebKitWebView *web_view, gboolean dark) {
+    g_object_set(gtk_widget_get_settings(GTK_WIDGET(web_view)), "gtk-application-prefer-dark-theme", dark, NULL);
+    GdkRGBA surface = dark ? (GdkRGBA){ 0x1e / 255.0, 0x1e / 255.0, 0x1e / 255.0, 1.0 } : (GdkRGBA){ 1.0, 1.0, 1.0, 1.0 };
+    webkit_web_view_set_background_color(web_view, &surface);
+}
+
+/* The page's notices (web/src/host/bridge.ts): its splash is painted, or its theme changed. Only from the trusted page. */
 static void host_message(WebKitUserContentManager *manager, JSCValue *value, gpointer user_data) {
     (void)manager;
     WebKitWebView *web_view = WEBKIT_WEB_VIEW(user_data);
     if (!is_trusted(webkit_web_view_get_uri(web_view)) || !jsc_value_is_string(value)) return;
     gchar *notice = jsc_value_to_string(value);
     if (!g_strcmp0(notice, "splash-shown")) hide_splash();
+    else if (!g_strcmp0(notice, "theme-dark")) apply_theme(web_view, TRUE);
+    else if (!g_strcmp0(notice, "theme-light")) apply_theme(web_view, FALSE);
     g_free(notice);
 }
 
@@ -154,7 +163,7 @@ static void activate(GtkApplication *application, gpointer user_data) {
     gtk_icon_theme_add_search_path(gtk_icon_theme_get_for_display(gtk_widget_get_display(window)), web_root);
     gtk_window_set_icon_name(GTK_WINDOW(window), APPLICATION_ID);
     gtk_widget_set_size_request(window, SETTINGS_MIN_WIDTH, SETTINGS_MIN_HEIGHT);
-    /* The web app is always dark (web/src/console.css); GTK and the page background match it. */
+    /* The app starts dark; the page reports its colour theme (web/src/settings/theme.ts) and apply_theme follows it. */
     g_object_set(gtk_widget_get_settings(window), "gtk-application-prefer-dark-theme", TRUE, NULL);
 
     WebKitWebView *web_view = WEBKIT_WEB_VIEW(webkit_web_view_new());

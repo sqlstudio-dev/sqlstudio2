@@ -42,43 +42,47 @@ import { parseScript } from '../sql/statements';
 
 // --- look -------------------------------------------------------------------------------------------------------
 
-/** Dark theme matching web/src/console.css (VS Code dark palette). */
+/**
+ * The editor's look, from the --cm-* tokens of web/src/console.css: VS Code Dark+ colours, and Light+ under the light
+ * theme. Switching the theme only changes the tokens, so open editors follow without being reconfigured.
+ */
+const cm = (name: string) => `var(--cm-${name})`;
 const theme = EditorView.theme({
-  '&': { height: '100%', color: '#d4d4d4', backgroundColor: '#1e1e1e' },
-  '.cm-content': { fontFamily: "'IBM Plex Mono', Consolas, monospace", caretColor: '#aeafad' },
+  '&': { height: '100%', color: cm('text'), backgroundColor: cm('background') },
+  '.cm-content': { fontFamily: "'IBM Plex Mono', Consolas, monospace", caretColor: cm('cursor') },
   '.cm-scroller': { fontFamily: "'IBM Plex Mono', Consolas, monospace", lineHeight: '1.6' },
   '&.cm-focused': { outline: 'none' },
-  '&.cm-focused .cm-cursor': { borderLeftColor: '#aeafad' },
-  '&.cm-focused .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection': { backgroundColor: '#264f78' },
-  '.cm-activeLine': { backgroundColor: '#ffffff0a' },
-  '.cm-gutters': { backgroundColor: '#1e1e1e', color: '#858585', border: 'none' },
-  '.cm-activeLineGutter': { backgroundColor: 'transparent', color: '#c6c6c6' },
-  '.cm-matchingBracket, &.cm-focused .cm-matchingBracket': { backgroundColor: '#0064001a', outline: '1px solid #888' },
-  '.cm-nonmatchingBracket': { color: '#f48771' },
-  '.cm-searchMatch': { backgroundColor: '#623315', outline: '1px solid #9e6a03' },
-  '.cm-searchMatch.cm-searchMatch-selected': { backgroundColor: '#515c6a' },
-  '.cm-selectionMatch': { backgroundColor: '#add6ff26' },
-  '.cm-panels': { backgroundColor: '#252526', color: '#cccccc' },
-  '.cm-panels.cm-panels-top': { borderBottom: '1px solid #3f3f46' },
-  '.cm-panel input, .cm-panel button': { color: '#cccccc', backgroundColor: '#3c3c3c', border: '1px solid #3f3f46' },
-  '.cm-tooltip': { backgroundColor: '#252526', border: '1px solid #454545', color: '#cccccc' },
-  '.cm-tooltip-autocomplete > ul > li[aria-selected]': { backgroundColor: '#04395e', color: '#ffffff' },
-  '.cm-completionDetail': { color: '#9d9d9d', fontStyle: 'normal', marginLeft: '1em' },
-  '.cm-highlightSpace': { backgroundImage: 'radial-gradient(circle at 50% 55%, #6a6a6a 11%, transparent 5%)' },
-  '.cm-highlightTab': { backgroundImage: 'none', borderBottom: '1px dotted #6a6a6a' },
-}, { dark: true });
+  '&.cm-focused .cm-cursor, .cm-cursor': { borderLeftColor: cm('cursor') },
+  '&.cm-focused .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection': { backgroundColor: cm('selection') },
+  '.cm-activeLine': { backgroundColor: cm('active-line') },
+  '.cm-gutters': { backgroundColor: cm('background'), color: cm('gutter'), border: 'none' },
+  '.cm-activeLineGutter': { backgroundColor: 'transparent', color: cm('gutter-active') },
+  '.cm-matchingBracket, &.cm-focused .cm-matchingBracket': { backgroundColor: cm('bracket'), outline: `1px solid ${cm('bracket-border')}` },
+  '.cm-nonmatchingBracket': { color: cm('invalid') },
+  '.cm-searchMatch': { backgroundColor: cm('search'), outline: `1px solid ${cm('search-border')}` },
+  '.cm-searchMatch.cm-searchMatch-selected': { backgroundColor: cm('search-selected') },
+  '.cm-selectionMatch': { backgroundColor: cm('selection-match') },
+  '.cm-panels': { backgroundColor: cm('panel'), color: cm('panel-text') },
+  '.cm-panels.cm-panels-top': { borderBottom: `1px solid ${cm('border')}` },
+  '.cm-panel input, .cm-panel button, .cm-textfield, .cm-button': { color: cm('panel-text'), backgroundColor: cm('input'), backgroundImage: 'none', border: `1px solid ${cm('border')}` },
+  '.cm-tooltip': { backgroundColor: cm('panel'), border: `1px solid ${cm('tooltip-border')}`, color: cm('panel-text') },
+  '.cm-tooltip-autocomplete > ul > li[aria-selected]': { backgroundColor: cm('completion-selected'), color: cm('completion-selected-text') },
+  '.cm-completionDetail': { color: cm('detail'), fontStyle: 'normal', marginLeft: '1em' },
+  '.cm-highlightSpace': { backgroundImage: `radial-gradient(circle at 50% 55%, ${cm('whitespace')} 11%, transparent 5%)` },
+  '.cm-highlightTab': { backgroundImage: 'none', borderBottom: `1px dotted ${cm('whitespace')}` },
+});
 
 const highlightStyle = HighlightStyle.define([
-  { tag: [tags.keyword, tags.operatorKeyword, tags.modifier], color: '#569cd6' },
-  { tag: [tags.bool, tags.null, tags.atom], color: '#569cd6' },
-  { tag: [tags.string, tags.special(tags.string)], color: '#ce9178' },
-  { tag: [tags.number], color: '#b5cea8' },
-  { tag: [tags.lineComment, tags.blockComment, tags.comment], color: '#6a9955', fontStyle: 'italic' },
-  { tag: [tags.typeName, tags.standard(tags.name)], color: '#4ec9b0' },
-  { tag: [tags.function(tags.variableName), tags.standard(tags.variableName)], color: '#dcdcaa' },
-  { tag: [tags.special(tags.name), tags.quote], color: '#9cdcfe' },
-  { tag: [tags.operator, tags.punctuation, tags.bracket], color: '#d4d4d4' },
-  { tag: tags.invalid, color: '#f48771' },
+  { tag: [tags.keyword, tags.operatorKeyword, tags.modifier], color: cm('keyword') },
+  { tag: [tags.bool, tags.null, tags.atom], color: cm('keyword') },
+  { tag: [tags.string, tags.special(tags.string)], color: cm('string') },
+  { tag: [tags.number], color: cm('number') },
+  { tag: [tags.lineComment, tags.blockComment, tags.comment], color: cm('comment'), fontStyle: 'italic' },
+  { tag: [tags.typeName, tags.standard(tags.name)], color: cm('type') },
+  { tag: [tags.function(tags.variableName), tags.standard(tags.variableName)], color: cm('function') },
+  { tag: [tags.special(tags.name), tags.quote], color: cm('name') },
+  { tag: [tags.operator, tags.punctuation, tags.bracket], color: cm('operator') },
+  { tag: tags.invalid, color: cm('invalid') },
 ]);
 
 // --- diagnostics ------------------------------------------------------------------------------------------------

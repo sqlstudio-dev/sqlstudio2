@@ -29,6 +29,8 @@ import AppKit
 final class HostSettings: NSObject, NSWindowDelegate {
     static let defaultSize = NSSize(width: 1120, height: 760)
     static let surface = NSColor(srgbRed: 0x1e / 255, green: 0x1e / 255, blue: 0x1e / 255, alpha: 1)
+    /// The page's background in its light theme.
+    static let lightSurface = NSColor.white
     private static let reachableWidth: CGFloat = 120
     private static let titleHeight: CGFloat = 28
     private static let maxFileSize = 1024 * 1024

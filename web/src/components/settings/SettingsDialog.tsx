@@ -85,6 +85,10 @@ function SettingsField({ field, value, problem, onChange }: { field: Field; valu
     <div className="settings-control">
       {field.kind === 'boolean'
         ? <input {...described} type="checkbox" checked={value === true} onChange={event => onChange(event.target.checked)} />
+        : field.kind === 'choice'
+        ? <select {...described} value={typeof value === 'string' ? value : ''} onChange={event => onChange(event.target.value)}>
+            {field.options.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
+          </select>
         : <><input {...described} type="number" min={field.min} max={field.max} step={field.step} value={typeof value === 'number' || typeof value === 'string' ? value : ''}
             // Text that is not yet a number stays in the draft, so it can be corrected.
             onChange={event => onChange(event.target.value.trim() === '' || Number.isNaN(Number(event.target.value)) ? event.target.value : Number(event.target.value))} />

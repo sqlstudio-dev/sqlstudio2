@@ -44,7 +44,12 @@ function remove(key: string): void {
 
 // --- editor preferences ---------------------------------------------------------------------------------------
 
+/** The colour theme: fixed, or following the operating system's light/dark setting. */
+export type ThemePreference = 'dark' | 'light' | 'system';
+export const THEME_PREFERENCES: readonly ThemePreference[] = ['dark', 'light', 'system'];
+
 export interface EditorSettings {
+  theme: ThemePreference;
   wordWrap: boolean;
   minimap: boolean;
   fontSize: number;
@@ -56,7 +61,7 @@ export interface EditorSettings {
   /** Database Modeling: whether a model view opens showing relationship names. */
   relationshipNames: boolean;
 }
-export const defaultEditorSettings: EditorSettings = { wordWrap: false, minimap: false, fontSize: 13, showWhitespace: false, previewLimit: DEFAULT_PREVIEW_LIMIT,
+export const defaultEditorSettings: EditorSettings = { theme: 'dark', wordWrap: false, minimap: false, fontSize: 13, showWhitespace: false, previewLimit: DEFAULT_PREVIEW_LIMIT,
   snapToGrid: false, relationshipNames: false };
 export const FONT_SIZES = { min: 10, max: 24 } as const;
 const SETTINGS_KEY = 'endless.editor.settings';
@@ -66,6 +71,7 @@ function sanitize(value: Partial<EditorSettings> | null): EditorSettings {
   const integer = (number: unknown, min: number, max: number, fallback: number) =>
     typeof number === 'number' && Number.isFinite(number) ? Math.min(max, Math.max(min, Math.round(number))) : fallback;
   return {
+    theme: THEME_PREFERENCES.includes(settings.theme) ? settings.theme : defaultEditorSettings.theme,
     wordWrap: settings.wordWrap === true, minimap: settings.minimap === true, showWhitespace: settings.showWhitespace === true,
     snapToGrid: settings.snapToGrid === true, relationshipNames: settings.relationshipNames === true,
     fontSize: integer(settings.fontSize, FONT_SIZES.min, FONT_SIZES.max, defaultEditorSettings.fontSize),
@@ -88,8 +94,9 @@ export function updateEditorSettings(patch: Partial<EditorSettings>): void {
 /** Forgets the in-memory copy so the next read comes from storage; for tests. */
 export function reloadEditorSettings(): void { settings = null; }
 
-const subscribeSettings = (listener: () => void) => { settingsListeners.add(listener); return () => { settingsListeners.delete(listener); }; };
-export const useEditorSettings = (): EditorSettings => useSyncExternalStore(subscribeSettings, getEditorSettings);
+/** Calls `listener` after each settings change, in subscription order; returns the unsubscribe function. */
+export const subscribeEditorSettings = (listener: () => void) => { settingsListeners.add(listener); return () => { settingsListeners.delete(listener); }; };
+export const useEditorSettings = (): EditorSettings => useSyncExternalStore(subscribeEditorSettings, getEditorSettings);
 
 // --- query documents, per saved connection ------------------------------------------------------------------------
 

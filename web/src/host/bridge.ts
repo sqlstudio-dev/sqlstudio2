@@ -26,7 +26,7 @@
  * One-way notices from the page to the native desktop host (WebView2 on Windows, WKWebView on macOS, WebKitGTK on
  * Linux). In a browser there is no host and nothing is sent. The hosts accept these only from the trusted app page.
  */
-type HostNotice = 'splash-shown';
+type HostNotice = 'splash-shown' | 'theme-dark' | 'theme-light';
 
 interface HostWindow {
   chrome?: { webview?: { postMessage(message: string): void } };
@@ -39,6 +39,6 @@ export function notifyHost(notice: HostNotice): void {
     if (host.webkit?.messageHandlers?.endlessHost) host.webkit.messageHandlers.endlessHost.postMessage(notice);
     else host.chrome?.webview?.postMessage(`endless.host:${notice}`);
   } catch {
-    // A notice is only a hint for the host's own splash, which also has a fallback timeout.
+    // Notices are hints: the host's splash has a fallback timeout, and its frame keeps its last theme.
   }
 }

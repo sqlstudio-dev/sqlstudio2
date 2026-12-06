@@ -28,8 +28,12 @@ import 'uplot/dist/uPlot.min.css';
 import type { ChartType, NaiveTimezone, TimeSeries } from '../../timeseries/model';
 import { formatNumber } from '../../timeseries/statistics';
 import { formatTimestamp } from '../../timeseries/timestamps';
+import { useTheme, type Theme } from '../../settings/theme';
 
-export const SERIES_COLORS = ['#4fc1ff', '#ce9178', '#b5cea8', '#c586c0', '#dcdcaa', '#9cdcfe', '#f48771', '#6a9955', '#d7ba7d', '#569cd6'];
+const DARK_SERIES = ['#4fc1ff', '#ce9178', '#b5cea8', '#c586c0', '#dcdcaa', '#9cdcfe', '#f48771', '#6a9955', '#d7ba7d', '#569cd6'];
+const LIGHT_SERIES = ['#0070c1', '#a31515', '#098658', '#af00db', '#795e26', '#267f99', '#cd3131', '#008000', '#8a6100', '#0000ff'];
+/** Series colours that read on the theme's background; the same index is the same series in both. */
+export const seriesColors = (theme: Theme): readonly string[] => theme === 'light' ? LIGHT_SERIES : DARK_SERIES;
 
 export interface TimeSeriesChartHandle { exportPng: () => string | null; resetZoom: () => void }
 export interface TimeSeriesChartProps {
@@ -91,7 +95,9 @@ export function TimeSeriesChart({ ref, series, chartType, rightAxis, hiddenSerie
   const plot = useRef<uPlot | null>(null);
   const data = useMemo(() => alignSeries(series), [series]);
   const hiddenKey = hiddenSeries.join('|'); const rightKey = rightAxis.join('|');
-  const structure = useMemo(() => series.map((item) => item.key).join('|') + '::' + chartType + '::' + rightKey + '::' + timeAxis + '::' + timezone, [series, chartType, rightKey, timeAxis, timezone]);
+  // The chart takes its colours when it is built, so a theme change rebuilds it.
+  const theme = useTheme();
+  const structure = useMemo(() => series.map((item) => item.key).join('|') + '::' + chartType + '::' + rightKey + '::' + timeAxis + '::' + timezone + '::' + theme, [series, chartType, rightKey, timeAxis, timezone, theme]);
 
   useImperativeHandle(ref, () => ({
     exportPng: () => plot.current ? plot.current.ctx.canvas.toDataURL('image/png') : null,
@@ -109,7 +115,8 @@ export function TimeSeriesChart({ ref, series, chartType, rightAxis, hiddenSerie
     const seriesOptions: Series[] = [
       { label: xLabel ?? (timeAxis ? 'time' : 'value'), value: (_u, raw) => raw === null || raw === undefined ? '—' : timeAxis ? formatTimestamp(raw, timezone, true) : formatNumber(raw) },
       ...series.map((item, index): Series => {
-        const color = SERIES_COLORS[index % SERIES_COLORS.length];
+        const palette = seriesColors(theme);
+        const color = palette[index % palette.length];
         const base: Series = { label: item.label, stroke: color, width: 1.5, scale: rightAxis.includes(item.column) ? 'y2' : 'y', show: !hiddenSeries.includes(item.key),
           spanGaps: false, value: (_u, raw) => formatNumber(raw as number | null) };
         if (chartType === 'area') return { ...base, fill: color + '33' };

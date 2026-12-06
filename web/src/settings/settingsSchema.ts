@@ -4,16 +4,20 @@ import { defaultEditorSettings, FONT_SIZES, type EditorSettings } from '../edito
  * The settings the Settings dialog edits. One list of fields drives its categories, controls, validation and defaults,
  * so a setting exists in all of them or in none. Values are stored by editor/persistence.ts.
  */
-export const CATEGORIES = ['SQL Editor', 'Database Modeling'] as const;
+export const CATEGORIES = ['SQL Editor', 'Database Modeling', 'Appearance'] as const;
 export type Category = typeof CATEGORIES[number];
 export type SettingKey = keyof EditorSettings;
 
 type Kind =
   | { kind: 'boolean' }
+  | { kind: 'choice'; options: readonly { value: string; label: string }[] }
   | { kind: 'number'; min: number; max: number; step: number; unit?: string };
 export type Field = Kind & { key: SettingKey; category: Category; label: string; help?: string };
 
 export const FIELDS: readonly Field[] = [
+  { key: 'theme', category: 'Appearance', label: 'Color theme', kind: 'choice',
+    options: [{ value: 'dark', label: 'Dark' }, { value: 'light', label: 'Light' }, { value: 'system', label: 'Same as the system' }],
+    help: 'Also in the View menu.' },
   { key: 'fontSize', category: 'SQL Editor', label: 'Font size', kind: 'number', min: FONT_SIZES.min, max: FONT_SIZES.max, step: 1, unit: 'px' },
   { key: 'wordWrap', category: 'SQL Editor', label: 'Word wrap', kind: 'boolean' },
   { key: 'minimap', category: 'SQL Editor', label: 'Minimap', kind: 'boolean' },
@@ -32,6 +36,7 @@ export const DEFAULTS: Values = Object.fromEntries(FIELDS.map(field => [field.ke
 /** Why a draft value cannot be saved, or null. A number field may hold typed text until it is corrected. */
 export function fieldProblem(field: Field, value: unknown): string | null {
   if (field.kind === 'boolean') return typeof value === 'boolean' ? null : 'Choose on or off.';
+  if (field.kind === 'choice') return field.options.some(option => option.value === value) ? null : 'Choose one of the options.';
   if (typeof value !== 'number' || !Number.isFinite(value)) return 'Enter a number.';
   if (!Number.isInteger(value)) return 'Enter a whole number.';
   if (value < field.min || value > field.max) return `Enter a number from ${field.min.toLocaleString()} to ${field.max.toLocaleString()}.`;

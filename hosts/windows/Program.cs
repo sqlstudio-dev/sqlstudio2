@@ -48,8 +48,10 @@ internal static class Program
 internal sealed partial class MainForm : Form
 {
     private const string PackagedHost = "appassets.example";
-    // The web app is always dark (web/src/console.css); the native frame matches it so nothing flashes white.
+    // The page's background in its dark and light themes (web/src/console.css). The app starts dark; the page then
+    // reports its theme and the native frame follows, so nothing flashes in the other colour.
     private static readonly Color Surface = Color.FromArgb(0x1e, 0x1e, 0x1e);
+    private static readonly Color LightSurface = Color.White;
 
     private readonly WebView2 _webView = new() { Dock = DockStyle.Fill, DefaultBackgroundColor = Surface };
     // The start-up splash, shown natively until the page paints its own identical splash (web/src/components/ui/SplashScreen.tsx).
@@ -150,9 +152,24 @@ internal sealed partial class MainForm : Form
     protected override void OnHandleCreated(EventArgs e)
     {
         base.OnHandleCreated(e);
-        // DWMWA_USE_IMMERSIVE_DARK_MODE: a dark caption and buttons to match the page.
-        var enabled = 1;
+        UseDarkCaption(true);
+    }
+
+    // DWMWA_USE_IMMERSIVE_DARK_MODE: a dark or light caption and buttons to match the page.
+    private void UseDarkCaption(bool dark)
+    {
+        var enabled = dark ? 1 : 0;
         _ = DwmSetWindowAttribute(Handle, 20, ref enabled, sizeof(int));
+    }
+
+    /// <summary>Follows the page's colour theme (web/src/settings/theme.ts): caption, window and web view background.</summary>
+    private void ApplyTheme(bool dark)
+    {
+        var surface = dark ? Surface : LightSurface;
+        UseDarkCaption(dark);
+        BackColor = surface;
+        _webView.DefaultBackgroundColor = surface;
+        if (!_splash.IsDisposed) _splash.BackColor = surface;
     }
 
     private async void LoadWebPageAsync(object? sender, EventArgs e)
@@ -189,6 +206,11 @@ internal sealed partial class MainForm : Form
                 if (text == "endless.host:splash-shown")
                 {
                     HideSplash();
+                    return;
+                }
+                if (text is "endless.host:theme-dark" or "endless.host:theme-light")
+                {
+                    ApplyTheme(text == "endless.host:theme-dark");
                     return;
                 }
                 const string channel = "endless.assistant:";

@@ -57,7 +57,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             return
         }
         trustedPage = pageURL
-        // The web app is always dark (web/src/console.css); the window and the page background match it.
+        // The app starts dark; the page reports its colour theme (web/src/settings/theme.ts) and the window follows.
         NSApp.appearance = NSAppearance(named: .darkAqua)
 
         let root = ProcessInfo.processInfo.environment["ENDLESS_CONTROL_WEB_ROOT"].map { URL(fileURLWithPath: $0) }
@@ -130,11 +130,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         splash = nil
     }
 
-    /// The page's notice that its splash is painted (web/src/host/bridge.ts); accepted only from the trusted page.
+    /// Follows the page's colour theme: window appearance, window and page background.
+    private func applyTheme(dark: Bool) {
+        let surface = dark ? HostSettings.surface : HostSettings.lightSurface
+        NSApp.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+        window?.backgroundColor = surface
+        webView?.underPageBackgroundColor = surface
+    }
+
+    /// The page's notices (web/src/host/bridge.ts): its splash is painted, or its theme changed. Only from the trusted page.
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
         guard message.name == "endlessHost", message.frameInfo.isMainFrame, isTrusted(message.frameInfo.request.url),
-              message.body as? String == "splash-shown" else { return }
-        hideSplash()
+              let notice = message.body as? String else { return }
+        switch notice {
+        case "splash-shown": hideSplash()
+        case "theme-dark": applyTheme(dark: true)
+        case "theme-light": applyTheme(dark: false)
+        default: break
+        }
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { hideSplash() }

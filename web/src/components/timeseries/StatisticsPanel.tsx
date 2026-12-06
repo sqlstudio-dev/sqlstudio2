@@ -27,13 +27,15 @@ import type { NaiveTimezone, TimeSeriesDataset } from '../../timeseries/model';
 import { formatNumber, seriesStatistics } from '../../timeseries/statistics';
 import { formatDuration, formatTimestamp } from '../../timeseries/timestamps';
 import type { LiveStatus } from '../../timeseries/useLiveQuery';
-import { SERIES_COLORS } from './TimeSeriesChart';
+import { seriesColors } from './TimeSeriesChart';
+import { useTheme } from '../../settings/theme';
 
 interface StatisticsPanelProps { dataset: TimeSeriesDataset; timezone: NaiveTimezone; status: LiveStatus; lastUpdated: number | null; hiddenSeries: string[] }
 
 /** Per-series statistics for the selected range plus KPI cards with the latest measurement. */
 export function StatisticsPanel({ dataset, timezone, status, lastUpdated, hiddenSeries }: StatisticsPanelProps) {
-  const stats = useMemo(() => dataset.series.map((series, index) => ({ ...seriesStatistics(series), color: SERIES_COLORS[index % SERIES_COLORS.length], hidden: hiddenSeries.includes(series.key) })), [dataset, hiddenSeries]);
+  const theme = useTheme();
+  const stats = useMemo(() => { const palette = seriesColors(theme); return dataset.series.map((series, index) => ({ ...seriesStatistics(series), color: palette[index % palette.length], hidden: hiddenSeries.includes(series.key) })); }, [dataset, hiddenSeries, theme]);
   const samples = stats.reduce((sum, item) => sum + item.count, 0);
   if (stats.length === 0) return <div className="empty-result">No samples in the selected range.</div>;
   return <div className="ts-statistics">

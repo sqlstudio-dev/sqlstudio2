@@ -35,7 +35,7 @@ import { SplashScreen, useStarting } from './components/ui/SplashScreen';
 import { ModelingIcon } from './components/modeling/ModelingIcon';
 import { WorkspaceTabs, MANAGEMENT_TAB, panelElementId, tabElementId } from './components/workspace/WorkspaceTabs';
 import { WorkspaceView } from './components/workspace/WorkspaceView';
-import { updateEditorSettings, useEditorSettings } from './editor/persistence';
+import { updateEditorSettings, useEditorSettings, type ThemePreference } from './editor/persistence';
 import { useConnections } from './hooks/useConnections';
 import { useWorkspaceActions, useWorkspaceTabs } from './hooks/useWorkspaces';
 import { tabLabels } from './models/workspace';
@@ -61,7 +61,9 @@ const MENUS: readonly Menu[] = [
     { label: 'Database Migration', command: 'show-migration' },
     { label: 'Agents', command: 'toggle-agents', check: true }, 'separator',
     { label: 'Word Wrap', command: 'word-wrap', check: true }, { label: 'Minimap', command: 'minimap', check: true },
-    { label: 'Show Whitespace', command: 'show-whitespace', check: true },
+    { label: 'Show Whitespace', command: 'show-whitespace', check: true }, 'separator',
+    { label: 'Dark Theme', command: 'theme-dark', check: true }, { label: 'Light Theme', command: 'theme-light', check: true },
+    { label: 'System Theme', command: 'theme-system', check: true },
   ] },
 ];
 const storedArea = (): Area => {
@@ -123,6 +125,8 @@ export default function App() {
     const openModel = area === 'modeling' ? model : undefined;
     const toggle = (key: 'wordWrap' | 'minimap' | 'showWhitespace') =>
       ({ enabled: true, checked: editorSettings[key], run: () => updateEditorSettings({ [key]: !editorSettings[key] }) });
+    const theme = (preference: ThemePreference) =>
+      ({ enabled: true, checked: editorSettings.theme === preference, run: () => updateEditorSettings({ theme: preference }) });
     return {
       'new-query': { enabled: Boolean(queryWorkspace), run: () => { queryWorkspace?.openDocument(); } },
       'save-model': { enabled: Boolean(openModel && isModelDirty(openModel)), run: () => {
@@ -134,6 +138,7 @@ export default function App() {
       'show-migration': { enabled: true, run: () => setArea('migration') },
       'toggle-agents': { enabled: true, checked: agents === 'shown', run: () => setAgents(agents === 'shown' ? 'hidden' : 'shown') },
       'word-wrap': toggle('wordWrap'), minimap: toggle('minimap'), 'show-whitespace': toggle('showWhitespace'),
+      'theme-dark': theme('dark'), 'theme-light': theme('light'), 'theme-system': theme('system'),
     };
   }, [area, active, session, model, modeling.actions, workspaces, agents, editorSettings]);
   const showConnections = () => { if (area === 'connections') workspaces.showManagement(); else setArea('connections'); };
