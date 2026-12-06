@@ -38,7 +38,7 @@ function Test-DevServer {
         $response = Invoke-WebRequest -Uri $devUrl -TimeoutSec 2
     }
     catch { return $false }
-    if ($response.Content -notmatch '/@vite/client' -or $response.Content -notmatch 'SQL Notebook \| Endless Control') {
+    if ($response.Content -notmatch '/@vite/client' -or $response.Content -notmatch 'SQL Notebook \| Workbench\.X') {
         throw "Port $devPort is serving another application. Stop that server before starting this notebook."
     }
     return $true

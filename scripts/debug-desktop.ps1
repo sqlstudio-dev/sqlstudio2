@@ -22,7 +22,7 @@
 # 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
 
 
-# Steps of the VS Code "Endless Control: debug desktop" compound (.vscode/launch.json): prepare the build, then wait
+# Steps of the VS Code "Workbench.X: debug desktop" compound (.vscode/launch.json): prepare the build, then wait
 # for each process the next debugger needs. Windows only, like the WebView2 attach it serves.
 [CmdletBinding()]
 param(
@@ -48,7 +48,7 @@ function Test-Port([int] $Port) {
 
 function Test-Vite {
     $page = Invoke-WebRequest -Uri $viteUrl -TimeoutSec 2
-    return $page.Content -match '/@vite/client' -and $page.Content -match 'SQL Notebook \| Endless Control'
+    return $page.Content -match '/@vite/client' -and $page.Content -match 'SQL Notebook \| Workbench\.X'
 }
 
 function Test-Backend { (Invoke-RestMethod -Uri "$apiUrl/api/health" -TimeoutSec 2).status -eq 'ok' }

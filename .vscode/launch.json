@@ -59,7 +59,7 @@
   ],
   "compounds": [
     {
-      "name": "Endless Control: debug desktop (native + web + backend)",
+      "name": "Workbench.X: debug desktop (native + web + backend)",
       "configurations": [
         "Backend: FastAPI (debugpy)",
         "Web: Vite server",

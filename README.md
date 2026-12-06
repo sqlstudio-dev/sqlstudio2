@@ -22,7 +22,7 @@ along with this program; if not, write to the Free Software Foundation, Inc.,
 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
 -->
 
-# Endless Control
+# Workbench.X
 
 A shared React interface hosted in native desktop windows on Windows, macOS, and Linux. The frontend is built once; each host loads the static `web/dist` output with its platform's webview.
 
@@ -171,7 +171,7 @@ All three hosts behave the same way:
 
 ### Debug the desktop app in VS Code (Windows)
 
-Open `ext/endless.editor` as the VS Code folder, install the recommended extensions (C#, Python, Python Debugger), and start **Endless Control: debug desktop (native + web + backend)** from Run and Debug (F5). It creates `backend/.venv` if needed, builds the Windows host in Debug, then starts and attaches to:
+Open `ext/endless.editor` as the VS Code folder, install the recommended extensions (C#, Python, Python Debugger), and start **Workbench.X: debug desktop (native + web + backend)** from Run and Debug (F5). It creates `backend/.venv` if needed, builds the Windows host in Debug, then starts and attaches to:
 
 - the FastAPI backend under debugpy (port 8000),
 - the Vite dev server (port 5173),

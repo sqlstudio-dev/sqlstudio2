@@ -76,7 +76,7 @@ async def lifespan(_: FastAPI):
     session_manager.close_all()
 
 
-app = FastAPI(title="Endless Control SQL API", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="Workbench.X SQL API", version="1.0.0", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173",
                                                 "http://localhost:5174", "http://127.0.0.1:5174", "https://appassets.example"],
                    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"], allow_headers=["Content-Type"])

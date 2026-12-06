@@ -38,8 +38,10 @@ TSQL_PARAMETERS, TSQL_ROWS = 2000, 1000
 _FIXED = {"char", "nchar", "binary"}
 _UNWRITABLE = {"rowversion"}
 #: Types whose values cannot be copied as client values between these drivers.
-_UNSUPPORTED = {"geometry", "geography", "hierarchyid", "sql_variant", "point", "linestring", "polygon", "multipoint",
-                "multilinestring", "multipolygon", "geometrycollection", "vector"}
+_UNSUPPORTED = {"hierarchyid", "sql_variant", "vector"}
+#: Spatial types: copied as WKB with their SRID and rebuilt by the target's own function.
+_MYSQL_SPATIAL = {"geometry", "point", "linestring", "polygon", "multipoint", "multilinestring", "multipolygon", "geometrycollection"}
+_SPATIAL = _MYSQL_SPATIAL | {"geography"}
 _CATEGORIES = {
     "integer": {"tinyint", "smallint", "mediumint", "int", "bigint", "year", "bit", "boolean"},
     "number": {"decimal", "numeric", "float", "double", "real", "money", "smallmoney"},
@@ -55,6 +57,25 @@ def _category(type_id: str | None) -> str | None:
 
 
 # -- values --------------------------------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Spatial:
+    """A spatial value in transit: well-known binary and its spatial reference id. ``wkb`` is ``None`` for NULL."""
+
+    wkb: bytes | None
+    srid: int
+
+
+def spatial_problem(source_type: str | None, target_type: str | None) -> str | None:
+    """Why a spatial column cannot be copied into another, or ``None`` when it can (or neither side is spatial)."""
+    if source_type not in _SPATIAL and target_type not in _SPATIAL:
+        return None
+    if source_type not in _SPATIAL or target_type not in _SPATIAL:
+        return f"{(source_type or '?').upper()} values cannot go into a {(target_type or '?').upper()} column."
+    if (source_type == "geography") != (target_type == "geography"):
+        return "GEOGRAPHY values can only be copied into GEOGRAPHY columns (SQL Server to SQL Server)."
+    return None
 
 
 class ValueProblem(ValueError):
@@ -100,6 +121,8 @@ def value_size(value: Any) -> int:
     """Approximate bytes a value takes in a batch, so batches are bounded by size as well as rows."""
     if value is None:
         return 1
+    if isinstance(value, Spatial):
+        return len(value.wkb or b"") + 16
     if isinstance(value, (bytes, bytearray)):
         return len(value) + 8
     if isinstance(value, str):
@@ -111,6 +134,8 @@ def canonical(value: Any, fixed: bool, source_type: str | None) -> str:
     """One text form per value across drivers and dialects, for checksums: equal values give equal text."""
     if value is None:
         return "\x00N"
+    if isinstance(value, Spatial):
+        return "\x00N" if value.wkb is None else f"g{value.srid}:{bytes(value.wkb).hex()}"
     if isinstance(value, bytearray):
         value = bytes(value)
     if isinstance(value, bytes) and source_type == "bit":
@@ -207,10 +232,65 @@ def decode_key(values: list[Any]) -> tuple[Any, ...]:
 
 
 class Sql:
-    """Statements for one dialect. Identifiers are quoted with the dialect's rules; values are always parameters."""
+    """Statements for one dialect. Identifiers are quoted with the dialect's rules; values are always parameters.
 
-    def __init__(self, dialect: str) -> None:
+    ``spatial`` names the spatial columns (column → ``geometry`` or ``geography``): they are read as WKB plus SRID and
+    written back through the dialect's constructor. ``long_lat`` makes MySQL 8 use longitude-latitude axis order, as
+    SQL Server does, when values cross between the dialects.
+    """
+
+    def __init__(self, dialect: str, spatial: dict[str, str] | None = None, long_lat: bool = False) -> None:
         self.dialect = dialect
+        self.spatial = spatial or {}
+        self.long_lat = long_lat
+
+    def read(self, column: str) -> str:
+        quoted = self.quote(column)
+        if column not in self.spatial:
+            return quoted
+        if self.dialect == "tsql":
+            return f"{quoted}.STAsBinary(), {quoted}.STSrid"
+        option = ", 'axis-order=long-lat'" if self.long_lat else ""
+        return f"ST_AsBinary({quoted}{option}), ST_SRID({quoted})"
+
+    def placeholder(self, column: str) -> str:
+        if column not in self.spatial:
+            return "%s"
+        if self.dialect == "tsql":
+            return f"{self.spatial[column]}::STGeomFromWKB(%s, %s)"
+        option = ", 'axis-order=long-lat'" if self.long_lat else ""
+        return f"ST_GeomFromWKB(%s, %s{option})"
+
+    def layout(self, columns: list[str]) -> list[int]:
+        """How many selected values make up each column (two for a spatial column)."""
+        return [2 if column in self.spatial else 1 for column in columns]
+
+    @staticmethod
+    def fold(row: tuple[Any, ...], layout: list[int]) -> tuple[Any, ...]:
+        """A fetched row with each spatial column's (WKB, SRID) pair as one :class:`Spatial` value."""
+        if all(width == 1 for width in layout):
+            return tuple(row)
+        values, index = [], 0
+        for width in layout:
+            if width == 1:
+                values.append(row[index])
+            else:
+                wkb, srid = row[index], row[index + 1]
+                values.append(None if wkb is None else Spatial(bytes(wkb), int(srid or 0)))
+            index += width
+        return tuple(values)
+
+    def flatten(self, columns: list[str], row: tuple[Any, ...]) -> list[Any]:
+        params: list[Any] = []
+        for column, value in zip(columns, row):
+            if column not in self.spatial:
+                params.append(value)
+                continue
+            wkb = value.wkb if isinstance(value, Spatial) else None
+            if wkb is not None and self.dialect == "tsql":
+                wkb = bytearray(wkb)
+            params.extend((wkb, value.srid if isinstance(value, Spatial) else 0))
+        return params
 
     def quote(self, name: str) -> str:
         quoted = "`" + name.replace("`", "``") + "`" if self.dialect == "mysql" else "[" + name.replace("]", "]]") + "]"
@@ -237,7 +317,7 @@ class Sql:
         return tuple(params)
 
     def select(self, schema: str, table: str, columns: list[str], keys: list[str], resume: tuple[Any, ...] | None) -> tuple[str, tuple[Any, ...]]:
-        sql = f"SELECT {', '.join(self.quote(column) for column in columns)} FROM {self.table(schema, table)}"
+        sql = f"SELECT {', '.join(self.read(column) for column in columns)} FROM {self.table(schema, table)}"
         params: tuple[Any, ...] = ()
         if resume is not None and keys:
             sql += f" WHERE {self.after(keys, len(keys))}"
@@ -261,19 +341,28 @@ class Sql:
         """``(sql, params)`` pairs inserting ``rows``; ``upsert_keys`` updates rows whose key exists instead."""
         target = self.table(schema, table)
         names = ", ".join(self.quote(column) for column in columns)
-        placeholders = "(" + ", ".join(["%s"] * len(columns)) + ")"
+        placeholders = "(" + ", ".join(self.placeholder(column) for column in columns) + ")"
+        width = sum(self.layout(columns))
         if self.dialect == "mysql":
-            sql = f"INSERT INTO {target} ({names}) VALUES {placeholders}"
+            duplicate = ""
             if upsert_keys is not None:
                 updates = [column for column in columns if column not in upsert_keys] or upsert_keys[:1]
-                sql += " ON DUPLICATE KEY UPDATE " + ", ".join(f"{self.quote(column)} = VALUES({self.quote(column)})" for column in updates)
-            return [("many", (sql, rows))]
-        per_statement = max(1, min(TSQL_ROWS, TSQL_PARAMETERS // max(len(columns), 1)))
+                duplicate = " ON DUPLICATE KEY UPDATE " + ", ".join(f"{self.quote(column)} = VALUES({self.quote(column)})" for column in updates)
+            if not self.spatial:
+                return [("many", (f"INSERT INTO {target} ({names}) VALUES {placeholders}{duplicate}", rows))]
+            # PyMySQL only batches plain %s rows itself; rows with constructors are written as multi-row statements here.
+            statements = []
+            for start in range(0, len(rows), 500):
+                chunk = rows[start:start + 500]
+                params = tuple(value for row in chunk for value in self.flatten(columns, row))
+                statements.append(("one", (f"INSERT INTO {target} ({names}) VALUES {', '.join([placeholders] * len(chunk))}{duplicate}", params)))
+            return statements
+        per_statement = max(1, min(TSQL_ROWS, TSQL_PARAMETERS // max(width, 1)))
         statements = []
         for start in range(0, len(rows), per_statement):
             chunk = rows[start:start + per_statement]
             values = ", ".join([placeholders] * len(chunk))
-            params = tuple(value for row in chunk for value in row)
+            params = tuple(value for row in chunk for value in self.flatten(columns, row))
             if upsert_keys is None:
                 statements.append(("one", (f"INSERT INTO {target} ({names}) VALUES {values}", params)))
                 continue
@@ -440,10 +529,12 @@ def _map_columns(plan: TablePlan, source: TableDraft, target: TableDraft, mappin
             continue
         if source_column.computed is not None:
             plan.warnings.append(f"{source_column.name} is computed on the source; its values are copied as data.")
-        for column in (source_column, target_column):
-            if column.type_id in _UNSUPPORTED:
-                plan.errors.append(f"{column.name}: {column.type_id.upper()} values cannot be copied by the wizard. Exclude the table, or "
-                                   "remove the column from the target.")
+        unsupported = next((column.type_id for column in (source_column, target_column) if column.type_id in _UNSUPPORTED), None)
+        if unsupported:
+            plan.errors.append(f"{source_column.name}: {unsupported.upper()} values cannot be copied by the wizard. Exclude the table, or "
+                               "remove the column from the target.")
+        elif problem := spatial_problem(source_column.type_id, target_column.type_id):
+            plan.errors.append(f"{source_column.name}: {problem}")
         a, b = _category(source_column.type_id), _category(target_column.type_id)
         if a and b and a != b and not {a, b} <= {"integer", "number"} and b != "text":
             plan.warnings.append(f"{source_column.name}: {source_column.type_id} values go into {target_column.type_id}; check the conversion.")
@@ -590,9 +681,25 @@ class Transfer:
 
     # -- one table ---------------------------------------------------------------------------------------------------
 
+    def spatial_sql(self, plan: TablePlan) -> tuple[Sql, Sql]:
+        """(target writer, source reader) that carry the plan's spatial columns as WKB plus SRID."""
+        kind = lambda type_id: "geography" if type_id == "geography" else "geometry"  # noqa: E731
+        cross = self.source_dialect != self.target_dialect
+        written = {column.target: kind(column.target_type) for column in plan.columns if column.target_type in _SPATIAL}
+        read = {column.source: kind(column.source_type) for column in plan.columns if column.source_type in _SPATIAL}
+        return (Sql(self.target_dialect, written, cross and self.mysql8(self.target)),
+                Sql(self.source_dialect, read, cross and self.mysql8(self.source)))
+
+    @staticmethod
+    def mysql8(session: SqlSession) -> bool:
+        """MySQL 8 knows geographic axis order (latitude first for SRID 4326); MariaDB and MySQL 5.7 do not."""
+        if session.plugin.sql_dialect != "mysql":
+            return False
+        _, context = session_designer(session, execution.LOCK_TIMEOUT_SECONDS)
+        return context.product == "MySQL" and context.version >= (8,)
+
     def run_table(self, control: JobControl, plan: TablePlan, source: Any, resume: Resume, policy: str) -> dict[str, Any]:
-        sql = Sql(self.target_dialect)
-        reader = Sql(self.source_dialect)
+        sql, reader = self.spatial_sql(plan)
         target = self.open(self.target)
         hashes = MultisetHash() if self.options.get("checksum") else None
         try:
@@ -616,6 +723,7 @@ class Transfer:
                 self.execute(target, f"SET IDENTITY_INSERT {sql.table(plan.target_schema, plan.target_table)} ON")
             select, params = reader.select(plan.source_schema, plan.source_table, columns, keys_source,
                                            checkpoint if plan.keys else None)
+            layout = reader.layout(columns)
             batch_rows = int(self.options.get("batchRows", 1000))
             batch_bytes = int(self.options.get("batchBytes", 8 * 1024 * 1024))
             cursor = source.cursor()
@@ -631,7 +739,8 @@ class Transfer:
                     if self.halt.is_set():
                         raise ExecutionRefused("Stopped because another table failed; committed batches stay and can be resumed.")
                     fetched = cursor.fetchmany(batch_rows)
-                    for row in fetched:
+                    for raw in fetched:
+                        row = Sql.fold(raw, layout)
                         rows_read += 1
                         last_source_key = tuple(row[p] for p in key_positions)
                         try:
@@ -1066,15 +1175,18 @@ class Transfer:
             cursor.close()
 
     def target_checksum(self, connection: Any, plan: TablePlan) -> str:
-        sql = Sql(self.target_dialect)
+        sql, _ = self.spatial_sql(plan)
         written = [column for column in plan.columns if self.options.get("preserveIdentity", True) or not column.identity]
-        statement, _ = sql.select(plan.target_schema, plan.target_table, [column.target for column in written], [], None)
+        names = [column.target for column in written]
+        statement, _ = sql.select(plan.target_schema, plan.target_table, names, [], None)
+        layout = sql.layout(names)
         hashes = MultisetHash()
         cursor = connection.cursor()
         try:
             cursor.execute(statement.replace("%%", "%"))
             while rows := cursor.fetchmany(1000):
-                for row in rows:
+                for raw in rows:
+                    row = Sql.fold(raw, layout)
                     hashes.add(canonical(value, column.source_type in _FIXED or column.target_type in _FIXED, column.source_type)
                                for value, column in zip(row, written))
         finally:

@@ -29,9 +29,11 @@ along with this program; if not, write to the Free Software Foundation, Inc.,
     <UseWindowsForms>true</UseWindowsForms>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
+    <ApplicationIcon>../resources/SqlStudio.ico</ApplicationIcon>
   </PropertyGroup>
 
   <ItemGroup>
+    <EmbeddedResource Include="../resources/SqlStudio.ico" LogicalName="SqlStudio.ico" />
     <Content Include="../../backend/assistant_helper.py" Link="backend/assistant_helper.py" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="../../backend/assistant_codex.py" Link="backend/assistant_codex.py" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="../../backend/assistant_models.py" Link="backend/assistant_models.py" CopyToOutputDirectory="PreserveNewest" />

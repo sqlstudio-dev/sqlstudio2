@@ -26,9 +26,13 @@ import AppKit
 import WebKit
 
 @main
-final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
     private var window: NSWindow?
     private var webView: WKWebView?
+    // The start-up splash over the web view, shown until the page paints its own identical splash.
+    private var splash: NSImageView?
+    // The page's splash: 574 x 339 points, centered (web/src/components/ui/SplashScreen.tsx).
+    private static let splashSize = NSSize(width: 574, height: 339)
     private let settings = HostSettings()
     private var assistant: AssistantBridge?
     // The page the window shows. Only it (or files beside it) may be shown; anything else goes to the browser or nowhere.
@@ -61,8 +65,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         let bridge = AssistantBridge(script: root.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("backend/assistant_helper.py"),
                                      trusted: { [weak self] url in self?.isTrusted(url) == true })
         assistant = bridge
+        // The icon and the splash ship beside index.html (web/public).
+        if let icon = NSImage(contentsOf: root.appendingPathComponent("com.endlesscontrol.desktop.png")) {
+            NSApp.applicationIconImage = icon
+        }
         let config = WKWebViewConfiguration()
         config.userContentController.addScriptMessageHandler(bridge, contentWorld: .page, name: "endlessAssistant")
+        config.userContentController.add(self, contentWorld: .page, name: "endlessHost")
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = self
         webView.uiDelegate = self
@@ -75,12 +84,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             backing: .buffered,
             defer: false
         )
-        window.title = "Endless Control"
+        window.title = "Workbench.X"
         window.minSize = NSSize(width: 720, height: 520)
         window.backgroundColor = HostSettings.surface
         window.isReleasedWhenClosed = false
         window.center()
-        window.contentView = webView
+        let content = NSView(frame: NSRect(origin: .zero, size: HostSettings.defaultSize))
+        webView.frame = content.bounds
+        webView.autoresizingMask = [.width, .height]
+        content.addSubview(webView)
+        if let image = NSImage(contentsOf: root.appendingPathComponent("splash@2x.png")) {
+            image.size = Self.splashSize  // the @2x image at its point size: sharp on Retina displays
+            let view = NSImageView(image: image)
+            view.imageScaling = .scaleProportionallyUpOrDown
+            view.frame = NSRect(x: (content.bounds.width - Self.splashSize.width) / 2, y: (content.bounds.height - Self.splashSize.height) / 2,
+                                width: Self.splashSize.width, height: Self.splashSize.height)
+            view.autoresizingMask = [.minXMargin, .maxXMargin, .minYMargin, .maxYMargin]
+            content.addSubview(view)
+            splash = view
+            DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in self?.hideSplash() }
+        }
+        window.contentView = content
         self.window = window
         NotificationCenter.default.addObserver(self, selector: #selector(windowClosing),
                                                name: NSWindow.willCloseNotification, object: window)
@@ -97,6 +121,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     }
 
     @objc private func windowClosing(_ notification: Notification) { assistant?.stop() }
+
+    // --- start-up splash ---
+
+    /// Removes the native splash: the page shows its own now, or it never will (navigation failed, fallback timeout).
+    private func hideSplash() {
+        splash?.removeFromSuperview()
+        splash = nil
+    }
+
+    /// The page's notice that its splash is painted (web/src/host/bridge.ts); accepted only from the trusted page.
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.name == "endlessHost", message.frameInfo.isMainFrame, isTrusted(message.frameInfo.request.url),
+              message.body as? String == "splash-shown" else { return }
+        hideSplash()
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { hideSplash() }
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { hideSplash() }
     func applicationWillTerminate(_ notification: Notification) { assistant?.stop(); settings.flush() }
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) { assistant?.stop() }
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { assistant?.stop() }

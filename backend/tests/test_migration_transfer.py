@@ -36,8 +36,8 @@ from app.migration import transfer
 from app.migration.execution import ExecutionStore
 from app.migration.jobs import JobRunner
 from app.migration.projects import ProjectStore
-from app.migration.transfer import (ColumnPlan, MultisetHash, Sql, TablePlan, ValueProblem, adapt, canonical, decode_key, encode_key,
-                                    plan_fingerprint, resume_state, stable_key, summarize_transfer)
+from app.migration.transfer import (ColumnPlan, MultisetHash, Spatial, Sql, TablePlan, ValueProblem, adapt, canonical, decode_key, encode_key,
+                                    plan_fingerprint, resume_state, spatial_problem, stable_key, summarize_transfer)
 from app.plugins.loader import load_plugins
 from app.plugins.table_designer import ColumnDraft, Computed, DefaultValue, IndexColumn, IndexDraft, TableDraft
 
@@ -159,6 +159,39 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(plan_fingerprint([plan]), plan_fingerprint([moved]))
         changed = TablePlan("k", "s", "t", "s", "t", [ColumnPlan("a", "b", "int", "int")], [("a", "b")])
         self.assertNotEqual(plan_fingerprint([plan]), plan_fingerprint([changed]))
+
+
+class SpatialTests(unittest.TestCase):
+    def test_spatial_values_travel_as_wkb_and_srid(self):
+        mysql = Sql("mysql", {"shape": "geometry"}, long_lat=True)
+        statement, _ = mysql.select("s", "t", ["id", "shape"], ["id"], None)
+        self.assertEqual(statement, "SELECT `id`, ST_AsBinary(`shape`, 'axis-order=long-lat'), ST_SRID(`shape`) FROM `s`.`t` ORDER BY `id`")
+        self.assertEqual(mysql.layout(["id", "shape"]), [1, 2])
+        self.assertEqual(Sql.fold((1, b"", 4326), [1, 2]), (1, Spatial(b"", 4326)))
+        self.assertEqual(Sql.fold((2, None, None), [1, 2]), (2, None))
+        [(kind, (insert, params))] = mysql.insert("s", "t", ["id", "shape"], [(1, Spatial(b"", 4326)), (2, None)], None, None)
+        self.assertEqual(kind, "one")
+        self.assertIn("VALUES (%s, ST_GeomFromWKB(%s, %s, 'axis-order=long-lat')), (%s, ST_GeomFromWKB(%s, %s, 'axis-order=long-lat'))", insert)
+        self.assertEqual(params, (1, b"", 4326, 2, None, 0))
+        tsql = Sql("tsql", {"Spot": "geography"})
+        self.assertEqual(tsql.select("s", "t", ["Spot"], [], None)[0], "SELECT [Spot].STAsBinary(), [Spot].STSrid FROM [s].[t]")
+        [(_, (insert, params))] = tsql.insert("s", "t", ["Spot"], [(Spatial(b"", 4326),)], None, None)
+        self.assertIn("geography::STGeomFromWKB(%s, %s)", insert)
+        self.assertEqual(params, (bytearray(b""), 4326))
+        self.assertEqual(canonical(Spatial(b"", 0), False, None), "g0:0102")
+
+    def test_which_spatial_columns_can_be_copied(self):
+        self.assertIsNone(spatial_problem("point", "geometry"))
+        self.assertIsNone(spatial_problem("geography", "geography"))
+        self.assertIsNone(spatial_problem("int", "int"))
+        self.assertIn("only be copied into GEOGRAPHY", spatial_problem("geography", "geometry"))
+        self.assertIn("cannot go into", spatial_problem("geometry", "varbinary"))
+
+    def test_a_column_is_reported_once(self):
+        plan = TablePlan("k", "s", "t", "s", "t")
+        transfer._map_columns(plan, draft(columns=(ColumnDraft("c1", "id", "int"), ColumnDraft("c2", "kind", "sql_variant"))),
+                              draft(columns=(ColumnDraft("c1", "id", "int"), ColumnDraft("c2", "kind", "sql_variant"))), None)
+        self.assertEqual(plan.errors, ["kind: SQL_VARIANT values cannot be copied by the wizard. Exclude the table, or remove the column from the target."])
 
 
 class JournalTests(unittest.TestCase):

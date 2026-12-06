@@ -273,7 +273,7 @@ def _my_year(column: ColumnDraft, capabilities: Capabilities) -> TypeResult:
 
 @rule("mysql", "tsql", "geometry", "point", "linestring", "polygon", "multipoint", "multilinestring", "multipolygon", "geometrycollection")
 def _my_spatial(column: ColumnDraft, capabilities: Capabilities) -> TypeResult:
-    return TypeResult("geometry").note("Spatial values are converted through WKT; SRIDs and axis order need review.", review=True)
+    return TypeResult("geometry").note("Spatial values are copied as WKB with their SRID; geographic SRIDs (such as 4326) are planar GEOMETRY on the target, so review distance and area calculations.", review=True)
 
 
 # -- SQL Server → MySQL ------------------------------------------------------------------------------------------------
@@ -426,4 +426,4 @@ def _ms_json(column: ColumnDraft, capabilities: Capabilities) -> TypeResult:
 
 @rule("tsql", "mysql", "geometry")
 def _ms_geometry(column: ColumnDraft, capabilities: Capabilities) -> TypeResult:
-    return TypeResult("geometry").note("Spatial values are converted through WKT; SRIDs and axis order need review.", review=True)
+    return TypeResult("geometry").note("Spatial values are copied as WKB with their SRID; geographic SRIDs (such as 4326) are planar GEOMETRY on the target, so review distance and area calculations.", review=True)

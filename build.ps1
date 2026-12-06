@@ -23,7 +23,7 @@
 
 <#
 .SYNOPSIS
-Build Endless Control: the React frontend, the Python backend environment and the native host.
+Build Workbench.X: the React frontend, the Python backend environment and the native host.
 .EXAMPLE
 pwsh ./build.ps1 -Help
 .EXAMPLE
@@ -66,7 +66,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 function Show-Usage {
-    Write-Host 'Endless Control build' -ForegroundColor Cyan
+    Write-Host 'Workbench.X build' -ForegroundColor Cyan
     Write-Host 'Usage:' -ForegroundColor Yellow
     Write-Host '  pwsh ./build.ps1 [-Target All|React|Native|Backend|Test|Stop] [-Platform Auto|Windows|macOS|Linux]'
     Write-Host '                   [-Configuration Debug|Release] [-InstallDependencies] [-Start]'

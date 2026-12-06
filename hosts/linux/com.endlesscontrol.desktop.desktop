@@ -1,8 +1,9 @@
 [Desktop Entry]
 Type=Application
-Name=Endless Control
+Name=Workbench.X
 Comment=SQL notebook and database console
 Exec=endless-control
 Terminal=false
 Categories=Development;Database;
 StartupNotify=true
+Icon=com.endlesscontrol.desktop

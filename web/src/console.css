@@ -1062,3 +1062,13 @@ button.editor-tab { padding-right:14px; }
 .migration-transfer-options .migration-inline, .migration-transfer-options p { grid-column:1 / -1; }
 .status-running { color:var(--wizard-run); }
 .status-interrupted { color:var(--wizard-fail); border-color:var(--wizard-fail); }
+
+/* Start-up splash: the product image over the blurred, inert application (components/ui/SplashScreen.tsx, index.html). */
+.splash { position:fixed; inset:0; z-index:1000; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:14px;
+  background:rgba(30,30,30,.35); opacity:1; transition:opacity .28s ease; }
+.splash.leaving { opacity:0; pointer-events:none; }
+.splash-image { width:min(574px, 86vw); height:auto; border-radius:6px; box-shadow:0 18px 60px rgba(0,0,0,.55); }
+.splash-status { min-height:16px; margin:0; color:#d4d4d4; font:12px var(--font-sans); text-shadow:0 1px 3px #000; }
+.app-frame.app-starting { filter:blur(8px) saturate(.8); pointer-events:none; user-select:none; }
+.app-frame { transition:filter .28s ease; }
+@media (prefers-reduced-motion:reduce) { .splash, .app-frame { transition:none; } }

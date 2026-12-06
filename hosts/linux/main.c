@@ -33,6 +33,12 @@
 /* The page the window shows. Only it (or files beside it) may be shown; anything else goes to the browser or nowhere. */
 static gchar *trusted_page;
 static GtkWindow *main_window;
+/* The start-up splash over the web view, shown until the page paints its own identical splash. */
+static GtkOverlay *splash_overlay;
+static GtkWidget *splash_picture;
+#define SPLASH_FALLBACK_SECONDS 15
+#define SPLASH_WIDTH 574
+#define SPLASH_HEIGHT 339
 
 static gboolean is_trusted(const char *uri) {
     if (!uri || !trusted_page) return FALSE;
@@ -67,6 +73,34 @@ static gboolean decide_policy(WebKitWebView *web_view, WebKitPolicyDecision *dec
     webkit_policy_decision_ignore(decision);
     if (uri && g_str_has_prefix(uri, "https://")) g_app_info_launch_default_for_uri(uri, NULL, NULL);
     return TRUE;
+}
+
+/* Removes the native splash: the page shows its own now, or it never will (load failed, fallback timeout). */
+static void hide_splash(void) {
+    if (splash_overlay && splash_picture) gtk_overlay_remove_overlay(splash_overlay, splash_picture);
+    splash_picture = NULL;
+}
+
+static gboolean splash_timeout(gpointer user_data) {
+    (void)user_data;
+    hide_splash();
+    return G_SOURCE_REMOVE;
+}
+
+/* The page's notice that its splash is painted (web/src/host/bridge.ts); accepted only from the trusted page. */
+static void host_message(WebKitUserContentManager *manager, JSCValue *value, gpointer user_data) {
+    (void)manager;
+    WebKitWebView *web_view = WEBKIT_WEB_VIEW(user_data);
+    if (!is_trusted(webkit_web_view_get_uri(web_view)) || !jsc_value_is_string(value)) return;
+    gchar *notice = jsc_value_to_string(value);
+    if (!g_strcmp0(notice, "splash-shown")) hide_splash();
+    g_free(notice);
+}
+
+static gboolean load_failed(WebKitWebView *web_view, WebKitLoadEvent event, char *uri, GError *error, gpointer user_data) {
+    (void)web_view; (void)event; (void)uri; (void)error; (void)user_data;
+    hide_splash();
+    return FALSE; /* WebKit shows its own error page */
 }
 
 /* A development server runs on this computer; the host never shows a remote page as the app. */
@@ -115,7 +149,10 @@ static void activate(GtkApplication *application, gpointer user_data) {
     }
 
     GtkWidget *window = gtk_application_window_new(application);
-    gtk_window_set_title(GTK_WINDOW(window), "Endless Control");
+    gtk_window_set_title(GTK_WINDOW(window), "Workbench.X");
+    /* The icon ships beside index.html as <application id>.png (web/public); GTK finds it by name there. */
+    gtk_icon_theme_add_search_path(gtk_icon_theme_get_for_display(gtk_widget_get_display(window)), web_root);
+    gtk_window_set_icon_name(GTK_WINDOW(window), APPLICATION_ID);
     gtk_widget_set_size_request(window, SETTINGS_MIN_WIDTH, SETTINGS_MIN_HEIGHT);
     /* The web app is always dark (web/src/console.css); GTK and the page background match it. */
     g_object_set(gtk_widget_get_settings(window), "gtk-application-prefer-dark-theme", TRUE, NULL);
@@ -124,11 +161,32 @@ static void activate(GtkApplication *application, gpointer user_data) {
     GdkRGBA surface = { 0x1e / 255.0, 0x1e / 255.0, 0x1e / 255.0, 1.0 };
     webkit_web_view_set_background_color(web_view, &surface);
     g_signal_connect(web_view, "decide-policy", G_CALLBACK(decide_policy), NULL);
+    g_signal_connect(web_view, "load-failed", G_CALLBACK(load_failed), NULL);
+    WebKitUserContentManager *content = webkit_web_view_get_user_content_manager(web_view);
+    g_signal_connect(content, "script-message-received::endlessHost", G_CALLBACK(host_message), web_view);
+    webkit_user_content_manager_register_script_message_handler(content, "endlessHost", NULL);
 
     gchar *page_uri = use_development_url ? g_strdup(development_url) : g_filename_to_uri(page_path, NULL, NULL);
     trusted_page = g_strdup(page_uri);
     assistant_attach(GTK_WINDOW(window), web_view, web_root, is_trusted);
-    gtk_window_set_child(GTK_WINDOW(window), GTK_WIDGET(web_view));
+    GtkWidget *overlay = gtk_overlay_new();
+    gtk_overlay_set_child(GTK_OVERLAY(overlay), GTK_WIDGET(web_view));
+    gchar *splash_path = g_build_filename(web_root, "splash.png", NULL);
+    if (g_file_test(splash_path, G_FILE_TEST_IS_REGULAR)) {
+        /* The same size and place as the page's splash: 574 x 339, centered. */
+        splash_picture = gtk_picture_new_for_filename(splash_path);
+        gtk_picture_set_content_fit(GTK_PICTURE(splash_picture), GTK_CONTENT_FIT_CONTAIN);
+        gtk_widget_set_size_request(splash_picture, SPLASH_WIDTH, SPLASH_HEIGHT);
+        gtk_widget_set_halign(splash_picture, GTK_ALIGN_CENTER);
+        gtk_widget_set_valign(splash_picture, GTK_ALIGN_CENTER);
+        gtk_widget_set_can_target(splash_picture, FALSE);
+        gtk_overlay_add_overlay(GTK_OVERLAY(overlay), splash_picture);
+        splash_overlay = GTK_OVERLAY(overlay);
+        g_object_add_weak_pointer(G_OBJECT(overlay), (gpointer *)&splash_overlay);
+        g_timeout_add_seconds(SPLASH_FALLBACK_SECONDS, splash_timeout, NULL);
+    }
+    g_free(splash_path);
+    gtk_window_set_child(GTK_WINDOW(window), overlay);
     main_window = GTK_WINDOW(window);
     g_object_add_weak_pointer(G_OBJECT(window), (gpointer *)&main_window);
     /* Shown in its saved size, so it never jumps after appearing. */

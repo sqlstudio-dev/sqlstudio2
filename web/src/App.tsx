@@ -31,6 +31,7 @@ import { consoleTarget, sqlEditorTarget } from './assistant/workspaceTargets';
 import { ConnectionsHome } from './components/connections/ConnectionsHome';
 import { MenuBar, type Commands, type Menu } from './components/MenuBar';
 import { SettingsDialog } from './components/settings/SettingsDialog';
+import { SplashScreen, useStarting } from './components/ui/SplashScreen';
 import { ModelingIcon } from './components/modeling/ModelingIcon';
 import { WorkspaceTabs, MANAGEMENT_TAB, panelElementId, tabElementId } from './components/workspace/WorkspaceTabs';
 import { WorkspaceView } from './components/workspace/WorkspaceView';
@@ -76,7 +77,10 @@ export default function App() {
   const [area, setArea] = useState<Area>(storedArea);
   // The Agents panel mounts on first use and then stays mounted while hidden, so its conversations keep running.
   const [agents, setAgents] = useState<'never' | 'shown' | 'hidden'>('never');
-  const { state: { plugins } } = useConnections();
+  const { state: { plugins, status: loadStatus } } = useConnections();
+  // Until the backend answered with the plugins and connections, and for at least the splash's minimum time, the app is
+  // blurred and inert under the splash.
+  const starting = useStarting(loadStatus === 'loading');
   useEffect(() => { try { localStorage.setItem(AREA_KEY, area); } catch { /* the area is only a convenience */ } }, [area]);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -134,7 +138,8 @@ export default function App() {
   }, [area, active, session, model, modeling.actions, workspaces, agents, editorSettings]);
   const showConnections = () => { if (area === 'connections') workspaces.showManagement(); else setArea('connections'); };
 
-  return <div className="app-frame">
+  return <>
+  <div className={`app-frame${starting ? ' app-starting' : ''}`} inert={starting} aria-busy={starting}>
     <MenuBar menus={MENUS} commands={commands} />
     {notice && <div className="app-notice" role="alert"><span>{notice}</span>
       <button type="button" className="secondary-button" onClick={() => setNotice(null)}>Dismiss</button></div>}
@@ -181,5 +186,7 @@ export default function App() {
     </section>}
     {agents !== 'never' && <AgentsPanel open={agents === 'shown'} current={current} onHide={() => setAgents('hidden')} />}
     </div>
-  </div>;
+  </div>
+  <SplashScreen loading={starting} status="Connecting to the backend and loading connections…" />
+  </>;
 }

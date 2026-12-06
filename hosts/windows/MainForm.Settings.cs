@@ -87,7 +87,13 @@ internal sealed partial class MainForm
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) { _geometryTimer.Dispose(); _assistant.Dispose(); }
+        if (disposing)
+        {
+            _geometryTimer.Dispose();
+            _assistant.Dispose();
+            if (!_splash.IsDisposed) HideSplash();
+            _splashFallback.Dispose();
+        }
         base.Dispose(disposing);
     }
 }
