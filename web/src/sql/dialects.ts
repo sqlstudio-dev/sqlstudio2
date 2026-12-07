@@ -39,7 +39,7 @@ export type CreatableKind = 'table' | 'view' | 'procedure' | 'function';
  * (`sqlDialect`); actions a dialect cannot express are null and their menu entries are not offered.
  */
 export interface SqlDialect {
-  id: 'mysql' | 'tsql';
+  id: 'mysql' | 'tsql' | 'influxsql';
   /** CodeMirror language for highlighting and keyword completion. */
   language: 'mysql' | 'mssql';
   quote: (name: string) => string;
@@ -144,7 +144,15 @@ export const tsqlDialect: SqlDialect = {
   script: batchScript, runTarget: batchRunTarget,
 };
 
-const dialects: Record<string, SqlDialect> = { mysql: mysqlDialect, tsql: tsqlDialect };
+const influxQuote = (name: string) => `"${name.replaceAll('"', '""')}"`;
+const influxQualified = (schema: string, name: string) => `${influxQuote(schema)}.${influxQuote(name)}`;
+const influxDialect: SqlDialect = {
+  ...mysqlDialect, id: 'influxsql', quote: influxQuote, qualified: influxQualified, forEditor: influxQuote,
+  selectRows: (schema, table, limit) => `SELECT * FROM ${influxQualified(schema, table)}${limit === null ? '' : ` LIMIT ${Math.max(1, Math.floor(limit))}`};`,
+  definition: () => null, useSchema: null,
+};
+
+const dialects: Record<string, SqlDialect> = { mysql: mysqlDialect, tsql: tsqlDialect, influxsql: influxDialect };
 
 /** The dialect a plugin declares. Plugins without one keep MySQL, the editor's original dialect. */
 export const dialectFor = (plugin: ConnectorPlugin | undefined | null): SqlDialect => dialects[plugin?.sqlDialect ?? 'mysql'] ?? mysqlDialect;

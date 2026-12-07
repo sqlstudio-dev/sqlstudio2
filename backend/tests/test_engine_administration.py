@@ -18,6 +18,7 @@ from fastapi.testclient import TestClient
 
 from app.api.sql import create_sql_router
 from app.plugins.administration import AdministrationTable
+from app.plugins.base import MetadataRequest
 from plugins.clickhouse_connector import ClickHouseConnector
 from plugins.influxdb_connector import InfluxDBConnector
 from plugins.mariadb_connector import MariaDBConnector
@@ -309,6 +310,22 @@ class QuestDbTests(unittest.TestCase):
 
 
 class InfluxDbTests(unittest.TestCase):
+    def test_schema_browser_filters_before_paginating(self) -> None:
+        plugin = InfluxDBConnector()
+        connection = MagicMock()
+        batch = MagicMock()
+        batch.to_pylist.return_value = [{"catalog_db_schemas": [
+            {"db_schema_name": "iox", "db_schema_tables": [
+                {"table_name": name, "table_type": kind} for name, kind in
+                [("b_2", "BASE TABLE"), ("a_1", "BASE TABLE"), ("c_3", "VIEW"), ("plain", "BASE TABLE")]
+            ]}]}]
+        connection.adbc_get_objects.return_value.__enter__.return_value = [batch]
+        self.assertTrue(plugin.schema_browser())
+        page = plugin.metadata(connection, MetadataRequest("tables", "iox", filter="_", limit=1))
+        self.assertEqual((page.items, page.has_more), ([{"name": "a_1"}], True))
+        page = plugin.metadata(connection, MetadataRequest("tables", "iox", filter="_", offset=1, limit=1))
+        self.assertEqual((page.items, page.has_more), ([{"name": "b_2"}], False))
+
     def test_recent_queries_and_dashboard_from_retained_history(self) -> None:
         rows = [["2026-12-07T10:00:0%d" % i, "sql", i != 3, False, timedelta(milliseconds=10 * (i + 1)), "SELECT %d" % i] for i in range(5)]
         connection = FakeConnection({"FROM system.queries": {"columns": ["issue_time", "query_type", "success", "running",

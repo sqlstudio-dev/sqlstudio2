@@ -65,6 +65,17 @@ class ConnectorTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 plugin.connect("https://user:pass@db", 443, "", "", "telemetry")
 
+    def test_influx_failed_first_read_closes_connection(self) -> None:
+        plugin = self.registry.for_type("influxdb")
+        with patch.object(plugin, "api", Mock()) as api:
+            connection = api.connect.return_value
+            cursor = connection.cursor.return_value
+            cursor.fetchone.side_effect = OSError("flight unavailable")
+            with self.assertRaises(OSError):
+                plugin.connect("localhost", 8181, "", "", "studio")
+            cursor.close.assert_called_once()
+            connection.close.assert_called_once()
+
     def test_mariadb_profile_preserves_mysql_protocol_features(self) -> None:
         plugin = self.registry.for_type("mariadb")
         self.assertEqual((plugin.name, plugin.watermark, plugin.sql_dialect), ("MariaDB", "mariadb", "mysql"))

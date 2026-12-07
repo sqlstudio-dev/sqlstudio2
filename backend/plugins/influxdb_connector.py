@@ -1,6 +1,7 @@
 """InfluxDB 3 SQL connection plugin."""
 
 import ssl
+from contextlib import closing
 from datetime import timedelta
 from ipaddress import ip_address
 from statistics import quantiles
@@ -8,6 +9,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from app.plugins.administration import AdministrationPage, AdministrationTable, Metric, bounded
+from app.plugins.base import MetadataPage, MetadataRequest
 from app.plugins.dbapi import DbApiConnector
 from app.plugins.parameters import Parameter
 from app.plugins.sql_administration import SqlCatalog, text
@@ -96,6 +98,7 @@ class InfluxDbAdministration:
 
 
 class InfluxDBConnector(DbApiConnector):
+    sql_dialect = "influxsql"
     connection_parameters = (Parameter("query_timeout", "Query timeout (seconds)", 1, 3600),
                              Parameter("fetch_timeout", "Fetch timeout (seconds)", 1, 3600),)
 
@@ -111,8 +114,45 @@ class InfluxDBConnector(DbApiConnector):
         self.administration = InfluxDbAdministration(self._not_readable)
 
     def _not_readable(self, error: BaseException) -> bool:
-        # Unknown system tables and refused reads surface as programming errors; transport failures stay errors.
-        return isinstance(error, self.api.Error) and not isinstance(error, self.api.OperationalError)
+        status = getattr(getattr(error, "status_code", None), "name", None)
+        return status in {"NOT_FOUND", "UNAUTHORIZED"} or (
+            status == "INVALID_ARGUMENT" and "not found" in str(error).lower()
+        )
+
+    def metadata_failure(self, error: BaseException) -> str:
+        status = getattr(getattr(error, "status_code", None), "name", None)
+        if status in {"UNAUTHENTICATED", "UNAUTHORIZED"}:
+            return "unauthorized"
+        if status in {"IO", "TIMEOUT"}:
+            return "disconnected"
+        return "failed"
+
+    def schema_browser(self) -> bool:
+        return True
+
+    def metadata(self, connection: Any, request: MetadataRequest) -> MetadataPage:
+        items: list[dict[str, Any]] = []
+        if request.kind == "columns":
+            fields = connection.adbc_get_table_schema(request.table, db_schema_filter=request.schema)
+            items = [{"name": field.name, "type": str(field.type), "nullable": "YES" if field.nullable else "NO",
+                      "columnKey": "", "extra": "", "comment": "", "defaultValue": None} for field in fields]
+        elif request.kind in {"schemas", "tables", "views"}:
+            schemas_only = request.kind == "schemas"
+            with connection.adbc_get_objects(depth="db_schemas" if schemas_only else "tables",
+                                             db_schema_filter=request.schema) as reader:
+                for batch in reader:
+                    for catalog in batch.to_pylist():
+                        for schema in catalog["catalog_db_schemas"] or ():
+                            if schemas_only:
+                                items.append({"name": schema["db_schema_name"]})
+                            elif schema["db_schema_name"] == request.schema:
+                                items.extend({"name": table["table_name"]} for table in schema["db_schema_tables"] or ()
+                                             if (table["table_type"] == "VIEW") == (request.kind == "views"))
+            items.sort(key=lambda item: item["name"])
+        needle = (request.filter or "").casefold()
+        matches = [item for item in items if needle in item["name"].casefold()]
+        end = request.offset + request.limit
+        return MetadataPage(matches[request.offset:end], len(matches) > end)
 
     def connect(self, host: str, port: int, username: str, password: str, database: str, *, tls: VerifiedTLS | None = None,
                 **driver_options: Any) -> Any:
@@ -139,7 +179,16 @@ class InfluxDBConnector(DbApiConnector):
             options["adbc.flight.sql.client_option.tls_root_certs"] = "".join(ssl.DER_cert_to_PEM_cert(cert) for cert in roots)
         if password:
             options["adbc.flight.sql.authorization_header"] = f"Bearer {password}"
-        return self.api.connect(f"{scheme}://{hostname}:{port}", db_kwargs=options, autocommit=True)
+        connection = self.api.connect(f"{scheme}://{hostname}:{port}", db_kwargs=options, autocommit=True)
+        try:
+            # Flight SQL defers database selection and authentication until the first query.
+            with closing(connection.cursor()) as cursor:
+                cursor.execute("SELECT 1")
+                cursor.fetchone()
+        except Exception:
+            connection.close()
+            raise
+        return connection
 
 
 plugin = InfluxDBConnector()

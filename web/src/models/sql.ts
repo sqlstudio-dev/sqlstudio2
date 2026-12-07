@@ -76,7 +76,7 @@ export interface ConnectorPlugin {
   /** The plugin declares data types and generates DDL for the Create Table designer. */
   tableDesigner?: boolean;
   /** Dialect of the SQL the editor generates for this engine; null when it has none. */
-  sqlDialect?: 'mysql' | 'tsql' | null;
+  sqlDialect?: 'mysql' | 'tsql' | 'influxsql' | null;
   /** The migration wizard can use this engine as a source or target. */
   migration?: boolean;
   /** Sessions accept SQL text. False for engines such as Redis, which get no SQL editor, console or schema actions. */

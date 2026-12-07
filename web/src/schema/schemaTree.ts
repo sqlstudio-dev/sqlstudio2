@@ -262,6 +262,10 @@ export interface MenuOptions {
 
 export function menuFor(node: SchemaNode, options: MenuOptions): MenuEntry[] {
   const busy = options.busy ? 'A query is running in this tab.' : undefined;
+  if (options.dialect?.id === 'influxsql') {
+    const browseActions = ['refresh', 'select-rows', 'select-all', 'copy-select', 'copy-name', 'copy-qualified', 'insert-name', 'column-details'];
+    return entriesForNode(node, options, busy).filter(entry => browseActions.includes(entry.action));
+  }
   const target = dropTargetFor(node);
   const drop: MenuEntry[] = target ? [{ action: 'drop', label: `Drop ${DROP_LABELS[target.kind]}…`, disabled: busy, separatorBefore: true }] : [];
   const wizard: MenuEntry[] = node.type === 'table' && options.tableExport
