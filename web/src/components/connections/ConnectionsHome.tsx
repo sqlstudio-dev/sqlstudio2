@@ -27,7 +27,8 @@ import { FileUp, Plus, RotateCw } from 'lucide-react';
 import { useConnections } from '../../hooks/useConnections';
 import { useWorkspaceActions, useWorkspaceTabs } from '../../hooks/useWorkspaces';
 import type { ConnectionProfile } from '../../models/sql';
-import type { WorkspaceTool } from '../../models/workspace';
+import { toolsFor, type WorkspaceTool } from '../../models/workspace';
+import { pluginFor } from '../../reducers/connectionsReducer';
 import { Modal } from '../ui/Modal';
 import { groupByEngine } from './groupByEngine';
 import { AddConnectionDialog } from './AddConnectionDialog';
@@ -111,7 +112,7 @@ export function ConnectionsHome() {
     {adding && <AddConnectionDialog plugins={state.plugins} onSubmit={add} onClose={() => setAdding(false)} />}
     {editing && <AddConnectionDialog plugins={state.plugins} profile={editing}
       onSubmit={(input) => update(editing.id, input)} onClose={() => setEditing(null)} />}
-    {menu && menuBounds && <TreeActionsMenu connection={menu.connection} x={menuBounds.left + 16} y={menuBounds.top + 52}
+    {menu && menuBounds && <TreeActionsMenu connection={menu.connection} tools={toolsFor(pluginFor(state.plugins, menu.connection))} x={menuBounds.left + 16} y={menuBounds.top + 52}
       onEdit={() => { setEditing(menu.connection); closeMenu(); }}
       onClose={closeMenu} onChoose={(tool) => { const connection = menu.connection; closeMenu(); setConnecting({ connection, tool }); }} />}
     {connecting && <ConnectDialog connection={connecting.connection} destinations={[connecting.tool]}

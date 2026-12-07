@@ -32,12 +32,14 @@ import { LoadingProgress } from '../ui/LoadingProgress';
 
 // The SQL Editor brings CodeMirror; it is loaded when a SQL Editor tab is first shown, not with the app.
 const SqlEditorWorkspace = lazy(() => import('../sql-editor/SqlEditorWorkspace').then((module) => ({ default: module.SqlEditorWorkspace })));
+const KeyspaceWorkspace = lazy(() => import('../keyspace/KeyspaceWorkspace').then((module) => ({ default: module.KeyspaceWorkspace })));
 
 /** The shown tab's tool, bound to that tab's own session. */
 export function WorkspaceView({ tab, session, labelledBy }: { tab: WorkspaceTab; session: SqlWorkspaceSession; labelledBy: string }) {
   const workspace = useSessionWorkspace(session, tab.profileRemoved);
   return <div className="workspace-panel" role="tabpanel" id={`panel-${tab.id}`} aria-labelledby={labelledBy}>
     <SqlWorkspaceContext.Provider value={workspace}>{tab.tool === 'console' ? <SqlConsole />
+      : tab.tool === 'keyspace' ? <Suspense fallback={<LoadingProgress label="Loading Key Browser" />}><KeyspaceWorkspace /></Suspense>
       : <Suspense fallback={<LoadingProgress label="Loading SQL Editor" />}><SqlEditorWorkspace /></Suspense>}</SqlWorkspaceContext.Provider>
   </div>;
 }

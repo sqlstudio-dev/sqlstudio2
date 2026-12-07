@@ -23,11 +23,12 @@
  */
 
 import { useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react';
-import { ChevronDown, ChevronRight, Database, FileCode2, Infinity as InfinityIcon, RotateCw, Settings2 } from 'lucide-react';
+import { ChevronDown, ChevronRight, Database, FileCode2, Infinity as InfinityIcon, KeyRound, RotateCw, Settings2 } from 'lucide-react';
 import { useConnections } from '../../hooks/useConnections';
 import { useWorkspaceActions } from '../../hooks/useWorkspaces';
 import type { ConnectionProfile } from '../../models/sql';
-import { toolLabels, workspaceTools, type WorkspaceTool } from '../../models/workspace';
+import { toolLabels, toolsFor, type WorkspaceTool } from '../../models/workspace';
+import { pluginFor } from '../../reducers/connectionsReducer';
 import { LoadingProgress } from '../ui/LoadingProgress';
 import { connectionEndpoint } from '../../models/connectionFields';
 import { ConnectDialog } from './ConnectDialog';
@@ -39,7 +40,7 @@ type TreeRow =
   | { key: TreeKey; kind: 'group'; groupKey: string; label: string; count: number; expanded: boolean }
   | { key: TreeKey; kind: 'connection'; groupKey: string; connection: ConnectionProfile };
 
-const icons: Record<WorkspaceTool, typeof InfinityIcon> = { console: InfinityIcon, 'sql-editor': FileCode2 };
+const icons: Record<WorkspaceTool, typeof InfinityIcon> = { console: InfinityIcon, 'sql-editor': FileCode2, keyspace: KeyRound };
 
 /**
  * Saved connections by engine, as a keyboard-navigable tree (WAI-ARIA tree pattern). Selecting a connection enables
@@ -175,7 +176,7 @@ export function ConnectionsSidebar({ id, hidden }: { id: string; hidden: boolean
       </ul>}
     </div>
     <div className="sidebar-actions" role="toolbar" aria-label="Selected connection actions">
-      {workspaceTools.map((tool) => {
+      {toolsFor(selected ? pluginFor(state.plugins, selected) : undefined).map((tool) => {
         const Icon = icons[tool];
         return <button key={tool} type="button" className="secondary-button" disabled={!selected}
           aria-label={selected ? `New ${toolLabels[tool]} for ${selected.name}` : `New ${toolLabels[tool]}`}
@@ -184,7 +185,7 @@ export function ConnectionsSidebar({ id, hidden }: { id: string; hidden: boolean
         </button>;
       })}
     </div>
-    {menu && <TreeActionsMenu connection={menu.connection} x={menu.x} y={menu.y} onChoose={(tool) => startOpen(menu.connection, tool)}
+    {menu && <TreeActionsMenu connection={menu.connection} tools={toolsFor(pluginFor(state.plugins, menu.connection))} x={menu.x} y={menu.y} onChoose={(tool) => startOpen(menu.connection, tool)}
       onClose={() => { const key: TreeKey = `connection:${menu.connection.id}`; setMenu(null); items.current.get(key)?.focus(); }} />}
     {connecting && <ConnectDialog connection={connecting.connection} destinations={[connecting.tool]} onClose={() => setConnecting(null)}
       onConnect={(password, tool) => { const { connection } = connecting; setConnecting(null); workspaces.open(tool, connection, password); }} />}

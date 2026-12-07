@@ -24,10 +24,12 @@
 
 import { useEffect, useLayoutEffect, useRef, type KeyboardEvent } from 'react';
 import type { ConnectionProfile } from '../../models/sql';
-import { toolLabels, workspaceTools, type WorkspaceTool } from '../../models/workspace';
+import { toolLabels, type WorkspaceTool } from '../../models/workspace';
 
 interface TreeActionsMenuProps {
   connection: ConnectionProfile;
+  /** The tools this connection's engine opens in (see toolsFor). */
+  tools: readonly WorkspaceTool[];
   x: number; y: number;
   onChoose: (tool: WorkspaceTool) => void;
   onEdit?: () => void;
@@ -36,7 +38,7 @@ interface TreeActionsMenuProps {
 }
 
 /** A connection's actions (WAI-ARIA menu pattern): arrow keys, Home and End move, Enter or Space chooses. */
-export function TreeActionsMenu({ connection, x, y, onChoose, onEdit, onClose }: TreeActionsMenuProps) {
+export function TreeActionsMenu({ connection, tools, x, y, onChoose, onEdit, onClose }: TreeActionsMenuProps) {
   const menuRef = useRef<HTMLUListElement>(null);
   const closeRef = useRef(onClose);
   useEffect(() => { closeRef.current = onClose; }, [onClose]);
@@ -69,7 +71,7 @@ export function TreeActionsMenu({ connection, x, y, onChoose, onEdit, onClose }:
   };
 
   return <ul ref={menuRef} className="tree-menu" role="menu" aria-label={`Open ${connection.name}`} style={{ left: x, top: y }} onKeyDown={onKeyDown}>
-    {workspaceTools.map((tool) => <li key={tool} role="menuitem" tabIndex={-1}
+    {tools.map((tool) => <li key={tool} role="menuitem" tabIndex={-1}
       onClick={() => onChoose(tool)}
       onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onChoose(tool); } }}>
       Open in {toolLabels[tool]}

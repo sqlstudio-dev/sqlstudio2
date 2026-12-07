@@ -33,4 +33,5 @@ duckdb>=1.2,<3
 snowflake-connector-python>=3.12,<6
 databricks-sql-connector>=4,<5
 JayDeBeApi>=1.2.3,<2
+redis>=5.2,<8
 pyodbc>=5,<6; sys_platform == "win32"

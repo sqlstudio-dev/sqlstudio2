@@ -114,7 +114,8 @@ export function WorkspacesProvider({ children }: { children: ReactNode }) {
     open: (tool, connection, password) => {
       const id = newWorkspaceId();
       const owner = tool === 'sql-editor' && !documentOwners.current.has(connection.id);
-      const session = new SqlWorkspaceSession(tool === 'console' ? 'notebook' : 'editor', connection, password, markUsed,
+      // Only the SQL Editor keeps schema metadata and table designs; the console and key browser need the session alone.
+      const session = new SqlWorkspaceSession(tool === 'sql-editor' ? 'editor' : 'notebook', connection, password, markUsed,
         owner ? loadDocuments(connection.id) : []);
       sessions.current.set(id, session);
       if (owner) documentOwners.current.set(connection.id, { id, stop: persistDocuments(session, connection.id) });

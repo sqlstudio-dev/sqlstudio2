@@ -111,3 +111,9 @@
 .setup-presets button { text-align:left; }
 @container (max-width:740px) { .admin-server { grid-template-columns:1fr; } }
 @container (max-width:480px) { .admin-variable-browser { grid-template-columns:1fr; } .admin-variable-browser aside { max-height:130px; } }
+.metric-scope { display:block; color:var(--c-999999); font-size:11px; }
+.live-dashboard { grid-template-columns:repeat(auto-fit,minmax(260px,1fr)); }
+.live-dashboard .perf-column h2 { justify-items:start; padding:12px 0 4px; margin-bottom:8px; font-size:14px; }
+.live-series { margin-bottom:14px; }
+.live-series .perf-trend { margin-bottom:4px; }
+.live-unavailable p { margin:4px 0; color:var(--c-999999); font-size:12px; }

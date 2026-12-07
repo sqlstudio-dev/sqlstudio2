@@ -107,3 +107,18 @@ class PgWireConnector(ConnectorPlugin):
         cancel = getattr(connection, "cancel_safe", None) or connection.cancel
         cancel()
         return True
+
+    def metadata_failure(self, error: BaseException) -> str:
+        if psycopg is None or not isinstance(error, psycopg.Error):
+            return "failed"
+        if isinstance(error, psycopg.errors.InsufficientPrivilege):
+            return "unauthorized"
+        if isinstance(error, (psycopg.OperationalError, psycopg.InterfaceError)):
+            return "disconnected"
+        return "failed"
+
+
+def unreadable_source(error: BaseException) -> bool:
+    """A catalog source the login cannot use: missing privilege, or a view or function this server lacks."""
+    return psycopg is not None and isinstance(error, (psycopg.errors.InsufficientPrivilege, psycopg.errors.UndefinedTable,
+                                                      psycopg.errors.UndefinedFunction, psycopg.errors.UndefinedColumn))

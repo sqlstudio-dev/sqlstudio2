@@ -22,11 +22,23 @@
  * 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
-import type { ConnectionProfile } from './sql';
+import type { ConnectionProfile, ConnectorPlugin } from './sql';
 
 /** The tools a saved connection can be opened in. */
-export type WorkspaceTool = 'console' | 'sql-editor';
-export const workspaceTools = ['console', 'sql-editor'] as const satisfies readonly WorkspaceTool[];
+export type WorkspaceTool = 'console' | 'sql-editor' | 'keyspace';
+export const workspaceTools = ['console', 'sql-editor', 'keyspace'] as const satisfies readonly WorkspaceTool[];
+
+type ToolChoice = readonly [WorkspaceTool, ...WorkspaceTool[]];
+const sqlTools: ToolChoice = ['console', 'sql-editor'];
+const keyTools: ToolChoice = ['keyspace'];
+
+/**
+ * The tools that suit an engine: SQL engines open in the console or SQL Editor, key-value engines in the key browser.
+ * A profile whose plugin is not loaded keeps the SQL tools; opening it reports the missing connector.
+ */
+export function toolsFor(plugin: ConnectorPlugin | undefined): ToolChoice {
+  return plugin?.sql === false && plugin.keyspace ? keyTools : sqlTools;
+}
 
 /** Stable identity of an open workspace tab; never reused. */
 export type WorkspaceId = string & { readonly __brand: 'WorkspaceId' };
@@ -45,8 +57,8 @@ export interface WorkspaceTab {
   profileRemoved: boolean;
 }
 
-export const toolLabels: Record<WorkspaceTool, string> = { console: 'Endless Console', 'sql-editor': 'SQL Editor' };
-const tabPrefixes: Record<WorkspaceTool, string> = { console: 'Console', 'sql-editor': 'SQL' };
+export const toolLabels: Record<WorkspaceTool, string> = { console: 'Endless Console', 'sql-editor': 'SQL Editor', keyspace: 'Key Browser' };
+const tabPrefixes: Record<WorkspaceTool, string> = { console: 'Console', 'sql-editor': 'SQL', keyspace: 'Keys' };
 
 /** Tab labels such as "SQL: test"; later tabs with the same label get a number, "SQL: test (2)". */
 export function tabLabels(tabs: readonly WorkspaceTab[]): Map<WorkspaceId, string> {

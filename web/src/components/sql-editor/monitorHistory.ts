@@ -1,11 +1,14 @@
 import type { AdministrationSample } from '../../api/sqlApi';
 import type { SqlSession } from '../../models/sql';
+import type { LiveHistory } from './liveMetrics';
 import type { Frame } from './monitorMetrics';
 
 export interface MonitorHistory {
   status: Frame[];
   dashboard: Frame[];
   instrumentation?: AdministrationSample;
+  /** Readings of provider-defined live pages, by page id. */
+  live?: Record<string, LiveHistory>;
 }
 
 // The workspace owns the session object across tab switches. A reconnect gets a fresh history.

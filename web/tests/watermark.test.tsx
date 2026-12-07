@@ -26,7 +26,8 @@ import { cleanup, render } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ConnectionTile } from '../src/components/connections/ConnectionTile';
 import mariaLogo from '../src/assets/watermarks/mariadb.svg';
-import { Watermark } from '../src/components/connections/Watermark';
+import redisLogo from '../src/assets/watermarks/redis.svg';
+import { engineLogo, Watermark } from '../src/components/connections/Watermark';
 import type { ConnectionProfile, ConnectorPlugin } from '../src/models/sql';
 
 afterEach(cleanup);
@@ -51,6 +52,14 @@ describe('Connection watermarks', () => {
     expect(image?.getAttribute('draggable')).toBe('false');
     expect(image?.classList.contains('tile-watermark')).toBe(true);
     if (kind === 'unknown-engine') expect(image?.classList.contains('watermark-database')).toBe(true);
+  });
+
+  it('identifies Redis with its stacked icon wherever the engine is shown', () => {
+    const image = render(<Watermark kind="Redis" />).container.querySelector('img');
+    expect(image?.getAttribute('src')).toBe(redisLogo);
+    expect(image?.classList.contains('watermark-redis')).toBe(true);
+    expect(engineLogo('redis')).toBe(redisLogo);
+    expect(engineLogo('unknown-engine')).toBe('/src/assets/watermarks/database.png');
   });
 
   it.each(['questdb', 'influxdb', 'timescaledb', 'clickhouse', 'oracle'])('uses the %s connection type when no plugin is loaded', (type) => {

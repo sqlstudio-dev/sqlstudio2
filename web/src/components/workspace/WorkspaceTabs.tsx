@@ -23,7 +23,7 @@
  */
 
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
-import { FileCode2, Infinity as InfinityIcon, LayoutGrid, X } from 'lucide-react';
+import { FileCode2, Infinity as InfinityIcon, KeyRound, LayoutGrid, X } from 'lucide-react';
 import { useWorkspaceActions, useWorkspaceTabs } from '../../hooks/useWorkspaces';
 import { tabLabels, type WorkspaceId, type WorkspaceTab } from '../../models/workspace';
 import { hasUnsavedWork } from '../../reducers/sqlWorkspaceReducer';
@@ -93,7 +93,7 @@ export function WorkspaceTabs() {
       </div>
       {tabs.map((tab) => {
         const label = labels.get(tab.id) ?? tab.connection.name;
-        const Icon = tab.tool === 'console' ? InfinityIcon : FileCode2;
+        const Icon = tab.tool === 'console' ? InfinityIcon : tab.tool === 'keyspace' ? KeyRound : FileCode2;
         return <div key={tab.id} role="presentation" className={`editor-tab${selected === tab.id ? ' active' : ''}${tab.profileRemoved ? ' orphaned' : ''}`}>
           {tabButton(tab.id, label, <Icon size={14} aria-hidden="true" />)}
           {/* Reachable by mouse; keyboard users press Delete on the tab, which the tab announces. */}

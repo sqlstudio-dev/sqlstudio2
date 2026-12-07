@@ -33,6 +33,7 @@ from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any, Callable
 
 from app.plugins.administration import AdministrationProvider
+from app.plugins.keyspace import KeyspaceProvider
 from app.plugins.parameters import Parameter
 
 if TYPE_CHECKING:
@@ -118,7 +119,15 @@ def privilege_check(check_id: str, label: str, granted: bool | None, required: b
 
 class ConnectorPlugin(ABC):
     administration: AdministrationProvider | None = None
+    #: Key browser for engines addressed by key (see app/plugins/keyspace.py); ``None`` for SQL engines.
+    keyspace: KeyspaceProvider | None = None
+    #: Whether sessions accept SQL text. Engines without SQL get no editor, console, schema or SQL dump actions.
+    sql: bool = True
     connection_parameters: tuple[Parameter, ...] = ()
+
+    def database_error(self, database: str) -> str | None:
+        """Why a profile's database field is invalid for this engine, or ``None`` when it is acceptable."""
+        return None
 
     def driver_options(self, values: dict[str, str]) -> dict[str, str | int | bool]:
         supported = {param.key: param for param in self.connection_parameters}
@@ -263,4 +272,5 @@ class ConnectorPlugin(ABC):
                 "capabilities": self.visualization_capabilities(), "schemaBrowser": self.schema_browser(),
                 "exportPage": next((p.id for p in self.administration.pages if p.kind == "export"), None) if self.administration else None,
                 "tableDesigner": self.table_designer() is not None, "sqlDialect": self.sql_dialect,
-                "modelingVersions": list(self.modeling_versions()), "migration": self.migration_support()}
+                "modelingVersions": list(self.modeling_versions()), "migration": self.migration_support(),
+                "sql": self.sql, "keyspace": self.keyspace is not None}

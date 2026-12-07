@@ -44,7 +44,7 @@ from app.plugins.loader import load_plugins
 from app.services.sql_executor import execute_sql
 
 SHIPPED = ["access", "clickhouse", "databricks", "duckdb", "h2", "influxdb", "mariadb", "mysql", "oracle",
-           "postgresql", "questdb", "snowflake", "sqlite", "sqlserver", "timescaledb"]
+           "postgresql", "questdb", "redis", "snowflake", "sqlite", "sqlserver", "timescaledb"]
 PLUGINS = load_plugins()
 MYSQL = PLUGINS.for_type("mysql")
 PROFILE = ConnectionProfile(id="demo", name="Demo", type="mysql", host="localhost", port=3306, username="root")

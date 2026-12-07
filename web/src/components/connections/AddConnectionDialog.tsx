@@ -24,7 +24,7 @@
 
 import { useState, type FormEvent } from 'react';
 import type { ConnectionInput, ConnectionProfile, ConnectorPlugin } from '../../models/sql';
-import { databaseLabel, isFileEngine, usesToken } from '../../models/connectionFields';
+import { databaseLabel, databaseProblem, isFileEngine, usesToken } from '../../models/connectionFields';
 import { Modal } from '../ui/Modal';
 
 interface AddConnectionDialogProps { profile?: ConnectionProfile; plugins: ConnectorPlugin[]; onSubmit: (input: ConnectionInput) => Promise<unknown>; onClose: () => void }
@@ -43,6 +43,8 @@ export function AddConnectionDialog({ plugins, profile, onSubmit, onClose }: Add
   const local = isFileEngine(form.type);
   const tokenAuth = usesToken(form.type);
   const needsDatabase = local || ['h2', 'influxdb', 'oracle', 'databricks'].includes(form.type);
+  const databaseError = databaseProblem(form.type, form.database);
+  const redis = form.type === 'redis';
   const suggestedName = `${selected?.name ?? form.type} @ ${local ? form.database : form.host}`;
   const update = (patch: Partial<ConnectionInput>) => setForm((current) => ({ ...current, ...patch }));
   const setParameter = (key: string, value: string) => {
@@ -84,9 +86,13 @@ export function AddConnectionDialog({ plugins, profile, onSubmit, onClose }: Add
         <label>Port<input type="number" min={1} max={65535} value={form.port || ''} required onChange={(event) => { setPortEdited(true); update({ port: Number(event.target.value) }); }} /></label>
       </div>}
       <div className="form-row">
-        {!local && !tokenAuth && <label>Username<input value={form.username} maxLength={128} autoComplete="off" onChange={(event) => update({ username: event.target.value })} /></label>}
-        <label>{databaseLabel(form.type)}<input value={form.database} placeholder={local ? 'Path on the backend computer' : form.type === 'databricks' ? '/sql/1.0/warehouses/…' : form.type === 'questdb' ? 'qdb' : undefined} maxLength={4096} onChange={(event) => update({ database: event.target.value })} /></label>
+        {!local && !tokenAuth && <label>{redis ? 'Username (ACL, optional)' : 'Username'}<input value={form.username} maxLength={128} autoComplete="off" onChange={(event) => update({ username: event.target.value })} /></label>}
+        <label>{databaseLabel(form.type)}<input value={form.database} placeholder={local ? 'Path on the backend computer' : form.type === 'databricks' ? '/sql/1.0/warehouses/…' : form.type === 'questdb' ? 'qdb' : redis ? '0' : undefined}
+          inputMode={redis ? 'numeric' : undefined} aria-invalid={databaseError ? true : undefined} aria-describedby={databaseError ? 'connection-database-error' : undefined}
+          maxLength={4096} onChange={(event) => update({ database: event.target.value })} /></label>
       </div>
+      {databaseError && <p className="form-note warning-text" id="connection-database-error">{databaseError}</p>}
+      {redis && <p className="form-note">Standalone Redis server over TCP. Cluster and Sentinel discovery are not supported yet.</p>}
       {selected?.tlsMode === 'configurable' && <>
         <label className="connection-tls-toggle"><input type="checkbox" checked={!!form.tls}
           onChange={(event) => update({ tls: event.target.checked ? { caFile: '' } : null })} />
@@ -114,7 +120,7 @@ export function AddConnectionDialog({ plugins, profile, onSubmit, onClose }: Add
       {error && <p className="form-error" role="alert">{error}</p>}
       <div className="dialog-actions">
         <button type="button" className="secondary-button" onClick={onClose}>Cancel</button>
-        <button type="submit" className="run-button" disabled={saving || !selected?.available || (needsDatabase && !form.database.trim()) || (!local && (!form.host.trim() || !(form.port >= 1 && form.port <= 65535)))}>{saving ? 'Saving…' : 'Save connection'}</button>
+        <button type="submit" className="run-button" disabled={saving || !selected?.available || !!databaseError || (needsDatabase && !form.database.trim()) || (!local && (!form.host.trim() || !(form.port >= 1 && form.port <= 65535)))}>{saving ? 'Saving…' : 'Save connection'}</button>
       </div>
     </form>
   </Modal>;

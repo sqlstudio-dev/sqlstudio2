@@ -2,7 +2,7 @@ import { Activity, ArrowDownLeft, ArrowUpRight, Database, Network } from 'lucide
 import { useState, type ReactNode } from 'react';
 import { buffer, connections, incoming, number, outgoing, percent, rate, reads, selects, writes, type Frame, type Series } from './monitorMetrics';
 
-type Trace = { metric: Series; label: string; tone: string };
+export type Trace = { metric: Series; label: string; tone: string };
 const trace = (metric: Series, label: string, tone: string): Trace => ({ metric, label, tone });
 const incomingTrace = trace(incoming, 'Receiving', 'cyan'), outgoingTrace = trace(outgoing, 'Sending', 'violet');
 const connected = trace(connections, 'Connected', 'blue');
@@ -25,21 +25,21 @@ const logWrites = [
 const compact = new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 });
 function display(value: number | null, unit: string) {
   if (value === null) return '—';
-  if (unit === 'B/s' && value >= 1024) {
-    const power = Math.min(3, Math.floor(Math.log(value) / Math.log(1024)));
-    return (value / 1024 ** power).toLocaleString(undefined, { maximumFractionDigits: 1 }) + ' ' + ['B/s','KiB/s','MiB/s','GiB/s'][power];
+  if ((unit === 'B/s' || unit === 'B') && value >= 1024) {
+    const power = Math.min(4, Math.floor(Math.log(value) / Math.log(1024)));
+    return (value / 1024 ** power).toLocaleString(undefined, { maximumFractionDigits: 1 }) + ' ' + ['B', 'KiB', 'MiB', 'GiB', 'TiB'][power] + unit.slice(1);
   }
   return (value >= 10000 ? compact.format(value) : value.toLocaleString(undefined, { maximumFractionDigits: 2 })) + (unit ? ' ' + unit : '');
 }
 
 function Readout({ item, frames }: { item: Trace; frames: Frame[] }) {
   const value = item.metric.read(frames[frames.length - 1], frames.at(-2));
-  const reason = value === null ? (frames.length === 1 && item.metric.unit.endsWith('/s') ? 'Waiting for a second sample' : 'Counter unavailable') : undefined;
+  const reason = value === null ? (frames.length === 1 && item.metric.interval ? 'Waiting for a second sample' : 'Counter unavailable') : undefined;
   return <div className="perf-readout" data-tone={item.tone} title={reason}><span>{item.label}</span>
     <strong aria-label={reason}>{display(value, item.metric.unit)}</strong></div>;
 }
 
-function Trend({ title, traces, frames, direction }: { title: string; traces: Trace[]; frames: Frame[]; direction?: 'in' | 'out' }) {
+export function Trend({ title, traces, frames, direction }: { title: string; traces: Trace[]; frames: Frame[]; direction?: 'in' | 'out' }) {
   const [hidden, setHidden] = useState<string[]>([]);
   const visible = traces.filter(t => !hidden.includes(t.label));
   const points = visible.map(t => frames.map((f, i) => t.metric.read(f, frames[i - 1])));

@@ -46,7 +46,7 @@ export interface AdministrationPage {
   id: string;
   group: string;
   label: string;
-  kind: 'metrics' | 'table' | 'server' | 'variables' | 'dashboard' | 'instrumentation' | 'export' | 'restore' | 'planned';
+  kind: 'metrics' | 'table' | 'server' | 'variables' | 'dashboard' | 'live' | 'instrumentation' | 'export' | 'restore' | 'planned';
   views?: [string, string][];
 }
 
@@ -65,12 +65,35 @@ export interface RestoreJob {
 }
 const restoreUrl = (session: string) => '/api/sessions/' + encodeURIComponent(session) + '/administration/restore';
 
-export type AdministrationSample = { sampledAt: string; table: AdministrationTable } | {
-  sampledAt: string;
-  metrics: { label: string; value: string | number | null; unit: string; restriction: string }[];
+/**
+ * One figure of a metrics or live page. On a live page a `gauge` is charted as read, a `counter` as its rate between
+ * samples and a `ratio` as `100 · Δparts[0] / (Δparts[0] + Δparts[1])`; `text` is shown as it is.
+ */
+export interface AdministrationMetric {
+  label: string;
+  value: string | number | null;
+  unit: string;
+  restriction: string;
+  id?: string;
+  kind?: 'text' | 'gauge' | 'counter' | 'ratio';
+  /** What the figure covers, such as "Server" or "Logical database 0". */
+  scope?: string;
+  group?: string;
+  parts?: string[];
 }
 
+export type AdministrationSample = { sampledAt: string; table: AdministrationTable } | { sampledAt: string; metrics: AdministrationMetric[] };
+
+/** A key as the server stores it: `id` is base64 of its bytes, `name` a readable rendering that may not round-trip. */
+export interface KeyReference { id: string; name: string }
+export interface KeyBatch { cursor: string; done: boolean; keys: KeyReference[] }
+export interface KeyDetails { key: KeyReference; exists: boolean; type: string | null; ttlMs: number | null; sampledAt: string }
+
 export const sqlApi = {
+  scanKeys: (session: string, body: { cursor: string; match?: string; count?: number }, signal?: AbortSignal) => request<KeyBatch>(
+    '/api/sessions/' + encodeURIComponent(session) + '/keyspace/scan', { method: 'POST', body: JSON.stringify(body), signal }),
+  describeKey: (session: string, key: string, signal?: AbortSignal) => request<KeyDetails>(
+    '/api/sessions/' + encodeURIComponent(session) + '/keyspace/key', { method: 'POST', body: JSON.stringify({ key }), signal }),
   startRestore: async (session: string, file: File, schema: string, confirm: string, attempt: string) => {
     const format = file.name.toLowerCase().endsWith('.zip') ? 'zip' : 'sql';
     const query = new URLSearchParams({ schema, confirm, format, attempt });

@@ -20,14 +20,17 @@
 # along with this program; if not, write to the Free Software Foundation, Inc.,
 # 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
 
+from base64 import b64decode, b64encode
+from binascii import Error as Base64Error
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Literal
+from typing import Any, Literal, TypeVar
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Request, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import FileResponse
@@ -39,15 +42,35 @@ from app.models.responses import (DesignerCapabilitiesRequest, DesignerPlanReque
                                   SessionCreateRequest, SqlExecuteRequest, SqlSessionResponse, TimeSeriesQueryRequest)
 from app.plugins.administration import AdministrationPage, AdministrationTable
 from app.plugins.base import MetadataRequest, TimeSeriesQuerySpec, UnsupportedCapabilityError
+from app.plugins.keyspace import KeyspaceProvider
 from app.services.metadata_service import fetch_metadata
 from app.services.mysql_export import ExportError, ExportRequest, create_export
 from app.services.mysql_restore import MAX_UPLOAD, RestoreError, restore_dump
 from app.services.sql_executor import execute_sql
 from app.services.table_designer_service import designer_capabilities, designer_ddl, designer_definition, designer_plan, designer_rename
 
+T = TypeVar("T")
+
 
 class InstrumentationChange(BaseModel):
     action: Literal["enable", "disable", "reset", "clear"]
+
+
+class KeyScanRequest(BaseModel):
+    #: Continuation token from the previous batch; "0" starts a new iteration.
+    cursor: str = Field(default="0", pattern=r"^\d{1,20}$")
+    #: Glob-style key pattern, sent to the server as an argument.
+    match: str | None = Field(default=None, max_length=1024)
+    count: int = Field(default=200, ge=10, le=1000)
+
+
+class KeyDetailsRequest(BaseModel):
+    #: Base64 of the key's bytes, as returned by a scan.
+    key: str = Field(max_length=700_000)
+
+
+def _key_json(key: bytes) -> dict[str, str]:
+    return {"id": b64encode(key).decode("ascii"), "name": key.decode("utf-8", "backslashreplace")}
 
 
 def create_sql_router(session_manager: SessionManager, restore_jobs: JobRunner | None = None) -> APIRouter:
@@ -78,11 +101,16 @@ def create_sql_router(session_manager: SessionManager, restore_jobs: JobRunner |
         await run_in_threadpool(session_manager.close, session_id)
         return Response(status_code=204)
 
+    def require_sql(session: SqlSession) -> None:
+        if not session.plugin.sql:
+            raise HTTPException(status_code=400, detail=f"{session.plugin.name} connections do not run SQL.")
+
     @router.post("/{session_id}/execute")
     async def execute(session_id: str, request: SqlExecuteRequest) -> dict[str, object]:
         session = session_manager.get(session_id)
         if session is None:
             raise HTTPException(status_code=404, detail="SQL session not found. Reload to start a new session.")
+        require_sql(session)
         if not request.sql.strip():
             raise HTTPException(status_code=400, detail="SQL statement must not be empty.")
         return await run_in_threadpool(execute_sql, session, request.sql)
@@ -107,6 +135,7 @@ def create_sql_router(session_manager: SessionManager, restore_jobs: JobRunner |
         session = session_manager.get(session_id)
         if session is None:
             raise HTTPException(status_code=404, detail="SQL session not found. Reload to start a new session.")
+        require_sql(session)
         spec = TimeSeriesQuerySpec(sql=request.sql, time_column=request.timeColumn, value_columns=tuple(request.valueColumns),
                                    group_column=request.groupColumn, aggregation=request.aggregation,
                                    interval_seconds=request.intervalSeconds, since=request.since, until=request.until,
@@ -266,6 +295,46 @@ def create_sql_router(session_manager: SessionManager, restore_jobs: JobRunner |
             return {"sampledAt": datetime.now(timezone.utc), key: sample}
         finally:
             session.lock.release()
+
+    def keyspace_call(session_id: str, call: Callable[[KeyspaceProvider, Any], T]) -> T:
+        session = administration_session(session_id)
+        provider = session.plugin.keyspace
+        if provider is None:
+            raise HTTPException(404, f"{session.plugin.name} connections have no key browser.")
+        if not session.lock.acquire(timeout=2):
+            raise HTTPException(409, "Session busy. Try again in a moment.")
+        try:
+            if session.closed:
+                raise HTTPException(404, "Session closed. Reconnect to browse keys.")
+            return call(provider, session.connection)
+        except HTTPException:
+            raise
+        except Exception as error:
+            reason = session.plugin.metadata_failure(error)
+            if reason == "unauthorized":
+                raise HTTPException(403, "This account is not permitted to browse keys.") from error
+            if reason == "disconnected":
+                raise HTTPException(503, "Connection lost. Reconnect to browse keys.") from error
+            raise HTTPException(502, "Could not read keys. Try again.") from error
+        finally:
+            session.lock.release()
+
+    @router.post("/{session_id}/keyspace/scan")
+    def scan_keys(session_id: str, request: KeyScanRequest) -> dict[str, object]:
+        """One cursor step of a key iteration. Batches can be empty or repeat keys; the client de-duplicates and caps them."""
+        match = request.match.encode("utf-8") if request.match else None
+        batch = keyspace_call(session_id, lambda provider, connection: provider.scan(connection, request.cursor, match, request.count))
+        return {"cursor": batch.cursor, "done": batch.cursor == "0", "keys": [_key_json(key) for key in batch.keys]}
+
+    @router.post("/{session_id}/keyspace/key")
+    def describe_key(session_id: str, request: KeyDetailsRequest) -> dict[str, object]:
+        try:
+            key = b64decode(request.key, validate=True)
+        except (Base64Error, ValueError) as error:
+            raise HTTPException(422, "Invalid key reference.") from error
+        details = keyspace_call(session_id, lambda provider, connection: provider.describe(connection, key))
+        return {"key": _key_json(key), "exists": details.exists, "type": details.type, "ttlMs": details.ttl_ms,
+                "sampledAt": datetime.now(timezone.utc)}
 
     @router.post("/{session_id}/metadata")
     async def metadata(session_id: str, request: MetadataRequestModel) -> dict[str, object]:

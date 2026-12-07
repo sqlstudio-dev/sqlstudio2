@@ -31,6 +31,7 @@ import mysqlLogo from '../../assets/watermarks/mysql.png';
 import oracleLogo from '../../assets/watermarks/oracle.png';
 import postgresqlLogo from '../../assets/watermarks/postgresql.png';
 import questdbLogo from '../../assets/watermarks/questdb.png';
+import redisLogo from '../../assets/watermarks/redis.svg';
 import timescaledbLogo from '../../assets/watermarks/timescaledb.png';
 
 // Engine logos drawn faintly on connection tiles. A plugin picks one by name;
@@ -44,8 +45,14 @@ const logos: Record<string, string> = {
   influxdb: influxdbLogo, influx: influxdbLogo,
   timescaledb: timescaledbLogo, timescale: timescaledbLogo,
   clickhouse: clickhouseLogo,
+  redis: redisLogo,
   database: databaseLogo,
 };
+
+/** The logo of an engine watermark key, for places that identify the selected engine; the generic icon when unknown. */
+export function engineLogo(kind: string): string {
+  return logos[kind.toLowerCase()] ?? databaseLogo;
+}
 
 export function Watermark({ kind }: { kind: string }) {
   const key = kind.toLowerCase();

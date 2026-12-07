@@ -79,6 +79,10 @@ export interface ConnectorPlugin {
   sqlDialect?: 'mysql' | 'tsql' | null;
   /** The migration wizard can use this engine as a source or target. */
   migration?: boolean;
+  /** Sessions accept SQL text. False for engines such as Redis, which get no SQL editor, console or schema actions. */
+  sql?: boolean;
+  /** The engine is browsed by key (POST /api/sessions/{id}/keyspace/scan). */
+  keyspace?: boolean;
 }
 export type TimeSeriesAggregation = 'avg' | 'sum' | 'min' | 'max' | 'count';
 export interface TimeSeriesQueryRequest {

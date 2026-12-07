@@ -65,9 +65,12 @@ class AdministrationTests(unittest.TestCase):
             if page["kind"] == "planned":
                 self.assertEqual(self.client.get(self.catalog + "/pages/" + page["id"]).status_code, 404)
         self.assertEqual(self.client.get(self.catalog + "/pages/unknown").status_code, 404)
+        # MariaDB opts in to verified pages only: no MySQL-specific monitor, export, restore or instrumentation.
         self.session.plugin = MariaDBConnector()
-        self.assertEqual(self.client.get(self.catalog).json(), [])
-        self.assertEqual(self.client.get(self.page).status_code, 404)
+        kinds = {page["id"]: page["kind"] for page in self.client.get(self.catalog).json()}
+        self.assertEqual(kinds["server-status"], "metrics")
+        self.assertTrue({"export", "restore", "instrumentation", "server"}.isdisjoint(kinds.values()))
+        self.assertEqual(self.client.get(self.catalog + "/pages/performance-schema").status_code, 404)
         self.session.closed = True
         self.assertEqual(self.client.get(self.catalog).status_code, 404)
         self.assertEqual(self.client.get(self.page).status_code, 404)

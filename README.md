@@ -211,13 +211,15 @@ For Oracle Database, enter the listener host, port (default `1521`), username an
 
 SQLite and DuckDB accept a path on the backend computer or `:memory:` for a temporary session. Microsoft Access opens an existing `.mdb` or `.accdb` file using the Windows Microsoft Access ODBC driver matching the backend architecture. H2 connects to a TCP server on port `9092`. Install a JVM and point `H2_JAR` to the JDBC driver, or put it at `share/h2/h2.jar` inside the backend virtual environment. TimescaleDB uses PostgreSQL credentials and port `5432`. For Snowflake, enter the account identifier, username and optional database. For Databricks SQL, enter the workspace hostname and SQL warehouse HTTP path, then supply the access token when opening the session.
 
+Redis (redis-py) connects to one standalone server over TCP, default port `6379`. The username is optional and selects a Redis ACL user; leave it empty for password-only authentication. The **Logical database** field takes a number and defaults to `0`. Cluster and Sentinel discovery are not supported. Redis has no SQL, so its profiles open in the **Key Browser** instead of the console or SQL Editor. The Key Browser lists keys with cursor-based `SCAN` (at most 1,000 shown; refine the pattern for others), reads a key's type and expiry when you select it, and shows the Redis administration pages. It makes no SQL calls.
+
 Choose **Edit connection** from the connection tile menu to update the saved name or endpoint. Open sessions keep their original connection. If the endpoint changes, open the updated profile to connect again.
 
 #### Verified TLS and connection parameters
 
 In **Add connection** or **Edit connection**, select **Require secure connection** to require encryption, a trusted certificate chain and a matching server hostname. Enter the port of the server's TLS listener. For a private CA, enter the path to its PEM certificate on the backend computer. Leaving the CA field empty uses the driver's trust configuration. Leaving the checkbox clear uses the connector's existing transport defaults. For example, ClickHouse still uses TLS on port 9440 and InfluxDB 3 still uses TLS for HTTPS endpoints.
 
-MySQL, MariaDB, PostgreSQL, TimescaleDB, QuestDB (TLS-capable PGWire endpoints), Oracle Database (TCPS), ClickHouse and InfluxDB 3 expose this setting. Snowflake and Databricks SQL use HTTPS automatically. H2 and SQL Server currently use their existing driver configuration. SQLite, DuckDB and Access open local files.
+MySQL, MariaDB, PostgreSQL, TimescaleDB, QuestDB (TLS-capable PGWire endpoints), Oracle Database (TCPS), ClickHouse, InfluxDB 3 and Redis expose this setting. Snowflake and Databricks SQL use HTTPS automatically. H2 and SQL Server currently use their existing driver configuration. SQLite, DuckDB and Access open local files.
 
 The MySQL CLI equivalent is `mysql --ssl-mode=VERIFY_IDENTITY --ssl-ca=company-ca.pem --host=db.example.com`. SQL Studio calls Python drivers directly. Expand **Advanced parameters** in Add connection or Edit connection to set the options in the second column. Leave a field empty to use its default, or clear a saved value to restore that default on the next connection. The third column lists driver capabilities for reference.
 
@@ -230,6 +232,7 @@ The MySQL CLI equivalent is `mysql --ssl-mode=VERIFY_IDENTITY --ssl-ca=company-c
 | Oracle Database | `tcp_connect_timeout`, `retry_count` | `tcp_connect_timeout`, `retry_count`, `retry_delay`, `wallet_location`, `ssl_server_cert_dn` | [python-oracledb](https://python-oracledb.readthedocs.io/en/stable/api_manual/connect_params.html) |
 | ClickHouse | `connect_timeout`, `send_receive_timeout` | `compression`, `connect_timeout`, `send_receive_timeout`, `tcp_keepalive`, query `settings` | [clickhouse-driver](https://clickhouse-driver.readthedocs.io/en/latest/api.html) |
 | InfluxDB 3 | `query_timeout`, `fetch_timeout` | Flight SQL options include `TIMEOUT_QUERY`, `TIMEOUT_FETCH`, `TLS_ROOT_CERTS`, `MTLS_CERT_CHAIN` and `MTLS_PRIVATE_KEY`. These are ADBC option names. | [ADBC Flight SQL](https://arrow.apache.org/adbc/current/driver/flight_sql.html) |
+| Redis | `connect_timeout`, `socket_timeout` | `socket_connect_timeout`, `socket_timeout`, `ssl_ca_certs`, `client_name` | [redis-py](https://redis.readthedocs.io/en/stable/connections.html) |
 | Snowflake | `warehouse`, `role`, `schema`, `network_timeout` | `warehouse`, `role`, `schema`, `login_timeout`, `network_timeout`, `session_parameters` | [Snowflake Python connector](https://docs.snowflake.com/en/developer-guide/python-connector/python-connector-api) |
 | Databricks SQL | `catalog`, `schema` | `catalog`, `schema`, `session_configuration`, `http_headers`, `user_agent_entry` | [Databricks SQL connector](https://docs.databricks.com/aws/en/dev-tools/python-sql-connector) |
 | H2 | `IFEXISTS` | JDBC URL settings include `MODE`, `IFEXISTS` and `SCHEMA`. The current dialog takes a plain database path. | [H2 features](https://h2database.com/html/features.html) |
@@ -601,6 +604,15 @@ $env:QUESTDB_PORT = '8812'
 $env:QUESTDB_USERNAME = '<PGWire username>'
 $env:QUESTDB_PASSWORD = '<PGWire password>'
 .venv/Scripts/python -m unittest discover -s tests -p test_questdb.py -v
+# Optional: Redis checks. They write and delete one key, sql-studio:test, in logical database 1.
+# REDIS_PASSWORD, REDIS_ACL_USER/REDIS_ACL_PASSWORD and REDIS_TLS_PORT (a TLS listener with an untrusted certificate) add
+# the authentication and certificate checks.
+#   docker run -d --name endless-live-redis -p 127.0.0.1:6379:6379 redis:7.4 --requirepass <pw>
+$env:REDIS_LIVE_TEST = '1'
+$env:REDIS_HOST = '127.0.0.1'
+$env:REDIS_PORT = '6379'
+$env:REDIS_PASSWORD = '<password>'
+.venv/Scripts/python -m unittest discover -s tests -p test_redis.py -v
 Pop-Location
 ~~~
 

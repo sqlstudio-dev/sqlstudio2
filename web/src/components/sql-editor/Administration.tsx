@@ -1,6 +1,7 @@
 import { Fragment, useCallback, useEffect, useState } from 'react';
 import { sqlApi, type AdministrationPage, type AdministrationTable } from '../../api/sqlApi';
 import { ServerMonitor } from './ServerMonitor';
+import { LiveMonitor } from './LiveMonitor';
 import { ServerVariables } from './ServerVariables';
 import { PerformanceSetup } from './PerformanceSetup';
 import { DataExport } from './DataExport';
@@ -60,6 +61,7 @@ export function AdministrationContent(props: PageProps) {
   if (page.kind === 'server' || page.kind === 'dashboard') {
     return <ServerMonitor key={session + '/' + page.id} session={session} dashboard={page.kind === 'dashboard'} name={name} history={props.history} />;
   }
+  if (page.kind === 'live') return <LiveMonitor key={session + '/' + page.id} session={session} page={page} history={props.history} />;
   return <AdministrationReader {...props} />;
 }
 
@@ -89,7 +91,8 @@ function AdministrationReader({ session, page, name, source, history }: PageProp
         : page.kind === 'export' ? <DataExport session={session} table={data.table} refresh={refresh} source={source} />
         : page.kind === 'instrumentation' ? <PerformanceSetup session={session} name={name} table={data.table} refresh={refresh} />
         : <SampleTable table={data.table} filter={filter} page={page} />) : <dl className="administration-details">{data.metrics.map(metric => <Fragment key={metric.label}>
-        <dt>{metric.label}</dt><dd>{metric.value === null ? metric.restriction || 'Unavailable' : [metric.value, metric.unit].filter(v => v !== '').join(' ')}</dd>
+        <dt>{metric.label}</dt><dd>{metric.value === null ? metric.restriction || 'Unavailable' : [metric.value, metric.unit].filter(v => v !== '').join(' ')}
+          {metric.scope && <small className="metric-scope">{metric.scope}</small>}</dd>
       </Fragment>)}</dl>}
     </> : <p role="status">Reading server data…</p>}
   </>;

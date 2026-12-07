@@ -12,6 +12,8 @@ The repository contains 15 database connectors. MySQL supplies the Administratio
 | 4 | SQL Server, H2, Snowflake, Databricks | Server or warehouse administration according to connection type | Engine-specific performance reports |
 | 5 | SQLite, DuckDB, Microsoft Access | Database file overview and storage or catalog details | Explicit integrity checks or deeper storage analysis where supported |
 
+**Status (2026-12-07).** The first deliverables of orders 1–3 are implemented. Providers return pages through the shared session API. A new `live` page kind charts provider series: gauges, counters as per-second rates, and interval ratios, each with an ID, unit and scope. Redis opens in the Key Browser with its overview, clients, memory, persistence and replication, slow commands and dashboard. MariaDB, PostgreSQL and Oracle have status, sessions, grants or roles, settings and a dashboard. ClickHouse, QuestDB, InfluxDB 3 and TimescaleDB have their workload pages and dashboards. Follow-ups remain open, along with orders 4 and 5: Redis keyspace and persistence monitoring beyond the dashboard, MariaDB Replication and Galera tabs, PostgreSQL Blocking Sessions and Replication & Slots, Oracle Tablespaces and Blocking Sessions, ClickHouse drill-down, InfluxDB Write Health and TimescaleDB job history trends. Live-server acceptance checks are still required for these engines.
+
 ## First task — Redis connector and icon
 
 | Location | Implementation instruction | Acceptance check |

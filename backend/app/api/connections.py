@@ -60,6 +60,9 @@ def create_connections_router(store: ConnectionStore, plugins: PluginRegistry) -
             raise HTTPException(status_code=422, detail="File profiles use port zero. Server profiles require a positive port.")
         if not file_based and not request.host.strip():
             raise HTTPException(status_code=422, detail="A server connection requires a host or account identifier.")
+        problem = plugin.database_error(request.database.strip())
+        if problem:
+            raise HTTPException(status_code=422, detail=problem)
         if (file_based or plugin.id in {"influxdb", "oracle", "h2", "databricks"}) and not request.database.strip():
             field = {"oracle": "service name", "databricks": "warehouse HTTP path"}.get(plugin.id, "database path" if file_based else "database name")
             raise HTTPException(status_code=422, detail=f"{plugin.name} requires a {field}.")
