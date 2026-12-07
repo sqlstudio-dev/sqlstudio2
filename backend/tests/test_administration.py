@@ -59,7 +59,7 @@ class AdministrationTests(unittest.TestCase):
 
     def test_unsupported_and_closed_sessions(self) -> None:
         pages = self.client.get(self.catalog).json()
-        self.assertEqual(len({page["id"] for page in pages}), 12)
+        self.assertNotIn("startup-shutdown", {page["id"] for page in pages})
         self.assertEqual({page["group"] for page in pages}, {"Management", "Instance", "Performance"})
         for page in pages:
             if page["kind"] == "planned":

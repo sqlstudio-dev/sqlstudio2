@@ -3,10 +3,37 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { PerformanceSetup } from '../src/components/sql-editor/PerformanceSetup';
 import { ServerVariables } from '../src/components/sql-editor/ServerVariables';
 import { DataExport } from '../src/components/sql-editor/DataExport';
+import { DataRestore } from '../src/components/sql-editor/DataRestore';
 import { ServerMonitor } from '../src/components/sql-editor/ServerMonitor';
+import type { MonitorHistory } from '../src/components/sql-editor/monitorHistory';
 import { sqlApi } from '../src/api/sqlApi';
 
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
+
+it('automatically warms up server rates and shows the previous readings on reopen', async () => {
+  const history: MonitorHistory = { status: [], dashboard: [] };
+  const api = vi.spyOn(sqlApi, 'administrationPage');
+  for (const [ms, bytes] of [[0, 100], [500, 140]]) {
+    api.mockResolvedValueOnce({ sampledAt: new Date(ms).toISOString(),
+      metrics: [{ label: 'Incoming bytes', value: bytes, restriction: '', unit: 'bytes' }] });
+  }
+  const first = render(<ServerMonitor session="s" dashboard={false} history={history} />);
+  expect(await screen.findByText('80 B/s', {}, { timeout: 2000 })).toBeTruthy();
+  first.unmount();
+  api.mockImplementation(() => new Promise(() => {}));
+  render(<ServerMonitor session="s" dashboard={false} history={history} />);
+  expect(screen.getByText('80 B/s')).toBeTruthy();
+});
+
+it('resumes restore progress when the panel reopens', async () => {
+  sessionStorage.setItem('mysql-restore/test', 'job1');
+  vi.spyOn(sqlApi, 'restoreStatus').mockResolvedValue({ id:'job1', status:'completed', progress:{ completed:2, total:2, current:null } });
+  render(<DataRestore session="test" table={{ columns:['Schema'], rows:[['shop']], scope:'', truncated:false }} />);
+  await screen.findByText('2 of 2 files completed');
+  fireEvent.click(screen.getByRole('button', { name:'New restore' }));
+  expect(sessionStorage.getItem('mysql-restore/test')).toBeNull();
+  expect(screen.getByRole<HTMLButtonElement>('button', { name:'Start restore' }).disabled).toBe(true);
+});
 
 it('keeps global status and session configuration distinct', () => {
   render(<ServerVariables refresh={() => {}} table={{ columns: [], truncated: false, scope: '', rows: [
@@ -50,4 +77,17 @@ it('derives network rates from successive server samples', async () => {
   await screen.findByText('Network Status');
   fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
   expect(await screen.findByText('60 B/s')).toBeTruthy();
+});
+
+it('shows sampled cache and buffer gauges, connection capacity and switchable SQL traces', async () => {
+  vi.spyOn(sqlApi, 'administrationPage').mockResolvedValue({ sampledAt: new Date().toISOString(),
+    metrics: Object.entries({ 'Table cache hits': 86, 'Table cache misses': 14, 'Buffer pool pages': 100,
+      'Free buffer pages': 87, 'Connected threads': 9, 'Connection limit': 100 }).map(([label, value]) => ({ label, value, unit: '', restriction: '' })) });
+  render(<ServerMonitor session="s" dashboard />);
+  expect(await screen.findByText('86.0%')).toBeTruthy();
+  expect(screen.getByText('13.0%')).toBeTruthy();
+  expect(screen.getByText('9 / 100')).toBeTruthy();
+  const toggle = screen.getByRole('button', { name: 'SELECT series' });
+  fireEvent.click(toggle);
+  expect(toggle.getAttribute('aria-pressed')).toBe('false');
 });

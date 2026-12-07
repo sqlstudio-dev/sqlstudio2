@@ -46,7 +46,8 @@ export interface AdministrationPage {
   id: string;
   group: string;
   label: string;
-  kind: 'metrics' | 'table' | 'server' | 'variables' | 'dashboard' | 'instrumentation' | 'export' | 'planned';
+  kind: 'metrics' | 'table' | 'server' | 'variables' | 'dashboard' | 'instrumentation' | 'export' | 'restore' | 'planned';
+  views?: [string, string][];
 }
 
 export interface AdministrationTable {
@@ -56,12 +57,34 @@ export interface AdministrationTable {
   truncated: boolean;
 }
 
+export interface RestoreJob {
+  id: string;
+  status: 'running' | 'cancelling' | 'completed' | 'completed-with-warnings' | 'cancelled' | 'failed';
+  progress: { completed: number; total: number | null; current: string | null };
+  error?: string;
+}
+const restoreUrl = (session: string) => '/api/sessions/' + encodeURIComponent(session) + '/administration/restore';
+
 export type AdministrationSample = { sampledAt: string; table: AdministrationTable } | {
   sampledAt: string;
   metrics: { label: string; value: string | number | null; unit: string; restriction: string }[];
 }
 
 export const sqlApi = {
+  startRestore: async (session: string, file: File, schema: string, confirm: string, attempt: string) => {
+    const format = file.name.toLowerCase().endsWith('.zip') ? 'zip' : 'sql';
+    const query = new URLSearchParams({ schema, confirm, format, attempt });
+    const response = await fetch(apiBase + restoreUrl(session) + '?' + query, {
+      method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file,
+    });
+    const data = await response.json();
+    if (!response.ok || typeof data?.id !== 'string') throw new Error(typeof data?.detail === 'string' ? data.detail : 'Upload failed.');
+    return data.id as string;
+  },
+  restoreStatus: (session: string, id: string, signal: AbortSignal) =>
+    request<RestoreJob>(restoreUrl(session) + '/' + encodeURIComponent(id), { signal }),
+  cancelRestore: (session: string, id: string) =>
+    request<RestoreJob>(restoreUrl(session) + '/' + encodeURIComponent(id) + '/cancel', { method: 'POST' }),
   configureInstrumentation: (session: string, action: string) => request<{ applied: boolean }>(
     '/api/sessions/' + encodeURIComponent(session) + '/administration/performance-schema',
     { method: 'POST', body: JSON.stringify({ action }) }),
@@ -77,8 +100,9 @@ export const sqlApi = {
   },
   administrationCatalog: (session: string, signal: AbortSignal) => request<AdministrationPage[]>(
     '/api/sessions/' + encodeURIComponent(session) + '/administration', { signal }),
-  administrationPage: (session: string, page: string, signal: AbortSignal) => request<AdministrationSample>(
-    '/api/sessions/' + encodeURIComponent(session) + '/administration/pages/' + encodeURIComponent(page), { signal }),
+  administrationPage: (session: string, page: string, signal: AbortSignal, view?: string) => request<AdministrationSample>(
+    '/api/sessions/' + encodeURIComponent(session) + '/administration/pages/' + encodeURIComponent(page) +
+    (view ? '?view=' + encodeURIComponent(view) : ''), { signal }),
   listPlugins: () => request<ConnectorPlugin[]>('/api/plugins'),
   listConnections: () => request<ConnectionProfile[]>('/api/connections'),
   createConnection: (input: ConnectionInput) => request<ConnectionProfile>('/api/connections', { method: 'POST', body: JSON.stringify(input) }),

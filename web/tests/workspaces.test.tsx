@@ -97,6 +97,7 @@ beforeEach(() => {
   vi.mocked(sqlApi.administrationCatalog).mockResolvedValue([
     { id: 'server-status', group: 'Management', kind: 'metrics', label: 'Server Status' },
     { id: 'dashboard', group: 'Performance', kind: 'planned', label: 'Dashboard' },
+    { id: 'startup-shutdown', group: 'Instance', kind: 'metrics', label: 'Startup / Shutdown' },
   ]);
   vi.mocked(sqlApi.administrationPage).mockResolvedValue({ sampledAt: '2026-12-06T10:00:00Z',
     metrics: [{ label: 'Hostname', value: 'server-one', unit: '', restriction: '' }] });
@@ -426,6 +427,7 @@ describe('SQL Editor states', () => {
     fireEvent.keyDown(schemas, { key: 'ArrowRight' });
     expect(navigator.getByRole('tab', { name: 'Administration' }).getAttribute('aria-selected')).toBe('true');
     const statusButton = await navigator.findByRole('button', { name: 'Server Status' });
+    expect(navigator.queryByRole('button', { name: 'Startup / Shutdown' })).toBeNull();
     const dashboard = navigator.getByRole<HTMLButtonElement>('button', { name: /Dashboard.*Planned/ });
     expect(dashboard.disabled).toBe(true);
     expect(dashboard.querySelector('path')?.getAttribute('d')).not.toBe(statusButton.querySelector('path')?.getAttribute('d'));

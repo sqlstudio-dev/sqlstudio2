@@ -67,12 +67,14 @@ def initialize_connections(store: ConnectionStore, config: DatabaseConnectionCon
 initialize_connections(store, config)
 session_manager = SessionManager(store, plugins, config.result_limit, config.time_series_limit)
 migration_jobs = JobRunner()
+restore_jobs = JobRunner()
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     yield
     migration_jobs.shutdown()
+    restore_jobs.shutdown()
     session_manager.close_all()
 
 
@@ -81,7 +83,7 @@ app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173", "http
                                                 "http://localhost:5174", "http://127.0.0.1:5174", "https://appassets.example"],
                    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"], allow_headers=["Content-Type"])
 app.include_router(create_connections_router(store, plugins))
-app.include_router(create_sql_router(session_manager))
+app.include_router(create_sql_router(session_manager, restore_jobs))
 app.include_router(create_models_router(ModelLibrary(default_state_file(), default_models_dir()), plugins))
 migration_projects = ProjectStore(default_projects_dir())
 migration_executions = ExecutionStore(migration_projects.directory / "executions")

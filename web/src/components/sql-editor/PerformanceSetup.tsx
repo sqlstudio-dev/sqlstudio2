@@ -28,7 +28,7 @@ export function PerformanceSetup({ session, table, refresh, name }: {
         <tbody>{table.rows.filter(r => r.join(' ').toLowerCase().includes(filter.toLowerCase())).map(r =>
           <tr key={String(r[0]) + r[1]}>{r.map((v, i) => <td key={i}>{v}</td>)}</tr>)}</tbody></table></div></>
       : <div className="admin-setup"><Timer size={64} /><h2>Performance Schema</h2><strong>{table.scope}</strong>
-        <meter min={0} max={Math.max(1, table.rows.length)} value={enabled} /><p>{enabled} of {table.rows.length} sampled instruments and consumers enabled</p>
+        <meter aria-label="Enabled instruments and consumers" min={0} max={Math.max(1, table.rows.length)} value={enabled} /><p>{enabled} of {table.rows.length} sampled instruments and consumers enabled</p>
         <div className="setup-presets">{presets.slice(0, 3).map(([id, label]) => <button key={id} disabled={busy || !table.rows.length} onClick={() => setPending(id)}>{label}</button>)}</div></div>}
     {table.truncated && <p>Showing the first 4,096 settings.</p>}
     <footer className="admin-controls"><button disabled={busy || !table.rows.length} onClick={() => setPending('clear')}>Clear event histories</button>

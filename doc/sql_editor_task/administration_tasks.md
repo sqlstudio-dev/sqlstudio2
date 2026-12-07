@@ -13,9 +13,16 @@ Turn the SQL Editor's Administration navigator into a working tool for the conne
 
 ## MySQL delivery sequence
 
-The MySQL connector provides Server Status, Client Connections, Status and System Variables, Data Export, Dashboard and Performance Schema Setup. Client Connections shows up to 200 visible sessions. The dashboard samples every five seconds while open. Server Status samples on demand.
+The MySQL connector provides Server Status, Client Connections, Status and System Variables, Data Export, Dashboard and Performance Schema Setup. Client Connections shows up to 200 visible sessions. Server Status and Dashboard take a second reading after 500 ms, then sample every two seconds while visible. Each keeps up to 60 readings for the open session. Performance Schema Setup refreshes every five seconds and reuses its last snapshot on reopen.
 
-Data Export downloads a self-contained SQL file, a ZIP of per-object dumps, or a single table as CSV or JSON. The wizard supports column selection, encoding and CSV delimiters. SQL and ZIP require the MySQL `mysqldump` executable on the API host's PATH. The table context menu opens the CSV/JSON wizard with its source selected. Performance Schema Setup shows the server's current instruments and consumers and asks for confirmation before changing them. The next open management panel is **Users and Privileges**.
+Data Export downloads a self-contained SQL file, a ZIP of per-object dumps, or a single table as CSV or JSON. The wizard supports column selection, encoding and CSV delimiters. SQL and ZIP require the MySQL `mysqldump` executable on the API host's PATH. The table context menu opens the CSV/JSON wizard with its source selected. Performance Schema Setup shows the server's current instruments and consumers and asks for confirmation before changing them.
+
+### Remaining MySQL panels
+
+- **Users and Privileges** lists grants and role assignments for the authenticated account.
+- **Performance Reports** ranks statement latency, I/O waits and table I/O using Performance Schema counters.
+- **Server Logs** reads the error log and general or slow query log tables where supported and permitted. **Options File** displays effective settings that MySQL attributes to a configuration file on the database host.
+- **Data Import/Restore** previews the selected SQL dump or identifies a ZIP project, shows the default target schema, and requires typing its name before execution. SQL can switch schemas. The API host requires the MySQL `mysql` client on PATH. The upload limit is 256 MiB and the expanded project limit is 1 GiB. Restore runs in archive order on a separate client connection per file. Cancellation stops further client work. Earlier statements may already have committed.
 
 | Milestone | Pages from the navigator | Deliverable |
 |---|---|---|
@@ -23,13 +30,13 @@ Data Export downloads a self-contained SQL file, a ZIP of per-object dumps, or a
 | 2 — Inspect the server | Client Connections; Users and Privileges; Status and System Variables | Add bounded, filterable views. Distinguish sessions visible to the current account from a server-wide list. Start privilege inspection with the current account's grants. Separate status counters from configuration and global values from session values. |
 | 3 — Performance | Dashboard; Performance Reports; Performance Schema Setup | Build the dashboard from real samples. Calculate rates from successive samples and reset the baseline after server restart. Gate reports on the available instrumentation. Start Setup with inspection of enabled instruments and consumers. |
 | 4 — Data workflows | Data Export; Data Import/Restore | Design logical dump/restore jobs with explicit source, target and file location. Reuse existing job progress and cancellation patterns. Surface required tools and version compatibility. Preview the target and effects before a restore. |
-| 5 — Instance operations | Startup / Shutdown; Server Logs; Options File | Define the execution host and privileges for each operation. Starting a stopped server needs an independent management channel. Discover which logs the SQL connection can read; filesystem logs and configuration files need an explicitly configured host integration. Expose each operation only when its prerequisites are available. |
+| 5 — Instance operations | Server Logs; Options File | Define the execution host and privileges for each operation. Discover which logs the SQL connection can read; filesystem logs and configuration files need an explicitly configured host integration. Expose each operation only when its prerequisites are available. |
 
 Deliver milestone 1 end to end before adding further menu entries. Track write actions such as terminating sessions, editing grants or changing instrumentation as separate increments with privilege checks, target confirmation and actionable errors.
 
 ## Acceptance criteria for milestone 1
 
-1. A connected MySQL profile shows **Server Status**. Opening it retrieves server values through the MySQL provider. Refresh reads a new sample. An idle page issues no repeated requests.
+1. A connected MySQL profile shows **Server Status**. Opening it retrieves server values through the MySQL provider. Refresh reads a new sample. Sampling pauses when the page is hidden or closed.
 2. With two editor sessions open, each administration tab shows its own server. Closing a tab, disconnecting or switching sessions cannot display a late response from another session. Switching back to a query preserves its text and results.
 3. Backend tests cover unsupported pages, insufficient privileges, unavailable metrics, closed sessions and cursor cleanup. A frontend test opens and refreshes the page and returns to a query using the keyboard. Update the placeholder assertions in `web/tests/workspaces.test.tsx`.
 4. An opt-in MySQL integration test compares the displayed version with `SELECT VERSION()` on the same connection. A test provider with a different page catalog proves that adding a future Oracle provider requires no engine-name branch in the navigator.

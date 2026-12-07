@@ -24,21 +24,24 @@ from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Literal
+from uuid import UUID
+
+from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel
-
-from fastapi import APIRouter, HTTPException, Response
 from starlette.background import BackgroundTask
-from starlette.responses import FileResponse
-from app.services.mysql_export import ExportError, ExportRequest, create_export
-from app.database.session import SqlSession
-from app.plugins.administration import AdministrationPage, AdministrationTable
 from starlette.concurrency import run_in_threadpool
+from starlette.responses import FileResponse
 
+from app.database.session import SqlSession
 from app.database.session_manager import ProfileChangedError, SessionManager, UnknownConnectionError, UnsupportedEngineError
+from app.migration.jobs import JobConflict, JobControl, JobRunner
 from app.models.responses import (DesignerCapabilitiesRequest, DesignerPlanRequest, DesignerRenameRequest, DesignerTableRequest, MetadataRequestModel,
                                   SessionCreateRequest, SqlExecuteRequest, SqlSessionResponse, TimeSeriesQueryRequest)
+from app.plugins.administration import AdministrationPage, AdministrationTable
 from app.plugins.base import MetadataRequest, TimeSeriesQuerySpec, UnsupportedCapabilityError
 from app.services.metadata_service import fetch_metadata
+from app.services.mysql_export import ExportError, ExportRequest, create_export
+from app.services.mysql_restore import MAX_UPLOAD, RestoreError, restore_dump
 from app.services.sql_executor import execute_sql
 from app.services.table_designer_service import designer_capabilities, designer_ddl, designer_definition, designer_plan, designer_rename
 
@@ -47,8 +50,9 @@ class InstrumentationChange(BaseModel):
     action: Literal["enable", "disable", "reset", "clear"]
 
 
-def create_sql_router(session_manager: SessionManager) -> APIRouter:
+def create_sql_router(session_manager: SessionManager, restore_jobs: JobRunner | None = None) -> APIRouter:
     router = APIRouter(prefix="/api/sessions", tags=["sql"])
+    jobs = restore_jobs if restore_jobs is not None else JobRunner()
 
     @router.post("", response_model=SqlSessionResponse)
     async def create_session(request: SessionCreateRequest) -> dict[str, object]:
@@ -151,6 +155,65 @@ def create_sql_router(session_manager: SessionManager) -> APIRouter:
         finally:
             session.lock.release()
 
+    @router.post("/{session_id}/administration/restore")
+    async def restore(session_id: str, request: Request, schema: str, confirm: str,
+                      format: Literal["sql", "zip"], attempt: UUID) -> dict[str, str]:
+        session = administration_session(session_id)
+        if session.plugin.id != "mysql" or confirm != schema or not schema.strip():
+            raise HTTPException(400, "Confirm the target schema before starting the restore.")
+        if request.headers.get("content-type", "").split(";")[0] != "application/octet-stream":
+            raise HTTPException(415, "Upload a SQL file or a dump project.")
+        upload = TemporaryDirectory()
+        try:
+            path = Path(upload.name) / "upload"
+            size = 0
+            with path.open("wb") as file:
+                async for chunk in request.stream():
+                    size += len(chunk)
+                    if size > MAX_UPLOAD:
+                        raise HTTPException(413, "Maximum upload size is 256 MiB.")
+                    if chunk:
+                        await run_in_threadpool(file.write, chunk)
+            if not size:
+                raise HTTPException(400, "The selected file is empty.")
+
+            def execute(control: JobControl) -> dict[str, int]:
+                with upload:
+                    if not session.lock.acquire(timeout=2):
+                        raise RestoreError("Session busy. Try again after the running query finishes.")
+                    try:
+                        if session.closed:
+                            raise RestoreError("Session closed.")
+                        return {"files": restore_dump(session, schema, path, format == "zip", control)}
+                    finally:
+                        session.lock.release()
+
+            job, created = jobs.start("restore", f"{session_id}/{attempt}", [session_id], execute)
+            if not created:
+                upload.cleanup()
+            return {"id": job.id}
+        except JobConflict as error:
+            upload.cleanup()
+            raise HTTPException(409, str(error)) from error
+        except BaseException:
+            upload.cleanup()
+            raise
+
+    def restore_status(session_id: str, job_id: str) -> dict[str, object]:
+        state = jobs.status(job_id)
+        if not state or state["key"].partition("/")[0] != session_id:
+            raise HTTPException(404, "Restore job not found.")
+        return state
+
+    @router.get("/{session_id}/administration/restore/{job_id}")
+    def read_restore(session_id: str, job_id: str) -> dict[str, object]:
+        return restore_status(session_id, job_id)
+
+    @router.post("/{session_id}/administration/restore/{job_id}/cancel")
+    def cancel_restore(session_id: str, job_id: str) -> dict[str, object]:
+        restore_status(session_id, job_id)
+        return jobs.cancel(job_id) or restore_status(session_id, job_id)
+
     @router.post("/{session_id}/administration/performance-schema")
     def configure_instrumentation(session_id: str, request: InstrumentationChange) -> dict[str, bool]:
         session = administration_session(session_id)
@@ -179,10 +242,11 @@ def create_sql_router(session_manager: SessionManager) -> APIRouter:
         return {"applied": True}
 
     @router.get("/{session_id}/administration/pages/{page_id}")
-    def administration_page(session_id: str, page_id: str) -> dict[str, object]:
+    def administration_page(session_id: str, page_id: str, view: str | None = None) -> dict[str, object]:
         session = administration_session(session_id)
         provider = session.plugin.administration
-        if provider is None or not any(page.id == page_id and page.kind != "planned" for page in provider.pages):
+        page = next((p for p in provider.pages if p.id == page_id and p.kind != "planned"), None) if provider else None
+        if provider is None or page is None or (view is not None and view not in dict(page.views)):
             raise HTTPException(404, "This connector does not provide that administration page.")
         if not session.lock.acquire(timeout=2):
             raise HTTPException(409, "Session busy. Refresh after the running query finishes.")
@@ -190,7 +254,7 @@ def create_sql_router(session_manager: SessionManager) -> APIRouter:
             if session.closed:
                 raise HTTPException(404, "Session closed. Reconnect to view administration.")
             try:
-                sample = provider.read(session.connection, page_id)
+                sample = provider.read(session.connection, view or page_id)
             except Exception as error:
                 reason = session.plugin.metadata_failure(error)
                 if reason == "unauthorized":

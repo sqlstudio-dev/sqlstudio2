@@ -36,6 +36,7 @@ import { Modal } from '../ui/Modal';
 import { SqlEditor } from './SqlEditor';
 import type { CodeEditorHandle } from './CodeEditor';
 import { AdministrationContent, useAdministrationCatalog } from './Administration';
+import { monitorHistory } from './monitorHistory';
 import { WorkspaceToolbar } from '../workspace/WorkspaceToolbar';
 
 // The designer is loaded the first time a table design is shown.
@@ -161,7 +162,8 @@ export function SqlEditorWorkspace() {
   const connection = state.connection;
   const sessionId = state.session?.sessionId;
   const catalog = useAdministrationCatalog(layout.navigator === 'administration' || layout.administration ? sessionId : undefined);
-  const pages = catalog.data ?? [];
+  // Older backends can still advertise the retired service-control page.
+  const pages = catalog.data?.filter(page => page.id !== 'startup-shutdown') ?? [];
   const selectedPage = pages.find(page => page.id === layout.administration);
   const viewingAdministration = layout.view === 'administration' && !!selectedPage;
 
@@ -265,7 +267,8 @@ export function SqlEditorWorkspace() {
           <WorkspaceToolbar>{null}</WorkspaceToolbar>
           <main className="administration-page">
             <span className="administration-eyebrow">Administration / {connection?.name}</span>
-            <AdministrationContent key={JSON.stringify([sessionId, selectedPage.id, exportSource])} session={sessionId} page={selectedPage} name={connection?.name} source={exportSource} />
+            <AdministrationContent key={JSON.stringify([sessionId, selectedPage.id, exportSource])} session={sessionId} page={selectedPage} name={connection?.name} source={exportSource}
+              history={state.session ? monitorHistory(state.session) : undefined} />
           </main>
         </div>}
     </div>

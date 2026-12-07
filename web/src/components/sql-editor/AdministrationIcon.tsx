@@ -8,7 +8,6 @@ const paths = new Map<string, string>([
   ['status-variables', 'M3 6h5m5 0h8 M3 12h11m5 0h2 M3 18h3m5 0h10 M8 4h5v4H8z M14 10h5v4h-5z M6 16h5v4H6z'],
   ['data-export', 'M3 5q0-3 6-3t6 3q0 3-6 3T3 5z M3 5v12q0 3 6 3 M15 5v5 M10 15h12m-5-5 5 5-5 5'],
   ['data-import', 'M3 5q0-3 6-3t6 3q0 3-6 3T3 5z M3 5v12q0 3 6 3 M15 5v5 M22 15H10m5-5-5 5 5 5'],
-  ['startup-shutdown', 'M12 2v10 M7 5a9 9 0 1 0 10 0'],
   ['server-logs', 'M4 3h16v18H4z M7 7l2 2-2 2 M12 10h5 M7 15h10 M7 18h6'],
   ['options-file', 'M5 2h9l5 5v15H5z M14 2v6h5 M8 13h8m-5-2v4 M8 18h8m-2-2v4'],
   ['dashboard', 'M4 19a10 10 0 1 1 16 0z M12 5v2 M5 9l2 1 M19 9l-2 1 M12 15l4-5 M13 16a1 1 0 1 1-2 0 1 1 0 0 1 2 0z'],

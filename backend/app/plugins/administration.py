@@ -9,7 +9,8 @@ class AdministrationPage:
     id: str
     label: str
     group: str
-    kind: Literal["metrics", "table", "server", "variables", "dashboard", "instrumentation", "export", "planned"] = "metrics"
+    kind: Literal["metrics", "table", "server", "variables", "dashboard", "instrumentation", "export", "restore", "planned"] = "metrics"
+    views: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)

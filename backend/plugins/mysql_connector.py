@@ -140,19 +140,68 @@ def literal(value: str) -> str:
     return "'" + value.replace("\\", "\\\\").replace("'", "''") + "'"
 
 
+INSPECTION_PAGES = {
+    "io-waits": (
+        ("I/O event", "Operations", "Total wait (ms)", "Average wait (ms)"),
+        "SELECT EVENT_NAME, COUNT_STAR, ROUND(SUM_TIMER_WAIT / 1e9, 2), ROUND(AVG_TIMER_WAIT / 1e9, 2) "
+        "FROM performance_schema.events_waits_summary_global_by_event_name WHERE EVENT_NAME LIKE 'wait/io/%' AND COUNT_STAR > 0 "
+        "ORDER BY SUM_TIMER_WAIT DESC LIMIT 201",
+        "Instrumented I/O events ranked by cumulative wait time.",
+    ),
+    "table-io": (
+        ("Schema", "Table", "Reads", "Writes", "Total latency (ms)"),
+        "SELECT OBJECT_SCHEMA, OBJECT_NAME, COUNT_READ, COUNT_WRITE, ROUND(SUM_TIMER_WAIT / 1e9, 2) "
+        "FROM performance_schema.table_io_waits_summary_by_table WHERE COUNT_STAR > 0 ORDER BY SUM_TIMER_WAIT DESC LIMIT 201",
+        "Table I/O measured since the counters were last reset.",
+    ),
+    "general-log": (
+        ("Timestamp", "Account", "Thread", "Command", "Statement"),
+        "SELECT event_time, user_host, thread_id, command_type, LEFT(CONVERT(argument USING utf8mb4), 2048) "
+        "FROM mysql.general_log ORDER BY event_time DESC LIMIT 201",
+        "Recent general log table entries.",
+    ),
+    "slow-log": (
+        ("Timestamp", "Account", "Duration", "Rows examined", "Statement"),
+        "SELECT start_time, user_host, query_time, rows_examined, LEFT(CONVERT(sql_text USING utf8mb4), 2048) "
+        "FROM mysql.slow_log ORDER BY start_time DESC LIMIT 201",
+        "Recent slow query log table entries.",
+    ),
+    "performance-reports": (
+        ("Schema", "Statement pattern", "Executions", "Total latency (ms)", "Average latency (ms)", "Rows examined"),
+        "SELECT SCHEMA_NAME, LEFT(DIGEST_TEXT, 1024), COUNT_STAR, ROUND(SUM_TIMER_WAIT / 1e9, 2), "
+        "ROUND(AVG_TIMER_WAIT / 1e9, 2), SUM_ROWS_EXAMINED FROM performance_schema.events_statements_summary_by_digest "
+        "WHERE DIGEST IS NOT NULL ORDER BY SUM_TIMER_WAIT DESC LIMIT 201",
+        "Statement digests ranked by total measured latency. Collection depends on Performance Schema instrumentation.",
+    ),
+    "server-logs": (
+        ("Timestamp", "Priority", "Subsystem", "Error code", "Message"),
+        "SELECT LOGGED, PRIO, SUBSYSTEM, ERROR_CODE, LEFT(DATA, 2048) FROM performance_schema.error_log ORDER BY LOGGED DESC LIMIT 201",
+        "Most recent entries from the server's SQL-accessible error log.",
+    ),
+    "options-file": (
+        ("File on server", "Option", "Effective value", "Source"),
+        "SELECT i.VARIABLE_PATH, i.VARIABLE_NAME, LEFT(v.VARIABLE_VALUE, 1024), i.VARIABLE_SOURCE "
+        "FROM performance_schema.variables_info i LEFT JOIN performance_schema.global_variables v USING (VARIABLE_NAME) "
+        "WHERE i.VARIABLE_PATH IS NOT NULL AND i.VARIABLE_PATH <> '' ORDER BY i.VARIABLE_PATH, i.VARIABLE_NAME LIMIT 201",
+        "Effective settings with a configuration file path reported by MySQL. Paths refer to the database host.",
+    ),
+}
+
+
 class MySqlAdministration:
     pages = (
         AdministrationPage("server-status", "Server Status", "Management", "server"),
         AdministrationPage("client-connections", "Client Connections", "Management", "table"),
-        AdministrationPage("users-privileges", "Users and Privileges", "Management", "planned"),
+        AdministrationPage("users-privileges", "Users and Privileges", "Management", "table"),
         AdministrationPage("status-variables", "Status and System Variables", "Management", "variables"),
         AdministrationPage("data-export", "Data Export", "Management", "export"),
-        AdministrationPage("data-import", "Data Import/Restore", "Management", "planned"),
-        AdministrationPage("startup-shutdown", "Startup / Shutdown", "Instance", "planned"),
-        AdministrationPage("server-logs", "Server Logs", "Instance", "planned"),
-        AdministrationPage("options-file", "Options File", "Instance", "planned"),
+        AdministrationPage("data-import", "Data Import/Restore", "Management", "restore"),
+        AdministrationPage("server-logs", "Server Logs", "Instance", "table",
+                           (("server-logs", "Error log"), ("general-log", "General log"), ("slow-log", "Slow queries"))),
+        AdministrationPage("options-file", "Options File", "Instance", "table"),
         AdministrationPage("dashboard", "Dashboard", "Performance", "dashboard"),
-        AdministrationPage("performance-reports", "Performance Reports", "Performance", "planned"),
+        AdministrationPage("performance-reports", "Performance Reports", "Performance", "table",
+                           (("performance-reports", "Statement latency"), ("io-waits", "I/O waits"), ("table-io", "Table I/O"))),
         AdministrationPage("performance-schema", "Performance Schema Setup", "Performance", "instrumentation"),
     )
 
@@ -195,6 +244,42 @@ class MySqlAdministration:
         )
 
     def read(self, connection: Any, page_id: str) -> list[Metric] | AdministrationTable:
+        if page_id == "users-privileges":
+            with connection.cursor(Cursor) as cursor:
+                cursor.execute("SELECT CURRENT_USER()")
+                account = _text(cursor.fetchone()[0])
+                cursor.execute("SHOW GRANTS")
+                rows = cursor.fetchmany(501)
+            return AdministrationTable(("Account", "Grant"), [[account, _text(r[0])] for r in rows[:500]],
+                                       "Grants and role assignments for the authenticated account.", len(rows) > 500)
+        if page_id in INSPECTION_PAGES:
+            columns, query, scope = INSPECTION_PAGES[page_id]
+            with connection.cursor() as cursor:
+                try:
+                    if page_id in {"general-log", "slow-log"}:
+                        cursor.execute("SELECT @@GLOBAL.log_output, @@GLOBAL.general_log, @@GLOBAL.slow_query_log")
+                        output, general, slow = cursor.fetchone()
+                        if "TABLE" not in str(_text(output)).split(",") or not (general if page_id == "general-log" else slow):
+                            scope += " MySQL is not currently writing new entries to this log table."
+                    if page_id in {"performance-reports", "io-waits", "table-io"}:
+                        cursor.execute("SELECT @@performance_schema")
+                        if not cursor.fetchone()[0]:
+                            return AdministrationTable(columns, [], "Performance Schema is disabled on this server.", False)
+                    cursor.execute(query)
+                    rows = cursor.fetchmany(201)
+                except pymysql.Error as error:
+                    if error.args[0] not in {1054, 1109, 1146}:
+                        raise
+                    return AdministrationTable(columns, [], "This MySQL version does not expose this information through SQL.", False)
+            return AdministrationTable(columns, [[None if v is None else str(_text(v)) for v in row] for row in rows[:200]],
+                                       scope, len(rows) > 200)
+        if page_id == "data-import":
+            with connection.cursor() as cursor:
+                cursor.execute("SHOW DATABASES")
+                schemas = cursor.fetchmany(501)
+            return AdministrationTable(("Schema",), [[_text(r[0])] for r in schemas[:500]],
+                                       "" if shutil.which("mysql") else "Install the MySQL command-line client on the API host to restore a dump.",
+                                       len(schemas) > 500)
         if page_id == "client-connections":
             return self._client_connections(connection)
         if page_id == "status-variables":
@@ -252,6 +337,15 @@ class MySqlAdministration:
             ("innodb_os_log_written", "Redo log bytes", "bytes"),
             ("key_reads", "Key reads", "reads"), ("key_read_requests", "Key read requests", "requests"),
         )
+        if page_id == "dashboard":
+            counters += (
+                ("com_create_table", "Create table", "statements"), ("com_alter_table", "Alter table", "statements"),
+                ("com_drop_table", "Drop table", "statements"), ("innodb_data_read", "Disk bytes read", "bytes"),
+                ("innodb_data_written", "Disk bytes written", "bytes"),
+                ("innodb_buffer_pool_read_requests", "Buffer read requests", "requests"),
+                ("innodb_buffer_pool_write_requests", "Buffer write requests", "requests"),
+                ("innodb_log_writes", "Redo writes", "writes"), ("innodb_dblwr_writes", "Doublewrite operations", "writes"),
+            )
         for kind, fields in (("VARIABLES", variables), ("STATUS", counters)):
             names = ",".join("'" + key + "'" for key, _, _ in fields)
             query = f"SHOW GLOBAL {kind} WHERE Variable_name IN ({names})"

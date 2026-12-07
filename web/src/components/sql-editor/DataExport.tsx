@@ -9,6 +9,7 @@ export function DataExport({ session, table, refresh, source: initial }: { sessi
   const [encoding, setEncoding] = useState('utf-8'), [advanced, setAdvanced] = useState(false);
   const [format, setFormat] = useState(initial ? 'csv' : 'sql'), [mode, setMode] = useState('both'), [delimiter, setDelimiter] = useState(',');
   const [progress, showProgress] = useState(false), [busy, setBusy] = useState(false), [message, setMessage] = useState('');
+  const [failed, setFailed] = useState(false);
   const [options, setOptions] = useState({ triggers: true, events: false, routines: false, create_schema: false, transaction: true });
   const [columns, setColumns] = useState<string[]>([]), [selected, setSelected] = useState<string[]>([]);
   const [columnError, setColumnError] = useState('');
@@ -44,7 +45,7 @@ export function DataExport({ session, table, refresh, source: initial }: { sessi
   }
   async function start() {
     const controller = new AbortController(); request.current = controller;
-    setBusy(true); showProgress(true); setMessage('Preparing export…');
+    setBusy(true); setFailed(false); showProgress(true); setMessage('Preparing export…');
     try {
       const [first, ...others] = groups;
       const blob = await sqlApi.exportData(session, { ...first, additional_schemas: others, format, mode, ...options,
@@ -54,7 +55,7 @@ export function DataExport({ session, table, refresh, source: initial }: { sessi
       link.href = url; link.download = (dataFile ? source : others.length ? 'mysql-export' : first.schema_name) + '.' + (format === 'project' ? 'zip' : format);
       link.click(); setTimeout(() => URL.revokeObjectURL(url), 30000);
       setMessage('Download started · ' + link.download + ' · ' + blob.size.toLocaleString() + ' bytes');
-    } catch (e) { if (!controller.signal.aborted) setMessage(e instanceof Error ? e.message : 'Export failed.'); }
+    } catch (e) { if (!controller.signal.aborted) { setFailed(true); setMessage(e instanceof Error ? e.message : 'Export failed.'); } }
     finally { if (!controller.signal.aborted) setBusy(false); }
   }
   const available = table.rows.filter(r => r[0] === schema);
@@ -63,7 +64,8 @@ export function DataExport({ session, table, refresh, source: initial }: { sessi
     (initial && source === initial.table && schema === initial.schema);
   return <section><div className="admin-controls"><button disabled={busy} aria-pressed={!progress} onClick={() => showProgress(false)}>Object Selection</button>
     <button aria-pressed={progress} onClick={() => showProgress(true)}>Export Progress</button></div>
-    {progress ? <div role="status">{busy && <progress />} <p>{message || 'Ready for export.'}</p></div> : <>
+    {progress ? <div role="status" className="admin-transfer" data-state={busy ? 'running' : failed ? 'failed' : message ? 'completed' : 'idle'}>
+      {busy && <progress aria-label="Export in progress" />} <p>{message || 'Ready for export.'}</p></div> : <>
       <fieldset><legend>Tables to Export</legend><div className="admin-export-lists"><div><h3>Schema</h3>{schemas.map(s =>
         <div key={s} className="export-schema">{!dataFile && <input type="checkbox" aria-label={'Export schema ' + s} checked={!!selection.get(s)?.length}
           onChange={e => { setSchema(s); setSelection(new Map(selection).set(s, e.target.checked ? table.rows.filter(r => r[0] === s).map(r => String(r[1])) : [])); }} />}
