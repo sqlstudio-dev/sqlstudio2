@@ -262,7 +262,7 @@ export interface MenuOptions {
 
 export function menuFor(node: SchemaNode, options: MenuOptions): MenuEntry[] {
   const busy = options.busy ? 'A query is running in this tab.' : undefined;
-  if (options.dialect?.id === 'influxsql') {
+  if (options.dialect?.id === 'influxsql' || options.dialect?.id === 'oracle') {
     const browseActions = ['refresh', 'select-rows', 'select-all', 'copy-select', 'copy-name', 'copy-qualified', 'insert-name', 'column-details'];
     return entriesForNode(node, options, busy).filter(entry => browseActions.includes(entry.action));
   }

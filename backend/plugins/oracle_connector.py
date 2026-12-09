@@ -3,10 +3,12 @@
 from typing import Any
 
 from app.plugins.administration import AdministrationPage, AdministrationTable, Metric
+from app.plugins.base import MetadataPage, MetadataRequest
 from app.plugins.dbapi import DbApiConnector
 from app.plugins.parameters import Parameter
 from app.plugins.sql_administration import SqlCatalog, numeric, series, text
 from app.plugins.tls import VerifiedTLS
+from plugins import oracle_metadata
 
 #: ORA-00942 (no such table or view, also returned for views the login may not see) and ORA-01031 (insufficient privileges).
 NOT_READABLE = {942, 1031}
@@ -122,6 +124,14 @@ class OracleAdministration:
 
 
 class OracleConnector(DbApiConnector):
+    sql_dialect = "oracle"
+
+    def schema_browser(self) -> bool:
+        return True
+
+    def metadata(self, connection: Any, request: MetadataRequest) -> MetadataPage:
+        return oracle_metadata.metadata(connection, request)
+
     administration = OracleAdministration()
     connection_parameters = (Parameter("tcp_connect_timeout", "TCP connection timeout (seconds)", 1, 300),
                              Parameter("retry_count", "Connection retries", 0, 5),)

@@ -1,0 +1,1526 @@
+{
+  "format": "endless.sqlmodel",
+  "version": 1,
+  "model": {
+    "id": "commerce-v1",
+    "name": "Commerce and Logistics",
+    "description": "Synthetic enterprise commerce and fulfillment model",
+    "author": "SQLStudio",
+    "engine": {
+      "plugin": "mysql",
+      "version": "mysql-8.4"
+    },
+    "defaultSchema": "commerce_demo",
+    "settings": {},
+    "createdAt": "2026-03-01T00:00:00Z",
+    "modifiedAt": "2026-03-01T00:00:00Z",
+    "revision": 0
+  },
+  "schemas": [
+    {
+      "id": "s-1",
+      "name": "commerce_demo",
+      "tables": [
+        {
+          "id": "t-1",
+          "definition": {
+            "schema": "commerce_demo",
+            "name": "customers",
+            "columns": [
+              {
+                "id": "c-0-0",
+                "name": "id",
+                "typeId": "int",
+                "params": {},
+                "primaryKey": true,
+                "unique": false,
+                "notNull": true
+              },
+              {
+                "id": "c-0-1",
+                "name": "customer_code",
+                "typeId": "varchar",
+                "params": {
+                  "length": 16
+                },
+                "primaryKey": false,
+                "unique": true,
+                "notNull": true
+              },
+              {
+                "id": "c-0-2",
+                "name": "display_name",
+                "typeId": "varchar",
+                "params": {
+                  "length": 80
+                },
+                "primaryKey": false,
+                "unique": false,
+                "notNull": true
+              }
+            ],
+            "indexes": [],
+            "foreignKeys": []
+          }
+        },
+        {
+          "id": "t-2",
+          "definition": {
+            "schema": "commerce_demo",
+            "name": "addresses",
+            "columns": [
+              {
+                "id": "c-1-0",
+                "name": "id",
+                "typeId": "int",
+                "params": {},
+                "primaryKey": true,
+                "unique": false,
+                "notNull": true
+              },
+              {
+                "id": "c-1-1",
+                "name": "city",
+                "typeId": "varchar",
+                "params": {
+                  "length": 60
+                },
+                "primaryKey": false,
+                "unique": false,
+                "notNull": true
+              },
+              {
+                "id": "c-1-2",
+                "name": "postal_code",
+                "typeId": "varchar",
+                "params": {
+                  "length": 12
+                },
+                "primaryKey": false,
+                "unique": false,
+                "notNull": true
+              },
+              {
+                "id": "c-1-3",
+                "name": "country_code",
+                "typeId": "char",
+                "params": {
+                  "length": 2
+                },
+                "primaryKey": false,
+                "unique": false,
+                "notNull": true
+              }
+            ],
+            "indexes": [],
+            "foreignKeys": []
+          }
+        },
+        {
+          "id": "t-3",
+          "definition": {
+            "schema": "commerce_demo",
+            "name": "customer_addresses",
+            "columns": [
+              {
+                "id": "c-2-0",
+                "name": "customer_id",
+                "typeId": "int",
+                "params": {},
+                "primaryKey": true,
+                "unique": false,
+                "notNull": true
+              },
+              {
+                "id": "c-2-1",
+                "name": "address_id",
+                "typeId": "int",
+                "params": {},
+                "primaryKey": true,
+                "unique": false,
+                "notNull": true
+              },
+              {
+                "id": "c-2-2",
+                "name": "address_role",
+                "typeId": "varchar",
+                "params": {
+                  "length": 16
+                },
+                "primaryKey": false,
+                "unique": false,
+                "notNull": true
+              }
+            ],
+            "indexes": [],
+            "foreignKeys": [
+              {
+                "id": "fk-2-0",
+                "name": "fk_customer_addresses_customer_id",
+                "referencedSchema": "commerce_demo",
+                "referencedTable": "customers",
+                "columns": [
+                  {
+                    "columnId": "c-2-0",
+                    "referencedColumn": "id"
+                  }
+                ]
+              },
+              {
+                "id": "fk-2-1",
+                "name": "fk_customer_addresses_address_id",
+                "referencedSchema": "commerce_demo",
+                "referencedTable": "addresses",
+                "columns": [
+                  {
+                    "columnId": "c-2-1",
+                    "referencedColumn": "id"
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "id": "t-4",
+          "definition": {
+            "schema": "commerce_demo",
+            "name": "categories",
+            "columns": [
+              {
+                "id": "c-3-0",
+                "name": "id",
+                "typeId": "int",
+                "params": {},
+                "primaryKey": true,
+                "unique": false,
+                "notNull": true
+              },
+              {
+                "id": "c-3-1",
+                "name": "name",
+                "typeId": "varchar",
+                "params": {
+                  "length": 48
+                },
+                "primaryKey": false,
+                "unique": true,
+                "notNull": true
+              }
+            ],
+            "indexes": [],
+            "foreignKeys": []
+          }
+        },
+        {
+          "id": "t-5",
+          "definition": {
+            "schema": "commerce_demo",
+            "name": "products",
+            "columns": [
+              {
+                "id": "c-4-0",
+                "name": "id",
+                "typeId": "int",
+                "params": {},
+                "primaryKey": true,
+                "unique": false,
+                "notNull": true
+              },
+              {
+                "id": "c-4-1",
+                "name": "sku",
+                "typeId": "varchar",
+                "params": {
+                  "length": 24
+                },
+                "primaryKey": false,
+                "unique": true,
+                "notNull": true
+              },
+              {
+                "id": "c-4-2",
+                "name": "name",
+                "typeId": "varchar",
+                "params": {
+                  "length": 80
+                },
+                "primaryKey": false,
+                "unique": false,
+                "notNull": true
+              },
+              {
+                "id": "c-4-3",
+                "name": "unit_price",
+                "typeId": "decimal",
+                "params": {
+                  "precision": 10,
+                  "scale": 2
+                },
+                "primaryKey": false,
+                "unique": false,
+                "notNull": true
+              }
+            ],
+            "indexes": [],
+            "foreignKeys": []
+          }
+        },
+        {
+          "id": "t-6",
+          "definition": {
+            "schema": "commerce_demo",
+            "name": "product_categories",
+            "columns": [
+              {
+                "id": "c-5-0",
+                "name": "product_id",
+                "typeId": "int",
+                "params": {},
+                "primaryKey": true,
+                "unique": false,
+                "notNull": true
+              },
+              {
+                "id": "c-5-1",
+                "name": "category_id",
+                "typeId": "int",
+                "params": {},
+                "primaryKey": true,
+                "unique": false,
+                "notNull": true
+              }
+            ],
+            "indexes": [],
+            "foreignKeys": [
+              {
+                "id": "fk-5-0",
+                "name": "fk_product_categories_product_id",
+                "referencedSchema": "commerce_demo",
+                "referencedTable": "products",
+                "columns": [
+                  {
+                    "columnId": "c-5-0",
+                    "referencedColumn": "id"
+                  }
+                ]
+              },
+              {
+                "id": "fk-5-1",
+                "name": "fk_product_categories_category_id",
+                "referencedSchema": "commerce_demo",
+                "referencedTable": "categories",
+                "columns": [
+                  {
+                    "columnId": "c-5-1",
+                    "referencedColumn": "id"
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "id": "t-7",
+          "definition": {
+            "schema": "commerce_demo",
+            "name": "suppliers",
+            "columns": [
+              {
+                "id": "c-6-0",
+                "name": "id",
+                "typeId": "int",
+                "params": {},
+                "primaryKey": true,
+                "unique": false,
+                "notNull": true
+              },
+              {
+                "id": "c-6-1",
+                "name": "supplier_code",
+                "typeId": "varchar",
+                "params": {
+                  "length": 24
+                },
+                "primaryKey": false,
+                "unique": true,
+                "notNull": true
+              },
+              {
+                "id": "c-6-2",
+                "name": "name",
+                "typeId": "varchar",
+                "params": {
+                  "length": 80
+                },
+                "primaryKey": false,
+                "unique": false,
+                "notNull": true
+              }
+            ],
+            "indexes": [],
+            "foreignKeys": []
+          }
+        },
+        {
+          "id": "t-8",
+          "definition": {
+            "schema": "commerce_demo",
+            "name": "product_suppliers",
+            "columns": [
+              {
+                "id": "c-7-0",
+                "name": "product_id",
+                "typeId": "int",
+                "params": {},
+                "primaryKey": true,
+                "unique": false,
+                "notNull": true
+              },
+              {
+                "id": "c-7-1",
+                "name": "supplier_id",
+                "typeId": "int",
+                "params": {},
+                "primaryKey": true,
+                "unique": false,
+                "notNull": true
+              },
+              {
+                "id": "c-7-2",
+                "name": "lead_days",
+                "typeId": "int",
+                "params": {},
+                "primaryKey": false,
+                "unique": false,
+                "notNull": true
+              }
+            ],
+            "indexes": [],
+            "foreignKeys": [
+              {
+                "id": "fk-7-0",
+                "name": "fk_product_suppliers_product_id",
+                "referencedSchema": "commerce_demo",
+                "referencedTable": "products",
+                "columns": [
+                  {
+                    "columnId": "c-7-0",
+                    "referencedColumn": "id"
+                  }
+                ]
+              },
+              {
+                "id": "fk-7-1",
+                "name": "fk_product_suppliers_supplier_id",
+                "referencedSchema": "commerce_demo",
+                "referencedTable": "suppliers",
+                "columns": [
+                  {
+                    "columnId": "c-7-1",
+                    "referencedColumn": "id"
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "id": "t-9",
+          "definition": {
+            "schema": "commerce_demo",
+            "name": "orders",
+            "columns": [
+              {
+                "id": "c-8-0",
+                "name": "id",
+                "typeId": "int",
+                "params": {},
+                "primaryKey": true,
+                "unique": false,
+                "notNull": true
+              },
+              {
+                "id": "c-8-1",
+                "name": "order_code",
+                "typeId": "varchar",
+                "params": {
+                  "length": 24
+                },
+                "primaryKey": false,
+                "unique": true,
+                "notNull": true
+              },
+              {
+                "id": "c-8-2",
+                "name": "customer_id",
+                "typeId": "int",
+                "params": {},
+                "primaryKey": false,
+                "unique": false,
+                "notNull": true
+              },
+              {
+                "id": "c-8-3",
+                "name": "ship_address_id",
+                "typeId": "int",
+                "params": {},
+                "primaryKey": false,
+                "unique": false,
+                "notNull": false
+              },
+              {
+                "id": "c-8-4",
+                "name": "ordered_at",
+                "typeId": "datetime",
+                "params": {},
+                "primaryKey": false,
+                "unique": false,
+                "notNull": true
+              }
+            ],
+            "indexes": [
+              {
+                "id": "i-8",
+                "name": "idx_orders_ordered_at",
+                "typeId": "INDEX",
+                "columns": [
+                  {
+                    "columnId": "c-8-4"
+                  }
+                ]
+              }
+            ],
+            "foreignKeys": [
+              {
+                "id": "fk-8-2",
+                "name": "fk_orders_customer_id",
+                "referencedSchema": "commerce_demo",
+                "referencedTable": "customers",
+                "columns": [
+                  {
+                    "columnId": "c-8-2",
+                    "referencedColumn": "id"
+                  }
+                ]
+              },
+              {
+                "id": "fk-8-3",
+                "name": "fk_orders_ship_address_id",
+                "referencedSchema": "commerce_demo",
+                "referencedTable": "addresses",
+                "columns": [
+                  {
+                    "columnId": "c-8-3",
+                    "referencedColumn": "id"
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "id": "t-10",
+          "definition": {
+            "schema": "commerce_demo",
+            "name": "order_items",
+            "columns": [
+              {
+                "id": "c-9-0",
+                "name": "id",
+                "typeId": "int",
+                "params": {},
+                "primaryKey": true,
+                "unique": false,
+                "notNull": true
+              },
+              {
+                "id": "c-9-1",
+                "name": "order_id",
+                "typeId": "int",
+                "params": {},
+                "primaryKey": false,
+                "unique": false,
+                "notNull": true
+              },
+              {
+                "id": "c-9-2",
+                "name": "product_id",
+                "typeId": "int",
+                "params": {},
+                "primaryKey": false,
+                "unique": false,
+                "notNull": true
+              },
+              {
+                "id": "c-9-3",
+                "name": "quantity",
+                "typeId": "int",
+                "params": {},
+                "primaryKey": false,
+                "unique": false,
+                "notNull": true
+              },
+              {
+                "id": "c-9-4",
+                "name": "unit_price",
+                "typeId": "decimal",
+                "params": {
+                  "precision": 10,
+                  "scale": 2
+                },
+                "primaryKey": false,
+                "unique": false,
+                "notNull": true
+              }
+            ],
+            "indexes": [
+              {
+                "id": "i-9",
+                "name": "idx_order_items_order_id",
+                "typeId": "INDEX",
+                "columns": [
+                  {
+                    "columnId": "c-9-1"
+                  },
+                  {
+                    "columnId": "c-9-2"
+                  }
+                ]
+              }
+            ],
+            "foreignKeys": [
+              {
+                "id": "fk-9-1",
+                "name": "fk_order_items_order_id",
+                "referencedSchema": "commerce_demo",
+                "referencedTable": "orders",
+                "columns": [
+                  {
+                    "columnId": "c-9-1",
+                    "referencedColumn": "id"
+                  }
+                ]
+              },
+              {
+                "id": "fk-9-2",
+                "name": "fk_order_items_product_id",
+                "referencedSchema": "commerce_demo",
+                "referencedTable": "products",
+                "columns": [
+                  {
+                    "columnId": "c-9-2",
+                    "referencedColumn": "id"
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "id": "t-11",
+          "definition": {
+            "schema": "commerce_demo",
+            "name": "payments",
+            "columns": [
+              {
+                "id": "c-10-0",
+                "name": "id",
+                "typeId": "int",
+                "params": {},
+                "primaryKey": true,
+                "unique": false,
+                "notNull": true
+              },
+              {
+                "id": "c-10-1",
+                "name": "order_id",
+                "typeId": "int",
+                "params": {},
+                "primaryKey": false,
+                "unique": false,
+                "notNull": true
+              },
+              {
+                "id": "c-10-2",
+                "name": "amount",
+                "typeId": "decimal",
+                "params": {
+                  "precision": 12,
+                  "scale": 2
+                },
+                "primaryKey": false,
+                "unique": false,
+                "notNull": true
+              },
+              {
+                "id": "c-10-3",
+                "name": "paid_at",
+                "typeId": "datetime",
+                "params": {},
+                "primaryKey": false,
+                "unique": false,
+                "notNull": true
+              }
+            ],
+            "indexes": [],
+            "foreignKeys": [
+              {
+                "id": "fk-10-1",
+                "name": "fk_payments_order_id",
+                "referencedSchema": "commerce_demo",
+                "referencedTable": "orders",
+                "columns": [
+                  {
+                    "columnId": "c-10-1",
+                    "referencedColumn": "id"
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "id": "t-12",
+          "definition": {
+            "schema": "commerce_demo",
+            "name": "invoices",
+            "columns": [
+              {
+                "id": "c-11-0",
+                "name": "id",
+                "typeId": "int",
+                "params": {},
+                "primaryKey": true,
+                "unique": false,
+                "notNull": true
+              },
+              {
+                "id": "c-11-1",
+                "name": "order_id",
+                "typeId": "int",
+                "params": {},
+                "primaryKey": false,
+                "unique": false,
+                "notNull": true
+              },
+              {
+                "id": "c-11-2",
+                "name": "invoice_code",
+                "typeId": "varchar",
+                "params": {
+                  "length": 24
+                },
+                "primaryKey": false,
+                "unique": true,
+                "notNull": true
+              },
+              {
+                "id": "c-11-3",
+                "name": "issued_at",
+                "typeId": "datetime",
+                "params": {},
+                "primaryKey": false,
+                "unique": false,
+                "notNull": true
+              }
+            ],
+            "indexes": [],
+            "foreignKeys": [
+              {
+                "id": "fk-11-1",
+                "name": "fk_invoices_order_id",
+                "referencedSchema": "commerce_demo",
+                "referencedTable": "orders",
+                "columns": [
+                  {
+                    "columnId": "c-11-1",
+                    "referencedColumn": "id"
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "id": "t-13",
+          "definition": {
+            "schema": "commerce_demo",
+            "name": "invoice_items",
+            "columns": [
+              {
+                "id": "c-12-0",
+                "name": "invoice_id",
+                "typeId": "int",
+                "params": {},
+                "primaryKey": true,
+                "unique": false,
+                "notNull": true
+              },
+              {
+                "id": "c-12-1",
+                "name": "order_item_id",
+                "typeId": "int",
+                "params": {},
+                "primaryKey": true,
+                "unique": false,
+                "notNull": true
+              },
+              {
+                "id": "c-12-2",
+                "name": "line_amount",
+                "typeId": "decimal",
+                "params": {
+                  "precision": 12,
+                  "scale": 2
+                },
+                "primaryKey": false,
+                "unique": false,
+                "notNull": true
+              }
+            ],
+            "indexes": [],
+            "foreignKeys": [
+              {
+                "id": "fk-12-0",
+                "name": "fk_invoice_items_invoice_id",
+                "referencedSchema": "commerce_demo",
+                "referencedTable": "invoices",
+                "columns": [
+                  {
+                    "columnId": "c-12-0",
+                    "referencedColumn": "id"
+                  }
+                ]
+              },
+              {
+                "id": "fk-12-1",
+                "name": "fk_invoice_items_order_item_id",
+                "referencedSchema": "commerce_demo",
+                "referencedTable": "order_items",
+                "columns": [
+                  {
+                    "columnId": "c-12-1",
+                    "referencedColumn": "id"
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "id": "t-14",
+          "definition": {
+            "schema": "commerce_demo",
+            "name": "warehouses",
+            "columns": [
+              {
+                "id": "c-13-0",
+                "name": "id",
+                "typeId": "int",
+                "params": {},
+                "primaryKey": true,
+                "unique": false,
+                "notNull": true
+              },
+              {
+                "id": "c-13-1",
+                "name": "warehouse_code",
+                "typeId": "varchar",
+                "params": {
+                  "length": 16
+                },
+                "primaryKey": false,
+                "unique": true,
+                "notNull": true
+              },
+              {
+                "id": "c-13-2",
+                "name": "city",
+                "typeId": "varchar",
+                "params": {
+                  "length": 60
+                },
+                "primaryKey": false,
+                "unique": false,
+                "notNull": true
+              }
+            ],
+            "indexes": [],
+            "foreignKeys": []
+          }
+        },
+        {
+          "id": "t-15",
+          "definition": {
+            "schema": "commerce_demo",
+            "name": "inventory",
+            "columns": [
+              {
+                "id": "c-14-0",
+                "name": "product_id",
+                "typeId": "int",
+                "params": {},
+                "primaryKey": true,
+                "unique": false,
+                "notNull": true
+              },
+              {
+                "id": "c-14-1",
+                "name": "warehouse_id",
+                "typeId": "int",
+                "params": {},
+                "primaryKey": true,
+                "unique": false,
+                "notNull": true
+              },
+              {
+                "id": "c-14-2",
+                "name": "on_hand",
+                "typeId": "int",
+                "params": {},
+                "primaryKey": false,
+                "unique": false,
+                "notNull": true
+              }
+            ],
+            "indexes": [],
+            "foreignKeys": [
+              {
+                "id": "fk-14-0",
+                "name": "fk_inventory_product_id",
+                "referencedSchema": "commerce_demo",
+                "referencedTable": "products",
+                "columns": [
+                  {
+                    "columnId": "c-14-0",
+                    "referencedColumn": "id"
+                  }
+                ]
+              },
+              {
+                "id": "fk-14-1",
+                "name": "fk_inventory_warehouse_id",
+                "referencedSchema": "commerce_demo",
+                "referencedTable": "warehouses",
+                "columns": [
+                  {
+                    "columnId": "c-14-1",
+                    "referencedColumn": "id"
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "id": "t-16",
+          "definition": {
+            "schema": "commerce_demo",
+            "name": "stock_movements",
+            "columns": [
+              {
+                "id": "c-15-0",
+                "name": "id",
+                "typeId": "int",
+                "params": {},
+                "primaryKey": true,
+                "unique": false,
+                "notNull": true
+              },
+              {
+                "id": "c-15-1",
+                "name": "product_id",
+                "typeId": "int",
+                "params": {},
+                "primaryKey": false,
+                "unique": false,
+                "notNull": true
+              },
+              {
+                "id": "c-15-2",
+                "name": "warehouse_id",
+                "typeId": "int",
+                "params": {},
+                "primaryKey": false,
+                "unique": false,
+                "notNull": true
+              },
+              {
+                "id": "c-15-3",
+                "name": "quantity_delta",
+                "typeId": "int",
+                "params": {},
+                "primaryKey": false,
+                "unique": false,
+                "notNull": true
+              },
+              {
+                "id": "c-15-4",
+                "name": "moved_at",
+                "typeId": "datetime",
+                "params": {},
+                "primaryKey": false,
+                "unique": false,
+                "notNull": true
+              }
+            ],
+            "indexes": [
+              {
+                "id": "i-15",
+                "name": "idx_stock_movements_moved_at",
+                "typeId": "INDEX",
+                "columns": [
+                  {
+                    "columnId": "c-15-4"
+                  }
+                ]
+              }
+            ],
+            "foreignKeys": [
+              {
+                "id": "fk-15-1",
+                "name": "fk_stock_movements_product_id",
+                "referencedSchema": "commerce_demo",
+                "referencedTable": "products",
+                "columns": [
+                  {
+                    "columnId": "c-15-1",
+                    "referencedColumn": "id"
+                  }
+                ]
+              },
+              {
+                "id": "fk-15-2",
+                "name": "fk_stock_movements_warehouse_id",
+                "referencedSchema": "commerce_demo",
+                "referencedTable": "warehouses",
+                "columns": [
+                  {
+                    "columnId": "c-15-2",
+                    "referencedColumn": "id"
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "id": "t-17",
+          "definition": {
+            "schema": "commerce_demo",
+            "name": "shipments",
+            "columns": [
+              {
+                "id": "c-16-0",
+                "name": "id",
+                "typeId": "int",
+                "params": {},
+                "primaryKey": true,
+                "unique": false,
+                "notNull": true
+              },
+              {
+                "id": "c-16-1",
+                "name": "order_id",
+                "typeId": "int",
+                "params": {},
+                "primaryKey": false,
+                "unique": false,
+                "notNull": true
+              },
+              {
+                "id": "c-16-2",
+                "name": "warehouse_id",
+                "typeId": "int",
+                "params": {},
+                "primaryKey": false,
+                "unique": false,
+                "notNull": true
+              },
+              {
+                "id": "c-16-3",
+                "name": "tracking_code",
+                "typeId": "varchar",
+                "params": {
+                  "length": 32
+                },
+                "primaryKey": false,
+                "unique": true,
+                "notNull": true
+              },
+              {
+                "id": "c-16-4",
+                "name": "shipped_at",
+                "typeId": "datetime",
+                "params": {},
+                "primaryKey": false,
+                "unique": false,
+                "notNull": true
+              }
+            ],
+            "indexes": [],
+            "foreignKeys": [
+              {
+                "id": "fk-16-1",
+                "name": "fk_shipments_order_id",
+                "referencedSchema": "commerce_demo",
+                "referencedTable": "orders",
+                "columns": [
+                  {
+                    "columnId": "c-16-1",
+                    "referencedColumn": "id"
+                  }
+                ]
+              },
+              {
+                "id": "fk-16-2",
+                "name": "fk_shipments_warehouse_id",
+                "referencedSchema": "commerce_demo",
+                "referencedTable": "warehouses",
+                "columns": [
+                  {
+                    "columnId": "c-16-2",
+                    "referencedColumn": "id"
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "id": "t-18",
+          "definition": {
+            "schema": "commerce_demo",
+            "name": "shipment_items",
+            "columns": [
+              {
+                "id": "c-17-0",
+                "name": "shipment_id",
+                "typeId": "int",
+                "params": {},
+                "primaryKey": true,
+                "unique": false,
+                "notNull": true
+              },
+              {
+                "id": "c-17-1",
+                "name": "order_item_id",
+                "typeId": "int",
+                "params": {},
+                "primaryKey": true,
+                "unique": false,
+                "notNull": true
+              },
+              {
+                "id": "c-17-2",
+                "name": "quantity",
+                "typeId": "int",
+                "params": {},
+                "primaryKey": false,
+                "unique": false,
+                "notNull": true
+              }
+            ],
+            "indexes": [],
+            "foreignKeys": [
+              {
+                "id": "fk-17-0",
+                "name": "fk_shipment_items_shipment_id",
+                "referencedSchema": "commerce_demo",
+                "referencedTable": "shipments",
+                "columns": [
+                  {
+                    "columnId": "c-17-0",
+                    "referencedColumn": "id"
+                  }
+                ]
+              },
+              {
+                "id": "fk-17-1",
+                "name": "fk_shipment_items_order_item_id",
+                "referencedSchema": "commerce_demo",
+                "referencedTable": "order_items",
+                "columns": [
+                  {
+                    "columnId": "c-17-1",
+                    "referencedColumn": "id"
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "id": "t-19",
+          "definition": {
+            "schema": "commerce_demo",
+            "name": "returns",
+            "columns": [
+              {
+                "id": "c-18-0",
+                "name": "id",
+                "typeId": "int",
+                "params": {},
+                "primaryKey": true,
+                "unique": false,
+                "notNull": true
+              },
+              {
+                "id": "c-18-1",
+                "name": "order_id",
+                "typeId": "int",
+                "params": {},
+                "primaryKey": false,
+                "unique": false,
+                "notNull": true
+              },
+              {
+                "id": "c-18-2",
+                "name": "shipment_id",
+                "typeId": "int",
+                "params": {},
+                "primaryKey": false,
+                "unique": false,
+                "notNull": false
+              },
+              {
+                "id": "c-18-3",
+                "name": "requested_at",
+                "typeId": "datetime",
+                "params": {},
+                "primaryKey": false,
+                "unique": false,
+                "notNull": true
+              }
+            ],
+            "indexes": [],
+            "foreignKeys": [
+              {
+                "id": "fk-18-1",
+                "name": "fk_returns_order_id",
+                "referencedSchema": "commerce_demo",
+                "referencedTable": "orders",
+                "columns": [
+                  {
+                    "columnId": "c-18-1",
+                    "referencedColumn": "id"
+                  }
+                ]
+              },
+              {
+                "id": "fk-18-2",
+                "name": "fk_returns_shipment_id",
+                "referencedSchema": "commerce_demo",
+                "referencedTable": "shipments",
+                "columns": [
+                  {
+                    "columnId": "c-18-2",
+                    "referencedColumn": "id"
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "id": "t-20",
+          "definition": {
+            "schema": "commerce_demo",
+            "name": "return_items",
+            "columns": [
+              {
+                "id": "c-19-0",
+                "name": "return_id",
+                "typeId": "int",
+                "params": {},
+                "primaryKey": true,
+                "unique": false,
+                "notNull": true
+              },
+              {
+                "id": "c-19-1",
+                "name": "order_item_id",
+                "typeId": "int",
+                "params": {},
+                "primaryKey": true,
+                "unique": false,
+                "notNull": true
+              },
+              {
+                "id": "c-19-2",
+                "name": "quantity",
+                "typeId": "int",
+                "params": {},
+                "primaryKey": false,
+                "unique": false,
+                "notNull": true
+              },
+              {
+                "id": "c-19-3",
+                "name": "reason",
+                "typeId": "varchar",
+                "params": {
+                  "length": 64
+                },
+                "primaryKey": false,
+                "unique": false,
+                "notNull": true
+              }
+            ],
+            "indexes": [],
+            "foreignKeys": [
+              {
+                "id": "fk-19-0",
+                "name": "fk_return_items_return_id",
+                "referencedSchema": "commerce_demo",
+                "referencedTable": "returns",
+                "columns": [
+                  {
+                    "columnId": "c-19-0",
+                    "referencedColumn": "id"
+                  }
+                ]
+              },
+              {
+                "id": "fk-19-1",
+                "name": "fk_return_items_order_item_id",
+                "referencedSchema": "commerce_demo",
+                "referencedTable": "order_items",
+                "columns": [
+                  {
+                    "columnId": "c-19-1",
+                    "referencedColumn": "id"
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "diagrams": [
+    {
+      "id": "d-1",
+      "name": "Commerce and Logistics",
+      "placements": [
+        {
+          "id": "domain-0",
+          "kind": "layer",
+          "title": "Customers",
+          "x": 0,
+          "y": 0,
+          "width": 730,
+          "height": 500,
+          "color": "#2a9d8f",
+          "opacity": 0.14,
+          "border": "solid",
+          "locked": true,
+          "hidden": false
+        },
+        {
+          "id": "p-1",
+          "kind": "table",
+          "objectId": "t-1",
+          "x": 32,
+          "y": 45
+        },
+        {
+          "id": "p-2",
+          "kind": "table",
+          "objectId": "t-2",
+          "x": 382,
+          "y": 45
+        },
+        {
+          "id": "p-3",
+          "kind": "table",
+          "objectId": "t-3",
+          "x": 32,
+          "y": 272
+        },
+        {
+          "id": "domain-1",
+          "kind": "layer",
+          "title": "Catalog",
+          "x": 0,
+          "y": 540,
+          "width": 730,
+          "height": 727,
+          "color": "#717acc",
+          "opacity": 0.14,
+          "border": "solid",
+          "locked": true,
+          "hidden": false
+        },
+        {
+          "id": "p-4",
+          "kind": "table",
+          "objectId": "t-4",
+          "x": 32,
+          "y": 585
+        },
+        {
+          "id": "p-5",
+          "kind": "table",
+          "objectId": "t-5",
+          "x": 382,
+          "y": 585
+        },
+        {
+          "id": "p-6",
+          "kind": "table",
+          "objectId": "t-6",
+          "x": 32,
+          "y": 812
+        },
+        {
+          "id": "p-7",
+          "kind": "table",
+          "objectId": "t-7",
+          "x": 382,
+          "y": 812
+        },
+        {
+          "id": "p-8",
+          "kind": "table",
+          "objectId": "t-8",
+          "x": 32,
+          "y": 1039
+        },
+        {
+          "id": "domain-2",
+          "kind": "layer",
+          "title": "Sales",
+          "x": 780,
+          "y": 0,
+          "width": 730,
+          "height": 727,
+          "color": "#d48446",
+          "opacity": 0.14,
+          "border": "solid",
+          "locked": true,
+          "hidden": false
+        },
+        {
+          "id": "p-9",
+          "kind": "table",
+          "objectId": "t-9",
+          "x": 812,
+          "y": 45
+        },
+        {
+          "id": "p-10",
+          "kind": "table",
+          "objectId": "t-10",
+          "x": 1162,
+          "y": 45
+        },
+        {
+          "id": "p-11",
+          "kind": "table",
+          "objectId": "t-11",
+          "x": 812,
+          "y": 272
+        },
+        {
+          "id": "p-12",
+          "kind": "table",
+          "objectId": "t-12",
+          "x": 1162,
+          "y": 272
+        },
+        {
+          "id": "p-13",
+          "kind": "table",
+          "objectId": "t-13",
+          "x": 812,
+          "y": 499
+        },
+        {
+          "id": "domain-3",
+          "kind": "layer",
+          "title": "Inventory",
+          "x": 780,
+          "y": 820,
+          "width": 730,
+          "height": 500,
+          "color": "#569e65",
+          "opacity": 0.14,
+          "border": "solid",
+          "locked": true,
+          "hidden": false
+        },
+        {
+          "id": "p-14",
+          "kind": "table",
+          "objectId": "t-14",
+          "x": 812,
+          "y": 865
+        },
+        {
+          "id": "p-15",
+          "kind": "table",
+          "objectId": "t-15",
+          "x": 1162,
+          "y": 865
+        },
+        {
+          "id": "p-16",
+          "kind": "table",
+          "objectId": "t-16",
+          "x": 812,
+          "y": 1092
+        },
+        {
+          "id": "domain-4",
+          "kind": "layer",
+          "title": "Fulfillment",
+          "x": 1560,
+          "y": 0,
+          "width": 730,
+          "height": 500,
+          "color": "#be708c",
+          "opacity": 0.14,
+          "border": "solid",
+          "locked": true,
+          "hidden": false
+        },
+        {
+          "id": "p-17",
+          "kind": "table",
+          "objectId": "t-17",
+          "x": 1592,
+          "y": 45
+        },
+        {
+          "id": "p-18",
+          "kind": "table",
+          "objectId": "t-18",
+          "x": 1942,
+          "y": 45
+        },
+        {
+          "id": "p-19",
+          "kind": "table",
+          "objectId": "t-19",
+          "x": 1592,
+          "y": 272
+        },
+        {
+          "id": "p-20",
+          "kind": "table",
+          "objectId": "t-20",
+          "x": 1942,
+          "y": 272
+        }
+      ],
+      "viewport": {
+        "x": 10,
+        "y": 15,
+        "zoom": 0.56
+      }
+    }
+  ]
+}

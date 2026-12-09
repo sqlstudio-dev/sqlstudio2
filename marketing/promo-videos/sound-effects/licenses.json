@@ -1,0 +1,17 @@
+{
+  "assets": [],
+  "generated": [
+    {
+      "id": "whoosh, whoosh-long, swipe, pop, tick, chime, hit, shimmer, swell",
+      "output": "remotion/public/prepared (manifest key effects)",
+      "generator": "remotion/scripts/audio/effects.ts",
+      "author": "SQLStudio marketing (procedural synthesis)",
+      "license": "Original work created for this campaign; contains no samples or third-party recordings",
+      "commercialUse": true,
+      "attributionRequired": false,
+      "contentIdRegistered": false,
+      "createdAt": "2026-12-09",
+      "note": "Generated during assets:prepare. A licensed file with the same stem in this folder overrides the recipe."
+    }
+  ]
+}

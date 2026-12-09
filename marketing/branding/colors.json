@@ -1,0 +1,31 @@
+{
+  "background": "#191817",
+  "surface": "#272320",
+  "line": "#55483C",
+  "text": "#FFF7EF",
+  "muted": "#C7B6A8",
+  "accent": "#F19652",
+  "lightAccent": "#FFB27B",
+  "vivid": {
+    "ink": "#120E1F",
+    "inkSoft": "#1E1833",
+    "cream": "#FFF6EA",
+    "paper": "#FFFFFF",
+    "inkText": "#1B1530",
+    "sun": "#FFC23D",
+    "orange": "#FF7A1A",
+    "coral": "#FF4F64",
+    "blue": "#2F7CF6",
+    "sky": "#3CC8FF",
+    "violet": "#8A5CFF",
+    "mint": "#1ED6A0",
+    "pink": "#FF5FB4"
+  },
+  "features": {
+    "design": {"from": "#5B2EE6", "to": "#2F7CF6", "accent": "#B8A2FF", "glow": "#8A5CFF"},
+    "query": {"from": "#1559D6", "to": "#14B4E6", "accent": "#8FE3FF", "glow": "#3CC8FF"},
+    "visualize": {"from": "#E5305A", "to": "#FF9A2E", "accent": "#FFD27A", "glow": "#FF4F64"},
+    "migrate": {"from": "#0B9F7E", "to": "#1E8FD6", "accent": "#8FF5D2", "glow": "#1ED6A0"},
+    "roadmap": {"from": "#1E1440", "to": "#3A1F73", "accent": "#C8B5FF", "glow": "#8A5CFF"}
+  }
+}

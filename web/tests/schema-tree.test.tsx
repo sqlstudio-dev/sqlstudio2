@@ -26,6 +26,7 @@ import { act } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { iconFor, schemaIcons, unknownIcon } from '../src/components/schema/SchemaIcon';
 import { ApiError } from '../src/api/apiError';
+import { dialectFor } from '../src/sql/dialects';
 import { sqlApi } from '../src/api/sqlApi';
 import type { MetadataKind, MetadataOwner, MetadataResponse } from '../src/models/metadata';
 import { SchemaMetadataStore, type MetadataEntry } from '../src/schema/SchemaMetadataStore';
@@ -38,6 +39,17 @@ const fakeGet = (entries: Record<string, MetadataEntry>) =>
   <K extends MetadataKind>(kind: K, owner: MetadataOwner = {}) => (entries[`${kind}:${owner.schema ?? ''}:${owner.table ?? ''}`] ?? { status: 'idle' }) as MetadataEntry<K>;
 
 describe('Schema tree rows', () => {
+  it('previews Oracle objects with quoted names and an Oracle row limit', () => {
+    const dialect = dialectFor({ id: 'oracle', name: 'Oracle', defaultPort: 1521, watermark: 'oracle', driver: 'oracledb',
+      aliases: [], available: true, unavailableReason: null, sqlDialect: 'oracle' });
+    expect(dialect.selectRows('Studio', 'Sales"Data', 10)).toBe('SELECT * FROM "Studio"."Sales""Data" FETCH FIRST 10 ROWS ONLY;');
+    expect(dialect.selectRows('Studio', 'Orders', null)).toBe('SELECT * FROM "Studio"."Orders";');
+    const actions = menuFor({ type: 'table', schema: 'Studio', name: 'Orders', item: { name: 'Orders' } },
+      { dialect, busy: false, previewLimit: 10 }).map(entry => entry.action);
+    expect(actions).toContain('select-rows');
+    expect(actions).not.toContain('alter-table');
+  });
+
   const entries = {
     'schemas::': ready([{ name: 'sakila' }, { name: 'sys' }]),
     'tables:sakila:': ready([{ name: 'actor' }, { name: 'film' }], true),

@@ -70,6 +70,25 @@ def connection_with(cursor):
 
 
 class MetadataQueryTests(unittest.TestCase):
+    def test_oracle_pages_composite_foreign_keys_as_whole_objects(self) -> None:
+        plugin = PLUGINS.for_type("oracle")
+        self.assertTrue(plugin.to_json()["schemaBrowser"])
+        connection = Mock()
+        cursor = connection.cursor.return_value
+        cursor.fetchall.return_value = [
+            ("FK_A", "A", "Parent", "Orders", "X", "CASCADE"),
+            ("FK_A", "B", "Parent", "Orders", "Y", "CASCADE"),
+            ("FK_B", "C", "Parent", "Items", "Z", "NO ACTION"),
+        ]
+        page = plugin.metadata(connection, MetadataRequest("foreignKeys", "Studio", "Lines", "fk_", limit=1))
+        self.assertEqual(page.items, [{"name": "FK_A", "columns": ["A", "B"], "referencedSchema": "Parent",
+                                       "referencedTable": "Orders", "referencedColumns": ["X", "Y"],
+                                       "onUpdate": "NO ACTION", "onDelete": "CASCADE"}])
+        self.assertTrue(page.has_more)
+        self.assertEqual(cursor.execute.call_args.args[1], {"owner": "Studio", "table_name": "Lines",
+                         "pattern": "%fk!_%", "skip_rows": 0, "take_rows": 2})
+        cursor.close.assert_called_once()
+
     def run_request(self, columns, rows, **request):
         cursor = RecordingCursor(columns, rows)
         page = MYSQL.metadata(connection_with(cursor), MetadataRequest(**request))
