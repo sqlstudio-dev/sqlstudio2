@@ -1,0 +1,50 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "desktop: prepare debug",
+      "detail": "Backend venv, web dependencies and a Debug build of the Windows host",
+      "type": "process",
+      "command": "pwsh",
+      "args": ["-NoProfile", "-File", "${workspaceFolder}/scripts/debug-desktop.ps1", "-Action", "Prepare"],
+      "problemMatcher": "$msCompile"
+    },
+    {
+      "label": "desktop: wait for Vite and backend",
+      "type": "process",
+      "command": "pwsh",
+      "args": ["-NoProfile", "-File", "${workspaceFolder}/scripts/debug-desktop.ps1", "-Action", "WaitServers"],
+      "problemMatcher": []
+    },
+    {
+      "label": "desktop: wait for WebView2",
+      "type": "process",
+      "command": "pwsh",
+      "args": ["-NoProfile", "-File", "${workspaceFolder}/scripts/debug-desktop.ps1", "-Action", "WaitWebView"],
+      "problemMatcher": []
+    },
+    {
+      "label": "build: all",
+      "type": "process",
+      "command": "pwsh",
+      "args": ["-NoProfile", "-File", "${workspaceFolder}/build.ps1"],
+      "problemMatcher": "$msCompile",
+      "group": { "kind": "build", "isDefault": true }
+    },
+    {
+      "label": "test: all",
+      "type": "process",
+      "command": "pwsh",
+      "args": ["-NoProfile", "-File", "${workspaceFolder}/build.ps1", "-Target", "Test"],
+      "problemMatcher": [],
+      "group": { "kind": "test", "isDefault": true }
+    },
+    {
+      "label": "stop: app, Vite and backend",
+      "type": "process",
+      "command": "pwsh",
+      "args": ["-NoProfile", "-File", "${workspaceFolder}/build.ps1", "-Stop"],
+      "problemMatcher": []
+    }
+  ]
+}

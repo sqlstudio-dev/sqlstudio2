@@ -1,0 +1,14 @@
+.keyspace-engine-logo { width:14px; height:14px; margin-inline-end:6px; vertical-align:-2px; }
+.keyspace-scope,.keyspace-status,.keyspace-hint { color:var(--c-999999); font-size:12px; }
+.keyspace-search { align-items:end; }
+.keyspace-search label { display:grid; gap:4px; flex:1; max-width:420px; font-size:12px; }
+.keyspace-browser { display:grid; grid-template-columns:minmax(0,1fr) minmax(220px,320px); gap:16px; min-height:0; }
+.keyspace-keys { max-height:60vh; margin:0; padding:0; overflow:auto; list-style:none; border:1px solid var(--c-454545); }
+.keyspace-keys button { display:block; width:100%; padding:5px 10px; border:0; border-radius:0; background:transparent; color:inherit;
+  text-align:left; font:12px Consolas,'Cascadia Mono',monospace; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; cursor:pointer; }
+.keyspace-keys li:nth-child(odd) button { background:var(--c-252526); }
+.keyspace-keys li button[aria-pressed=true] { background:var(--st-selected); color:var(--c-ffffff); }
+.keyspace-details { padding:12px; border:1px solid var(--c-454545); align-self:start; }
+.keyspace-details h2 { margin:0 0 12px; font:13px Consolas,'Cascadia Mono',monospace; overflow-wrap:anywhere; }
+.keyspace-details > button { margin-top:12px; }
+@container (max-width:640px) { .keyspace-browser { grid-template-columns:1fr; } }

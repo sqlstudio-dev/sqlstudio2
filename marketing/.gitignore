@@ -1,0 +1,10 @@
+promo-videos/output/**/*.mp4
+promo-videos/previews/*.mp4
+promo-videos/recordings/**/*.mp4
+promo-videos/recordings/**/*.webm
+promo-videos/narration/en/*
+promo-videos/narration/pl/*
+!**/.gitkeep
+promo-videos/music/*.*
+promo-videos/sound-effects/*.*
+!**/licenses.json

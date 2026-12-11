@@ -1,0 +1,34 @@
+{
+  "assets": [
+    {
+      "file": "jonasblakewood-background-music-618629.mp3",
+      "title": "Background Music",
+      "author": "JonasBlakewood",
+      "source": "Pixabay",
+      "sourceUrl": "https://cdn.pixabay.com/download/audio/2026/10/10/audio_5ee48dc179.mp3",
+      "license": "Pixabay Content License",
+      "licenseUrl": "https://pixabay.com/service/terms/",
+      "commercialUse": true,
+      "attributionRequired": false,
+      "downloadedAt": "2026-12-09",
+      "contentIdRegistered": null,
+      "licenseCertificate": null,
+      "sha256": "45b79996f595f1def8b92eafeb9baab6dcb9d6dc26d344f699b34ff7b83e9eb3",
+      "provenance": "The Windows download record identifies pixabay.com as referrer and the source URL as the download host. Title and contributor follow the downloaded filename."
+    }
+  ],
+  "generated": [
+    {
+      "id": "score",
+      "output": "remotion/public/prepared (manifest key scores)",
+      "generator": "remotion/scripts/audio/score.ts",
+      "author": "SQLStudio marketing (procedural synthesis)",
+      "license": "Original work created for this campaign; contains no samples or third-party recordings",
+      "commercialUse": true,
+      "attributionRequired": false,
+      "contentIdRegistered": false,
+      "createdAt": "2026-12-09",
+      "note": "Not a licensed library file; listed for provenance only. The library bed above remains active for cuts without a score."
+    }
+  ]
+}

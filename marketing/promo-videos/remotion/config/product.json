@@ -1,0 +1,32 @@
+{
+  "name": "SQLStudio",
+  "repository": "https://github.com/sqlstudio-dev/sqlstudio",
+  "website": null,
+  "tagline": "Design. Query. Visualize. Migrate.",
+  "features": [
+    {
+      "feature": "Offline MySQL modeling, relationships and DDL export",
+      "status": "implemented",
+      "evidence": "ext/endless.editor/doc/modeling-verification.md",
+      "verification": "Documented browser run with a temporary library and no database session."
+    },
+    {
+      "feature": "Schema and data migration with MySQL and SQL Server adapters",
+      "status": "experimental",
+      "evidence": "ext/endless.editor/backend/app/migration",
+      "verification": "Branch implementation. Live engine-pair coverage is separate; migration report incomplete."
+    },
+    {
+      "feature": "SQL notebook, inline results, statistics and read-only polling",
+      "status": "implemented",
+      "evidence": "ext/endless.editor/feature-description.md",
+      "verification": "Branch features with connector-dependent capability. Scope excludes native streaming."
+    },
+    {
+      "feature": "Agents investigating internal data across a team",
+      "status": "planned",
+      "evidence": "Marketing roadmap brief",
+      "verification": "Distinct from implemented opt-in, scoped editor assistant integrations."
+    }
+  ]
+}

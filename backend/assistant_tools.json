@@ -1,0 +1,271 @@
+{
+  "version": 1,
+  "limits": {
+    "changeBytes": 32768,
+    "resultBytes": 49152,
+    "detailChars": 4096,
+    "sqlChars": 8192
+  },
+  "instructions": {
+    "sql": "You assist with one SQL Editor query document. Call read_sql_context to see the shared SQL (the selection, else the statement at the caret), its dialect, default schema and cached schema names. Offer edits with propose_sql_edit (replaces exactly the shared SQL) or propose_new_query. The user reviews a diff before anything changes. You cannot run SQL, read result rows, or edit files.",
+    "console": "You assist with one Endless Console. Call read_console_context to see the input buffer, dialect and a summary of the last execution or error. Offer a statement with propose_console_input; the user reviews it and runs it with the console's own controls. You cannot run SQL or edit files.",
+    "model": "You assist with one offline database model. Call read_model for its schemas, tables, columns, keys and the active diagram, and read_model_types for the target engine's data type ids. Offer changes with propose_model_changes: a list of operations applied together as one undoable edit after offline validation. Use refs to name tables and columns created earlier in the same proposal. Nothing connects to a database."
+  },
+  "tools": [
+    {
+      "name": "read_sql_context",
+      "targets": ["sql"],
+      "kind": "read",
+      "description": "Read the SQL shared from the bound query document: the selection, else the statement at the caret. Also returns the dialect, default schema and schema names already cached by the editor. Never returns result rows.",
+      "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+      "errors": { "document_closed": "The query document was closed; the session ends." },
+      "example": {}
+    },
+    {
+      "name": "propose_sql_edit",
+      "targets": ["sql"],
+      "kind": "proposal",
+      "description": "Propose replacing the shared SQL with new text. The user reviews a diff and applies it as one undoable editor change, or rejects it. Applying never runs the SQL.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "summary": { "type": "string", "minLength": 1, "maxLength": 1000, "description": "One or two sentences explaining the change." },
+          "replacement": { "type": "string", "maxLength": 8192, "description": "Text that replaces the shared SQL exactly." }
+        },
+        "required": ["summary", "replacement"],
+        "additionalProperties": false
+      },
+      "errors": {
+        "stale": "The document changed after the SQL was shared. Read the context again before proposing.",
+        "rejected": "The user rejected the proposal; the document is unchanged."
+      },
+      "example": { "summary": "Use an explicit column list and uppercase keywords.", "replacement": "SELECT id, name FROM customers WHERE active = 1;" }
+    },
+    {
+      "name": "propose_new_query",
+      "targets": ["sql"],
+      "kind": "proposal",
+      "description": "Propose opening a new query document with the given SQL in the same SQL Editor workspace. The user reviews it first; opening never runs the SQL.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "summary": { "type": "string", "minLength": 1, "maxLength": 1000 },
+          "title": { "type": "string", "minLength": 1, "maxLength": 80 },
+          "sql": { "type": "string", "minLength": 1, "maxLength": 8192 }
+        },
+        "required": ["summary", "title", "sql"],
+        "additionalProperties": false
+      },
+      "errors": { "rejected": "The user rejected the proposal." },
+      "example": { "summary": "A separate query that counts orders per customer.", "title": "Orders per customer", "sql": "SELECT customer_id, COUNT(*) AS orders\nFROM orders\nGROUP BY customer_id;" }
+    },
+    {
+      "name": "read_console_context",
+      "targets": ["console"],
+      "kind": "read",
+      "description": "Read the Endless Console input buffer, dialect, default schema and a bounded summary of the last execution (its SQL, status, error, column names and row counts). Result rows are included only when the user explicitly shares a sample.",
+      "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+      "errors": { "document_closed": "The console was closed; the session ends." },
+      "example": {}
+    },
+    {
+      "name": "propose_console_input",
+      "targets": ["console"],
+      "kind": "proposal",
+      "description": "Propose a statement for the console input buffer. The user reviews it, accepts it into the buffer, and runs it with the console's own Run control. Accepting never runs it.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "summary": { "type": "string", "minLength": 1, "maxLength": 1000 },
+          "sql": { "type": "string", "minLength": 1, "maxLength": 8192 }
+        },
+        "required": ["summary", "sql"],
+        "additionalProperties": false
+      },
+      "errors": {
+        "stale": "The input buffer changed after it was shared. Read the context again.",
+        "rejected": "The user rejected the proposal; the input is unchanged."
+      },
+      "example": { "summary": "Quote the reserved column name that caused the syntax error.", "sql": "SELECT `order`, total FROM invoices;" }
+    },
+    {
+      "name": "read_model",
+      "targets": ["model"],
+      "kind": "read",
+      "description": "Read the bound model: target engine and version, schemas, tables, columns (type ids and parameters), keys, indexes, foreign keys, the active diagram with its table placements, and the selected objects. Large models are truncated and say so.",
+      "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+      "errors": { "document_closed": "The model was closed; the session ends." },
+      "example": {}
+    },
+    {
+      "name": "read_model_types",
+      "targets": ["model"],
+      "kind": "read",
+      "description": "Read the data types the model's target engine and version support, with their ids and parameters. Use these ids as typeId.",
+      "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+      "errors": { "types_unavailable": "The target plugin could not describe its data types offline." },
+      "example": {}
+    },
+    {
+      "name": "propose_model_changes",
+      "targets": ["model"],
+      "kind": "proposal",
+      "description": "Propose model edits applied together as one undoable step: add tables and columns, change or remove columns, rename tables, add (composite) foreign keys and place tables on a diagram. Refer to existing objects by id, or to objects created earlier in this proposal by their ref. The editor applies the steps, validates the result with the target plugin offline and shows the affected objects and generated DDL before the user applies it.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "summary": { "type": "string", "minLength": 1, "maxLength": 1000 },
+          "operations": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 40,
+            "items": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "op": { "enum": ["add_table"] },
+                    "ref": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_-]{0,63}$" },
+                    "schemaId": { "type": "string", "minLength": 1, "maxLength": 128 },
+                    "name": { "type": "string", "minLength": 1, "maxLength": 128 },
+                    "comment": { "type": "string", "maxLength": 1024 },
+                    "columns": {
+                      "type": "array", "minItems": 1, "maxItems": 100,
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "ref": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_-]{0,63}$" },
+                          "name": { "type": "string", "minLength": 1, "maxLength": 128 },
+                          "typeId": { "type": "string", "minLength": 1, "maxLength": 64 },
+                          "params": { "type": "object", "maxProperties": 8, "additionalProperties": { "anyOf": [ { "type": "integer" }, { "type": "string", "maxLength": 200 }, { "type": "array", "maxItems": 64, "items": { "type": "string", "maxLength": 200 } } ] } },
+                          "primaryKey": { "type": "boolean" },
+                          "notNull": { "type": "boolean" },
+                          "comment": { "type": "string", "maxLength": 1024 },
+                          "defaultValue": { "type": "object", "properties": { "kind": { "enum": ["none", "null", "literal", "expression"] }, "value": { "type": "string", "maxLength": 1024 } }, "required": ["kind", "value"], "additionalProperties": false }
+                        },
+                        "required": ["name", "typeId"],
+                        "additionalProperties": false
+                      }
+                    },
+                    "placement": { "type": "object", "properties": { "diagramId": { "type": "string", "minLength": 1, "maxLength": 128 }, "x": { "type": "number", "minimum": -100000, "maximum": 100000 }, "y": { "type": "number", "minimum": -100000, "maximum": 100000 } }, "required": ["diagramId", "x", "y"], "additionalProperties": false }
+                  },
+                  "required": ["op", "ref", "schemaId", "name", "columns"],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "op": { "enum": ["add_column"] },
+                    "table": { "type": "string", "minLength": 1, "maxLength": 128 },
+                    "column": {
+                      "type": "object",
+                      "properties": {
+                        "ref": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_-]{0,63}$" },
+                        "name": { "type": "string", "minLength": 1, "maxLength": 128 },
+                        "typeId": { "type": "string", "minLength": 1, "maxLength": 64 },
+                        "params": { "type": "object", "maxProperties": 8, "additionalProperties": { "anyOf": [ { "type": "integer" }, { "type": "string", "maxLength": 200 }, { "type": "array", "maxItems": 64, "items": { "type": "string", "maxLength": 200 } } ] } },
+                        "primaryKey": { "type": "boolean" },
+                        "notNull": { "type": "boolean" },
+                        "comment": { "type": "string", "maxLength": 1024 },
+                        "defaultValue": { "type": "object", "properties": { "kind": { "enum": ["none", "null", "literal", "expression"] }, "value": { "type": "string", "maxLength": 1024 } }, "required": ["kind", "value"], "additionalProperties": false }
+                      },
+                      "required": ["name", "typeId"],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": ["op", "table", "column"],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "op": { "enum": ["update_column"] },
+                    "table": { "type": "string", "minLength": 1, "maxLength": 128 },
+                    "column": { "type": "string", "minLength": 1, "maxLength": 128 },
+                    "name": { "type": "string", "minLength": 1, "maxLength": 128 },
+                    "typeId": { "type": "string", "minLength": 1, "maxLength": 64 },
+                    "params": { "type": "object", "maxProperties": 8, "additionalProperties": { "anyOf": [ { "type": "integer" }, { "type": "string", "maxLength": 200 }, { "type": "array", "maxItems": 64, "items": { "type": "string", "maxLength": 200 } } ] } },
+                    "primaryKey": { "type": "boolean" },
+                    "notNull": { "type": "boolean" },
+                    "comment": { "type": "string", "maxLength": 1024 },
+                    "defaultValue": { "type": "object", "properties": { "kind": { "enum": ["none", "null", "literal", "expression"] }, "value": { "type": "string", "maxLength": 1024 } }, "required": ["kind", "value"], "additionalProperties": false }
+                  },
+                  "required": ["op", "table", "column"],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "op": { "enum": ["remove_column"] },
+                    "table": { "type": "string", "minLength": 1, "maxLength": 128 },
+                    "column": { "type": "string", "minLength": 1, "maxLength": 128 }
+                  },
+                  "required": ["op", "table", "column"],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "op": { "enum": ["rename_table"] },
+                    "table": { "type": "string", "minLength": 1, "maxLength": 128 },
+                    "name": { "type": "string", "minLength": 1, "maxLength": 128 }
+                  },
+                  "required": ["op", "table", "name"],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "op": { "enum": ["add_foreign_key"] },
+                    "child": { "type": "string", "minLength": 1, "maxLength": 128 },
+                    "parent": { "type": "string", "minLength": 1, "maxLength": 128 },
+                    "name": { "type": "string", "minLength": 1, "maxLength": 128 },
+                    "columns": {
+                      "type": "array", "minItems": 1, "maxItems": 16,
+                      "items": { "type": "object", "properties": { "child": { "type": "string", "minLength": 1, "maxLength": 128 }, "parent": { "type": "string", "minLength": 1, "maxLength": 128 } }, "required": ["child", "parent"], "additionalProperties": false }
+                    },
+                    "onDelete": { "type": "string", "minLength": 1, "maxLength": 32 },
+                    "onUpdate": { "type": "string", "minLength": 1, "maxLength": 32 }
+                  },
+                  "required": ["op", "child", "parent", "name", "columns"],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "op": { "enum": ["place_table"] },
+                    "diagramId": { "type": "string", "minLength": 1, "maxLength": 128 },
+                    "table": { "type": "string", "minLength": 1, "maxLength": 128 },
+                    "x": { "type": "number", "minimum": -100000, "maximum": 100000 },
+                    "y": { "type": "number", "minimum": -100000, "maximum": 100000 }
+                  },
+                  "required": ["op", "diagramId", "table", "x", "y"],
+                  "additionalProperties": false
+                }
+              ]
+            }
+          }
+        },
+        "required": ["summary", "operations"],
+        "additionalProperties": false
+      },
+      "errors": {
+        "invalid": "A step could not be applied or the target plugin reported validation errors. The detail lists them; nothing changed.",
+        "stale": "The model changed after the proposal was made. Read the model again.",
+        "rejected": "The user rejected the proposal; the model is unchanged."
+      },
+      "example": {
+        "summary": "Add an order_lines table keyed by order and line number, referencing orders.",
+        "operations": [
+          { "op": "add_table", "ref": "lines", "schemaId": "schema-1", "name": "order_lines", "columns": [
+            { "ref": "order", "name": "order_id", "typeId": "int", "primaryKey": true, "notNull": true },
+            { "ref": "line", "name": "line_no", "typeId": "int", "primaryKey": true, "notNull": true },
+            { "name": "quantity", "typeId": "int", "notNull": true }
+          ] },
+          { "op": "add_foreign_key", "child": "lines", "parent": "table-orders", "name": "fk_order_lines_orders", "columns": [ { "child": "order", "parent": "column-order-id" } ], "onDelete": "CASCADE" },
+          { "op": "place_table", "diagramId": "diagram-1", "table": "lines", "x": 420, "y": 80 }
+        ]
+      }
+    }
+  ]
+}

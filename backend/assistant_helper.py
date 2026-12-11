@@ -1,0 +1,490 @@
+"""Window-owned assistant service. One bounded UTF-8 JSON request/reply per stdio line."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, BinaryIO
+from uuid import uuid4
+
+# Native hosts use python -I. Import siblings only from the installed helper directory.
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from assistant_codex import CodexError, CodexProcess
+from assistant_claude import (FAILURES as CLAUDE_FAILURES, SERVER as CLAUDE_SERVER, ClaudeChat, ClaudeError,
+                              availability as claude_availability, models as claude_models, sign_in as claude_sign_in)
+from assistant_models import ModelError, clean_models, model_choice
+from assistant_tools import CATALOG, LIMITS, TOOLS, ToolError, check_call, encoded_size, tools_for
+
+
+MAX_BYTES = 65536
+MAX_SESSIONS = 16
+DECISIONS = ("accept", "reject", "stale", "invalid")
+ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
+Message = dict[str, Any]
+
+
+class ProtocolError(ValueError):
+    """Public error code safe to send to the page."""
+
+
+def fields(value: object, *names: str, optional: tuple[str, ...] = ()) -> Message:
+    if not isinstance(value, dict) or not set(names) <= set(value) <= {*names, *optional}:
+        raise ProtocolError("bad_request")
+    return value
+
+
+def identifier(value: object) -> str:
+    if not isinstance(value, str) or not ID.fullmatch(value):
+        raise ProtocolError("bad_id")
+    return value
+
+
+def revision(value: object) -> int:
+    if type(value) is not int or not 0 <= value <= 2**53 - 1:
+        raise ProtocolError("bad_revision")
+    return value
+
+
+@dataclass(frozen=True)
+class Target:
+    kind: str
+    workspace: str
+    document: str
+
+    @classmethod
+    def parse(cls, raw: object) -> Target:
+        obj = fields(raw, "kind", "workspace", "document")
+        if obj["kind"] not in ("sql", "model", "console"):
+            raise ProtocolError("bad_target")
+        return cls(obj["kind"], identifier(obj["workspace"]), identifier(obj["document"]))
+
+
+@dataclass
+class Session:
+    target: Target
+    id: str
+    sequence: int = 0
+    turn: str | None = None
+    call: str | None = None
+    proposal: str | None = None
+    base: int = 0
+    process: CodexProcess | None = None
+    claude: ClaudeChat | None = None
+    thread: str = ""
+    rpc_id: str | int | None = None
+    # Claude Code: the editor tool call already shown, whether the turn's reply has text yet, Stop, and its error kind.
+    asked: str | None = None
+    wrote: bool = False
+    interrupted: bool = False
+    failure: str | None = None
+
+    def event(self, kind: str, **data: object) -> Message:
+        self.sequence += 1
+        return dict(session=self.id, seq=self.sequence, type=kind, **data)
+
+    def finish(self, status: str) -> Message:
+        event = self.event("turn.completed", turn=self.turn, status=status)
+        self.turn = self.call = self.proposal = None
+        self.rpc_id = None
+        self.wrote = self.interrupted = False
+        self.failure = None
+        return event
+
+    def poll(self) -> list[Message]:
+        if self.claude:
+            return self.poll_claude(self.claude)
+        proc = self.process
+        if not proc:
+            return []
+        while msg := proc.next_event():
+            params = msg.get("params", {})
+            method = msg["method"]
+            if params.get("threadId") != self.thread or not self.turn:
+                if "id" in msg:
+                    proc.send({"id": msg["id"], "error": {"code": -32602, "message": "Unknown target"}})
+                continue
+            if method == "turn/completed" and params["turn"]["id"] == self.turn:
+                final = params["turn"]
+                if final.get("status") == "completed":
+                    return [self.finish("completed")]
+                if final.get("status") == "interrupted":
+                    return [self.finish("cancelled")]
+                info = (final.get("error") or {}).get("codexErrorInfo")
+                quota = info == "usageLimitExceeded" or isinstance(info, dict) and "usageLimitExceeded" in info
+                http = info.get("httpConnectionFailed") if isinstance(info, dict) else None
+                refused = isinstance(http, dict) and http.get("httpStatusCode") in (401, 403)
+                reason = "quota_reached" if quota else "signed_out" if refused else "provider_failed"
+                return [{**self.finish("failed"), "reason": reason}]
+            if params.get("turnId") != self.turn:
+                if "id" in msg:
+                    proc.send({"id": msg["id"], "error": {"code": -32602, "message": "Unknown turn"}})
+                continue
+            if method == "item/agentMessage/delta":
+                delta = params.get("delta")
+                if not isinstance(delta, str) or len(delta) > 4096:
+                    raise CodexError("provider_overflow")
+                return [self.event("text.delta", turn=self.turn, text=delta)]
+            if method == "item/tool/call":
+                if self.rpc_id is not None or params.get("namespace"):
+                    proc.send({"id": msg["id"], "error": {"code": -32602, "message": "Editor tool busy"}})
+                    continue
+                arguments = params.get("arguments")
+                try:
+                    tool = check_call(self.target.kind, params.get("tool"), arguments)
+                except ToolError as error:
+                    # The model learns why its call was refused and can correct it within the turn.
+                    self.rpc_id = msg["id"]
+                    self.respond(str(error), False)
+                    continue
+                self.rpc_id = msg["id"]
+                return [self.request(tool.name, arguments)]
+        return []
+
+    def poll_claude(self, chat: ClaudeChat) -> list[Message]:
+        events: list[Message] = []
+        while len(events) < 64 and (message := chat.next()) is not None:
+            events.extend(self.claude_message(chat, message))
+        # An editor tool call waits on the MCP endpoint, which validated it against the catalog, until it is answered.
+        pending = chat.tools.current()
+        if pending and pending.id != self.asked:
+            if self.turn:
+                self.asked = pending.id
+                events.append(self.request(pending.name, pending.arguments, pending.id))
+            else:
+                chat.tools.answer(pending.id, "No answer is running.", False)
+        return events
+
+    def claude_message(self, chat: ClaudeChat, message: Message) -> list[Message]:
+        """The editor events for one Claude Code stream-json message. Anything else it prints is not shown."""
+        kind = message.get("type")
+        if kind == "system" and message.get("subtype") == "init":
+            tools = message.get("tools") or []
+            servers = [server.get("name") if isinstance(server, dict) else server for server in message.get("mcp_servers") or []]
+            if any(tool not in chat.allowed for tool in tools) or any(name != CLAUDE_SERVER for name in servers):
+                raise ClaudeError("unsafe_configuration")
+            return []
+        if message.get("parent_tool_use_id") or not self.turn:
+            return []
+        if kind == "stream_event":
+            event = message.get("event") or {}
+            delta = event.get("delta") or {}
+            if event.get("type") == "content_block_start" and (event.get("content_block") or {}).get("type") == "text" and self.wrote:
+                return [self.event("text.delta", turn=self.turn, text="\n\n")]
+            text = delta.get("text") if event.get("type") == "content_block_delta" and delta.get("type") == "text_delta" else None
+            if isinstance(text, str) and text:
+                self.wrote = True
+                return [self.event("text.delta", turn=self.turn, text=text[i:i + 4096]) for i in range(0, len(text), 4096)]
+            return []
+        if kind == "assistant":
+            if isinstance(message.get("error"), str):
+                self.failure = message["error"]
+            for block in (message.get("message") or {}).get("content") or []:
+                if isinstance(block, dict) and block.get("type") == "tool_use" and block.get("name") not in chat.allowed:
+                    raise ClaudeError("unsafe_configuration")
+            return []
+        if kind == "result":
+            if self.interrupted:
+                return [self.finish("cancelled")]
+            if message.get("subtype") == "success" and not message.get("is_error"):
+                return [self.finish("completed")]
+            reason = "claude_max_turns" if message.get("subtype") == "error_max_turns" else CLAUDE_FAILURES.get(self.failure or "", "provider_failed")
+            return [{**self.finish("failed"), "reason": reason}]
+        return []
+
+    def request(self, tool: str, arguments: Message, ident: str | None = None) -> Message:
+        """The editor event for a validated tool call: a context read to answer, or a proposal to review."""
+        if TOOLS[tool].kind == "read":
+            self.call = ident or uuid4().hex
+            return self.event("tool.request", turn=self.turn, call=self.call, tool=tool, revision=self.base, input=arguments)
+        self.proposal = ident or uuid4().hex
+        return self.event("proposal", turn=self.turn, proposal=self.proposal, tool=tool, revision=self.base, change=arguments)
+
+    def respond(self, text: str, success: bool) -> None:
+        if self.process is not None:
+            self.process.send({"id": self.rpc_id, "result": {"success": success,
+                               "contentItems": [{"type": "inputText", "text": text}]}})
+            self.rpc_id = None
+
+    def interrupt(self) -> list[Message]:
+        if self.claude:
+            return self.interrupt_claude(self.claude)
+        if self.process is None:
+            return [self.finish("cancelled")]
+        self.process.call("turn/interrupt", {"threadId": self.thread, "turnId": self.turn})
+        # An acknowledgement only schedules the interrupt. Keep the turn owned until Codex ends it.
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            msg = self.process.next_event()
+            if msg is None:
+                time.sleep(0.01)
+                continue
+            params = msg.get("params", {})
+            if msg["method"] == "item/tool/call":
+                self.process.send({"id": msg["id"], "error": {"code": -32602, "message": "Turn cancelled"}})
+            elif (msg["method"] == "turn/completed" and params.get("threadId") == self.thread
+                  and params["turn"]["id"] == self.turn):
+                return [self.finish("cancelled")]
+        self.process.close()
+        raise CodexError("provider_timeout")
+
+    def interrupt_claude(self, chat: ClaudeChat) -> list[Message]:
+        """Claude Code's own interrupt; the turn stays owned until it reports the end."""
+        self.interrupted = True
+        chat.interrupt()
+        if (pending := chat.tools.current()) is not None:
+            chat.tools.answer(pending.id, "The user stopped this answer.", False)
+        events: list[Message] = []
+        deadline = time.monotonic() + 5
+        while self.turn and time.monotonic() < deadline:
+            message = chat.next()
+            if message is None:
+                time.sleep(0.01)
+            else:
+                events.extend(event for event in self.claude_message(chat, message) if event["type"] != "text.delta")
+        if self.turn:
+            raise ClaudeError("provider_timeout")
+        return events
+
+
+class Service:
+    """A private pipe is the window identity. The page cannot supply or select it."""
+
+    def __init__(self, test_provider: bool = False) -> None:
+        self.sessions: dict[str, Session] = {}
+        self.providers = ["codex", "claude"] + (["fixture"] if test_provider else [])
+        self.account: CodexProcess | None = None
+        self.claude_login: subprocess.Popen[bytes] | None = None
+
+    def account_process(self) -> CodexProcess:
+        if self.account is None:
+            self.account = CodexProcess()
+        return self.account
+
+    def close(self) -> None:
+        for session in self.sessions.values():
+            if session.process:
+                session.process.close()
+            if session.claude:
+                session.claude.close()
+        self.sessions.clear()
+        if self.account:
+            self.account.close()
+            self.account = None
+        if self.claude_login and self.claude_login.poll() is None:
+            self.claude_login.kill()
+            self.claude_login.wait(timeout=2)
+        self.claude_login = None
+
+    def handle(self, request: object) -> Message:
+        request = fields(request, "id", "op", "args")
+        request_id = identifier(request["id"])
+        op, args = request["op"], request["args"]
+        response: Message = {"id": request_id, "events": []}
+        if op == "providers":
+            fields(args)
+            try:
+                state = self.account_process().status()
+            except (CodexError, OSError, subprocess.SubprocessError) as error:
+                state = str(error) if isinstance(error, CodexError) else "unavailable"
+                if state not in ("missing_runtime", "incompatible_runtime", "unsafe_configuration"):
+                    state = "unavailable"
+                if self.account:
+                    self.account.close()
+                    self.account = None
+            response["providers"] = [{"id": "codex", "state": state}, {"id": "claude", "state": claude_availability()}]
+            if "fixture" in self.providers:
+                response["providers"].append({"id": "fixture", "state": "ready"})
+        elif op == "models":
+            provider = fields(args, "provider")["provider"]
+            if provider not in self.providers:
+                raise ProtocolError("provider_unavailable")
+            listed = (self.account_process().models() if provider == "codex" else claude_models() if provider == "claude"
+                      else [{"id": "fixture-large", "name": "Fixture Large", "efforts": ["low", "high"], "defaultEffort": "low",
+                             "isDefault": True}, {"id": "fixture-small", "name": "Fixture Small"}])
+            response["models"] = clean_models(listed)
+        elif op in ("signIn", "open"):
+            claude_open = op == "open" and isinstance(args, dict) and args.get("provider") == "claude"
+            fields(args, "provider", *(["target"] if op == "open" else []), *(["revision"] if claude_open else []),
+                   optional=("model", "effort") if claude_open else ())
+            model, effort = model_choice(args)
+            provider = args["provider"]
+            if provider not in self.providers:
+                raise ProtocolError("provider_unavailable")
+            if op == "signIn" and provider == "codex":
+                self.account_process().login()
+            if op == "signIn" and provider == "claude" and (self.claude_login is None or self.claude_login.poll() is not None):
+                self.claude_login = claude_sign_in()
+            if op == "open":
+                target = Target.parse(args["target"])
+                if len(self.sessions) >= MAX_SESSIONS:
+                    raise ProtocolError("session_limit")
+                session = Session(target, uuid4().hex)
+                if provider == "claude":
+                    session.base = revision(args["revision"])
+                    session.claude = ClaudeChat(target.kind, model, effort)
+                if provider == "codex":
+                    session.process = CodexProcess()
+                    try:
+                        session.thread = identifier(session.process.open_thread(target.kind))
+                    except BaseException:
+                        session.process.close()
+                        raise
+                self.sessions[session.id] = session
+                response["events"] = [session.event("session.opened", target=args["target"], provider=provider)]
+        else:
+            response["events"] = self.session_command(op, args)
+        return response
+
+    def session_command(self, op: object, args: object) -> list[Message]:
+        params = {"start": ("revision", "prompt"), "cancel": ("turn",), "close": (), "poll": (),
+                  "toolResult": ("turn", "call", "revision", "result"),
+                  "resolve": ("turn", "proposal", "decision", "revision", "detail")}
+        if not isinstance(op, str) or op not in params:
+            raise ProtocolError("unknown_operation")
+        args = fields(args, "session", "target", *params[op], optional=("model", "effort") if op == "start" else ())
+        session = self.sessions.get(identifier(args["session"]))
+        if not session or Target.parse(args["target"]) != session.target:
+            raise ProtocolError("unknown_session")
+        if op == "close":
+            events = [session.finish("cancelled")] if session.turn else []
+            del self.sessions[session.id]
+            if session.process:
+                session.process.close()
+            if session.claude:
+                session.claude.close()
+            return events + [session.event("session.closed")]
+        if op == "poll":
+            return session.poll()
+        if op == "start":
+            if session.turn:
+                raise ProtocolError("turn_busy")
+            if not isinstance(args["prompt"], str) or not 0 < len(args["prompt"]) <= 4096:
+                raise ProtocolError("bad_prompt")
+            session.base = revision(args["revision"])
+            if session.claude:
+                model, effort = model_choice(args)
+                session.claude.send(args["prompt"], model, effort)
+                session.turn = uuid4().hex
+                return [session.event("turn.started", turn=session.turn)]
+            if session.process:
+                state = session.process.status()
+                if state != "ready":
+                    raise CodexError(state)
+                # The composer's model and effort apply from this turn on; without them Codex keeps its own choice.
+                model, effort = model_choice(args)
+                result = session.process.call("turn/start", {"threadId": session.thread, "environments": [],
+                                              "input": [{"type": "text", "text": args["prompt"]}],
+                                              **({"model": model} if model else {}), **({"effort": effort} if effort else {})})
+                session.turn = identifier(result["turn"]["id"])
+                return [session.event("turn.started", turn=session.turn)]
+            # The test provider reads its target's context, then proposes the catalog example for that target.
+            session.turn = uuid4().hex
+            read = next(tool for tool in tools_for(session.target.kind) if tool.kind == "read")
+            return [session.event("turn.started", turn=session.turn), session.request(read.name, {})]
+        if identifier(args["turn"]) != session.turn:
+            raise ProtocolError("unknown_turn")
+        if op == "cancel":
+            return session.interrupt()
+        if op == "toolResult":
+            if identifier(args["call"]) != session.call:
+                raise ProtocolError("unknown_call")
+            result = args["result"]
+            if not isinstance(result, dict) or encoded_size(result) > LIMITS["resultBytes"]:
+                raise ProtocolError("bad_result")
+            # Later proposals are checked against the revision this context was read at.
+            session.base = revision(args["revision"])
+            session.call = None
+            text, success = json.dumps(result, separators=(",", ":")), "error" not in result
+            if session.claude:
+                # A call that expired was already refused to Claude, which carries on with its turn.
+                answered = session.claude.tools.answer(args["call"], text, success)
+                return [session.event("tool.answered", turn=session.turn, call=args["call"])] if answered else []
+            if session.process:
+                session.respond(text, success)
+                return [session.event("tool.answered", turn=session.turn, call=args["call"])]
+            example = next(item["example"] for item in CATALOG["tools"]
+                           if item["kind"] == "proposal" and session.target.kind in item["targets"])
+            proposal = next(tool for tool in tools_for(session.target.kind) if tool.kind == "proposal")
+            return [session.event("tool.answered", turn=session.turn, call=args["call"]), session.request(proposal.name, example)]
+        if identifier(args["proposal"]) != session.proposal:
+            raise ProtocolError("unknown_proposal")
+        decision, detail = args["decision"], args["detail"]
+        current = revision(args["revision"])
+        if decision not in DECISIONS:
+            raise ProtocolError("bad_decision")
+        if not isinstance(detail, str) or len(detail) > LIMITS["detailChars"]:
+            raise ProtocolError("bad_detail")
+        # The page applies an accepted proposal itself, only at the revision the proposal was made against.
+        if decision == "accept" and current != session.base:
+            raise ProtocolError("stale_revision")
+        text, outcome = json.dumps({"outcome": decision, "detail": detail}), decision
+        if session.claude and not session.claude.tools.answer(args["proposal"], text, outcome == "accept"):
+            session.proposal = None
+            return []
+        resolved = session.event("proposal.resolved", turn=session.turn, proposal=session.proposal, outcome=outcome)
+        if session.process or session.claude:
+            session.respond(text, outcome == "accept")
+            session.proposal = None
+            return [resolved]
+        return [resolved, session.finish("completed")]
+
+
+def serve(source: BinaryIO, sink: BinaryIO, service: Service) -> None:
+    try:
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="assistant") as worker:
+            _read_requests(source, sink, service, worker)
+    finally:
+        service.close()
+
+
+def _read_requests(source: BinaryIO, sink: BinaryIO, service: Service, worker: ThreadPoolExecutor) -> None:
+    active: Future[Message] | None = None
+    active_id: str | None = None
+    while line := source.readline(MAX_BYTES + 1):
+        if len(line) > MAX_BYTES or not line.endswith(b"\n"):
+            return  # Framing lost. Closing the pipe releases this window's sessions.
+        request_id = None
+        try:
+            request = json.loads(line.decode("utf-8"))
+            if isinstance(request, dict):
+                request_id = identifier(request.get("id"))
+            if active is not None:
+                if request != {"id": active_id, "op": "collect", "args": {}}:
+                    raise ProtocolError("request_busy")
+                if active.done():
+                    finished, active = active, None
+                    reply = finished.result()
+                else:
+                    reply = {"id": active_id, "pending": True}
+            elif isinstance(request, dict) and request.get("op") == "defer":
+                fields(request, "id", "op", "args")
+                args = fields(request["args"], "op", "args")
+                active_id = request_id
+                active = worker.submit(service.handle, {"id": request_id, **args})
+                reply = {"id": request_id, "pending": True}
+            else:
+                reply = service.handle(request)
+        except (ProtocolError, CodexError, ClaudeError, ModelError) as error:
+            reply = {"id": request_id, "error": str(error)}
+        except (OSError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
+            reply = {"id": request_id, "error": "provider_failed"}
+        except (ValueError, RecursionError):
+            reply = {"id": request_id, "error": "bad_request"}
+        sink.write(json.dumps(reply, separators=(",", ":")).encode() + b"\n")
+        sink.flush()
+
+
+if __name__ == "__main__":
+    if os.name == "posix":
+        def terminate(signum: int, frame: object) -> None:
+            raise SystemExit(0)
+        signal.signal(signal.SIGTERM, terminate)
+    serve(sys.stdin.buffer, sys.stdout.buffer, Service(os.getenv("ENDLESS_ASSISTANT_TEST_PROVIDER") == "1"))
