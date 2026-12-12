@@ -67,7 +67,7 @@ internal sealed partial class MainForm : Form
 
     public MainForm()
     {
-        Text = "Workbench.X";
+        Text = "SQLStudio2";
         BackColor = Surface;
         MinimumSize = new Size(720, 520);
         ClientSize = DefaultClientSize;

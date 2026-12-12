@@ -22,7 +22,7 @@
 # 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
 
 
-# Steps of the VS Code "Workbench.X: debug desktop" compound (.vscode/launch.json): prepare the build, then wait
+# Steps of the VS Code "SQLStudio2: debug desktop" compound (.vscode/launch.json): prepare the build, then wait
 # for each process the next debugger needs. Windows only, like the WebView2 attach it serves.
 [CmdletBinding()]
 param(

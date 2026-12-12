@@ -158,7 +158,7 @@ static void activate(GtkApplication *application, gpointer user_data) {
     }
 
     GtkWidget *window = gtk_application_window_new(application);
-    gtk_window_set_title(GTK_WINDOW(window), "Workbench.X");
+    gtk_window_set_title(GTK_WINDOW(window), "SQLStudio2");
     /* The icon ships beside index.html as <application id>.png (web/public); GTK finds it by name there. */
     gtk_icon_theme_add_search_path(gtk_icon_theme_get_for_display(gtk_widget_get_display(window)), web_root);
     gtk_window_set_icon_name(GTK_WINDOW(window), APPLICATION_ID);

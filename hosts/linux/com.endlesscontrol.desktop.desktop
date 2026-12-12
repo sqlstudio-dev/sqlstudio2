@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=Workbench.X
+Name=SQLStudio2
 Comment=SQL notebook and database console
 Exec=endless-control
 Terminal=false

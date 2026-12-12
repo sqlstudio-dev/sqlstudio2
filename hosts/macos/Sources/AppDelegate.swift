@@ -84,7 +84,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             backing: .buffered,
             defer: false
         )
-        window.title = "Workbench.X"
+        window.title = "SQLStudio2"
         window.minSize = NSSize(width: 720, height: 520)
         window.backgroundColor = HostSettings.surface
         window.isReleasedWhenClosed = false

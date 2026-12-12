@@ -23,7 +23,7 @@
 
 <#
 .SYNOPSIS
-Build Workbench.X: the React frontend, the Python backend environment and the native host.
+Build SQLStudio2: the React frontend, the Python backend environment and the native host.
 .EXAMPLE
 pwsh ./build.ps1 -Help
 .EXAMPLE
@@ -66,7 +66,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 function Show-Usage {
-    Write-Host 'Workbench.X build' -ForegroundColor Cyan
+    Write-Host 'SQLStudio2 build' -ForegroundColor Cyan
     Write-Host 'Usage:' -ForegroundColor Yellow
     Write-Host '  pwsh ./build.ps1 [-Target All|React|Native|Backend|Test|Stop] [-Platform Auto|Windows|macOS|Linux]'
     Write-Host '                   [-Configuration Debug|Release] [-InstallDependencies] [-Start]'
