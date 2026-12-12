@@ -1,9 +1,0 @@
-node_modules/
-.env*
-!.env.example
-.cache/
-dist/
-build/
-public/assets/
-public/assets.json
-public/prepared/
