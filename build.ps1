@@ -74,7 +74,7 @@ function Show-Usage {
     Write-Host '  pwsh ./build.ps1 -Stop'
     Write-Host ''
     Write-Host 'Options:' -ForegroundColor Yellow
-    Write-Host '  -Target               All (default): React bundle + native host for this OS.'
+    Write-Host '  -Target               All (default): backend environment, React bundle and native host for this OS.'
     Write-Host '                        React (alias Web): web/dist only. Native: the host, using an existing web/dist.'
     Write-Host '                        Backend: create backend/.venv and install backend/requirements*.txt.'
     Write-Host '                        Test: web typecheck and tests, backend unit tests, Windows host tests.'
@@ -148,7 +148,13 @@ function Install-WebDependencies {
 function Install-Backend([switch] $Development) {
     $created = $false
     if (-not (Test-Path -LiteralPath $venvPython)) {
-        $python = @('python3', 'python', 'py') | Where-Object { Get-Command $_ -ErrorAction SilentlyContinue } | Select-Object -First 1
+        $candidates = if ($IsWindows) { 'python', 'py', 'python3' } else { 'python3', 'python' }
+        $python = foreach ($candidate in $candidates) {
+            if (Get-Command $candidate -CommandType Application -ErrorAction SilentlyContinue) {
+                & $candidate -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2>$null
+                if ($LASTEXITCODE -eq 0) { $candidate; break }
+            }
+        }
         if (-not $python) { throw 'Python 3.10+ was not found. Install it and make sure python is on PATH.' }
         Invoke-BuildTool $python @('-m', 'venv', 'backend/.venv')
         $created = $true
@@ -232,8 +238,10 @@ try {
         Invoke-Tests
         return
     }
-    if ($Target -eq 'Backend') {
+    if ($Target -in 'All', 'Backend') {
         Install-Backend
+    }
+    if ($Target -eq 'Backend') {
         if ($Start) { Start-Backend }
         return
     }

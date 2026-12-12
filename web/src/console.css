@@ -570,7 +570,7 @@ button.editor-tab { padding-right:14px; }
 .editor-document-view[hidden] { display:none; }
 /* Shared editor theme tokens, dark by default; the light theme redefines them under [data-theme="light"] (below). */
 :root { --st-surface:#1e1e1e; --st-panel:#252526; --st-input:#3c3c3c; --st-border:#3c3c40; --st-text:#cccccc; --st-muted:#8a8a8a;
-  --st-accent:#f19652; --st-accent-hover:#ffae72; --st-on-accent:#26170d; --st-accent-text:#ffb27b; --st-error:#f48771; --st-warning:#d7ba7d; --st-selected:#513423; --st-expression:#dcdcaa;
+  --st-accent:#76a9ff; --st-accent-hover:#98beff; --st-on-accent:#071849; --st-accent-text:#a7c8ff; --st-error:#f48771; --st-warning:#d7ba7d; --st-selected:#203964; --st-expression:#dcdcaa;
   --st-danger:#a1260d; --st-danger-hover:#c72e0f; }
 .table-designer { --designer-bg:var(--st-surface); --designer-panel:var(--st-panel); --designer-border:var(--st-border); --designer-text:var(--st-text);
   --designer-muted:var(--st-muted); --designer-accent:var(--st-accent); --designer-error:var(--st-error); --designer-selected:var(--st-selected);
@@ -884,7 +884,7 @@ button.editor-tab { padding-right:14px; }
    so a light theme only redefines them under [data-theme="light"]. */
 :root { --wizard-ok:#89d185; --wizard-warn:var(--st-warning); --wizard-fail:var(--st-error); --wizard-muted:var(--st-muted); --wizard-run:var(--st-accent-text); }
 [data-theme="light"] { --st-surface:#ffffff; --st-panel:#f3f3f3; --st-input:#ffffff; --st-border:#d4d4d4; --st-text:#1e1e1e; --st-muted:#6a6a6a;
-  --st-accent:#ad480c; --st-accent-hover:#903906; --st-on-accent:#fff; --st-accent-text:#97400d; --st-error:#c72e0f; --st-warning:#8a6100; --st-selected:#f9e3d2; --wizard-ok:#2e7d32; }
+  --st-accent:#244fa8; --st-accent-hover:#193e89; --st-on-accent:#fff; --st-accent-text:#20478f; --st-error:#c72e0f; --st-warning:#8a6100; --st-selected:#dce8ff; --wizard-ok:#2e7d32; }
 .wizard-spin { animation:spin 1s linear infinite; }
 .wizard-layout { display:flex; flex:1; min-height:0; flex-direction:column; color:var(--st-text); background:var(--st-surface); }
 .wizard-body { display:flex; flex:1; min-height:0; }
