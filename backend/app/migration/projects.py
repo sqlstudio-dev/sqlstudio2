@@ -11,6 +11,8 @@ Credentials are never stored: a document with a password, secret or token field 
 the editor loaded, so two windows cannot silently overwrite each other.
 """
 
+from __future__ import annotations
+
 import json
 import logging
 import os

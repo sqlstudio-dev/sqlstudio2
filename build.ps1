@@ -96,7 +96,7 @@ function Show-Usage {
     Write-Host '  pwsh ./build.ps1 -Stop' -ForegroundColor Green
     Write-Host ''
     Write-Host 'Requirements:' -ForegroundColor Yellow
-    Write-Host '  React: Node.js 20.19+ or 22.12+ with npm. Backend: Python 3.10+.'
+    Write-Host '  React: Node.js ^22.22.2 || ^24.15.0 || >=26.0.0 with npm. Backend: Python 3.12+.'
     Write-Host '  Native: Windows .NET 10 SDK; macOS Swift 5.9+; Linux Meson/Ninja, GTK 4/WebKitGTK 6.'
 }
 
@@ -135,9 +135,10 @@ $buildReact = $Target -in 'All', 'React', 'Web'
 $buildNative = $Target -in 'All', 'Native'
 $npm = if ($IsWindows) { 'npm.cmd' } else { 'npm' }
 $venvPython = if ($IsWindows) { 'backend/.venv/Scripts/python.exe' } else { 'backend/.venv/bin/python' }
+. (Join-Path $PSScriptRoot 'scripts/backend-python.ps1')
 
 function Install-WebDependencies {
-    Require-Tool 'node' 'Install Node.js 20.19+ or 22.12+.'
+    Require-Tool 'node' 'Install Node.js ^22.22.2 || ^24.15.0 || >=26.0.0.'
     Require-Tool $npm 'Install Node.js with npm.'
     if ($InstallDependencies -or -not (Test-Path -LiteralPath 'web/node_modules')) {
         Invoke-BuildTool $npm @('--prefix', 'web', 'ci')
@@ -150,15 +151,17 @@ function Install-Backend([switch] $Development) {
     if (-not (Test-Path -LiteralPath $venvPython)) {
         $candidates = if ($IsWindows) { 'python', 'py', 'python3' } else { 'python3', 'python' }
         $python = foreach ($candidate in $candidates) {
-            if (Get-Command $candidate -CommandType Application -ErrorAction SilentlyContinue) {
-                & $candidate -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2>$null
-                if ($LASTEXITCODE -eq 0) { $candidate; break }
+            if ((Get-Command $candidate -CommandType Application -ErrorAction SilentlyContinue) -and
+                (Test-BackendPythonVersion $candidate)) {
+                $candidate
+                break
             }
         }
-        if (-not $python) { throw 'Python 3.10+ was not found. Install it and make sure python is on PATH.' }
+        if (-not $python) { throw 'Python 3.12+ was not found. Install it and make sure python is on PATH.' }
         Invoke-BuildTool $python @('-m', 'venv', 'backend/.venv')
         $created = $true
     }
+    else { Assert-BackendPython $venvPython }
     $marker = 'backend/.venv/.endless-dev-requirements'
     $needsDevelopment = $Development -and -not (Test-Path -LiteralPath $marker)
     if ($created -or $InstallDependencies -or $needsDevelopment) {
@@ -184,7 +187,8 @@ function Start-Backend {
         Write-Host "Using running backend: $apiUrl" -ForegroundColor Green
         return
     }
-    if (-not (Test-Path -LiteralPath $venvPython)) { Install-Backend }
+    if (Test-Path -LiteralPath $venvPython) { Assert-BackendPython $venvPython }
+    else { Install-Backend }
 
     $logDirectory = Join-Path $PSScriptRoot 'build/logs'
     New-Item -ItemType Directory -Path $logDirectory -Force | Out-Null

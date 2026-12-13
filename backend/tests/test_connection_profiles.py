@@ -1,7 +1,7 @@
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, PropertyMock, patch
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -64,7 +64,8 @@ class ConnectionProfileTests(unittest.TestCase):
     def test_access_does_not_wrap_an_ordinary_path_in_braces(self) -> None:
         plugin = load_plugins().for_type("access")
         path = str(Path("example database.accdb").resolve())
-        with patch.object(plugin, "api", Mock()) as api:
+        api = Mock()
+        with patch.object(type(plugin), "api", new_callable=PropertyMock, return_value=api):
             plugin.connect("localhost", 0, "", "a;b", path)
             settings = api.connect.call_args.args[0]
             self.assertIn(f";DBQ={path};", settings)

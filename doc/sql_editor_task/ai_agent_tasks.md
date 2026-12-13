@@ -88,7 +88,7 @@ The SQL, console and model tests confirm that no SQL execution or database sessi
 - Backend: 137 unittest cases pass, 12 skipped as opt-in, including the shared contract fixture and the tool-input fixture. Closing a Windows Claude terminal now waits until the process tree has exited, so no terminal outlives its session.
 - Windows host: `dotnet run --project hosts/windows.tests/HostTests.csproj` passes, including two real helper processes that cannot answer each other's calls. The host project builds with .NET SDK 10.0.403 and copies the helper and tool catalog.
 
-**Runtime versions and setup.** Codex CLI 0.173.0 or newer, signed in with a ChatGPT subscription through the dedicated Endless Editor profile. Claude Code 2.1.334 or newer, signed in inside its terminal. Python 3.10 or newer for the helper (3.14.4 tested), with `pywinpty` on Windows. The available tools are those in `backend/assistant_tools.json`, per target.
+**Runtime versions and setup.** Codex CLI 0.173.0 or newer, signed in with a ChatGPT subscription through the dedicated Endless Editor profile. Claude Code 2.1.334 or newer, signed in inside its terminal. Python 3.12 or newer for the helper (3.14.4 tested), with `pywinpty` on Windows. The available tools are those in `backend/assistant_tools.json`, per target.
 
 **Live results (Windows 11, 2026-12-04).** 
 - **Claude Code 2.1.334, Claude Pro subscription:** `ENDLESS_CLAUDE_LIVE_TEST=1` passes through the real helper. Claude called `read_model` over the session's MCP endpoint, proposed `rename_table t1 → products` with `propose_model_changes`, and received the rejection. Closing the session left no Claude process.
