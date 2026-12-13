@@ -1,3 +1,4 @@
+import errno
 import os
 import subprocess
 import sys
@@ -7,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from assistant_codex import CodexError, Message, environment
+from assistant_codex import CodexError, CodexProcess, Message, environment
 from assistant_helper import Service
 
 
@@ -118,6 +119,24 @@ class CodexAdapterTests(unittest.TestCase):
         with self.assertRaisesRegex(CodexError, "provider_exited"):
             self.send("start", **args, prompt="Review", revision=0)
             self.next_event(args)
+
+    @unittest.skipUnless(hasattr(os, "killpg"), "requires POSIX process groups")
+    def test_close_only_tolerates_group_permission_error_after_child_exit(self) -> None:
+        for exited in (True, False):
+            with self.subTest(exited=exited):
+                process = CodexProcess()
+                self.addCleanup(process.close)
+                if exited:
+                    process.child.terminate()
+                    process.child.wait(timeout=2)
+                error = PermissionError(errno.EPERM, "Operation not permitted")
+                with patch("assistant_codex.os.killpg", side_effect=error):
+                    if exited:
+                        process.close()
+                    else:
+                        with self.assertRaises(PermissionError):
+                            process.close()
+                self.assertFalse(Path(process.directory.name).exists())
 
 
 @unittest.skipUnless(os.getenv("ENDLESS_CODEX_LIVE_TEST") == "1", "requires a signed-in Endless Editor Codex test profile")
