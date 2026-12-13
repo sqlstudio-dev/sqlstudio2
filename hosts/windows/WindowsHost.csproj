@@ -30,6 +30,10 @@ along with this program; if not, write to the Free Software Foundation, Inc.,
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <ApplicationIcon>../resources/SqlStudio.ico</ApplicationIcon>
+    <Version>$([System.IO.File]::ReadAllText('$(MSBuildProjectDirectory)/../../VERSION').Trim())</Version>
+    <NumericVersion>$([System.Text.RegularExpressions.Regex]::Replace('$(Version)', '[-+].*$', ''))</NumericVersion>
+    <AssemblyVersion>$(NumericVersion).0</AssemblyVersion>
+    <FileVersion>$(NumericVersion).0</FileVersion>
   </PropertyGroup>
 
   <ItemGroup>
