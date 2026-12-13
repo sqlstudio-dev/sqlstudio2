@@ -48,7 +48,7 @@ function Test-Port([int] $Port) {
 
 function Test-Vite {
     $page = Invoke-WebRequest -Uri $viteUrl -TimeoutSec 2
-    return $page.Content -match '/@vite/client' -and $page.Content -match 'SQL Notebook \| Workbench\.X'
+    return $page.Content -match '/@vite/client' -and $page.Content -match 'SQL Notebook \| SQLStudio2'
 }
 
 function Test-Backend { (Invoke-RestMethod -Uri "$apiUrl/api/health" -TimeoutSec 2).status -eq 'ok' }

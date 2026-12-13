@@ -79,7 +79,7 @@ The React server runs in the background and remains available after closing the 
 
 Windows output is `hosts/windows/bin/<Configuration>/net10.0-windows/WindowsHost.exe`, with React copied alongside it. macOS output is `hosts/macos/.build/<configuration>/endless-control-mac`. Linux output is `build/linux/<configuration>/endless-control`. For macOS/Linux, set `ENDLESS_CONTROL_WEB_ROOT` to the absolute `web/dist` path when launching. Close the Windows app before rebuilding the same configuration if its executable is locked.
 
-Requires Node.js 20.19+ or 22.12+.
+Requires Node.js `^22.22.2 || ^24.15.0 || >=26.0.0` and npm.
 
 ```sh
 npm --prefix web install
@@ -118,7 +118,7 @@ For Claude Code, install the published CLI (2.1.334 or newer) and sign in with y
 
 Each Claude Code conversation runs the unmodified CLI in its stream-json print mode (`claude -p --input-format stream-json --output-format stream-json`), one process per conversation so it keeps the history. It starts with no built-in tools, none of your settings, hooks, plugins or MCP servers, no saved session, and permission mode `dontAsk` with only the bound target's editor tools allowed; a session that reports any other tool is stopped. Claude reaches the editor through a session-scoped MCP server that offers only those tools. Closing the tab or starting a new conversation ends Claude and its private editor endpoint; Codex keeps running. For distribution, review Anthropic’s commercial hosting terms and authentication conditions. [Claude Code hosting guidance](https://code.claude.com/docs/en/legal-and-compliance)
 
-Set `ENDLESS_ASSISTANT_PYTHON` to the absolute path of a Python 3.10+ interpreter to override the host default. The development launcher selects the backend virtual environment when present. For a standalone Windows build, set the interpreter override to that environment. The Windows host copies the helper into the build output. On macOS and Linux, point `ENDLESS_CONTROL_WEB_ROOT` at the repository's `web/dist` directory so the host can locate `backend/assistant_helper.py`.
+Set `ENDLESS_ASSISTANT_PYTHON` to the absolute path of a Python 3.12+ interpreter to override the host default. The development launcher selects the backend virtual environment when present. For a standalone Windows build, set the interpreter override to that environment. The Windows host copies the helper into the build output. On macOS and Linux, point `ENDLESS_CONTROL_WEB_ROOT` at the repository's `web/dist` directory so the host can locate `backend/assistant_helper.py`.
 
 For transport tests, `ENDLESS_ASSISTANT_TEST_PROVIDER=1` enables a deterministic provider in the helper. The shared fixture in `tests/fixtures/assistant-session.json` exercises a read request, an edit proposal and cancellation without a provider account.
 
@@ -177,7 +177,7 @@ All three hosts behave the same way:
 
 ### Debug the desktop app in VS Code (Windows)
 
-Open `ext/endless.editor` as the VS Code folder, install the recommended extensions (C#, Python, Python Debugger), and start **SQLStudio2: debug desktop (native + web + backend)** from Run and Debug (F5). It creates `backend/.venv` if needed, builds the Windows host in Debug, then starts and attaches to:
+Open the repository root in VS Code, install the recommended extensions (C#, Python, Python Debugger), and start **SQLStudio2: debug desktop (native + web + backend)** from Run and Debug (F5). It creates `backend/.venv` if needed, builds the Windows host in Debug, then starts and attaches to:
 
 - the FastAPI backend under debugpy (port 8000),
 - the Vite dev server (port 5173),
@@ -252,7 +252,7 @@ The MySQL CLI equivalent is `mysql --ssl-mode=VERIFY_IDENTITY --ssl-ca=company-c
 
 ### Start the app (PowerShell, from the repository root)
 
-Requires Python 3.10+ and an existing MySQL, MariaDB, PostgreSQL, QuestDB, or Microsoft SQL Server server.
+Requires Python 3.12+ and an existing MySQL, MariaDB, PostgreSQL, QuestDB, or Microsoft SQL Server server. Python 3.12 is the target for the packaged runtime.
 
 ~~~powershell
 python -m venv backend/.venv
@@ -636,7 +636,7 @@ Implementation verification: production build passed, sixteen backend unit/API t
 
 ### Current scope
 
-The Endless Console sends one SQL statement per execution; the SQL Editor runs scripts statement by statement, including client DELIMITER commands. Stored procedures may return multiple results. The display limit bounds row count, not individual cell size or database execution cost; draining a huge result can still take time. Time-series fetches are capped by DB_TIMESERIES_LIMIT and the retained-sample setting, so the browser never holds unbounded history. Deferred visualizations: heatmaps, state timelines, event markers/annotations, gauges, and a virtualized data grid. Paging, durable history, session expiration, schema browsing for engines other than MySQL/MariaDB and SQL Server, altering existing tables in the designer, data editing, editing saved connections, SSL options, OS credential storage, and native streaming transports remain future work. The API is a local developer service without authentication; run it on loopback.
+The Endless Console sends the whole prompt in one request. Support for multiple statements in that request depends on the driver. The SQL Editor runs scripts statement by statement, including client DELIMITER commands. Stored procedures may return multiple results. The display limit caps row count. Individual cells can still be large, and draining a large result can take time. `DB_TIMESERIES_LIMIT` sets the default per-fetch limit for time-series data. The retained-sample setting limits how much history the browser keeps. Schema browsing, table alteration, and verified TLS depend on connector support. Saved connections can be edited. Heatmaps, state timelines, event markers and annotations, and gauges remain future work for query-result time series. A virtualized data grid, result paging, durable SQL history, session expiration, data editing, OS credential storage, and native streaming transports also remain future work. Run the local API on loopback because it has no authentication.
 
 Driver behavior reference: https://pymysql.readthedocs.io/en/latest/modules/cursors.html
 Tailwind integration reference: https://tailwindcss.com/docs/installation/using-vite

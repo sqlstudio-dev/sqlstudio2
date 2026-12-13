@@ -22,6 +22,8 @@
 
 """Persisted connection profiles (``connection.json``). Passwords are never stored."""
 
+from __future__ import annotations
+
 import json
 import os
 import time

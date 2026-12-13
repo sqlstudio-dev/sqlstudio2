@@ -26,6 +26,8 @@ param([string] $NativeExecutable)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'backend-python.ps1')
+
 $workspacePath = Split-Path -Parent $PSScriptRoot
 $devPort = 5173
 $devUrl = "http://127.0.0.1:$devPort"
@@ -38,7 +40,7 @@ function Test-DevServer {
         $response = Invoke-WebRequest -Uri $devUrl -TimeoutSec 2
     }
     catch { return $false }
-    if ($response.Content -notmatch '/@vite/client' -or $response.Content -notmatch 'SQL Notebook \| Workbench\.X') {
+    if ($response.Content -notmatch '/@vite/client' -or $response.Content -notmatch 'SQL Notebook \| SQLStudio2') {
         throw "Port $devPort is serving another application. Stop that server before starting this notebook."
     }
     return $true
@@ -77,6 +79,7 @@ try {
         $relativePython = if ($IsWindows) { 'backend/.venv/Scripts/python.exe' } else { 'backend/.venv/bin/python' }
         $assistantPython = Join-Path $workspacePath $relativePython
         if (-not $previousAssistantPython -and (Test-Path -LiteralPath $assistantPython)) {
+            Assert-BackendPython $assistantPython
             $env:ENDLESS_ASSISTANT_PYTHON = $assistantPython
         }
         $nativeProcess = Start-Process -FilePath $NativeExecutable -WorkingDirectory $workspacePath -PassThru
