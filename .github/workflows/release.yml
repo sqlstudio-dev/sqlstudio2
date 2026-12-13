@@ -180,6 +180,10 @@ jobs:
         run: |
           sha256sum --check SHA256SUMS
           assets=(SQLStudio2-*-preview.zip SQLStudio2-*-preview.tar.gz SHA256SUMS)
+          prerelease=false
+          if [[ ${RELEASE_VERSION%%+*} == *-* ]]; then
+            prerelease=true
+          fi
 
           verify_tag() {
             local object tag_sha
@@ -199,19 +203,29 @@ jobs:
           release=$(jq -c --arg tag "$RELEASE_TAG" 'first(.[][] | select(.tag_name == $tag)) // empty' <<< "$releases")
           if [[ -z "$release" ]]; then
             create_flags=(--verify-tag --draft --generate-notes)
-            if [[ ${RELEASE_VERSION%%+*} == *-* ]]; then
+            if [[ "$prerelease" == true ]]; then
               create_flags+=(--prerelease)
             fi
             verify_tag
             gh release create "$RELEASE_TAG" "${assets[@]}" --repo "$GITHUB_REPOSITORY" \
               "${create_flags[@]}"
           else
-            release_id=$(jq -er '.id | numbers' <<< "$release")
-            current_release=$(gh api "repos/$GITHUB_REPOSITORY/releases/$release_id")
-            if ! jq -e --arg tag "$RELEASE_TAG" '.draft == true and .tag_name == $tag' <<< "$current_release" > /dev/null; then
-              printf 'Release %s is no longer a draft for tag %s\n' "$release_id" "$RELEASE_TAG" >&2
-              exit 1
-            fi
             verify_tag
+            release_id=$(jq -er '.id | numbers' <<< "$release")
+            release_endpoint="repos/$GITHUB_REPOSITORY/releases/$release_id"
+            require_draft() {
+              if ! jq -e --arg tag "$RELEASE_TAG" '.draft == true and .tag_name == $tag' <<< "$1" > /dev/null; then
+                printf 'Release %s is no longer a draft for tag %s\n' "$release_id" "$RELEASE_TAG" >&2
+                exit 1
+              fi
+            }
+
+            current_release=$(gh api "$release_endpoint")
+            if ! jq -e --argjson prerelease "$prerelease" '.prerelease == $prerelease' <<< "$current_release" > /dev/null; then
+              require_draft "$current_release"
+              gh api "$release_endpoint" --method PATCH --field "prerelease=$prerelease" --silent
+              current_release=$(gh api "$release_endpoint")
+            fi
+            require_draft "$current_release"
             gh release upload "$RELEASE_TAG" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --clobber
           fi

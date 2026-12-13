@@ -45,7 +45,14 @@ case "$1/$2" in
         fi
         ;;
     api/repos/owner/repo/releases/42)
-        printf '{"id":42,"tag_name":"%s","draft":%s}\\n' "$RELEASE_TAG" "$MOCK_RELEASE"
+        if [[ "$3" == --method ]]; then
+            [[ "$4" == PATCH && "$5" == --field && "$7" == --silent ]] || exit 99
+            printf '%s\\n' "$6" > "$MOCK_PRERELEASE_FILE"
+        else
+            prerelease=$(< "$MOCK_PRERELEASE_FILE")
+            printf '{"id":42,"tag_name":"%s","draft":%s,"prerelease":%s}\\n' \\
+                "$RELEASE_TAG" "$MOCK_RELEASE" "${prerelease#prerelease=}"
+        fi
         ;;
     "api/repos/owner/repo/git/ref/tags/$RELEASE_TAG")
         printf '{"type":"tag","sha":"tag-object"}\\n'
@@ -86,14 +93,22 @@ class PublishWorkflowTests(unittest.TestCase):
                 checksums.write(f"{hashlib.sha256(contents).hexdigest()}  {name}\n")
 
     def run_publish(
-        self, version: str, *, release: str = "none", tag_commit: str = "release-commit"
+        self,
+        version: str,
+        *,
+        release: str = "none",
+        tag_commit: str = "release-commit",
+        prerelease: bool = False,
     ) -> subprocess.CompletedProcess[str]:
         self.calls.write_text("", encoding="utf-8")
+        prerelease_file = self.root / "prerelease"
+        prerelease_file.write_text(f"prerelease={str(prerelease).lower()}\n", encoding="utf-8")
         env = os.environ | {
             "PATH": os.pathsep.join((str(self.root), os.environ["PATH"])),
             "GITHUB_REPOSITORY": "owner/repo",
             "GH_CALLS": str(self.calls),
             "MOCK_RELEASE": release,
+            "MOCK_PRERELEASE_FILE": str(prerelease_file),
             "MOCK_TAG_COMMIT": tag_commit,
             "RELEASE_SHA": "release-commit",
             "RELEASE_TAG": f"v{version}",
@@ -135,13 +150,15 @@ class PublishWorkflowTests(unittest.TestCase):
                 self.assertNotIn("\nrelease ", self.calls.read_text(encoding="utf-8"))
 
     def test_retry_rechecks_draft_by_id(self) -> None:
-        result = self.run_publish("1.1.0", release="false")
+        result = self.run_publish("1.1.0", release="false", prerelease=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Release 42 is no longer a draft", result.stderr)
         self.assertEqual(
             self.calls.read_text(encoding="utf-8").splitlines(),
             [
                 "api repos/owner/repo/releases --paginate --slurp",
+                "api repos/owner/repo/git/ref/tags/v1.1.0 --jq .object",
+                "api repos/owner/repo/git/tags/tag-object --jq .object",
                 "api repos/owner/repo/releases/42",
             ],
         )
@@ -152,13 +169,31 @@ class PublishWorkflowTests(unittest.TestCase):
         self.assertEqual(
             calls[1:4],
             [
-                "api repos/owner/repo/releases/42",
                 "api repos/owner/repo/git/ref/tags/v1.1.0 --jq .object",
                 "api repos/owner/repo/git/tags/tag-object --jq .object",
+                "api repos/owner/repo/releases/42",
             ],
         )
         self.assertTrue(calls[4].startswith("release upload v1.1.0 "))
         self.assertIn("--clobber", calls[4].split())
+
+    def test_retry_repairs_prerelease_flag_before_final_draft_check(self) -> None:
+        for version, before in (("1.1.0-rc.1", False), ("1.1.0+build-with-hyphen", True)):
+            with self.subTest(version=version):
+                result = self.run_publish(version, release="true", prerelease=before)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                calls = self.calls.read_text(encoding="utf-8").splitlines()
+                flag = str(not before).lower()
+                self.assertEqual(
+                    calls[3:6],
+                    [
+                        "api repos/owner/repo/releases/42",
+                        "api repos/owner/repo/releases/42 --method PATCH "
+                        f"--field prerelease={flag} --silent",
+                        "api repos/owner/repo/releases/42",
+                    ],
+                )
+                self.assertTrue(calls[6].startswith(f"release upload v{version} "))
 
 
 if __name__ == "__main__":

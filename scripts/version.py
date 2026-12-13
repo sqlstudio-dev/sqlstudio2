@@ -98,18 +98,32 @@ def read_version(root: Path) -> str:
 
 
 def fastapi_declaration(document: str) -> Declaration:
-    """Find the content span of the string literal passed to FastAPI as version."""
+    """Find the version literal in the FastAPI call assigned to the module-level app."""
     try:
         tree = ast.parse(document, filename=FASTAPI_PATH)
     except SyntaxError as error:
         raise ValueError(f"{FASTAPI_PATH}:{error.lineno}: {error.msg}") from error
-    values = [
-        argument.value
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "FastAPI"
-        for argument in node.keywords
-        if argument.arg == "version"
-    ]
+    calls: list[ast.Call] = []
+    for statement in tree.body:
+        if isinstance(statement, ast.Assign):
+            targets = statement.targets
+        elif isinstance(statement, ast.AnnAssign):
+            targets = [statement.target]
+        else:
+            continue
+        call = statement.value
+        if (
+            isinstance(call, ast.Call)
+            and isinstance(call.func, ast.Name)
+            and call.func.id == "FastAPI"
+            and any(isinstance(target, ast.Name) and target.id == "app" for target in targets)
+        ):
+            calls.append(call)
+    values = (
+        [argument.value for argument in calls[0].keywords if argument.arg == "version"]
+        if len(calls) == 1
+        else []
+    )
     if len(values) != 1:
         raise ValueError(f"{FASTAPI_PATH}: expected exactly one FastAPI version declaration")
     node = values[0]
@@ -199,6 +213,7 @@ def replace_contents(updates: dict[Path, tuple[str, str]]) -> None:
     temporary: set[Path] = set()
     staged: dict[Path, tuple[Path, Path]] = {}
     attempted: list[Path] = []
+    updated_all = False
     try:
         for path, (original, updated) in updates.items():
             mode = stat.S_IMODE(path.stat().st_mode)
@@ -226,15 +241,27 @@ def replace_contents(updates: dict[Path, tuple[str, str]]) -> None:
             if rollback_errors:
                 raise OSError(f"{error}\nRollback failed:\n" + "\n".join(rollback_errors)) from error
             raise
+        updated_all = True
     finally:
+        cleanup_errors = []
         for path in temporary:
             try:
-                path.unlink(missing_ok=True)
-            except PermissionError:
-                if os.name != "nt":
-                    raise
-                path.chmod(stat.S_IWRITE)
-                path.unlink()
+                try:
+                    path.unlink(missing_ok=True)
+                except PermissionError:
+                    if os.name != "nt":
+                        raise
+                    path.chmod(stat.S_IWRITE)
+                    path.unlink(missing_ok=True)
+            except OSError as cleanup_error:
+                cleanup_errors.append(f"{path}: {cleanup_error}")
+        if cleanup_errors:
+            message = (
+                "Version updated with leftover temporary files"
+                if updated_all
+                else "Temporary files remain after the failed version update"
+            )
+            print(f"{message}:\n" + "\n".join(cleanup_errors), file=sys.stderr)
 
 
 def set_version(root: Path, version: str) -> None:

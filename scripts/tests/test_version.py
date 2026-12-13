@@ -23,7 +23,7 @@
 import io
 import os
 import unittest
-from contextlib import redirect_stderr
+from contextlib import nullcontext, redirect_stderr
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -112,6 +112,23 @@ class VersionTests(unittest.TestCase):
         self.assertEqual(app.read_bytes(), original.replace(b'version="2.0.0"', b'version="3.0.0"'))
         self.assertEqual(self.run_command("check"), 0)
 
+    def test_fastapi_version_ignores_other_applications(self) -> None:
+        app = self.root / "backend/app/main.py"
+        helper = b'def create_app():\r\n    return FastAPI(version="1.0.0")\r\n'
+        original = b"app = FastAPI()\r\n" + helper
+        app.write_bytes(original)
+        self.assertEqual(self.run_command("check"), 1)
+        self.assertEqual(self.run_command("set", "2.0.0"), 1)
+        self.assertEqual(app.read_bytes(), original)
+
+        other_applications = b'other = FastAPI(version="1.0.0")\r\n' + helper
+        app.write_bytes(b'app: FastAPI = FastAPI(version="1.0.0")\r\n' + other_applications)
+        self.assertEqual(self.run_command("check"), 0)
+        self.assertEqual(self.run_command("set", "2.0.0"), 0)
+        self.assertEqual(
+            app.read_bytes(), b'app: FastAPI = FastAPI(version="2.0.0")\r\n' + other_applications
+        )
+
     def test_set_rejects_invalid_semver_before_writing(self) -> None:
         for invalid in ("v1.0.0", "1.0", "01.0.0", "1.0.0-rc.01", "1.0.0+", "1.0.0+build..1"):
             with self.subTest(version=invalid):
@@ -168,6 +185,47 @@ class VersionTests(unittest.TestCase):
             self.assertEqual(self.run_command("set", "2.0.0"), 1)
         self.assertIn("test replace failure", self.errors.getvalue())
         self.assert_original_files()
+
+    def test_cleanup_failure_reports_outcome_and_keeps_cleaning(self) -> None:
+        unlink = Path.unlink
+        for update_fails in (True, False):
+            with self.subTest(update_fails=update_fails):
+                leftovers: list[Path] = []
+
+                def fail_first_cleanup(path: Path, missing_ok: bool = False) -> None:
+                    if not leftovers and path.suffix == ".tmp" and path.exists():
+                        leftovers.append(path)
+                        raise OSError("test cleanup failure")
+                    unlink(path, missing_ok=missing_ok)
+
+                replace_override = (
+                    patch.object(os, "replace", side_effect=OSError("test write failure"))
+                    if update_fails
+                    else nullcontext()
+                )
+                self.errors.seek(0)
+                self.errors.truncate()
+                with patch.object(Path, "unlink", fail_first_cleanup), replace_override:
+                    self.assertEqual(self.run_command("set", "2.0.0"), int(update_fails))
+
+                self.assertEqual(len(leftovers), 1)
+                self.assertEqual(list(self.root.rglob("*.tmp")), leftovers)
+                self.assertIn(str(leftovers[0]), self.errors.getvalue())
+                self.assertIn("test cleanup failure", self.errors.getvalue())
+                leftovers[0].unlink()
+                if update_fails:
+                    self.assertIn("test write failure", self.errors.getvalue())
+                    self.assertIn(
+                        "Temporary files remain after the failed version update",
+                        self.errors.getvalue(),
+                    )
+                    self.assert_original_files()
+                else:
+                    self.assertIn(
+                        "Version updated with leftover temporary files", self.errors.getvalue()
+                    )
+                    self.assertEqual((self.root / "VERSION").read_bytes(), b"2.0.0\r\n")
+                    self.assertEqual(self.run_command("check"), 0)
 
     def test_missing_declaration_prevents_edits(self) -> None:
         filename = "backend/app/main.py"
