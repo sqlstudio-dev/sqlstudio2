@@ -21,10 +21,12 @@
 # 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
 
 import io
+import os
 import unittest
 from contextlib import redirect_stderr
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from scripts import version
 
@@ -60,6 +62,16 @@ class VersionTests(unittest.TestCase):
     def run_command(self, *args: str) -> int:
         return version.main(list(args), root=self.root)
 
+    def assert_original_files(self) -> None:
+        files = {
+            path.relative_to(self.root).as_posix()
+            for path in self.root.rglob("*")
+            if path.is_file()
+        }
+        self.assertEqual(files, set(self.files))
+        for filename, original in self.files.items():
+            self.assertEqual((self.root / filename).read_bytes(), original)
+
     def test_set_preserves_other_values_and_formatting(self) -> None:
         self.assertEqual(self.run_command("check"), 0)
         self.assertEqual(self.run_command("set", "1.1.0-rc.1+build.007"), 0)
@@ -86,12 +98,76 @@ class VersionTests(unittest.TestCase):
         for field in ('packages[""].version', "CFBundleShortVersionString", "FastAPI version"):
             self.assertIn(f"{field} is '2.0.0'; expected '1.0.0'", self.errors.getvalue())
 
+    def test_fastapi_version_uses_the_keyword_literal_and_preserves_comments(self) -> None:
+        app = self.root / "backend/app/main.py"
+        original = (
+            'app = FastAPI(title="Café", version="2.0.0",  # version="1.0.0"\r\n'
+            "              lifespan=lifespan)\r\n"
+        ).encode("utf-8")
+        app.write_bytes(original)
+
+        self.assertEqual(self.run_command("check"), 1)
+        self.assertIn("FastAPI version is '2.0.0'; expected '1.0.0'", self.errors.getvalue())
+        self.assertEqual(self.run_command("set", "3.0.0"), 0)
+        self.assertEqual(app.read_bytes(), original.replace(b'version="2.0.0"', b'version="3.0.0"'))
+        self.assertEqual(self.run_command("check"), 0)
+
     def test_set_rejects_invalid_semver_before_writing(self) -> None:
         for invalid in ("v1.0.0", "1.0", "01.0.0", "1.0.0-rc.01", "1.0.0+", "1.0.0+build..1"):
             with self.subTest(version=invalid):
                 self.assertEqual(self.run_command("set", invalid), 1)
-        for filename, original in self.files.items():
-            self.assertEqual((self.root / filename).read_bytes(), original)
+        self.assert_original_files()
+
+    def test_windows_assembly_limit_applies_to_set_and_check(self) -> None:
+        for invalid in ("65535.0.0", "1.65535.0", "1.0.65535-rc.1"):
+            with self.subTest(version=invalid):
+                self.assertEqual(self.run_command("set", invalid), 1)
+                self.assertIn(
+                    "Windows assembly version components must be at most 65534",
+                    self.errors.getvalue(),
+                )
+        self.assert_original_files()
+
+        version_file = self.root / "VERSION"
+        version_file.write_text("65535.0.0\n", encoding="utf-8")
+        self.errors.truncate(0)
+        self.errors.seek(0)
+        self.assertEqual(self.run_command("check"), 1)
+        self.assertIn(
+            "Windows assembly version components must be at most 65534", self.errors.getvalue()
+        )
+
+        self.assertEqual(self.run_command("set", "65534.65534.65534-rc.1+build.65535"), 0)
+        self.assertEqual(self.run_command("check"), 0)
+
+    def test_failed_staging_leaves_all_files_untouched(self) -> None:
+        stage_contents = version.stage_contents
+
+        def fail_staging(path: Path, contents: str, mode: int, temporary: set[Path]) -> Path:
+            if path.name == "main.py":
+                raise PermissionError("test staging failure")
+            return stage_contents(path, contents, mode, temporary)
+
+        with patch.object(version, "stage_contents", side_effect=fail_staging):
+            self.assertEqual(self.run_command("set", "2.0.0"), 1)
+        self.assertIn("test staging failure", self.errors.getvalue())
+        self.assert_original_files()
+
+    def test_failed_replace_restores_earlier_replacements(self) -> None:
+        replace = os.replace
+        app = self.root / "backend/app/main.py"
+
+        def fail_replace(source: Path, destination: Path) -> None:
+            self.assertEqual(source.parent, destination.parent)
+            if destination.name == "VERSION":
+                self.assertIn(b'version="2.0.0"', app.read_bytes())
+                raise PermissionError("test replace failure")
+            replace(source, destination)
+
+        with patch.object(os, "replace", side_effect=fail_replace):
+            self.assertEqual(self.run_command("set", "2.0.0"), 1)
+        self.assertIn("test replace failure", self.errors.getvalue())
+        self.assert_original_files()
 
     def test_missing_declaration_prevents_edits(self) -> None:
         filename = "backend/app/main.py"

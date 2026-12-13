@@ -96,24 +96,31 @@ def preview_files(runner_os: str) -> dict[str, Path]:
 
 
 def archive_preview(archive: Path, files: dict[str, Path]) -> None:
-    """Write the archive, then list and validate its members."""
-    if archive.suffix == ".zip":
+    """Write the archive under one directory, then list and validate its members."""
+    is_zip = archive.suffix == ".zip"
+    directory = archive.name.removesuffix(".zip" if is_zip else ".tar.gz")
+    members = {f"{directory}/{name}": source for name, source in files.items()}
+    if is_zip:
         with ZipFile(archive, "w", compression=ZIP_DEFLATED) as bundle:
-            for name, source in sorted(files.items()):
+            for name, source in sorted(members.items()):
                 bundle.write(source, arcname=name)
         with ZipFile(archive) as bundle:
             entries = bundle.namelist()
     else:
         with tarfile.open(archive, "w:gz", dereference=True) as bundle:
-            for name, source in sorted(files.items()):
+            for name, source in sorted(members.items()):
                 bundle.add(source, arcname=name, recursive=False)
         with tarfile.open(archive, "r:gz") as bundle:
             entries = bundle.getnames()
 
     print("\n".join(entries))
-    missing = sorted(files.keys() - set(entries))
+    actual = set(entries)
+    missing = sorted(members.keys() - actual)
     if missing:
         raise ValueError(f"Missing entries in {archive.name}: {', '.join(missing)}")
+    unexpected = sorted(actual - members.keys())
+    if unexpected:
+        raise ValueError(f"Unexpected entries in {archive.name}: {', '.join(unexpected)}")
 
 
 def main() -> None:

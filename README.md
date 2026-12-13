@@ -183,9 +183,9 @@ From the repository root, run `pwsh ./build.ps1 -Target Test` for the web and ba
 
 ### Releases
 
-`VERSION` is the release version source. Run `python scripts/version.py set X.Y.Z` from the repository root to bump it and update the app's version declarations. SemVer prereleases such as `1.1.0-rc.1` are supported.
+`VERSION` is the release version source. Run `python scripts/version.py set X.Y.Z` from the repository root to bump it and update the app's version declarations. SemVer prereleases such as `1.1.0-rc.1` are supported. Each major, minor, and patch component must be at most 65534 to fit in Windows assembly metadata.
 
-In GitHub Actions, run **Release** manually for a dry run and download `release-<version>` from the run. Pushing a matching tag such as `v1.1.0` creates a draft GitHub release with the preview archives and `SHA256SUMS` for a maintainer to review and publish. To retry a failed tag run, rerun the workflow. It replaces existing draft assets of the same name.
+In GitHub Actions, run **Release** manually for a dry run and download `release-<version>` from the run. Pushing a matching tag such as `v1.1.0` creates a draft GitHub release with the preview archives and `SHA256SUMS`. To retry a failed tag run, rerun the workflow to replace existing draft assets of the same name. Publish the draft only after the release run and any retries finish. Use a GitHub tag ruleset to protect version tags against updates and deletion.
 
 The archives use the current build outputs. The bundled Python runtime, installers, and signing are tracked in #7 and #8.
 
