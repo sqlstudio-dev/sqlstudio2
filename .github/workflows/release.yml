@@ -103,7 +103,7 @@ jobs:
     name: Build preview (${{ matrix.os }})
     needs: [prepare, web]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ matrix.os == 'macos-15' && 45 || 25 }}
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
