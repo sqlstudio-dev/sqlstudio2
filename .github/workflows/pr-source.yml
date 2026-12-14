@@ -4,8 +4,10 @@ name: PR source
 # repository: a release, or a hotfix cut from a release tag. Rulesets cannot
 # restrict the source branch of a pull request, so this check does it and the
 # main ruleset requires it.
+# pull_request_target loads this workflow from the base branch so a pull
+# request cannot change the check. Never check out or run pull request code.
 on:
-  pull_request:
+  pull_request_target:
     branches: [main]
     # Check pull requests whose base is changed to main as well.
     types: [opened, synchronize, reopened, edited]
