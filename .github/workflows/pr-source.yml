@@ -1,9 +1,7 @@
 name: PR source
 
-# main only takes pull requests from a releases/* branch of this
-# repository: a release, or a hotfix cut from a release tag. Rulesets cannot
-# restrict the source branch of a pull request, so this check does it and the
-# main ruleset requires it.
+# The main ruleset requires this check and an approving review.
+# The reviewer can see any changes to this workflow in the pull request.
 on:
   pull_request:
     branches: [main]
@@ -24,15 +22,10 @@ jobs:
           HEAD_REF: ${{ github.head_ref }}
           REPO: ${{ github.repository }}
         run: |
-          echo "Source: $HEAD_REPO:$HEAD_REF"
-          if [ "$HEAD_REPO" != "$REPO" ]; then
-            echo "::error::Pull requests to main must come from a branch of $REPO, not from a fork ($HEAD_REPO)."
+          component='(0|[1-9][0-9]*)'
+          if [[ "$HEAD_REPO" != "$REPO" ||
+                ! "$HEAD_REF" =~ ^(release|hotfix)/$component\.$component\.$component$ ]]; then
+            echo "::error::Pull requests to main must come from release/X.Y.Z or hotfix/X.Y.Z in this repository, with a plain SemVer version. Open other pull requests against develop."
             exit 1
           fi
-          case "$HEAD_REF" in
-            releases/*) echo "OK: release branch." ;;
-            *)
-              echo "::error::Pull requests to main must come from a releases/* branch, not from '$HEAD_REF'. Open the pull request against develop instead."
-              exit 1
-              ;;
-          esac
+          echo "Allowed source: $HEAD_REPO:$HEAD_REF"

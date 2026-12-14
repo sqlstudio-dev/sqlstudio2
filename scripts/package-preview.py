@@ -134,6 +134,8 @@ def main() -> None:
     build_info = {
         "version": version,
         "commit": os.environ["RELEASE_SHA"],
+        "build_kind": os.environ["BUILD_KIND"],
+        "source_ref": os.environ["GITHUB_REF"],
         "workflow_run_url": (
             f'{os.environ["GITHUB_SERVER_URL"]}/{os.environ["GITHUB_REPOSITORY"]}'
             f'/actions/runs/{os.environ["GITHUB_RUN_ID"]}'

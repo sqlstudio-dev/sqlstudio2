@@ -30,7 +30,115 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from textwrap import dedent
 
-WORKFLOW = Path(__file__).resolve().parents[2] / ".github/workflows/release.yml"
+from scripts import version
+
+WORKFLOW = version.ROOT / ".github/workflows/release.yml"
+
+
+def step_script(name: str) -> str:
+    workflow = WORKFLOW.read_text(encoding="utf-8")
+    step = workflow.split(f"      - name: {name}\n", 1)[1]
+    run = step.split("        run: |\n", 1)[1]
+    run_lines = takewhile(lambda line: not line or line.startswith("          "), run.splitlines())
+    return dedent("\n".join(run_lines))
+
+
+@unittest.skipUnless(
+    os.name == "posix" and all(shutil.which(tool) for tool in ("bash", "git")),
+    "prepare workflow tests require bash and git",
+)
+class PrepareWorkflowTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.env = os.environ | {
+            "GIT_DIR": str(self.root / "git"),
+            "GIT_AUTHOR_NAME": "Workflow Test",
+            "GIT_AUTHOR_EMAIL": "test@example.invalid",
+            "GIT_COMMITTER_NAME": "Workflow Test",
+            "GIT_COMMITTER_EMAIL": "test@example.invalid",
+            "GITHUB_OUTPUT": str(self.root / "outputs"),
+        }
+        self.git("init", "--bare", "--quiet")
+        tree = self.git("mktree")
+        self.sha = self.git("commit-tree", tree, "-m", "Build revision")
+        self.descendant = self.git("commit-tree", tree, "-p", self.sha, "-m", "Later release")
+        other = self.git("commit-tree", tree, "-m", "Unrelated revision")
+        self.git("update-ref", "--no-deref", "HEAD", self.sha)
+        self.git("update-ref", "refs/remotes/origin/main", other)
+        self.git("update-ref", "refs/remotes/origin/develop", self.descendant)
+        self.version = version.read_version(version.ROOT)
+        self.prepare = step_script("Validate release version")
+
+    def git(self, *args: str) -> str:
+        return subprocess.run(
+            ["git", *args],
+            cwd=self.root,
+            env=self.env,
+            input="",
+            capture_output=True,
+            encoding="utf-8",
+            timeout=10,
+            check=True,
+        ).stdout.strip()
+
+    def run_prepare(
+        self, event: str, ref_type: str, ref_name: str
+    ) -> subprocess.CompletedProcess[str]:
+        (self.root / "outputs").unlink(missing_ok=True)
+        return subprocess.run(
+            ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", self.prepare],
+            cwd=version.ROOT,
+            env=self.env | {
+                "GITHUB_EVENT_NAME": event,
+                "GITHUB_REF_TYPE": ref_type,
+                "RELEASE_TAG": ref_name,
+            },
+            capture_output=True,
+            encoding="utf-8",
+            timeout=10,
+        )
+
+    def assert_build_kind(self, result: subprocess.CompletedProcess[str], kind: str) -> None:
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            (self.root / "outputs").read_text(encoding="utf-8").splitlines(),
+            [f"version={self.version}", f"sha={self.sha}", f"build-kind={kind}"],
+        )
+
+    def test_branch_pushes_and_manual_runs_produce_test_builds(self) -> None:
+        for event, ref in (
+            ("push", "develop"),
+            ("push", "release/1.1.0"),
+            ("push", "hotfix/1.0.1"),
+            ("workflow_dispatch", "main"),
+        ):
+            with self.subTest(event=event, ref=ref):
+                self.assert_build_kind(self.run_prepare(event, "branch", ref), "test")
+
+    def test_tag_on_main_or_support_history_produces_release_build(self) -> None:
+        tag = f"v{self.version}"
+        support = "refs/remotes/origin/support/1.x"
+        self.git("update-ref", support, self.descendant)
+        self.assert_build_kind(self.run_prepare("push", "tag", tag), "release")
+
+        self.git("update-ref", "-d", support)
+        self.git("update-ref", "refs/remotes/origin/main", self.descendant)
+        self.assert_build_kind(self.run_prepare("push", "tag", tag), "release")
+        self.assert_build_kind(self.run_prepare("workflow_dispatch", "tag", tag), "test")
+
+    def test_tag_on_develop_history_is_rejected(self) -> None:
+        result = self.run_prepare("push", "tag", f"v{self.version}")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("must point to a commit on origin/main or an origin/support/*", result.stderr)
+        self.assertFalse((self.root / "outputs").exists())
+
+    def test_tag_must_match_version_even_on_main(self) -> None:
+        self.git("update-ref", "refs/remotes/origin/main", self.descendant)
+        result = self.run_prepare("push", "tag", "vwrong-version")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"tag 'vwrong-version' does not match 'v{self.version}'", result.stderr)
+        self.assertFalse((self.root / "outputs").exists())
+
 
 # Simulate an annotated tag and a draft that may change between list and lookup.
 MOCK_GH = """\
@@ -74,11 +182,7 @@ class PublishWorkflowTests(unittest.TestCase):
     def setUp(self) -> None:
         self.root = Path(self.enterContext(TemporaryDirectory()))
         self.calls = self.root / "gh-calls"
-        workflow = WORKFLOW.read_text(encoding="utf-8")
-        step = workflow.split("      - name: Create or update the draft release\n", 1)[1]
-        run = step.split("        run: |\n", 1)[1]
-        run_lines = takewhile(lambda line: not line or line.startswith("          "), run.splitlines())
-        self.publish = dedent("\n".join(run_lines))
+        self.publish = step_script("Create or update the draft release")
         gh = self.root / "gh"
         gh.write_text(MOCK_GH, encoding="utf-8")
         gh.chmod(0o755)
