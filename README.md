@@ -175,6 +175,12 @@ All three hosts behave the same way:
 
 ## Development
 
+### Continuous integration
+
+[CI](.github/workflows/ci.yml) runs on pull requests into and pushes to `develop` and `main`, and can also be started manually. It typechecks, tests, and builds the web app with Node 24, runs the Python 3.12 backend suite on Linux, Windows, and macOS, and uses the same web bundle to build all three native hosts. It also runs the Windows host tests. **CI result** requires these checks to pass. The Linux Python 3.14 run is advisory, and live tests are opt-in.
+
+From the repository root, run `pwsh ./build.ps1 -Target Test` for the web and backend suites and, on Windows with .NET 10 installed, the host tests. The local Windows host tests also require `python.exe` (Python 3.12 or newer) on `PATH` or `ENDLESS_ASSISTANT_PYTHON` set to the path of a Python 3.12 or newer interpreter. Run `pwsh ./build.ps1 -Target React` followed by `pwsh ./build.ps1 -Target Native -Configuration Release` to build the bundle and the host for your OS. To run the suites directly, use `npm ci`, `npm run typecheck`, `npm test`, and `npm run build` in `web/`, or run `python -m unittest discover -s tests -v` from `backend/` in a Python 3.12 venv with `requirements-dev.txt` installed.
+
 ### Debug the desktop app in VS Code (Windows)
 
 Open the repository root in VS Code, install the recommended extensions (C#, Python, Python Debugger), and start **SQLStudio2: debug desktop (native + web + backend)** from Run and Debug (F5). It creates `backend/.venv` if needed, builds the Windows host in Debug, then starts and attaches to:

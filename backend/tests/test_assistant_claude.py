@@ -1,3 +1,4 @@
+import errno
 import http.client
 import json
 import os
@@ -167,6 +168,30 @@ class ClaudeIntegrationTests(unittest.TestCase):
             self.assertIsNotNone(chat.child.poll())
             codex.return_value.close.assert_not_called()
             self.assertEqual(self.service.sessions[session].turn, "turn")
+
+    @unittest.skipUnless(hasattr(os, "killpg"), "requires POSIX process groups")
+    def test_close_only_tolerates_group_permission_error_after_child_exit(self) -> None:
+        for returncode in (0, None):
+            error = PermissionError(errno.EPERM, "Operation not permitted")
+            with (
+                self.subTest(returncode=returncode),
+                patch("assistant_claude.profile_dir", return_value=self.log.parent / "codex"),
+                patch("assistant_claude.EditorTools") as tools,
+                patch("assistant_claude.subprocess.Popen") as popen,
+                patch("assistant_claude.os.killpg", side_effect=error),
+            ):
+                tools.return_value.config = {}
+                child = popen.return_value
+                child.stdout.readline.return_value = b""
+                child.poll.return_value = returncode
+                args, _ = self.open()
+                chat = self.service.sessions[args["session"]].claude
+                if returncode is None:
+                    with self.assertRaises(PermissionError):
+                        chat.close()
+                else:
+                    chat.close()
+                    child.wait.assert_called_once_with(timeout=3)
 
     def test_models_come_from_the_cli_initialize_response_without_a_prompt(self) -> None:
         lines = [{"type": "system", "subtype": "init"}, "not json", {"type": "control_response", "response": {
