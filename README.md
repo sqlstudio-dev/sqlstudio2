@@ -181,6 +181,14 @@ All three hosts behave the same way:
 
 From the repository root, run `pwsh ./build.ps1 -Target Test` for the web and backend suites and, on Windows with .NET 10 installed, the host tests. The local Windows host tests also require `python.exe` (Python 3.12 or newer) on `PATH` or `ENDLESS_ASSISTANT_PYTHON` set to the path of a Python 3.12 or newer interpreter. Run `pwsh ./build.ps1 -Target React` followed by `pwsh ./build.ps1 -Target Native -Configuration Release` to build the bundle and the host for your OS. To run the suites directly, use `npm ci`, `npm run typecheck`, `npm test`, and `npm run build` in `web/`, or run `python -m unittest discover -s tests -v` from `backend/` in a Python 3.12 venv with `requirements-dev.txt` installed.
 
+### Releases
+
+`VERSION` is the release version source. Run `python scripts/version.py set X.Y.Z` from the repository root to bump it and update the app's version declarations. SemVer prereleases such as `1.1.0-rc.1` are supported. Each major, minor, and patch component must be at most 65534 to fit in Windows assembly metadata.
+
+In GitHub Actions, run **Release** manually for a dry run and download `release-<version>` from the run. Pushing a matching tag such as `v1.1.0` creates a draft GitHub release with the preview archives and `SHA256SUMS`. To retry a failed tag run, rerun the workflow to replace existing draft assets of the same name. Publish the draft only after the release run and any retries finish. Use a GitHub tag ruleset to protect version tags against updates and deletion.
+
+The archives use the current build outputs. The bundled Python runtime, installers, and signing are tracked in #7 and #8.
+
 ### Debug the desktop app in VS Code (Windows)
 
 Open the repository root in VS Code, install the recommended extensions (C#, Python, Python Debugger), and start **SQLStudio2: debug desktop (native + web + backend)** from Run and Debug (F5). It creates `backend/.venv` if needed, builds the Windows host in Debug, then starts and attaches to:

@@ -20,7 +20,7 @@
 # along with this program; if not, write to the Free Software Foundation, Inc.,
 # 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
 
-project('endless-control-linux', 'c', version: '1.0.0', default_options: ['c_std=c11', 'warning_level=2'])
+project('endless-control-linux', 'c', version: '2.0.0', default_options: ['c_std=c11', 'warning_level=2'])
 
 gtk = dependency('gtk4')
 webkit = dependency('webkitgtk-6.0')
