@@ -4,7 +4,7 @@ on:
   pull_request:
     branches: [develop, main, 'support/**']
   push:
-    branches: [develop, main, 'release/**', 'hotfix/**', 'support/**']
+    branches: [develop, main, 'support/**']
   workflow_dispatch:
 
 permissions:
@@ -43,7 +43,7 @@ jobs:
   backend:
     name: Backend (${{ matrix.os }}, Python 3.12)
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: ${{ matrix.os == 'macos-15' && 45 || 20 }}
     strategy:
       fail-fast: false
       matrix:
@@ -123,7 +123,7 @@ jobs:
 
   host-macos:
     runs-on: macos-15
-    timeout-minutes: 20
+    timeout-minutes: 45
     needs: web
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -150,7 +150,10 @@ jobs:
           path: web/dist
       - name: Install native build dependencies
         run: |
-          sudo apt-get update
+          # The build only needs the Ubuntu repositories.
+          sudo find /etc/apt/sources.list.d -maxdepth 1 \( -name '*.list' -o -name '*.sources' \) \
+            ! -name ubuntu.sources -delete
+          sudo apt-get update -o Acquire::Retries=3 -o APT::Update::Error-Mode=any
           sudo apt-get install -y pkg-config meson ninja-build libgtk-4-dev libwebkitgtk-6.0-dev
       - name: Build Linux host
         run: pwsh ./build.ps1 -Target Native -Configuration Release

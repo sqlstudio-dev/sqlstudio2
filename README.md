@@ -181,7 +181,7 @@ All three hosts behave the same way:
 - Start `release/X.Y.Z` from `develop` and `hotfix/X.Y.Z` from `main`. Open pull requests from each branch into both `main` and `develop`, then delete the branch after both merges. The **PR source branch** check on `main` accepts only these branches from this repository, with a plain SemVer version.
 - Use optional `support/*` branches for long-lived maintenance of older releases. Open maintenance pull requests into the applicable support branch.
 
-CI runs on pull requests into `develop`, `main`, and `support/*` and on pushes to those branches and to `release/*` and `hotfix/*`. It typechecks, tests, and builds the web app with Node 24, runs the Python 3.12 backend suite and builds the native hosts on Linux, Windows, and macOS, and runs the Windows host tests. **CI result** aggregates these checks. The Linux Python 3.14 run is advisory, and live database tests are opt-in. See the [CI workflow](.github/workflows/ci.yml).
+CI runs on pushes and pull requests targeting `develop`, `main`, and `support/*`. It typechecks, tests, and builds the web app with Node 24, runs the Python 3.12 backend suite and builds the native hosts on Linux, Windows, and macOS, and runs the Windows host tests. **CI result** aggregates these checks. The Linux Python 3.14 run is advisory, and live database tests are opt-in. See the [CI workflow](.github/workflows/ci.yml).
 
 Release creates test builds on pushes to `develop`, `release/*`, and `hotfix/*` and on manual runs. Download the preview archives and `SHA256SUMS` from the `release-<version>` artifact within 14 days. See the [Release workflow](.github/workflows/release.yml).
 

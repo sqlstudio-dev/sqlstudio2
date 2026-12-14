@@ -103,7 +103,7 @@ jobs:
     name: Build preview (${{ matrix.os }})
     needs: [prepare, web]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: ${{ matrix.os == 'macos-15' && 45 || 25 }}
     strategy:
       fail-fast: false
       matrix:
@@ -127,7 +127,10 @@ jobs:
       - name: Install Linux native build dependencies
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
+          # The build only needs the Ubuntu repositories.
+          sudo find /etc/apt/sources.list.d -maxdepth 1 \( -name '*.list' -o -name '*.sources' \) \
+            ! -name ubuntu.sources -delete
+          sudo apt-get update -o Acquire::Retries=3 -o APT::Update::Error-Mode=any
           sudo apt-get install -y pkg-config meson ninja-build libgtk-4-dev libwebkitgtk-6.0-dev
       - name: Build native host
         shell: pwsh
