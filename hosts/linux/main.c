@@ -27,6 +27,7 @@
 #include <string.h>
 #include "settings.h"
 #include "assistant.h"
+#include "backend.h"
 
 #define APPLICATION_ID "com.endlesscontrol.desktop"
 
@@ -75,6 +76,15 @@ static gboolean decide_policy(WebKitWebView *web_view, WebKitPolicyDecision *dec
     return TRUE;
 }
 
+/* The backend this window owns: started before the page loads, stopped when the app ends. A development build
+ * without an installed backend (no backend_script) shows the page at once; its backend is started separately. */
+static Backend *backend;
+static gchar *backend_python, *backend_script_path, *backend_config;
+static WebKitWebView *app_view;
+static gchar *app_uri;
+static GtkOverlay *root_overlay;
+static GtkWidget *error_cover;
+
 /* Removes the native splash: the page shows its own now, or it never will (load failed, fallback timeout). */
 static void hide_splash(void) {
     if (splash_overlay && splash_picture) gtk_overlay_remove_overlay(splash_overlay, splash_picture);
@@ -110,6 +120,107 @@ static gboolean load_failed(WebKitWebView *web_view, WebKitLoadEvent event, char
     (void)web_view; (void)event; (void)uri; (void)error; (void)user_data;
     hide_splash();
     return FALSE; /* WebKit shows its own error page */
+}
+
+/* --- owned backend --- */
+
+static void start_backend(void);
+
+static void show_app(void) {
+    if (app_view && app_uri) webkit_web_view_load_uri(app_view, app_uri);
+}
+
+static void remove_startup_error(void) {
+    if (error_cover && root_overlay) gtk_overlay_remove_overlay(root_overlay, error_cover);
+    error_cover = NULL;
+}
+
+static void retry_clicked(GtkButton *button, gpointer data) {
+    (void)data;
+    gtk_widget_set_sensitive(GTK_WIDGET(button), FALSE);
+    gtk_button_set_label(button, "Starting\u2026");
+    start_backend();
+}
+
+static void close_clicked(GtkButton *button, gpointer data) {
+    (void)button; (void)data;
+    if (main_window) gtk_window_destroy(main_window);
+}
+
+/* Covers the window with the problem and the ways on: try again, or close. Shown natively, since the page may never load. */
+static void show_startup_error(const char *title, const char *message) {
+    hide_splash();
+    remove_startup_error();
+    if (!root_overlay) return;
+    GtkWidget *cover = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_widget_add_css_class(cover, "background");
+    GtkWidget *content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
+    gtk_widget_set_halign(content, GTK_ALIGN_CENTER);
+    gtk_widget_set_valign(content, GTK_ALIGN_CENTER);
+    gtk_widget_set_vexpand(content, TRUE);
+    gtk_widget_set_margin_start(content, 24);
+    gtk_widget_set_margin_end(content, 24);
+    GtkWidget *heading = gtk_label_new(title);
+    gtk_widget_add_css_class(heading, "title-2");
+    gtk_label_set_xalign(GTK_LABEL(heading), 0);
+    GtkWidget *detail = gtk_label_new(message);
+    gtk_label_set_wrap(GTK_LABEL(detail), TRUE);
+    gtk_label_set_max_width_chars(GTK_LABEL(detail), 70);
+    gtk_label_set_selectable(GTK_LABEL(detail), TRUE);
+    gtk_label_set_xalign(GTK_LABEL(detail), 0);
+    GtkWidget *buttons = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget *retry = gtk_button_new_with_label("Try again");
+    g_signal_connect(retry, "clicked", G_CALLBACK(retry_clicked), NULL);
+    gtk_widget_set_visible(retry, backend_script_path != NULL);
+    GtkWidget *close = gtk_button_new_with_label("Close");
+    g_signal_connect(close, "clicked", G_CALLBACK(close_clicked), NULL);
+    gtk_box_append(GTK_BOX(buttons), retry);
+    gtk_box_append(GTK_BOX(buttons), close);
+    gtk_box_append(GTK_BOX(content), heading);
+    gtk_box_append(GTK_BOX(content), detail);
+    gtk_box_append(GTK_BOX(content), buttons);
+    gtk_box_append(GTK_BOX(cover), content);
+    gtk_overlay_add_overlay(root_overlay, cover);
+    error_cover = cover;
+    gtk_widget_grab_focus(backend_script_path ? retry : close);
+}
+
+static void backend_exited(Backend *ended, gpointer data) {
+    (void)data;
+    if (ended != backend) return;
+    backend = NULL;
+    backend_stop(ended);
+    show_startup_error("SQLStudio2 stopped working", "Its backend ended unexpectedly. Work that was not saved may be lost.");
+}
+
+static void backend_started(Backend *started, const char *reason, const char *message, const char *log_path, gpointer data) {
+    (void)reason; (void)data;
+    if (!main_window) {
+        backend_stop(started);
+        return;
+    }
+    if (!started) {
+        gchar *text = log_path ? g_strdup_printf("%s\n\nDetails are in %s", message, log_path) : g_strdup(message);
+        show_startup_error("SQLStudio2 could not start", text);
+        g_free(text);
+        return;
+    }
+    backend = started;
+    remove_startup_error();
+    show_app();
+    if (backend_config_error(started)) {
+        /* The app stays usable; the next start begins again at the previously saved port. */
+        GtkAlertDialog *dialog = gtk_alert_dialog_new("SQLStudio2 could not remember its port");
+        gchar *detail = g_strdup_printf("It is running on port %d. %s", backend_port(started), backend_config_error(started));
+        gtk_alert_dialog_set_detail(dialog, detail);
+        gtk_alert_dialog_show(dialog, main_window);
+        g_free(detail);
+        g_object_unref(dialog);
+    }
+}
+
+static void start_backend(void) {
+    backend_start(backend_python, backend_script_path, backend_config, backend_ready_timeout(), backend_started, backend_exited, NULL);
 }
 
 /* A development server runs on this computer; the host never shows a remote page as the app. */
@@ -213,12 +324,25 @@ static void activate(GtkApplication *application, gpointer user_data) {
     }
     g_free(splash_path);
     gtk_window_set_child(GTK_WINDOW(window), overlay);
+    root_overlay = GTK_OVERLAY(overlay);
+    g_object_add_weak_pointer(G_OBJECT(overlay), (gpointer *)&root_overlay);
     main_window = GTK_WINDOW(window);
     g_object_add_weak_pointer(G_OBJECT(window), (gpointer *)&main_window);
     /* Shown in its saved size, so it never jumps after appearing. */
     settings_start(GTK_WINDOW(window));
-    webkit_web_view_load_uri(web_view, page_uri);
+    app_view = web_view;
+    g_object_add_weak_pointer(G_OBJECT(web_view), (gpointer *)&app_view);
+    app_uri = g_strdup(page_uri);
+    backend_script_path = backend_script(web_root);
     gtk_window_present(GTK_WINDOW(window));
+    if (backend_script_path) {
+        backend_python = host_python(web_root);
+        /* The per-user config.json beside workspace.json; the backend reads and saves backend.port there. */
+        backend_config = g_build_filename(g_get_user_config_dir(), "endless-control", "config.json", NULL);
+        start_backend();
+    } else {
+        show_app();
+    }
 
     g_free(page_uri);
     g_free(page_path);
@@ -229,7 +353,15 @@ int main(int argc, char **argv) {
     GtkApplication *application = gtk_application_new(APPLICATION_ID, G_APPLICATION_DEFAULT_FLAGS);
     g_signal_connect(application, "activate", G_CALLBACK(activate), NULL);
     int status = g_application_run(G_APPLICATION(application), argc, argv);
+    /* GtkApplication keeps one instance per session: a second launch activates this one instead of starting a second
+     * backend on the same per-user data. */
+    backend_stop(backend);
+    backend = NULL;
     g_object_unref(application);
     g_free(trusted_page);
+    g_free(app_uri);
+    g_free(backend_python);
+    g_free(backend_script_path);
+    g_free(backend_config);
     return status;
 }

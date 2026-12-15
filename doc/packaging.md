@@ -66,6 +66,47 @@ The Linux package adds `/usr/bin/sqlstudio2`, a desktop entry `com.endlesscontro
 Windows MSI installs per machine and adds a Start menu shortcut. That shortcut has the same application user model
 id as the running host.
 
+## Backend start-up
+
+The native host owns the backend. It starts the bundled interpreter on `backend/desktop_backend.py` before it loads
+the page, waits until the backend is ready, and shows the page only after that. A development build has no
+`backend/app` beside the host, so it starts no backend. `ENDLESS_BACKEND_DIR` names a backend folder for a host to own
+anyway.
+
+- **Port.** `backend.port` in `config.json` beside `workspace.json` (default `8000`):
+
+  | OS | `config.json` |
+  | --- | --- |
+  | Windows | `%APPDATA%\EndlessControl\config.json` |
+  | macOS | `~/Library/Application Support/EndlessControl/config.json` |
+  | Linux | `$XDG_CONFIG_HOME/endless-control/config.json` |
+
+  The child binds `127.0.0.1` itself and keeps that socket for Uvicorn. When the port is in use, it tries the next one,
+  up to 65535. Any other bind error ends start-up. On Windows the socket is exclusive, and a port with a listener on
+  `0.0.0.0` counts as in use. "Access denied" also counts as in use there, because Windows reports exclusively held
+  ports and excluded port ranges that way.
+- **Readiness.** The host writes a random launch identifier as the first line of the child's stdin. The child answers
+  with one JSON line on its stdout once Uvicorn accepts connections (`ready`, with the port) or start-up failed
+  (`error`, with a reason). The host accepts only its own child's report that carries its identifier. Something else
+  answering `/api/health` on the port is never mistaken for the backend. Start-up is bounded by 60 seconds
+  (`ENDLESS_BACKEND_READY_TIMEOUT`, 1 to 600).
+- **Saving the port.** Once ready, the child writes the port it uses into `config.json` through a temporary file,
+  keeping every other field. A file that is not valid JSON is never overwritten. If saving fails, the app runs anyway.
+  The host reports the problem in the window and the previously saved port stays.
+- **Cleanup.** stdin is the child's lifeline. When the window closes, the host closes stdin and waits up to 5 seconds,
+  then ends the child. If the host dies, the pipe closes as well. On Windows the child also runs in a kill-on-close job
+  object, which ends it and anything it started with the host. On Linux it gets `SIGTERM` when the host dies
+  (`PR_SET_PDEATHSIG`).
+- **Errors.** Start-up failures appear in the native window with **Try again** and **Close**, even when the page
+  never loaded. A backend that stops later is reported the same way.
+- **One instance.** Only one backend may use a per-user data folder. `app.main` locks `backend.lock` there before it
+  reads any state. Without the lock, a second backend's start-up would mark the first one's running migration
+  executions as interrupted (`ExecutionStore.recover`), and both would write the same files. A second backend exits
+  with `already_running`. The hosts keep one app per user session as well: Windows hands a second launch over to the
+  running window, GtkApplication does the same on Linux, and macOS activates the running app.
+
+The backend logs to `logs/backend.log` in the per-user data folder.
+
 ## Per-user state
 
 The backend never writes into the installation. Connection profiles (`connection.json`), modeling recents
@@ -116,8 +157,9 @@ Some features need software installed separately:
 per-user state folder are outside the package and have spaces in their names. It checks that:
 
 - every connector plugin is discovered, and every bundled driver imports (external prerequisites are reported, not failed);
-- the API answers `/api/health`, `/api/models` and `/api/migrations`, and creates a DuckDB connection in the scratch
-  folder and runs `select 40 + 2`;
+- the backend starts as a host starts it (`desktop_backend.py`), moves past an occupied saved port and saves the port
+  it chose, answers `/api/health`, `/api/models` and `/api/migrations`, creates a DuckDB connection in the scratch
+  folder, runs `select 40 + 2` and shuts down when its lifeline closes;
 - `connection.json` is written into the per-user folder, not the package;
 - the assistant helper starts on the bundled interpreter and answers a request.
 
@@ -134,3 +176,12 @@ Authenticode-signed before release.
   used. Check the network or proxy, or update the pin deliberately.
 - **`tar` errors on Windows**: packaging uses `%SystemRoot%\System32\tar.exe`. Another `tar` earlier on `PATH` is ignored.
 - **WIX7015**: rerun with `-AcceptWixEula` after reviewing the EULA.
+- **"SQLStudio2 could not start"**: the window names the reason and, when there is one, `logs/backend.log`.
+  - `already_running`: another backend uses the per-user data folder. That can be another session or a development
+    server started without `ENDLESS_DATA_DIR`.
+  - `ports_exhausted`: no free port from the saved one up to 65535. Lower `backend.port` in `config.json`.
+  - `bind_failed`: the loopback interface refused the port for another reason.
+  - `timeout`: the backend took longer than `ENDLESS_BACKEND_READY_TIMEOUT` seconds.
+  - `exited` or `startup_failed`: see the log.
+- **"could not remember its port"**: `config.json` is read-only or is not valid JSON. The app works; fix or delete the
+  file so the next start begins at the right port.

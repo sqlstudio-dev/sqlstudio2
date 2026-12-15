@@ -36,14 +36,16 @@ internal static class Program
         Console.Error.WriteLine("FAIL: " + message);
     }
 
-    private static int Main()
+    private static int Main(string[] args)
     {
+        if (args is [BackendTests.HoldBackendMode, var config]) return BackendTests.HoldBackend(config).GetAwaiter().GetResult();
         GeometryTests();
         WorkspaceTests();
         AssistantTests().GetAwaiter().GetResult();
         BundledRuntimeTests();
+        BackendTests.Run(Check).GetAwaiter().GetResult();
         if (_failures > 0) return 1;
-        Console.WriteLine("PASS: window geometry, workspace.json, isolated assistant pipes and the bundled runtime.");
+        Console.WriteLine("PASS: window geometry, workspace.json, isolated assistant pipes, the bundled runtime and the owned backend.");
         return 0;
     }
 
@@ -92,6 +94,13 @@ internal static class Program
             Directory.CreateDirectory(Path.GetDirectoryName(bundled)!);
             File.WriteAllBytes(bundled, []);
             Check(AssistantPipe.PythonExecutable(folder) == bundled, "The bundled runtime is used when it is installed.");
+            Check(BackendLaunch.Resolve("config.json", folder) is null, "A development build without an installed backend owns none.");
+            Directory.CreateDirectory(Path.Combine(folder, "backend", "app"));
+            File.WriteAllText(Path.Combine(folder, "backend", "desktop_backend.py"), "");
+            File.WriteAllText(Path.Combine(folder, "backend", "app", "main.py"), "");
+            var launch = BackendLaunch.Resolve("config.json", folder);
+            Check(launch?.Python == bundled && launch.Script == Path.Combine(folder, "backend", "desktop_backend.py"),
+                "The installed backend is started on the bundled runtime.");
             Environment.SetEnvironmentVariable("ENDLESS_ASSISTANT_PYTHON", @"C:\dev\python.exe");
             Check(AssistantPipe.PythonExecutable(folder) == @"C:\dev\python.exe", "ENDLESS_ASSISTANT_PYTHON overrides the bundled runtime.");
         }

@@ -37,8 +37,17 @@ internal static class Program
         // The app's own taskbar identity, so its button shows the app's icon and does not group under dotnet.exe when
         // the debugger starts the host as "dotnet WindowsHost.dll". Failing to set it only affects grouping.
         _ = SetCurrentProcessExplicitAppUserModelID("com.endlesscontrol.desktop");
+        // A second launch brings the running window forward instead of starting another backend on the same data.
+        using var instance = SingleInstance.TryClaim();
+        if (instance is null) return;
         ApplicationConfiguration.Initialize();
-        Application.Run(new MainForm());
+        var form = new MainForm();
+        instance.OnActivated(() =>
+        {
+            try { form.BeginInvoke(form.ActivateFromSecondLaunch); }
+            catch (InvalidOperationException) { /* The window is closing or not created yet. */ }
+        });
+        Application.Run(form);
     }
 
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
@@ -186,6 +195,8 @@ internal sealed partial class MainForm : Form
             return;
         }
 
+        // The backend starts while WebView2 does; the page is shown once both are ready.
+        var backendStarted = StartBackendAsync();
         try
         {
             await _webView.EnsureCoreWebView2Async();
@@ -248,15 +259,18 @@ internal sealed partial class MainForm : Form
                     (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps) || !uri.IsLoopback)
                     throw new InvalidOperationException("ENDLESS_CONTROL_WEB_URL must be an HTTP or HTTPS URL on this computer (localhost).");
                 _trustedOrigin = new Uri(uri.GetLeftPart(UriPartial.Authority));
-                _webView.CoreWebView2.Navigate(uri.AbsoluteUri);
-                return;
+                _showApp = () => _webView.CoreWebView2.Navigate(uri.AbsoluteUri);
             }
-            _trustedOrigin = new Uri("https://" + PackagedHost);
-            _webView.CoreWebView2.SetVirtualHostNameToFolderMapping(
-                PackagedHost,
-                Path.GetDirectoryName(pagePath)!,
-                CoreWebView2HostResourceAccessKind.DenyCors);
-            _webView.CoreWebView2.Navigate($"https://{PackagedHost}/index.html");
+            else
+            {
+                _trustedOrigin = new Uri("https://" + PackagedHost);
+                _webView.CoreWebView2.SetVirtualHostNameToFolderMapping(
+                    PackagedHost,
+                    Path.GetDirectoryName(pagePath)!,
+                    CoreWebView2HostResourceAccessKind.DenyCors);
+                _showApp = () => _webView.CoreWebView2.Navigate($"https://{PackagedHost}/index.html");
+            }
+            if (await backendStarted) _showApp();
         }
         catch (Exception ex)
         {

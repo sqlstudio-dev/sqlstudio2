@@ -40,7 +40,7 @@ from app.migration.jobs import JobRunner
 from app.migration.projects import ProjectStore, default_projects_dir
 from app.modeling.model_library import ModelLibrary, default_models_dir, default_state_file
 from app.plugins.loader import load_plugins
-from app.user_data import LEGACY_ITEMS, legacy_data_dir, migrate_legacy_state, user_data_dir
+from app.user_data import LEGACY_ITEMS, claim_data_dir, legacy_data_dir, migrate_legacy_state, user_data_dir
 
 log = logging.getLogger("endless.startup")
 
@@ -55,8 +55,11 @@ def migrate_earlier_state() -> None:
         log.error("Could not copy %d file(s) of earlier state into %s; retrying on the next start", len(report.failed), user_data_dir())
 
 
+# Before anything reads or writes per-user state: a second backend would mark this one's running migration executions
+# as interrupted (ExecutionStore.recover) and overwrite its saved files. Raises DataDirInUse.
+data_dir_lock = claim_data_dir(user_data_dir())
 migrate_earlier_state()
-config = DatabaseConnectionConfig.from_environment()
+config =DatabaseConnectionConfig.from_environment()
 plugins = load_plugins()
 store = ConnectionStore(default_connections_file())
 

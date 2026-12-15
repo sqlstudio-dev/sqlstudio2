@@ -37,6 +37,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     private var assistant: AssistantBridge?
     // The page the window shows. Only it (or files beside it) may be shown; anything else goes to the browser or nowhere.
     private var trustedPage: URL?
+    // The backend this app owns: started before the page loads, stopped when the app quits.
+    private var backendLaunch: BackendLaunch?
+    private var backend: BackendProcess?
+    private var errorView: NSView?
+    // Shows the app in the web view once the backend is ready.
+    private var showApp: (() -> Void)?
 
     static func main() {
         let app = NSApplication.shared
@@ -47,6 +53,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // A second copy (started from a terminal, or a second bundle) hands over to the running app instead of starting a
+        // second backend on the same per-user data. Launching the same bundle again is already handled by LaunchServices.
+        if let identifier = Bundle.main.bundleIdentifier,
+           let running = NSRunningApplication.runningApplications(withBundleIdentifier: identifier)
+               .first(where: { $0 != NSRunningApplication.current }) {
+            running.activate(options: [])
+            NSApp.terminate(nil)
+            return
+        }
         guard let pageURL = resolvePageURL() else {
             let alert = NSAlert()
             alert.messageText = "React app not found"
@@ -111,14 +126,101 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         // Shown in its saved place, so it never jumps after appearing.
         settings.restore(window)
 
-        if pageURL.isFileURL {
-            webView.loadFileURL(pageURL, allowingReadAccessTo: pageURL.deletingLastPathComponent())
-        } else {
-            webView.load(URLRequest(url: pageURL))
+        showApp = { [weak webView] in
+            if pageURL.isFileURL {
+                webView?.loadFileURL(pageURL, allowingReadAccessTo: pageURL.deletingLastPathComponent())
+            } else {
+                webView?.load(URLRequest(url: pageURL))
+            }
         }
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        backendLaunch = settings.configURL.flatMap { BackendLaunch.resolve(config: $0) }
+        startBackend()
     }
+
+    // --- owned backend ---
+
+    /// Starts the owned backend, then shows the page; a development build without one shows the page at once.
+    private func startBackend() {
+        guard let launch = backendLaunch else {
+            showApp?()
+            return
+        }
+        BackendProcess.start(launch, timeout: BackendLaunch.readyTimeout()) { [weak self] result in
+            guard let self else {
+                if case .success(let backend) = result { backend.stop() }
+                return
+            }
+            switch result {
+            case .failure(let error):
+                self.showStartupError(title: "SQLStudio2 could not start",
+                                      message: error.logPath.map { "\(error.message)\n\nDetails are in \($0)" } ?? error.message)
+            case .success(let backend):
+                self.backend = backend
+                backend.onUnexpectedExit = { [weak self, weak backend] in
+                    guard let self, let backend, self.backend === backend else { return }
+                    self.backend = nil
+                    self.showStartupError(title: "SQLStudio2 stopped working",
+                                          message: "Its backend ended unexpectedly. Work that was not saved may be lost.")
+                }
+                self.errorView?.removeFromSuperview()
+                self.errorView = nil
+                self.showApp?()
+                if let problem = backend.configError, let window = self.window {
+                    let alert = NSAlert()
+                    alert.messageText = "SQLStudio2 could not remember its port"
+                    alert.informativeText = "It is running on port \(backend.port). \(problem)"
+                    alert.beginSheetModal(for: window)
+                }
+            }
+        }
+    }
+
+    /// Covers the window with the problem and the ways on: try again, or quit.
+    private func showStartupError(title: String, message: String) {
+        hideSplash()
+        errorView?.removeFromSuperview()
+        guard let content = window?.contentView else { return }
+        let heading = NSTextField(labelWithString: title)
+        heading.font = .boldSystemFont(ofSize: 18)
+        heading.textColor = .white
+        let detail = NSTextField(wrappingLabelWithString: message)
+        detail.textColor = .lightGray
+        detail.isSelectable = true
+        detail.preferredMaxLayoutWidth = 560
+        let retry = NSButton(title: "Try again", target: self, action: #selector(retryBackend(_:)))
+        retry.keyEquivalent = "\r"
+        retry.isHidden = backendLaunch == nil
+        let quit = NSButton(title: "Quit", target: NSApp, action: #selector(NSApplication.terminate(_:)))
+        let buttons = NSStackView(views: [retry, quit])
+        let stack = NSStackView(views: [heading, detail, buttons])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 14
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        let cover = NSView(frame: content.bounds)
+        cover.autoresizingMask = [.width, .height]
+        cover.wantsLayer = true
+        cover.layer?.backgroundColor = HostSettings.surface.cgColor
+        cover.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.centerXAnchor.constraint(equalTo: cover.centerXAnchor),
+            stack.centerYAnchor.constraint(equalTo: cover.centerYAnchor),
+            stack.widthAnchor.constraint(lessThanOrEqualToConstant: 560),
+            stack.leadingAnchor.constraint(greaterThanOrEqualTo: cover.leadingAnchor, constant: 24),
+        ])
+        content.addSubview(cover)
+        errorView = cover
+    }
+
+    @objc private func retryBackend(_ sender: NSButton) {
+        sender.isEnabled = false
+        sender.title = "Starting…"
+        startBackend()
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
     @objc private func windowClosing(_ notification: Notification) { assistant?.stop() }
 
@@ -152,7 +254,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { hideSplash() }
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { hideSplash() }
-    func applicationWillTerminate(_ notification: Notification) { assistant?.stop(); settings.flush() }
+    func applicationWillTerminate(_ notification: Notification) {
+        assistant?.stop()
+        settings.flush()
+        let owned = backend
+        backend = nil
+        owned?.stop()
+    }
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) { assistant?.stop() }
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { assistant?.stop() }
 

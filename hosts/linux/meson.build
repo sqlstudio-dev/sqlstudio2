@@ -22,7 +22,7 @@
 
 project('endless-control-linux', 'c', version: '2.0.0', default_options: ['c_std=c11', 'warning_level=2'])
 
-gtk = dependency('gtk4')
+gtk = dependency('gtk4', version: '>=4.10')  # GtkAlertDialog
 webkit = dependency('webkitgtk-6.0')
 math = meson.get_compiler('c').find_library('m', required: false)
 
@@ -31,6 +31,7 @@ executable(
   'main.c',
   'settings.c',
   'assistant.c',
+  'backend.c',
   dependencies: [gtk, webkit, math],
   install: false,
 )

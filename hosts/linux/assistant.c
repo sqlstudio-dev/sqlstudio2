@@ -1,4 +1,5 @@
 #include "assistant.h"
+#include "backend.h"
 #include <string.h>
 #include <signal.h>
 #include <sys/random.h>
@@ -152,14 +153,7 @@ void assistant_attach(GtkWindow *window, WebKitWebView *view, const char *web_ro
     Bridge *bridge = g_new0(Bridge, 1);
     bridge->trusted = is_trusted;
     bridge->script = g_build_filename(web_root, "..", "..", "backend", "assistant_helper.py", NULL);
-    /* ENDLESS_ASSISTANT_PYTHON when set (development); else the private runtime installed beside the app
-     * (<prefix>/runtime/bin/python3); else python3 from PATH for a development build without one. */
-    const char *configured = g_getenv("ENDLESS_ASSISTANT_PYTHON");
-    gchar *bundled = g_build_filename(web_root, "..", "..", "runtime", "bin", "python3", NULL);
-    if (configured && *configured) bridge->python = g_strdup(configured);
-    else if (g_file_test(bundled, G_FILE_TEST_IS_EXECUTABLE)) bridge->python = g_steal_pointer(&bundled);
-    else bridge->python = g_strdup("python3");
-    g_free(bundled);
+    bridge->python = host_python(web_root);
     g_object_set_data_full(G_OBJECT(view), "assistant", bridge, destroy);
     WebKitUserContentManager *manager = webkit_web_view_get_user_content_manager(view);
     g_signal_connect(manager, "script-message-with-reply-received::endlessAssistant", G_CALLBACK(message), view);

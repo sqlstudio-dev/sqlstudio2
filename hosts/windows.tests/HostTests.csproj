@@ -42,5 +42,7 @@ along with this program; if not, write to the Free Software Foundation, Inc.,
     <Content Include="../../backend/assistant_windows_job.py" Link="backend/assistant_windows_job.py" CopyToOutputDirectory="PreserveNewest" />
     <Compile Include="../windows/WindowGeometry.cs" Link="WindowGeometry.cs" />
     <Compile Include="../windows/WorkspaceStore.cs" Link="WorkspaceStore.cs" />
+    <Compile Include="../windows/BackendProcess.cs" Link="BackendProcess.cs" />
+    <Compile Include="../windows/SingleInstance.cs" Link="SingleInstance.cs" />
   </ItemGroup>
 </Project>

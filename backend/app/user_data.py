@@ -70,6 +70,52 @@ def user_data_dir(environ: Mapping[str, str] = os.environ, platform: str = sys.p
     return base / "endless-control"
 
 
+#: Locked for the life of the backend process that uses the per-user folder.
+LOCK_FILE = "backend.lock"
+
+
+class DataDirInUse(RuntimeError):
+    """Another backend process already uses the per-user folder."""
+
+
+class DataDirLock:
+    """An exclusive claim on a per-user folder, held until :meth:`close` or until the process ends.
+
+    The operating system releases the lock when the process exits, however it exits, so a crash never leaves a stale
+    claim behind.
+    """
+
+    def __init__(self, directory: Path) -> None:
+        directory.mkdir(parents=True, exist_ok=True)
+        self.path = directory / LOCK_FILE
+        self._handle = open(self.path, "a+b")  # noqa: SIM115 - held open for the life of the claim
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+
+                self._handle.seek(0)
+                msvcrt.locking(self._handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(self._handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            self._handle.close()
+            raise DataDirInUse(f"Another SQLStudio2 backend is already using {directory}.") from error
+
+    def close(self) -> None:
+        self._handle.close()
+
+
+def claim_data_dir(directory: Path) -> DataDirLock:
+    """Claims ``directory`` for this process, or raises :class:`DataDirInUse` when another backend holds it.
+
+    Two backends must never share the folder: each marks the other's running migration executions as interrupted at
+    start-up, and both would write the same connection, modeling and migration files.
+    """
+    return DataDirLock(directory)
+
+
 def legacy_data_dir() -> Path:
     """The ``backend`` folder, where versions before the per-user folder kept their state."""
     return Path(__file__).resolve().parents[1]

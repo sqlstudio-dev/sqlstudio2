@@ -27,7 +27,9 @@ directory outside the package and with per-user state in a folder whose name con
 
 * the interpreter is the bundled one and isolated from the user's site-packages;
 * every ``*_connector.py`` is discovered and every connector whose driver is bundled can import it;
-* the API starts, answers ``/api/health``, the modeling and migration homes, and runs a DuckDB query;
+* the backend starts as a desktop host starts it (desktop_backend.py), moves past an occupied saved port, saves the
+  port it chose, answers ``/api/health``, the modeling and migration homes, runs a DuckDB query and stops when its
+  lifeline closes;
 * the assistant helper starts on the same interpreter and answers a request.
 
 Connectors that need a separately installed component are reported, not failed (see doc/packaging.md).
@@ -35,12 +37,13 @@ Connectors that need a separately installed component are reported, not failed (
 
 import json
 import os
+import queue
 import socket
 import subprocess
 import sys
 import threading
-import time
 import urllib.request
+import uuid
 from pathlib import Path
 
 #: Connectors whose driver needs something outside the package: what to install.
@@ -92,23 +95,33 @@ def check_plugins(backend: Path) -> list[str]:
     return expected
 
 
-def check_api(scratch: Path) -> None:
-    import uvicorn
-
-    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    listener.bind(("127.0.0.1", 0))
-    base = f"http://127.0.0.1:{listener.getsockname()[1]}"
-    from app.main import app  # imports with ENDLESS_DATA_DIR pointing into the scratch folder
-
-    server = uvicorn.Server(uvicorn.Config(app, log_level="warning", lifespan="on"))
-    thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, name="smoke-api")
-    thread.start()
+def check_api(backend: Path, scratch: Path) -> None:
+    """Starts the backend the way a desktop host does: desktop_backend.py, a launch identifier on stdin, its saved port
+    occupied. Then runs requests against the port it reports and closes its lifeline."""
+    occupied = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    occupied.bind(("127.0.0.1", 0))
+    occupied.listen()
+    config = scratch / "config folder" / "config.json"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(json.dumps({"backend": {"port": occupied.getsockname()[1]}, "kept": True}), encoding="utf-8")
+    instance = uuid.uuid4().hex
+    child = subprocess.Popen([sys.executable, "-I", str(backend / "desktop_backend.py"), "--config", str(config)],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     try:
-        deadline = time.monotonic() + 30
-        while not server.started:
-            if not thread.is_alive() or time.monotonic() > deadline:
-                fail("the API did not start")
-            time.sleep(0.05)
+        child.stdin.write(json.dumps({"instance": instance}).encode() + b"\n")
+        child.stdin.flush()
+        reports: queue.Queue[bytes] = queue.Queue()
+        threading.Thread(target=lambda: reports.put(child.stdout.readline()), daemon=True).start()
+        try:
+            report = json.loads(reports.get(timeout=60) or b"null")
+        except queue.Empty:
+            fail("the backend did not report readiness within 60 seconds")
+        if not isinstance(report, dict) or report.get("instance") != instance or report.get("event") != "ready":
+            fail(f"the backend did not start: {report!r}")
+        port = report["port"]
+        if port == occupied.getsockname()[1]:
+            fail("the backend reported a port that another socket holds")
+        base = f"http://127.0.0.1:{port}"
         if request(base, "GET", "/api/health") != {"status": "ok"}:
             fail("/api/health did not answer ok")
         request(base, "GET", "/api/models")
@@ -121,10 +134,18 @@ def check_api(scratch: Path) -> None:
         if "42" not in json.dumps(result):
             fail(f"the DuckDB query returned {result!r}")
         request(base, "DELETE", f"/api/sessions/{session['sessionId']}")
-        print("  API: health, models, migrations and a DuckDB query answered")
+        saved = json.loads(config.read_text(encoding="utf-8"))
+        if saved != {"backend": {"port": port}, "kept": True}:
+            fail(f"config.json was not updated as expected: {saved!r}")
+        print(f"  API: started by desktop_backend.py on port {port} past an occupied one; health, models, migrations and a DuckDB query answered")
+        child.stdin.close()
+        if child.wait(30) != 0:
+            fail(f"the backend did not shut down cleanly when its lifeline closed (exit {child.returncode})")
     finally:
-        server.should_exit = True
-        thread.join(30)
+        occupied.close()
+        if child.poll() is None:
+            child.kill()
+            child.wait()
     state = Path(os.environ["ENDLESS_DATA_DIR"])
     if not (state / "connection.json").is_file():
         fail(f"connection.json was not written into the per-user folder {state}")
@@ -157,7 +178,7 @@ def main() -> None:
     check_interpreter(application)
     print(f"Package smoke test of {application} on Python {sys.version.split()[0]}")
     check_plugins(backend)
-    check_api(scratch)
+    check_api(backend, scratch)
     check_assistant(backend)
     print("PASS: package smoke test")
 

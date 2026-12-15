@@ -48,6 +48,9 @@ final class HostSettings: NSObject, NSWindowDelegate {
         super.init()
     }
 
+    /// The per-user config.json beside workspace.json; the backend reads and saves `backend.port` there.
+    var configURL: URL? { fileURL?.deletingLastPathComponent().appendingPathComponent("config.json") }
+
     /// Puts the main window where it was last, before it is shown.
     func restore(_ window: NSWindow) {
         self.window = window
