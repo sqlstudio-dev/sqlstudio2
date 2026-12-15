@@ -306,6 +306,10 @@ class CodexProcess:
                     os.killpg(self.child.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
+                except PermissionError:
+                    # macOS can return EPERM when the process group has already exited.
+                    if self.child.poll() is None:
+                        raise
         finally:
             self.child.kill()
             self.child.wait(timeout=2)

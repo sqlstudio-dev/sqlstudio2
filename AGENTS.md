@@ -71,11 +71,10 @@ instructions in nested `AGENTS.md` files when working in their directories.
 - Write idiomatic Python following PEP 8 and the surrounding code's conventions.
   Keep functions cohesive, imports explicit, and public interfaces documented.
   Prefer straightforward iteration and comprehensions over clever expressions.
-- Preserve the documented Python 3.10+ minimum until an explicit upgrade updates
+- Preserve the documented Python 3.12+ minimum until an explicit upgrade updates
   runtime requirements, tooling, and documentation together. Check syntax and API
   availability against that minimum, not just the locally installed interpreter.
-  For example, `asyncio.TaskGroup` and `asyncio.timeout` require Python 3.11+;
-  `type` aliases and type-parameter syntax require Python 3.12+.
+  For example, `copy.replace` requires Python 3.13+.
 - Annotate new and changed function parameters and return values. Prefer built-in
   generics (`list[str]`), union syntax (`str | None`), and `collections.abc` types
   for abstract inputs. Use concrete return types where practical. Keep `Any`,
