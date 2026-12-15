@@ -28,6 +28,7 @@
 #include "settings.h"
 #include "assistant.h"
 #include "backend.h"
+#include "languages.h"
 
 #define APPLICATION_ID "com.endlesscontrol.desktop"
 
@@ -392,7 +393,12 @@ static void activate(GtkApplication *application, gpointer user_data) {
     g_signal_connect(content, "script-message-received::endlessHost", G_CALLBACK(host_message), web_view);
     webkit_user_content_manager_register_script_message_handler(content, "endlessHost", NULL);
 
-    if (!use_development_url) serve_app_scheme(webkit_web_view_get_context(web_view), web_root);
+    WebKitWebContext *web_context = webkit_web_view_get_context(web_view);
+    /* Valid language tags for navigator.language, also in the C locale (languages.h). */
+    gchar **languages = page_languages(g_get_language_names());
+    webkit_web_context_set_preferred_languages(web_context, (const gchar *const *)languages);
+    g_strfreev(languages);
+    if (!use_development_url) serve_app_scheme(web_context, web_root);
     gchar *page_uri = g_strdup(use_development_url ? development_url : APP_PAGE);
     trusted_page = g_strdup(page_uri);
     assistant_attach(GTK_WINDOW(window), web_view, web_root, is_trusted);

@@ -32,6 +32,10 @@ executable(
   'settings.c',
   'assistant.c',
   'backend.c',
+  'languages.c',
   dependencies: [gtk, webkit, math],
   install: false,
 )
+
+glib = dependency('glib-2.0')
+test('languages', executable('test-languages', 'test_languages.c', 'languages.c', dependencies: [glib], install: false))

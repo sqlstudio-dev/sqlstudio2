@@ -40,8 +40,8 @@ smoke-tests the staged files with their own interpreter, and then builds the art
   `--require-hashes --no-deps --only-binary=:all:`, so a release never resolves anything new or builds from source.
   `pip check` must pass. pip is then removed from the runtime.
 - To change dependencies or the runtime, edit `backend/requirements.txt` or `python-runtime.json`. Then run
-  `pwsh ./build.ps1 -Target Lock` on each platform and commit the lock files. Only `windows-x64.lock.txt` exists so
-  far. Generate the macOS and Linux locks on those platforms before packaging there.
+  `pwsh ./build.ps1 -Target Lock` on each platform and commit the lock files. `windows-x64.lock.txt` and
+  `linux-x64.lock.txt` exist so far. Generate the macOS locks on a Mac before packaging there.
 - Backend sources are precompiled with `--invalidation-mode unchecked-hash`. The read-only install directory never
   needs `__pycache__` writes.
 
@@ -166,8 +166,9 @@ app, the assistant's test provider). Nothing touches the real profile or needs a
 | Credential | Launcher: missing, wrong and cross-site requests get 401, and CORS allows only the app's origins. Desktop app: the page's own requests succeed, while requests without or with a wrong credential get 401. |
 | Read-only install, spaces in paths | Desktop app: the whole app from a read-only install. Launcher (`InstalledLayoutTests`): read-only install with spaces, connector discovery, assistant helper, per-user writes, nothing written into the install. |
 
-macOS and Linux run the launcher tests in CI. Their hosts have no automated end-to-end tests yet; they are covered by
-the release acceptance checks.
+macOS and Linux run the launcher tests in CI. The Linux host's unit tests (`meson test -C build/linux/release`) cover
+the page's language tags. Neither host has automated end-to-end tests yet; they are covered by the release acceptance
+checks.
 
 ## Per-user state
 

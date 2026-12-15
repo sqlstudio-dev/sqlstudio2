@@ -57,8 +57,10 @@ def free_ports(count: int) -> int:
 
 
 def listener(port: int, host: str = "127.0.0.1") -> socket.socket:
-    """An unrelated program's listening socket."""
+    """An unrelated program's listening socket. Servers set SO_REUSEADDR on Linux, as http.server does (HealthImpostor)."""
     sock = socket.socket()
+    if sys.platform.startswith("linux"):
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     sock.bind((host, port))
     sock.listen()
     return sock
@@ -146,8 +148,12 @@ def deny_writes(folder: Path) -> Callable[[], None]:
 
 
 def can_bind(port: int, host: str = "127.0.0.1") -> bool:
+    """Whether the launcher could bind ``port``. On Linux it sets SO_REUSEADDR (desktop_backend._bound_socket), so
+    connections lingering in TIME_WAIT from an earlier run do not make the port look busy here either."""
     try:
         with socket.socket() as sock:
+            if sys.platform.startswith("linux"):
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             sock.bind((host, port))
         return True
     except OSError:
