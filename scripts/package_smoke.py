@@ -38,10 +38,12 @@ Connectors that need a separately installed component are reported, not failed (
 import json
 import os
 import queue
+import secrets
 import socket
 import subprocess
 import sys
 import threading
+import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
@@ -58,9 +60,10 @@ def fail(message: str) -> None:
     raise SystemExit(1)
 
 
-def request(base: str, method: str, path: str, body: object | None = None) -> object:
+def request(base: str, method: str, path: str, body: object | None = None, credential: str | None = None) -> object:
     data = None if body is None else json.dumps(body).encode("utf-8")
-    call = urllib.request.Request(base + path, data=data, method=method, headers={"Content-Type": "application/json"})
+    headers = {"Content-Type": "application/json", **({"X-Endless-Credential": credential} if credential else {})}
+    call = urllib.request.Request(base + path, data=data, method=method, headers=headers)
     with urllib.request.urlopen(call, timeout=30) as response:
         text = response.read().decode("utf-8")
     return json.loads(text) if text else None
@@ -104,11 +107,11 @@ def check_api(backend: Path, scratch: Path) -> None:
     config = scratch / "config folder" / "config.json"
     config.parent.mkdir(parents=True, exist_ok=True)
     config.write_text(json.dumps({"backend": {"port": occupied.getsockname()[1]}, "kept": True}), encoding="utf-8")
-    instance = uuid.uuid4().hex
+    instance, credential = uuid.uuid4().hex, secrets.token_urlsafe(32)
     child = subprocess.Popen([sys.executable, "-I", str(backend / "desktop_backend.py"), "--config", str(config)],
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     try:
-        child.stdin.write(json.dumps({"instance": instance}).encode() + b"\n")
+        child.stdin.write(json.dumps({"instance": instance, "credential": credential}).encode() + b"\n")
         child.stdin.flush()
         reports: queue.Queue[bytes] = queue.Queue()
         threading.Thread(target=lambda: reports.put(child.stdout.readline()), daemon=True).start()
@@ -122,18 +125,28 @@ def check_api(backend: Path, scratch: Path) -> None:
         if port == occupied.getsockname()[1]:
             fail("the backend reported a port that another socket holds")
         base = f"http://127.0.0.1:{port}"
-        if request(base, "GET", "/api/health") != {"status": "ok"}:
+
+        def call(method: str, path: str, body: object | None = None) -> object:
+            return request(base, method, path, body, credential)
+
+        try:
+            request(base, "GET", "/api/health")
+            fail("the backend answered a request without the launch credential")
+        except urllib.error.HTTPError as error:
+            if error.code != 401:
+                fail(f"a request without the launch credential got {error.code}, not 401")
+        if call("GET", "/api/health") != {"status": "ok"}:
             fail("/api/health did not answer ok")
-        request(base, "GET", "/api/models")
-        request(base, "GET", "/api/migrations")
+        call("GET", "/api/models")
+        call("GET", "/api/migrations")
         fixture = scratch / "fixture database.duckdb"
-        profile = request(base, "POST", "/api/connections",
+        profile = call("POST", "/api/connections",
                           {"name": "Smoke", "type": "duckdb", "host": "localhost", "port": 0, "database": str(fixture)})
-        session = request(base, "POST", "/api/sessions", {"connectionId": profile["id"]})
-        result = request(base, "POST", f"/api/sessions/{session['sessionId']}/execute", {"sql": "select 40 + 2 as answer"})
+        session = call("POST", "/api/sessions", {"connectionId": profile["id"]})
+        result = call("POST", f"/api/sessions/{session['sessionId']}/execute", {"sql": "select 40 + 2 as answer"})
         if "42" not in json.dumps(result):
             fail(f"the DuckDB query returned {result!r}")
-        request(base, "DELETE", f"/api/sessions/{session['sessionId']}")
+        call("DELETE", f"/api/sessions/{session['sessionId']}")
         saved = json.loads(config.read_text(encoding="utf-8"))
         if saved != {"backend": {"port": port}, "kept": True}:
             fail(f"config.json was not updated as expected: {saved!r}")

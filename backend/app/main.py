@@ -31,6 +31,7 @@ from app.api.connections import create_connections_router
 from app.api.migrations import create_migrations_router
 from app.api.models import create_models_router
 from app.api.sql import create_sql_router
+from app.desktop_credential import HEADER as CREDENTIAL_HEADER
 from app.database.config import DatabaseConnectionConfig
 from app.database.connection_import import discover_connections_xml, parse_connections_xml
 from app.database.connection_store import ConnectionStore, default_connections_file
@@ -97,9 +98,12 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="SQLStudio2 SQL API", version="2.0.0", lifespan=lifespan)
+# The development servers, and the packaged page's origin in each desktop host: WebView2's virtual host on Windows and
+# the app's own URL scheme in WKWebView and WebKitGTK.
 app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173",
-                                                "http://localhost:5174", "http://127.0.0.1:5174", "https://appassets.example"],
-                   allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"], allow_headers=["Content-Type"])
+                                                "http://localhost:5174", "http://127.0.0.1:5174", "https://appassets.example",
+                                                "sqlstudio://app"],
+                   allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"], allow_headers=["Content-Type", CREDENTIAL_HEADER])
 app.include_router(create_connections_router(store, plugins))
 app.include_router(create_sql_router(session_manager, restore_jobs))
 app.include_router(create_models_router(ModelLibrary(default_state_file(), default_models_dir()), plugins))

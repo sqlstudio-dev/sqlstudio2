@@ -38,7 +38,7 @@ internal static class Program
         // the debugger starts the host as "dotnet WindowsHost.dll". Failing to set it only affects grouping.
         _ = SetCurrentProcessExplicitAppUserModelID("com.endlesscontrol.desktop");
         // A second launch brings the running window forward instead of starting another backend on the same data.
-        using var instance = SingleInstance.TryClaim();
+        using var instance = SingleInstance.TryClaim(UserFolders.InstanceName(UserFolders.Roaming));
         if (instance is null) return;
         ApplicationConfiguration.Initialize();
         var form = new MainForm();
@@ -199,6 +199,10 @@ internal sealed partial class MainForm : Form
         var backendStarted = StartBackendAsync();
         try
         {
+            // The profile lives in the user's local folder; the default, beside the executable, is read-only once installed.
+            // WEBVIEW2_USER_DATA_FOLDER, when set (debugging), takes precedence.
+            if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("WEBVIEW2_USER_DATA_FOLDER")))
+                _webView.CreationProperties = new CoreWebView2CreationProperties { UserDataFolder = Path.Combine(UserFolders.Local, "WebView2") };
             await _webView.EnsureCoreWebView2Async();
             _webView.CoreWebView2.ProcessFailed += (_, failure) =>
             {
@@ -270,7 +274,7 @@ internal sealed partial class MainForm : Form
                     CoreWebView2HostResourceAccessKind.DenyCors);
                 _showApp = () => _webView.CoreWebView2.Navigate($"https://{PackagedHost}/index.html");
             }
-            if (await backendStarted) _showApp();
+            if (await backendStarted) await ShowAppAsync();
         }
         catch (Exception ex)
         {

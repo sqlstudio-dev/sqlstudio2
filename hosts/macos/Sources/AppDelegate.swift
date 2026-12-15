@@ -71,7 +71,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             NSApp.terminate(nil)
             return
         }
-        trustedPage = pageURL
+        // The packaged page is served as sqlstudio://app (AppSchemeHandler): one origin wherever the app is installed and
+        // whatever port the backend uses, so the page's storage stays. A development server is shown at its own URL.
+        let shownURL = pageURL.isFileURL ? AppSchemeHandler.page : pageURL
+        trustedPage = shownURL
         // The app starts dark; the page reports its colour theme (web/src/settings/theme.ts) and the window follows.
         NSApp.appearance = NSAppearance(named: .darkAqua)
 
@@ -85,6 +88,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             NSApp.applicationIconImage = icon
         }
         let config = WKWebViewConfiguration()
+        if pageURL.isFileURL {
+            config.setURLSchemeHandler(AppSchemeHandler(root: pageURL.deletingLastPathComponent()), forURLScheme: AppSchemeHandler.scheme)
+        }
         config.userContentController.addScriptMessageHandler(bridge, contentWorld: .page, name: "endlessAssistant")
         config.userContentController.add(self, contentWorld: .page, name: "endlessHost")
         let webView = WKWebView(frame: .zero, configuration: config)
@@ -126,13 +132,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         // Shown in its saved place, so it never jumps after appearing.
         settings.restore(window)
 
-        showApp = { [weak webView] in
-            if pageURL.isFileURL {
-                webView?.loadFileURL(pageURL, allowingReadAccessTo: pageURL.deletingLastPathComponent())
-            } else {
-                webView?.load(URLRequest(url: pageURL))
-            }
-        }
+        showApp = { [weak webView] in webView?.load(URLRequest(url: shownURL)) }
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         backendLaunch = settings.configURL.flatMap { BackendLaunch.resolve(config: $0) }
@@ -166,6 +166,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                 }
                 self.errorView?.removeFromSuperview()
                 self.errorView = nil
+                // Before any page script runs, the trusted page learns the backend's address and this launch's
+                // credential; a page shown again after a restart gets the new ones.
+                if let controller = self.webView?.configuration.userContentController, let origin = self.trustedOrigin {
+                    controller.removeAllUserScripts()
+                    controller.addUserScript(WKUserScript(source: backend.pageScript(trustedOrigin: origin), injectionTime: .atDocumentStart,
+                                                          forMainFrameOnly: true, in: .page))
+                }
                 self.showApp?()
                 if let problem = backend.configError, let window = self.window {
                     let alert = NSAlert()
@@ -265,6 +272,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { assistant?.stop() }
 
     // --- trusted page and navigation ---
+
+    /// The trusted page's scheme, host and port, as `location.protocol + '//' + location.host` gives them.
+    private var trustedOrigin: String? {
+        guard let page = trustedPage, let scheme = page.scheme, let host = page.host else { return nil }
+        return "\(scheme)://\(host)" + (page.port.map { ":\($0)" } ?? "")
+    }
 
     private func isTrusted(_ url: URL?) -> Bool {
         guard let url = url, let page = trustedPage else { return false }

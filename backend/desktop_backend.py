@@ -26,9 +26,12 @@ The child binds its port itself and keeps that socket for Uvicorn. It starts at 
 (default 8000) and moves to the next port while a port is in use, up to 65535. Any other bind error ends start-up.
 
 The host first writes one line to stdin with a fresh random identifier of this launch (16 to 128 characters of
-``A-Z a-z 0-9 _ -``)::
+``A-Z a-z 0-9 _ -``) and a fresh random credential (32 to 256 such characters)::
 
-    {"instance": "3f9c..."}
+    {"instance": "3f9c...", "credential": "Qm8x..."}
+
+Every API request must then carry the credential in ``X-Endless-Credential`` (app/desktop_credential.py). The host
+gives it to its own page only; it never appears in a URL, a log or ``config.json``.
 
 The child's stdout then carries one JSON line for the host, and nothing else::
 
@@ -282,16 +285,14 @@ def take_stdin() -> Any:
     return os.fdopen(private, "rb")
 
 
-def read_handshake(stream: Any) -> str:
-    """The launch identifier from the host's first stdin line. Raises StartupError when it is missing or malformed."""
+def read_handshake(stream: Any) -> dict[str, Any]:
+    """The host's first stdin line, ``{"instance": ..., "credential": ...}``; empty when it is not a JSON object."""
     line = stream.readline(4097) if stream is not None else b""
     try:
-        instance = json.loads(line).get("instance")
-    except (ValueError, AttributeError):
-        instance = None
-    if not isinstance(instance, str) or not INSTANCE.fullmatch(instance):
-        raise StartupError("handshake_failed", "The host did not identify this launch on stdin.")
-    return instance
+        handshake = json.loads(line)
+    except ValueError:
+        return {}
+    return handshake if isinstance(handshake, dict) else {}
 
 
 def watch_lifeline(stop: Callable[[], None], stream: Any) -> threading.Thread:
@@ -328,6 +329,7 @@ def load_app(spec: str) -> Any:
 def run(arguments: argparse.Namespace, reporter: Reporter, log_path: Path | None) -> int:
     import uvicorn
 
+    from app.desktop_credential import CREDENTIAL, require_credential
     from app.user_data import DataDirInUse
 
     def fail(reason: str, message: str) -> int:
@@ -345,7 +347,13 @@ def run(arguments: argparse.Namespace, reporter: Reporter, log_path: Path | None
         server.should_exit = True
 
     try:
-        reporter.instance = read_handshake(stdin)
+        handshake = read_handshake(stdin)
+        instance, credential = handshake.get("instance"), handshake.get("credential")
+        if not isinstance(instance, str) or not INSTANCE.fullmatch(instance):
+            raise StartupError("handshake_failed", "The host did not identify this launch on stdin.")
+        reporter.instance = instance
+        if not isinstance(credential, str) or not CREDENTIAL.fullmatch(credential):
+            raise StartupError("handshake_failed", "The host did not give this launch a credential on stdin.")
         watch_lifeline(stop, stdin)
         sock = bind_first_free(configured_port(config_path))
         port = sock.getsockname()[1]
@@ -353,7 +361,7 @@ def run(arguments: argparse.Namespace, reporter: Reporter, log_path: Path | None
         if arguments.app_dir:
             sys.path.insert(0, str(Path(arguments.app_dir).resolve()))
         try:
-            application = load_app(arguments.app)
+            application = require_credential(load_app(arguments.app), credential)
         except DataDirInUse as error:
             sock.close()
             raise StartupError("already_running", f"{error} Close the other SQLStudio2 window first.") from error

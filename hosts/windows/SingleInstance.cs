@@ -27,8 +27,9 @@ using System.Runtime.InteropServices;
 namespace EndlessControl.Windows;
 
 /// <summary>
-/// One app per user session. A second launch asks the running one to come to the front and exits, so it never starts a
-/// second backend on the same per-user data (the backend refuses that too).
+/// One app per per-user data folder in a session (<see cref="UserFolders.InstanceName"/>). A second launch asks the
+/// running one to come to the front and exits, so it never starts a second backend on the same per-user data (the
+/// backend refuses that too).
 /// </summary>
 internal sealed class SingleInstance : IDisposable
 {
@@ -39,7 +40,7 @@ internal sealed class SingleInstance : IDisposable
     private SingleInstance(EventWaitHandle activate) => _activate = activate;
 
     /// <summary>The claim for this process, or null after signalling the instance that already runs.</summary>
-    internal static SingleInstance? TryClaim(string name = @"Local\com.endlesscontrol.desktop.activate")
+    internal static SingleInstance? TryClaim(string name)
     {
         var activate = new EventWaitHandle(false, EventResetMode.AutoReset, name, out var created);
         if (created) return new SingleInstance(activate);

@@ -50,6 +50,10 @@ guint backend_ready_timeout(void);
 void backend_start(const char *python, const char *script, const char *config_path, guint timeout_seconds,
                    BackendStarted started, BackendExited exited, gpointer user_data);
 int backend_port(const Backend *backend);
+/* The script run at the start of every document: on the trusted page (`trusted_origin`, as scheme://host[:port]) only,
+ * it defines window.__ENDLESS_DESKTOP__ with the backend's address and this launch's credential, read-only
+ * (web/src/api/apiRuntime.ts). The credential is never put in a URL, a log or config.json. NULL for an unusable origin. */
+gchar *backend_page_script(const Backend *backend, const char *trusted_origin);
 /* Why the port could not be saved to config.json, or NULL; the backend runs regardless. */
 const char *backend_config_error(const Backend *backend);
 /* Closes the lifeline so the backend shuts down cleanly, ends it a few seconds later if it has not, and frees it. */

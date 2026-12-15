@@ -85,7 +85,8 @@ anyway.
   up to 65535. Any other bind error ends start-up. On Windows the socket is exclusive, and a port with a listener on
   `0.0.0.0` counts as in use. "Access denied" also counts as in use there, because Windows reports exclusively held
   ports and excluded port ranges that way.
-- **Readiness.** The host writes a random launch identifier as the first line of the child's stdin. The child answers
+- **Readiness.** The host writes a random launch identifier and the launch's credential (see below) as the first line
+  of the child's stdin. The child answers
   with one JSON line on its stdout once Uvicorn accepts connections (`ready`, with the port) or start-up failed
   (`error`, with a reason). The host accepts only its own child's report that carries its identifier. Something else
   answering `/api/health` on the port is never mistaken for the backend. Start-up is bounded by 60 seconds
@@ -107,6 +108,66 @@ anyway.
 
 The backend logs to `logs/backend.log` in the per-user data folder.
 
+## Page origin, API address and credential
+
+- **Stable origin.** The packaged page has the same origin wherever the app is installed and whatever port the backend
+  uses, so its storage (editor settings, workspace tabs, layouts) is kept:
+
+  | OS | Page |
+  | --- | --- |
+  | Windows | `https://appassets.example/index.html` (WebView2 virtual host over `web/dist`) |
+  | macOS | `sqlstudio://app/index.html` (`AppSchemeHandler`, a `WKURLSchemeHandler` over `Resources/web/dist`) |
+  | Linux | `sqlstudio://app/index.html` (a WebKitGTK URI scheme registered as secure and CORS-enabled) |
+
+  The backend's CORS policy allows these origins and the Vite development ports.
+- **API address.** Before any page script runs, the host defines a read-only, frozen `window.__ENDLESS_DESKTOP__` with
+  `apiUrl` (`http://127.0.0.1:<port>`) and `credential`. It does this only on the trusted page's scheme and host, in the
+  top frame. `web/src/api/apiRuntime.ts` is the one place the page learns the backend's address. SQL, modeling and
+  migrations all call `apiFetch`. Without a host's configuration, `VITE_API_URL` or `http://127.0.0.1:8000` is used, as
+  in a browser on the Vite server. After **Try again**, the page is shown again with the new address.
+- **Credential.** Each launch gets a fresh random credential (32 bytes). The host passes it to the backend on the
+  private stdin pipe and to its own page through the script above. Every request must carry it in
+  `X-Endless-Credential` (`app/desktop_credential.py`). Anything else gets `401` before it reaches the API, including
+  a simple cross-site `POST` from a web page in a browser. It is never written to a URL, a log or `config.json`.
+  CORS preflights pass to the CORS middleware, which adds its headers to refusals as well.
+- **Bridge.** The hosts already accept bridge messages (assistant, theme, splash) only from the trusted page.
+  Navigation anywhere else is blocked or sent to the system browser.
+
+| Launch | Backend owner | Port and readiness |
+| --- | --- | --- |
+| Installed app | the host | `config.json`, then the next free port; readiness over the child's stdout |
+| `build.ps1 -Start` with a native host (All/Native) | the host (`ENDLESS_BACKEND_DIR` = `backend/`) | as for the installed app |
+| `build.ps1 -Target React -Start` (browser) | `build.ps1` (`uvicorn`) | 8000; `/api/health` |
+| VS Code **debug desktop** | the debugpy launch | 8000; `scripts/debug-desktop.ps1` waits for `/api/health` there; the host owns none |
+
+## Regression tests
+
+Every test uses temporary per-user folders, its own child processes and local fixtures (a DuckDB file, a fixture ASGI
+app, the assistant's test provider). Nothing touches the real profile or needs a database server.
+
+- **Launcher** (`backend/tests/test_desktop_backend.py`, every OS in CI): starts `desktop_backend.py` as a host does
+  (`python -I`, handshake on stdin, report on stdout), with the fixture app or the real backend.
+- **Windows host** (`hosts/windows.tests`, `BackendTests.cs`): `BackendProcess` with the real launcher, including a
+  killed host.
+- **Windows desktop app** (`hosts/windows.tests`, `DesktopTests.cs`): the real `WindowsHost.exe`, copied with
+  `backend/` into a read-only `Program Files\SQLStudio2 test` folder. It runs with its own `APPDATA` and
+  `LOCALAPPDATA`. The page is checked through WebView2's DevTools port and the native window through UI Automation.
+
+| Scenario | Covered by |
+| --- | --- |
+| First launch with no config | Desktop app: port 8000 when free, page loaded, its own API requests succeed, port saved. Launcher: 8000 when free. |
+| 8000 and 8001 occupied | Launcher (`DefaultPortTests`, real backend): 8002, with SQL, modeling and migrations reached there and both listeners still usable. Desktop app and launcher: the same past occupied saved ports. |
+| Another service answers `/api/health` | Launcher and desktop app: an impostor on the port is skipped and keeps answering. The host accepts only its own child's report. |
+| Restart after fallback | Desktop app: the saved port is reused when free. When it is taken, page storage survives the new port and `config.json` keeps unrelated settings. |
+| 65535 occupied, early exit, timeout | Desktop app: the error is shown in the window, the saved port is kept and no backend runs. Windows host: start-up error, timeout and a missing runtime, with the port released. Launcher: `ports_exhausted`, `startup_failed`. |
+| Read-only or extended config | Desktop app: the app stays usable, the window reports it and the file is unchanged. Launcher: no temporary file left, damaged files never overwritten, unrelated fields kept. |
+| Close, forced termination, second launch | Desktop app: closing ends the backend and frees the port. Killing the host does the same. A second launch hands over and starts no backend. Launcher: a second backend on the same data is refused and leaves a running migration alone. |
+| Credential | Launcher: missing, wrong and cross-site requests get 401, and CORS allows only the app's origins. Desktop app: the page's own requests succeed, while requests without or with a wrong credential get 401. |
+| Read-only install, spaces in paths | Desktop app: the whole app from a read-only install. Launcher (`InstalledLayoutTests`): read-only install with spaces, connector discovery, assistant helper, per-user writes, nothing written into the install. |
+
+macOS and Linux run the launcher tests in CI. Their hosts have no automated end-to-end tests yet; they are covered by
+the release acceptance checks.
+
 ## Per-user state
 
 The backend never writes into the installation. Connection profiles (`connection.json`), modeling recents
@@ -118,7 +179,9 @@ The backend never writes into the installation. Connection profiles (`connection
 | macOS | `~/Library/Application Support/EndlessControl` (beside `workspace.json`) |
 | Linux | `$XDG_DATA_HOME/endless-control`, default `~/.local/share/endless-control` |
 
-`ENDLESS_DATA_DIR` moves the whole folder. `ENDLESS_CONNECTIONS_FILE`, `ENDLESS_MODELING_FILE` and
+On Windows the host and the backend both read `%APPDATA%` from the environment, so they always agree on the folder.
+The WebView2 profile, which holds the page's storage, is in `%LOCALAPPDATA%\EndlessControl\WebView2`, never beside the
+installed executable. `ENDLESS_DATA_DIR` moves the whole folder. `ENDLESS_CONNECTIONS_FILE`, `ENDLESS_MODELING_FILE` and
 `ENDLESS_MIGRATIONS_DIR` still move single items. Model files stay in `Documents/Endless Models`
 (`ENDLESS_MODELS_DIR`).
 

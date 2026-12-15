@@ -26,6 +26,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Buffers.Text;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Win32.SafeHandles;
@@ -79,8 +80,9 @@ internal sealed class BackendProcess : IDisposable
     private readonly TaskCompletionSource _exited = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private bool _disposed;
 
-    private BackendProcess(Process process, JobObject job, int port, string? configError)
+    private BackendProcess(Process process, JobObject job, int port, string credential, string? configError)
     {
+        Credential = credential;
         _process = process;
         _job = job;
         Port = port;
@@ -92,6 +94,25 @@ internal sealed class BackendProcess : IDisposable
 
     internal int Port { get; }
     internal Uri BaseAddress => new($"http://127.0.0.1:{Port}/");
+    /// <summary>
+    /// This launch's credential: every API request must carry it in X-Endless-Credential. Given only to the trusted page,
+    /// never put in a URL, a log or config.json.
+    /// </summary>
+    internal string Credential { get; }
+
+    /// <summary>
+    /// The script the host runs at the start of every document: on the trusted page's origin only, it defines
+    /// window.__ENDLESS_DESKTOP__ with this backend's address and credential (web/src/api/apiRuntime.ts), read-only.
+    /// </summary>
+    internal string PageScript(Uri trustedOrigin)
+    {
+        var origin = JsonSerializer.Serialize(trustedOrigin.GetLeftPart(UriPartial.Authority));
+        var config = JsonSerializer.Serialize(new { apiUrl = $"http://127.0.0.1:{Port}", credential = Credential });
+        // protocol + host rather than location.origin, which WebKit may report as "null" for an app URL scheme; the
+        // same check in every host.
+        return $"(() => {{ if (location.protocol + '//' + location.host !== {origin}) return; " +
+               $"Object.defineProperty(window, '__ENDLESS_DESKTOP__', {{ value: Object.freeze({config}) }}); }})();";
+    }
     /// <summary>Why the port could not be saved to config.json; the backend runs regardless.</summary>
     internal string? ConfigError { get; }
     internal int ProcessId => _process.Id;
@@ -133,7 +154,8 @@ internal sealed class BackendProcess : IDisposable
             process.BeginErrorReadLine();
             process.StandardInput.NewLine = "\n";
             var instance = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
-            await process.StandardInput.WriteLineAsync(JsonSerializer.Serialize(new { instance }));
+            var credential = Base64Url.EncodeToString(RandomNumberGenerator.GetBytes(32));
+            await process.StandardInput.WriteLineAsync(JsonSerializer.Serialize(new { instance, credential }));
             await process.StandardInput.FlushAsync(cancellation);
 
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
@@ -154,7 +176,7 @@ internal sealed class BackendProcess : IDisposable
             var report = ParseReport(line, instance);
             if (report.Event == "error")
                 throw new BackendStartException(report.Reason ?? "startup_failed", report.Message ?? "The backend could not start.", report.Log);
-            return new BackendProcess(process, job, report.Port, report.ConfigError);
+            return new BackendProcess(process, job, report.Port, credential, report.ConfigError);
         }
         catch
         {

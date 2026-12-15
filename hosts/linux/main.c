@@ -122,6 +122,81 @@ static gboolean load_failed(WebKitWebView *web_view, WebKitLoadEvent event, char
     return FALSE; /* WebKit shows its own error page */
 }
 
+/* --- the packaged page: sqlstudio://app --- */
+
+/* The packaged React app is served as sqlstudio://app/…, an origin that does not depend on where the app is installed
+ * or on the backend's port, so the page's storage survives both. The backend allows this origin (CORS). */
+#define APP_SCHEME "sqlstudio"
+#define APP_PAGE "sqlstudio://app/index.html"
+static gchar *app_root;
+
+static const char *mime_type_of(const char *path) {
+    static const struct { const char *suffix, *type; } known[] = {
+        { ".html", "text/html" }, { ".js", "text/javascript" }, { ".mjs", "text/javascript" }, { ".css", "text/css" },
+        { ".json", "application/json" }, { ".svg", "image/svg+xml" }, { ".png", "image/png" }, { ".ico", "image/x-icon" },
+        { ".woff2", "font/woff2" }, { ".woff", "font/woff" }, { ".wasm", "application/wasm" }, { ".map", "application/json" },
+    };
+    for (gsize index = 0; index < G_N_ELEMENTS(known); index++) {
+        if (g_str_has_suffix(path, known[index].suffix)) return known[index].type;
+    }
+    return "application/octet-stream";
+}
+
+/* Answers sqlstudio://app/<path> with the file under the web root; anything else, or outside it, is not found. */
+static void serve_app_file(WebKitURISchemeRequest *request, gpointer data) {
+    (void)data;
+    GUri *uri = g_uri_parse(webkit_uri_scheme_request_get_uri(request), G_URI_FLAGS_NONE, NULL);
+    gboolean ours = uri && !g_strcmp0(g_uri_get_host(uri), "app");
+    if (uri) g_uri_unref(uri);
+    const char *path = webkit_uri_scheme_request_get_path(request);
+    if (!path || !*path || !strcmp(path, "/")) path = "/index.html";
+    gchar *contents = NULL;
+    gsize length = 0;
+    GError *error = NULL;
+    if (ours && path[0] == '/' && !strstr(path, "..") && !strchr(path, '\\')) {
+        gchar *file = g_build_filename(app_root, path + 1, NULL);
+        g_file_get_contents(file, &contents, &length, &error);
+        g_free(file);
+    } else {
+        error = g_error_new_literal(G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "Not part of the app.");
+    }
+    if (!contents) {
+        webkit_uri_scheme_request_finish_error(request, error);
+        g_error_free(error);
+        return;
+    }
+    GInputStream *stream = g_memory_input_stream_new_from_data(contents, (gssize)length, g_free);
+    webkit_uri_scheme_request_finish(request, stream, (gint64)length, mime_type_of(path));
+    g_object_unref(stream);
+}
+
+static void serve_app_scheme(WebKitWebContext *context, const char *web_root) {
+    if (app_root) return;
+    app_root = g_strdup(web_root);
+    WebKitSecurityManager *security = webkit_web_context_get_security_manager(context);
+    /* A secure context (crypto.randomUUID) that may call the backend with CORS. */
+    webkit_security_manager_register_uri_scheme_as_secure(security, APP_SCHEME);
+    webkit_security_manager_register_uri_scheme_as_cors_enabled(security, APP_SCHEME);
+    webkit_web_context_register_uri_scheme(context, APP_SCHEME, serve_app_file, NULL, NULL);
+}
+
+/* The trusted page's scheme, host and port, as location.protocol + '//' + location.host gives them. */
+static gchar *trusted_origin(void) {
+    GUri *page = trusted_page ? g_uri_parse(trusted_page, G_URI_FLAGS_NONE, NULL) : NULL;
+    if (!page || !g_uri_get_host(page)) {
+        if (page) g_uri_unref(page);
+        return NULL;
+    }
+    const char *host = g_uri_get_host(page);
+    gchar *authority = strchr(host, ':') ? g_strdup_printf("[%s]", host) : g_strdup(host); /* IPv6, as in location.host */
+    gchar *origin = g_uri_get_port(page) > 0
+        ? g_strdup_printf("%s://%s:%d", g_uri_get_scheme(page), authority, g_uri_get_port(page))
+        : g_strdup_printf("%s://%s", g_uri_get_scheme(page), authority);
+    g_free(authority);
+    g_uri_unref(page);
+    return origin;
+}
+
 /* --- owned backend --- */
 
 static void start_backend(void);
@@ -207,6 +282,20 @@ static void backend_started(Backend *started, const char *reason, const char *me
     }
     backend = started;
     remove_startup_error();
+    /* Before any page script runs, the trusted page learns the backend's address and this launch's credential; a page
+     * shown again after a restart gets the new ones. */
+    gchar *origin = trusted_origin();
+    gchar *source = origin ? backend_page_script(started, origin) : NULL;
+    if (app_view && source) {
+        WebKitUserContentManager *content = webkit_web_view_get_user_content_manager(app_view);
+        webkit_user_content_manager_remove_all_scripts(content);
+        WebKitUserScript *script = webkit_user_script_new(source, WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
+                                                          WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, NULL, NULL);
+        webkit_user_content_manager_add_script(content, script);
+        webkit_user_script_unref(script);
+    }
+    g_free(source);
+    g_free(origin);
     show_app();
     if (backend_config_error(started)) {
         /* The app stays usable; the next start begins again at the previously saved port. */
@@ -303,7 +392,8 @@ static void activate(GtkApplication *application, gpointer user_data) {
     g_signal_connect(content, "script-message-received::endlessHost", G_CALLBACK(host_message), web_view);
     webkit_user_content_manager_register_script_message_handler(content, "endlessHost", NULL);
 
-    gchar *page_uri = use_development_url ? g_strdup(development_url) : g_filename_to_uri(page_path, NULL, NULL);
+    if (!use_development_url) serve_app_scheme(webkit_web_view_get_context(web_view), web_root);
+    gchar *page_uri = g_strdup(use_development_url ? development_url : APP_PAGE);
     trusted_page = g_strdup(page_uri);
     assistant_attach(GTK_WINDOW(window), web_view, web_root, is_trusted);
     GtkWidget *overlay = gtk_overlay_new();
@@ -363,5 +453,6 @@ int main(int argc, char **argv) {
     g_free(backend_python);
     g_free(backend_script_path);
     g_free(backend_config);
+    g_free(app_root);
     return status;
 }

@@ -36,8 +36,8 @@ internal static class BackendTests
 {
     internal const string HoldBackendMode = "--hold-backend";
 
-    private static readonly string Repository = FindRepository();
-    private static readonly string Python = Environment.GetEnvironmentVariable("ENDLESS_TEST_PYTHON") is { Length: > 0 } configured
+    internal static readonly string Repository = FindRepository();
+    internal static readonly string Python = Environment.GetEnvironmentVariable("ENDLESS_TEST_PYTHON") is { Length: > 0 } configured
         ? configured : Path.Combine(Repository, "backend", ".venv", "Scripts", "python.exe");
 
     internal static async Task Run(Action<bool, string> check)
@@ -102,7 +102,15 @@ internal static class BackendTests
         {
             check(backend.Port == first + 2, $"The backend skips occupied ports {first} and {first + 1} and binds {first + 2} (got {backend.Port}).");
             using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
-            var answer = JsonNode.Parse(await http.GetStringAsync(new Uri(backend.BaseAddress, "api/health")))!;
+            var health = new Uri(backend.BaseAddress, "api/health");
+            using (var refused = await http.GetAsync(health))
+                check(refused.StatusCode == HttpStatusCode.Unauthorized, "A request without the launch credential is refused.");
+            http.DefaultRequestHeaders.Add("X-Endless-Credential", backend.Credential);
+            var answer = JsonNode.Parse(await http.GetStringAsync(health))!;
+            var script = backend.PageScript(new Uri("https://appassets.example/index.html"));
+            check(script.Contains("location.host !== \"https://appassets.example\"") &&
+                  script.Contains($"\"apiUrl\":\"http://127.0.0.1:{backend.Port}\"") && script.Contains(backend.Credential),
+                "The page script gives the trusted origin only the running backend's address and credential.");
             check(answer["app"]?.GetValue<string>() == "fixture", "The backend's own application answers on its port.");
             var saved = JsonNode.Parse(File.ReadAllText(config))!;
             check(saved["backend"]?["port"]?.GetValue<int>() == first + 2 && saved["editor"]?["kept"]?.GetValue<bool>() == true,
@@ -210,7 +218,7 @@ internal static class BackendTests
         throw new InvalidOperationException("The repository was not found above " + AppContext.BaseDirectory);
     }
 
-    private static int FreePorts(int count)
+    internal static int FreePorts(int count)
     {
         for (var attempt = 0; attempt < 100; attempt++)
         {
@@ -226,7 +234,7 @@ internal static class BackendTests
         throw new InvalidOperationException("No free consecutive ports.");
     }
 
-    private static Socket Listen(int port, IPAddress? address = null)
+    internal static Socket Listen(int port, IPAddress? address = null)
     {
         var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
         socket.Bind(new IPEndPoint(address ?? IPAddress.Loopback, port));
@@ -234,7 +242,7 @@ internal static class BackendTests
         return socket;
     }
 
-    private static bool CanBind(int port, IPAddress? address = null)
+    internal static bool CanBind(int port, IPAddress? address = null)
     {
         try
         {
@@ -245,7 +253,7 @@ internal static class BackendTests
         catch (SocketException) { return false; }
     }
 
-    private static bool CanConnect(int port)
+    internal static bool CanConnect(int port)
     {
         try
         {
@@ -256,7 +264,7 @@ internal static class BackendTests
         catch (SocketException) { return false; }
     }
 
-    private static async Task<bool> WaitUntil(Func<bool> condition, TimeSpan limit)
+    internal static async Task<bool> WaitUntil(Func<bool> condition, TimeSpan limit)
     {
         var watch = Stopwatch.StartNew();
         while (watch.Elapsed < limit)

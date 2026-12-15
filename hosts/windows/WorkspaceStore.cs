@@ -38,8 +38,7 @@ internal sealed class WorkspaceStore(string path)
 
     internal string FilePath { get; } = path;
 
-    internal static WorkspaceStore ForCurrentUser() => new(Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "EndlessControl", "workspace.json"));
+    internal static WorkspaceStore ForCurrentUser() => new(Path.Combine(UserFolders.Roaming, "workspace.json"));
 
     internal JsonObject Load()
     {

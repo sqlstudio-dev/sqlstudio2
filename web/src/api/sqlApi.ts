@@ -23,14 +23,14 @@
  */
 
 import { ApiError } from './apiError';
+import { apiFetch } from './apiRuntime';
 import type { MetadataKind, MetadataRequestBody, MetadataResponse } from '../models/metadata';
 import type { CapabilitiesResponse, DdlResponse, DefinitionResponse, PlanResponse, TableDraft } from '../models/tableDesigner';
 import type { ConnectionImportResult, ConnectionInput, ConnectionProfile, ConnectorPlugin, SqlExecutionResponse, SqlSession, TimeSeriesQueryRequest, TimeSeriesQueryResponse } from '../models/sql';
 
-const apiBase = (import.meta.env.VITE_API_URL ?? 'http://127.0.0.1:8000').replace(/\/$/, '');
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(apiBase + path, {
+  const response = await apiFetch(path, {
     ...init, headers: { 'Content-Type': 'application/json', ...init?.headers },
   });
   if (response.status === 204) return undefined as T;
@@ -97,7 +97,7 @@ export const sqlApi = {
   startRestore: async (session: string, file: File, schema: string, confirm: string, attempt: string) => {
     const format = file.name.toLowerCase().endsWith('.zip') ? 'zip' : 'sql';
     const query = new URLSearchParams({ schema, confirm, format, attempt });
-    const response = await fetch(apiBase + restoreUrl(session) + '?' + query, {
+    const response = await apiFetch(restoreUrl(session) + '?' + query, {
       method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file,
     });
     const data = await response.json();
@@ -112,7 +112,7 @@ export const sqlApi = {
     '/api/sessions/' + encodeURIComponent(session) + '/administration/performance-schema',
     { method: 'POST', body: JSON.stringify({ action }) }),
   exportData: async (session: string, options: Record<string, unknown>, signal: AbortSignal) => {
-    const response = await fetch(apiBase + '/api/sessions/' + encodeURIComponent(session) + '/administration/export', {
+    const response = await apiFetch('/api/sessions/' + encodeURIComponent(session) + '/administration/export', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(options), signal,
     });
     if (!response.ok) {

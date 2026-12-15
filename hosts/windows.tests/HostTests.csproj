@@ -44,5 +44,18 @@ along with this program; if not, write to the Free Software Foundation, Inc.,
     <Compile Include="../windows/WorkspaceStore.cs" Link="WorkspaceStore.cs" />
     <Compile Include="../windows/BackendProcess.cs" Link="BackendProcess.cs" />
     <Compile Include="../windows/SingleInstance.cs" Link="SingleInstance.cs" />
+    <Compile Include="../windows/UserFolders.cs" Link="UserFolders.cs" />
+  </ItemGroup>
+  <!-- Desktop tests (DesktopTests.cs) run the real host: build it first, and find it in its own output folder. -->
+  <PropertyGroup>
+    <UseWPF>true</UseWPF>
+    <HostOutput>$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)/../windows/bin/$(Configuration)/net10.0-windows/'))</HostOutput>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../windows/WindowsHost.csproj" ReferenceOutputAssembly="false" Private="false" />
+    <AssemblyMetadata Include="HostOutput" Value="$(HostOutput)" />
+    <!-- UseWPF (for UI Automation) leaves these out of the implicit usings. -->
+    <Using Include="System.IO" />
+    <Using Include="System.Net.Http" />
   </ItemGroup>
 </Project>

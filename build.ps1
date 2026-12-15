@@ -90,8 +90,9 @@ function Show-Usage {
     Write-Host '  -Configuration        Native build configuration: Release (default) or Debug.'
     Write-Host '  -InstallDependencies  Run npm ci / pip install even when web/node_modules or backend/.venv exists.'
     Write-Host '  -AcceptWixEula        Accept the WiX v7 OSMF EULA (https://wixtoolset.org/osmf/), required for the Windows .msi.'
-    Write-Host '  -Start                After building, start the backend (port 8000) and Vite (port 5173);'
-    Write-Host '                        with All/Native also open the native app against Vite. Servers keep running.'
+    Write-Host '  -Start                After building, start Vite (port 5173). With All/Native, open the native app'
+    Write-Host '                        against Vite; it starts and owns its backend (config.json port, default 8000).'
+    Write-Host '                        Otherwise start the backend on port 8000 for the browser. Vite keeps running.'
     Write-Host '  -Stop                 Stop this workspace''s native app, Vite and backend processes. Unsaved work is lost.'
     Write-Host '  -Help, -h             Show this help without building or installing anything.'
     Write-Host ''
@@ -240,6 +241,8 @@ function Invoke-Tests {
     }
     finally { Pop-Location }
     if ($hostPlatform -eq 'Windows' -and (Get-Command 'dotnet' -ErrorAction SilentlyContinue)) {
+        # The desktop tests run the built host with the packaged React app (web/dist).
+        Invoke-BuildTool $npm @('--prefix', 'web', 'run', 'build')
         Invoke-BuildTool 'dotnet' @('run', '--project', 'hosts/windows.tests/HostTests.csproj', '--nologo')
     }
     Write-Host 'All tests passed.' -ForegroundColor Green
@@ -330,9 +333,13 @@ try {
     }
 
     if ($Start) {
-        Start-Backend
+        # One backend owner per launch mode: the native host starts its own; a browser uses one on port 8000.
         $launchArguments = @{}
-        if ($buildNative) { $launchArguments.NativeExecutable = Join-Path $PSScriptRoot $output }
+        if ($buildNative) {
+            if (-not (Test-Path -LiteralPath $venvPython)) { Install-Backend }
+            $launchArguments.NativeExecutable = Join-Path $PSScriptRoot $output
+        }
+        else { Start-Backend }
         & (Join-Path $PSScriptRoot 'scripts/start-dev.ps1') @launchArguments
     }
 }

@@ -25,11 +25,13 @@
 #include "backend.h"
 #include <gio/gio.h>
 #include <jsc/jsc.h>
+#include <errno.h>
 #include <math.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/prctl.h>
+#include <sys/random.h>
 
 enum { MAX_REPORT_LENGTH = 65536, SHUTDOWN_GRACE_SECONDS = 5, DEFAULT_READY_TIMEOUT = 60 };
 
@@ -38,6 +40,7 @@ struct Backend {
     GOutputStream *lifeline;
     GCancellable *watch;
     int port;
+    gchar *credential;
     gchar *config_error;
     BackendExited exited;
     gpointer user_data;
@@ -49,6 +52,7 @@ typedef struct {
     GDataInputStream *reader;
     GCancellable *cancellable;
     gchar *instance;
+    gchar *credential;
     guint timeout_id;
     guint timeout_seconds;
     gboolean timed_out;
@@ -89,6 +93,30 @@ guint backend_ready_timeout(void) {
 int backend_port(const Backend *backend) { return backend->port; }
 const char *backend_config_error(const Backend *backend) { return backend->config_error; }
 
+/* Hex of `count` bytes from the kernel's secure random generator. */
+static gchar *random_hex(gsize count) {
+    guint8 bytes[64];
+    g_assert(count <= sizeof bytes);
+    for (gsize filled = 0; filled < count;) {
+        ssize_t got = getrandom(bytes + filled, count - filled, 0);
+        if (got < 0 && errno != EINTR) g_error("The system's secure random generator failed: %s", g_strerror(errno));
+        if (got > 0) filled += (gsize)got;
+    }
+    GString *hex = g_string_sized_new(count * 2);
+    for (gsize index = 0; index < count; index++) g_string_append_printf(hex, "%02x", bytes[index]);
+    return g_string_free(hex, FALSE);
+}
+
+gchar *backend_page_script(const Backend *backend, const char *trusted_origin) {
+    for (const char *character = trusted_origin; *character; character++) {
+        if (!g_ascii_isalnum(*character) && !strchr(":/.-[]", *character)) return NULL;
+    }
+    return g_strdup_printf("(() => { if (location.protocol + '//' + location.host !== '%s') return; "
+                           "Object.defineProperty(window, '__ENDLESS_DESKTOP__', { value: Object.freeze("
+                           "{ apiUrl: 'http://127.0.0.1:%d', credential: '%s' }) }); })();",
+                           trusted_origin, backend->port, backend->credential);
+}
+
 /* --- ending the child --- */
 
 static gboolean force_exit(gpointer data) {
@@ -110,6 +138,7 @@ void backend_stop(Backend *backend) {
     end_process(backend->process, backend->lifeline);
     g_object_unref(backend->watch);
     g_object_unref(backend->process);
+    g_free(backend->credential);
     g_free(backend->config_error);
     g_free(backend);
 }
@@ -147,6 +176,7 @@ static void start_free(Start *start) {
     g_object_unref(start->reader);
     g_object_unref(start->cancellable);
     g_free(start->instance);
+    g_free(start->credential);
     g_free(start);
 }
 
@@ -190,6 +220,7 @@ static void report_read(GObject *source, GAsyncResult *result, gpointer data) {
             backend->lifeline = g_subprocess_get_stdin_pipe(start->process);
             backend->watch = g_cancellable_new();
             backend->port = port;
+            backend->credential = g_strdup(start->credential);
             backend->config_error = text_of(report, "configError");
             backend->exited = start->exited;
             backend->user_data = start->user_data;
@@ -240,7 +271,8 @@ void backend_start(const char *python, const char *script, const char *config_pa
 
     Start *start = g_new0(Start, 1);
     start->process = process;
-    start->instance = g_uuid_string_random();
+    start->instance = random_hex(16);
+    start->credential = random_hex(32);
     start->cancellable = g_cancellable_new();
     start->timeout_seconds = timeout_seconds;
     start->started = started;
@@ -249,7 +281,7 @@ void backend_start(const char *python, const char *script, const char *config_pa
     start->reader = g_data_input_stream_new(g_subprocess_get_stdout_pipe(process));
     g_data_input_stream_set_newline_type(start->reader, G_DATA_STREAM_NEWLINE_TYPE_LF);
 
-    gchar *handshake = g_strdup_printf("{\"instance\":\"%s\"}\n", start->instance);
+    gchar *handshake = g_strdup_printf("{\"instance\":\"%s\",\"credential\":\"%s\"}\n", start->instance, start->credential);
     g_output_stream_write_all(g_subprocess_get_stdin_pipe(process), handshake, strlen(handshake), NULL, NULL, NULL);
     g_free(handshake);
     start->timeout_id = g_timeout_add_seconds(timeout_seconds, ready_timeout, start);

@@ -6,7 +6,9 @@ import http.server
 import json
 import os
 import queue
+import secrets
 import socket
+import shutil
 import stat
 import subprocess
 import sys
@@ -14,8 +16,10 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 import urllib.request
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import patch
 
@@ -85,15 +89,66 @@ class HealthImpostor:
         self.server.server_close()
 
 
-def get_json(port: int, path: str = "/api/health") -> dict:
-    with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=10) as response:
+def get_json(port: int, path: str = "/api/health", credential: str | None = None) -> dict:
+    headers = {"X-Endless-Credential": credential} if credential else {}
+    request = urllib.request.Request(f"http://127.0.0.1:{port}{path}", headers=headers)
+    with urllib.request.urlopen(request, timeout=30) as response:
         return json.loads(response.read())
 
 
-def can_bind(port: int) -> bool:
+def status_of(port: int, path: str = "/api/health", method: str = "GET", headers: dict[str, str] | None = None) -> tuple[int, dict]:
+    """The status and lower-cased headers of a request, refused or not."""
+    request = urllib.request.Request(f"http://127.0.0.1:{port}{path}", method=method, headers=headers or {})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return response.status, {key.lower(): value for key, value in response.headers.items()}
+    except urllib.error.HTTPError as error:
+        return error.code, {key.lower(): value for key, value in error.headers.items()}
+
+
+def call(port: int, credential: str, method: str, path: str, body: object | None = None) -> object:
+    """An API request as the desktop page makes it: with the launch credential."""
+    data = None if body is None else json.dumps(body).encode()
+    request = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, method=method,
+                                     headers={"Content-Type": "application/json", "X-Endless-Credential": credential})
+    with urllib.request.urlopen(request, timeout=60) as response:
+        text = response.read()
+    return json.loads(text) if text else None
+
+
+def run_query(port: int, credential: str, database: Path) -> object:
+    """Creates a DuckDB connection, runs ``select 40 + 2`` in a session and removes both again."""
+    connection = call(port, credential, "POST", "/api/connections",
+                      {"name": "Desktop test", "type": "duckdb", "host": "localhost", "port": 0, "database": str(database)})
+    session = call(port, credential, "POST", "/api/sessions", {"connectionId": connection["id"]})
+    try:
+        return call(port, credential, "POST", f"/api/sessions/{session['sessionId']}/execute", {"sql": "select 40 + 2 as answer"})
+    finally:
+        call(port, credential, "DELETE", f"/api/sessions/{session['sessionId']}")
+        call(port, credential, "DELETE", f"/api/connections/{connection['id']}")
+
+
+def deny_writes(folder: Path) -> Callable[[], None]:
+    """Makes ``folder`` read-only for this user, like an install under Program Files or /opt; returns the undo.
+
+    On Windows the specific write rights and "delete child" are denied, as an install that grants read and execute only:
+    icacls' generic W includes SYNCHRONIZE, and an explicit DELETE deny stops Python from opening files, both unlike a
+    real install.
+    """
+    if sys.platform == "win32":
+        user = os.environ["USERNAME"] if not os.environ.get("USERDOMAIN") else f"{os.environ['USERDOMAIN']}\\{os.environ['USERNAME']}"
+        subprocess.run(["icacls", str(folder), "/deny", f"{user}:(OI)(CI)(WD,AD,WEA,WA,DC)"], check=True, capture_output=True)
+        return lambda: subprocess.run(["icacls", str(folder), "/remove:d", user], check=True, capture_output=True)
+    paths = [folder, *folder.rglob("*")]
+    for path in paths:
+        os.chmod(path, stat.S_IREAD | stat.S_IEXEC if path.is_dir() else stat.S_IREAD)
+    return lambda: [os.chmod(path, stat.S_IRWXU) for path in paths]
+
+
+def can_bind(port: int, host: str = "127.0.0.1") -> bool:
     try:
         with socket.socket() as sock:
-            sock.bind(("127.0.0.1", port))
+            sock.bind((host, port))
         return True
     except OSError:
         return False
@@ -102,15 +157,18 @@ def can_bind(port: int) -> bool:
 class Launch:
     """One launcher child, owned like a host owns it: stdin is its lifeline, stdout carries its report."""
 
-    def __init__(self, folder: Path, config: Path, *, fixture: bool = True, env: dict[str, str] | None = None) -> None:
-        arguments = [sys.executable, "-I", str(BACKEND / "desktop_backend.py"), "--config", str(config)]
+    def __init__(self, folder: Path, config: Path, *, fixture: bool = True, env: dict[str, str] | None = None,
+                 script: Path = BACKEND / "desktop_backend.py") -> None:
+        arguments = [sys.executable, "-I", str(script), "--config", str(config)]
         if fixture:
             arguments += ["--app", "desktop_app:app", "--app-dir", str(FIXTURES)]
         environment = {**os.environ, "ENDLESS_DATA_DIR": str(folder / "user data"), **(env or {})}
         self.process = subprocess.Popen(arguments, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                         cwd=folder, env=environment)
         self.instance = uuid.uuid4().hex
-        self.process.stdin.write(json.dumps({"instance": self.instance}).encode() + b"\n")
+        self.credential = secrets.token_urlsafe(32)
+        handshake = {"instance": self.instance, "credential": self.credential}
+        self.process.stdin.write(json.dumps(handshake).encode() + b"\n")
         self.process.stdin.flush()
         self._lines: queue.Queue[bytes] = queue.Queue()
         self._reader = threading.Thread(target=self._read, daemon=True)
@@ -200,7 +258,7 @@ class PortSelectionTests(LauncherTestCase):
 
         self.assertEqual(report["event"], "ready")
         self.assertEqual(report["port"], first + 3)
-        self.assertEqual(get_json(report["port"], "/api/sql/anything")["pid"], report["pid"], "the child answers on its port")
+        self.assertEqual(get_json(report["port"], "/api/sql/anything", launch.credential)["pid"], report["pid"], "the child answers on its port")
         self.assertTrue(get_json(first)["impostor"], "the unrelated service keeps its port")
         with socket.create_connection(("127.0.0.1", first + 1), timeout=5):
             pass
@@ -303,7 +361,7 @@ class ConfigTests(LauncherTestCase):
         self.assertEqual(report["event"], "ready")
         self.assertFalse(report["configSaved"])
         self.assertIn("could not be saved", report["configError"])
-        self.assertEqual(get_json(report["port"])["pid"], report["pid"])
+        self.assertEqual(get_json(report["port"], credential=launch.credential)["pid"], report["pid"])
         self.assertEqual(self.config.read_bytes(), before)
         self.assertEqual([path.name for path in self.config.parent.iterdir()], ["config.json"], "no temporary file is left")
 
@@ -323,6 +381,35 @@ class ConfigTests(LauncherTestCase):
         self.write_config({"backend": "not an object"})
         self.assertTrue(desktop_backend.save_port(self.config, 8005))
         self.assertEqual(json.loads(self.config.read_text(encoding="utf-8")), {"backend": {"port": 8005}})
+
+
+class CredentialTests(LauncherTestCase):
+    def test_requests_need_the_launch_credential(self) -> None:
+        launch = self.launch()
+        port = launch.report()["port"]
+        self.assertEqual(status_of(port)[0], 401, "no credential")
+        self.assertEqual(status_of(port, headers={"X-Endless-Credential": secrets.token_urlsafe(32)})[0], 401, "another launch's credential")
+        self.assertEqual(status_of(port, method="POST", headers={"Content-Type": "text/plain"})[0], 401,
+                         "a simple cross-site POST is refused before it reaches the API")
+        self.assertEqual(status_of(port, headers={"X-Endless-Credential": launch.credential})[0], 200)
+
+    def test_a_launch_without_a_credential_does_not_start(self) -> None:
+        arguments = [sys.executable, "-I", str(BACKEND / "desktop_backend.py"), "--config", str(self.config),
+                     "--app", "desktop_app:app", "--app-dir", str(FIXTURES)]
+        environment = {**os.environ, "ENDLESS_DATA_DIR": str(self.folder / "user data")}
+        instance = uuid.uuid4().hex
+        completed = subprocess.run(arguments, input=json.dumps({"instance": instance}).encode() + b"\n", capture_output=True,
+                                   env=environment, timeout=60, check=False)
+        report = json.loads(completed.stdout.splitlines()[0])
+        self.assertEqual((report["instance"], report["reason"]), (instance, "handshake_failed"))
+        self.assertEqual(completed.returncode, 1)
+        self.assertFalse(self.config.exists())
+
+    def test_the_guard_refuses_short_credentials(self) -> None:
+        from app.desktop_credential import CredentialGuard
+
+        with self.assertRaises(ValueError):
+            CredentialGuard(object(), "short")
 
 
 class DataDirClaimTests(unittest.TestCase):
@@ -347,10 +434,20 @@ class SecondLaunchTests(LauncherTestCase):
         self.assertEqual(report["event"], "ready")
         port = report["port"]
         self.assertEqual(port, first_port + 1)
-        self.assertEqual(get_json(port), {"status": "ok"})
+        self.assertEqual(get_json(port, credential=first.credential), {"status": "ok"})
         for path in ("/api/models", "/api/migrations", "/api/connections"):
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=30) as response:
-                self.assertEqual(response.status, 200, path)
+            self.assertEqual(status_of(port, path, headers={"X-Endless-Credential": first.credential})[0], 200, path)
+
+        packaged = {"Origin": "sqlstudio://app", "Access-Control-Request-Method": "POST",
+                    "Access-Control-Request-Headers": "content-type,x-endless-credential"}
+        status, headers = status_of(port, "/api/connections", "OPTIONS", packaged)
+        self.assertEqual((status, headers.get("access-control-allow-origin")), (200, "sqlstudio://app"), "the packaged page may call")
+        self.assertIn("x-endless-credential", headers.get("access-control-allow-headers", "").lower())
+        status, headers = status_of(port, "/api/connections", "OPTIONS", {**packaged, "Origin": "https://unrelated.example"})
+        self.assertNotIn("access-control-allow-origin", headers, "other sites may not call")
+        status, headers = status_of(port, "/api/connections", headers={"Origin": "https://appassets.example"})
+        self.assertEqual((status, headers.get("access-control-allow-origin")), (401, "https://appassets.example"),
+                         "a refusal is readable by the packaged page, so it shows an error rather than a network failure")
 
         journal = self.folder / "user data" / "migration-projects" / "executions" / f"{uuid.uuid4()}.jsonl"
         journal.parent.mkdir(parents=True, exist_ok=True)
@@ -361,12 +458,73 @@ class SecondLaunchTests(LauncherTestCase):
         self.assertEqual((refused["event"], refused["reason"]), ("error", "already_running"))
         self.assertEqual(second.process.wait(30), 1)
         self.assertEqual(len(journal.read_text(encoding="utf-8").splitlines()), 1, "the running execution is untouched")
-        self.assertEqual(get_json(port), {"status": "ok"}, "the first backend keeps serving")
+        self.assertEqual(get_json(port, credential=first.credential), {"status": "ok"}, "the first backend keeps serving")
 
         self.assertEqual(first.close(), 0)
         third = self.launch(fixture=False)
         self.assertEqual(third.report()["event"], "ready")
         self.assertIn('"interrupted"', journal.read_text(encoding="utf-8"), "only a sole owner recovers executions")
+
+
+class DefaultPortTests(LauncherTestCase):
+    """The default port, as on a first launch: 8000 answers /api/health for another program and 8001 is taken."""
+
+    def test_the_backend_moves_past_8000_and_8001(self) -> None:
+        if not all(can_bind(port) and can_bind(port, "0.0.0.0") for port in (8000, 8001, 8002)):
+            self.skipTest("ports 8000 to 8002 are not all free on this computer")
+        impostor = HealthImpostor(8000)
+        self.cleanups.append(impostor.close)
+        self.occupy(listener(8001))
+
+        launch = self.launch(fixture=False)
+        report = launch.report()
+
+        self.assertEqual((report["event"], report["port"]), ("ready", 8002))
+        self.assertEqual(json.loads(self.config.read_text(encoding="utf-8")), {"backend": {"port": 8002}})
+        self.assertIn("42", json.dumps(run_query(8002, launch.credential, self.folder / "fixture database.duckdb")), "SQL")
+        self.assertIsInstance(call(8002, launch.credential, "GET", "/api/models"), dict, "modeling")
+        self.assertIsInstance(call(8002, launch.credential, "GET", "/api/migrations"), dict, "migrations")
+        self.assertTrue(get_json(8000)["impostor"], "the program on 8000 keeps its port")
+        with socket.create_connection(("127.0.0.1", 8001), timeout=5):
+            pass
+
+
+class InstalledLayoutTests(LauncherTestCase):
+    """The installed layout in a read-only folder whose path has spaces: start-up, connector discovery, the assistant
+    helper and writes to the per-user folder all work, and nothing is written into the installation."""
+
+    def test_a_read_only_install_with_spaces_works(self) -> None:
+        install = self.folder / "Program Files" / "SQL Studio 2"
+        backend = install / "backend"
+        ignore = shutil.ignore_patterns("__pycache__", "*.pyc")
+        shutil.copytree(BACKEND / "app", backend / "app", ignore=ignore)
+        shutil.copytree(BACKEND / "plugins", backend / "plugins", ignore=ignore)
+        for file in [*BACKEND.glob("assistant_*"), BACKEND / "desktop_backend.py"]:
+            shutil.copy2(file, backend / file.name)
+        before = sorted(path.relative_to(install) for path in install.rglob("*"))
+        self.cleanups.append(deny_writes(install))
+        with self.assertRaises(PermissionError):
+            (backend / "probe.txt").write_text("", encoding="utf-8")
+
+        launch = self.launch(fixture=False, script=backend / "desktop_backend.py")
+        report = launch.report()
+
+        self.assertEqual(report["event"], "ready", report)
+        port, credential = report["port"], launch.credential
+        plugins = {plugin["id"] for plugin in call(port, credential, "GET", "/api/plugins")}
+        self.assertTrue({"duckdb", "sqlite", "postgresql", "mysql"} <= plugins, plugins)
+        self.assertIn("42", json.dumps(run_query(port, credential, self.folder / "fixture database.duckdb")))
+        self.assertTrue((self.folder / "user data" / "connection.json").is_file(), "connections are saved per user")
+
+        frame = json.dumps({"id": "installed", "op": "open",
+                            "args": {"provider": "fixture", "target": {"kind": "model", "workspace": "tab", "document": "model"}}})
+        assistant = subprocess.run([sys.executable, "-I", str(backend / "assistant_helper.py")], input=frame + "\n",
+                                   capture_output=True, text=True, encoding="utf-8", timeout=60, check=False, cwd=self.folder,
+                                   env={**os.environ, "ENDLESS_ASSISTANT_TEST_PROVIDER": "1"})
+        self.assertIn("events", json.loads(assistant.stdout.splitlines()[0]), assistant.stderr[-500:])
+
+        self.assertEqual(launch.close(), 0)
+        self.assertEqual(sorted(path.relative_to(install) for path in install.rglob("*")), before, "nothing is written into the install")
 
 
 if __name__ == "__main__":

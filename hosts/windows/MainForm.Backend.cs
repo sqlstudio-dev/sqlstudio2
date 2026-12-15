@@ -38,6 +38,8 @@ internal sealed partial class MainForm
     private Panel? _errorPanel;
     // Shows the app in the web view, once both the web view and the backend are ready.
     private Action? _showApp;
+    // The document-start script that gives the page the running backend's address and credential.
+    private string? _pageScriptId;
 
     /// <summary>Starts the owned backend; false, with the error shown in the window, when it cannot start.</summary>
     private async Task<bool> StartBackendAsync()
@@ -80,6 +82,21 @@ internal sealed partial class MainForm
         retry.Text = "Starting…";
         if (!await StartBackendAsync() || IsDisposed) return;
         RemoveErrorPanel();
+        await ShowAppAsync();
+    }
+
+    /// <summary>Shows the page. With an owned backend, the page first learns its address and credential, before any
+    /// of its scripts run; a page shown again after a restart gets the new ones.</summary>
+    private async Task ShowAppAsync()
+    {
+        var core = _webView.CoreWebView2;
+        if (_pageScriptId is not null)
+        {
+            core.RemoveScriptToExecuteOnDocumentCreated(_pageScriptId);
+            _pageScriptId = null;
+        }
+        if (_backend is not null && _trustedOrigin is not null)
+            _pageScriptId = await core.AddScriptToExecuteOnDocumentCreatedAsync(_backend.PageScript(_trustedOrigin));
         _showApp?.Invoke();
     }
 

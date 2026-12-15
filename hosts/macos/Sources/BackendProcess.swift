@@ -76,6 +76,9 @@ final class BackendProcess {
     private static let shutdownGrace: TimeInterval = 5
 
     let port: Int
+    /// This launch's credential: every API request must carry it in X-Endless-Credential. Given only to the trusted
+    /// page, never put in a URL, a log or config.json.
+    let credential: String
     /// Why the port could not be saved to config.json; the backend runs regardless.
     let configError: String?
     /// Called on the main queue when the child ends while the host still owns it.
@@ -84,10 +87,11 @@ final class BackendProcess {
     private let input: Pipe
     private var stopped = false
 
-    private init(process: Process, input: Pipe, port: Int, configError: String?) {
+    private init(process: Process, input: Pipe, port: Int, credential: String, configError: String?) {
         self.process = process
         self.input = input
         self.port = port
+        self.credential = credential
         self.configError = configError
     }
 
@@ -109,7 +113,8 @@ final class BackendProcess {
             return
         }
 
-        let instance = randomIdentifier()
+        let instance = randomIdentifier(bytes: 16)
+        let credential = randomIdentifier(bytes: 32)
         var finished = false
         func finish(_ result: Result<BackendProcess, BackendStartError>) {
             guard !finished else { return }
@@ -121,7 +126,7 @@ final class BackendProcess {
             finish(.failure(BackendStartError(reason: "timeout", message: "The backend did not become ready within \(Int(timeout)) seconds.")))
         }
         DispatchQueue.global().async {
-            try? input.fileHandleForWriting.write(contentsOf: Data("{\"instance\":\"\(instance)\"}\n".utf8))
+            try? input.fileHandleForWriting.write(contentsOf: Data("{\"instance\":\"\(instance)\",\"credential\":\"\(credential)\"}\n".utf8))
             let reader = output.fileHandleForReading
             var line = Data()
             while line.count <= maxReportLength && line.last != 10 {
@@ -141,7 +146,8 @@ final class BackendProcess {
                 case .failure(let error):
                     finish(.failure(error))
                 case .success(let report):
-                    let backend = BackendProcess(process: process, input: input, port: report.port, configError: report.configError)
+                    let backend = BackendProcess(process: process, input: input, port: report.port, credential: credential,
+                                                 configError: report.configError)
                     process.terminationHandler = { [weak backend] _ in
                         DispatchQueue.main.async {
                             guard let backend, !backend.stopped else { return }
@@ -190,11 +196,22 @@ final class BackendProcess {
         if process.isRunning { kill(process.processIdentifier, SIGKILL) }
     }
 
-    private static func randomIdentifier() -> String {
-        var bytes = [UInt8](repeating: 0, count: 16)
-        if SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) != errSecSuccess {
-            return UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+    /// Hex of `count` bytes from the system's secure random generator.
+    private static func randomIdentifier(bytes count: Int) -> String {
+        var bytes = [UInt8](repeating: 0, count: count)
+        guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else {
+            fatalError("The system's secure random generator failed.")
         }
         return bytes.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// The script run at the start of every document: on the trusted page only, it defines window.__ENDLESS_DESKTOP__
+    /// with this backend's address and credential (web/src/api/apiRuntime.ts), read-only. The check uses protocol and
+    /// host rather than location.origin, which WebKit may report as "null" for the app's URL scheme.
+    func pageScript(trustedOrigin: String) -> String {
+        let origin = String(decoding: try! JSONEncoder().encode(trustedOrigin), as: UTF8.self)
+        return "(() => { if (location.protocol + '//' + location.host !== \(origin)) return; "
+            + "Object.defineProperty(window, '__ENDLESS_DESKTOP__', { value: Object.freeze("
+            + "{ apiUrl: 'http://127.0.0.1:\(port)', credential: '\(credential)' }) }); })();"
     }
 }

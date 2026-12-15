@@ -44,8 +44,9 @@ internal static class Program
         AssistantTests().GetAwaiter().GetResult();
         BundledRuntimeTests();
         BackendTests.Run(Check).GetAwaiter().GetResult();
+        DesktopTests.Run(Check).GetAwaiter().GetResult();
         if (_failures > 0) return 1;
-        Console.WriteLine("PASS: window geometry, workspace.json, isolated assistant pipes, the bundled runtime and the owned backend.");
+        Console.WriteLine("PASS: window geometry, workspace.json, isolated assistant pipes, the bundled runtime, the owned backend and the desktop app.");
         return 0;
     }
 
