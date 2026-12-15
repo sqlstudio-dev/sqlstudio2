@@ -153,6 +153,17 @@ internal static class Program
             Check(store.Load().Count == 0, "A workspace that is not an object reads as empty.");
             Check(store.Save("mainWindow", geometry.ToJson("DISPLAY1")) && WindowGeometry.Parse(store.Load()["mainWindow"]) == geometry,
                 "A damaged workspace is replaced on the next save.");
+
+            // Earlier builds kept workspace.json in EndlessControl: read until the new file exists, never written.
+            var previous = Path.Combine(folder, "EndlessControl", "workspace.json");
+            Directory.CreateDirectory(Path.GetDirectoryName(previous)!);
+            File.WriteAllText(previous, "{\"mainWindow\":" + geometry.ToJson("DISPLAY1").ToJsonString() + "}");
+            var moved = new WorkspaceStore(Path.Combine(folder, "SQLStudio2", "workspace.json"), previous);
+            Check(WindowGeometry.Parse(moved.Load()["mainWindow"]) == geometry, "The window place of earlier builds is kept.");
+            Check(moved.Save("other", new JsonObject { ["kept"] = true }) && moved.Load()["mainWindow"] is not null && File.Exists(moved.FilePath),
+                "The first save writes the new file with the earlier sections.");
+            File.WriteAllText(previous, "{}");
+            Check(moved.Load()["mainWindow"] is not null, "Once the new file exists, the earlier one is not read.");
         }
         finally
         {

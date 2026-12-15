@@ -25,7 +25,8 @@
 Writable state (connection profiles, modeling recents and recovery copies, migration projects) lives in a per-user
 folder, never beside the code: an installed app's folder is read-only and shared by every user of the computer.
 
-Older versions wrote that state into the ``backend`` folder. :func:`migrate_legacy_state` copies it into the per-user
+Older versions wrote that state into the ``backend`` folder, and earlier builds named the per-user folder
+``EndlessControl`` (``endless-control`` on Linux). :func:`migrate_legacy_state` copies such state into the per-user
 folder once. It never deletes or changes the originals, and it never replaces a file that already exists in the
 per-user folder, since that file is the newer one.
 """
@@ -48,26 +49,55 @@ LEGACY_ITEMS = ("connection.json", "modeling.json", "model-recovery", "migration
 #: Written into the per-user folder once older state was looked at, so it is copied only once: a project deleted
 #: later must not come back from the old folder.
 MIGRATION_MARKER = "legacy-migration.json"
+#: The same, for the per-user folder of earlier builds.
+PREVIOUS_FOLDER_MARKER = "previous-folder-migration.json"
+
+
+def _folder_name(platform: str, previous: bool = False) -> str:
+    if platform in ("win32", "darwin"):
+        return "EndlessControl" if previous else "SQLStudio2"
+    return "endless-control" if previous else "sqlstudio2"
+
+
+def _xdg(environ: Mapping[str, str], variable: str, fallback: Path) -> Path:
+    # XDG requires an absolute path; a relative one is ignored.
+    value = environ.get(variable)
+    return Path(value) if value and PurePosixPath(value).is_absolute() else fallback
+
+
+def _data_base(environ: Mapping[str, str], platform: str, home: Path) -> Path:
+    if platform == "win32":
+        appdata = environ.get("APPDATA")
+        return Path(appdata) if appdata else home / "AppData" / "Roaming"
+    if platform == "darwin":
+        return home / "Library" / "Application Support"
+    return _xdg(environ, "XDG_DATA_HOME", home / ".local" / "share")
 
 
 def user_data_dir(environ: Mapping[str, str] = os.environ, platform: str = sys.platform, home: Path | None = None) -> Path:
-    """The per-user state folder: ``ENDLESS_DATA_DIR`` when set, otherwise the platform's application data folder.
+    """The per-user state folder: ``ENDLESS_DATA_DIR`` when set, otherwise ``SQLStudio2`` in the platform's application
+    data folder (``sqlstudio2`` in ``$XDG_DATA_HOME`` on Linux).
 
-    The Windows and macOS folders are the ones that hold the desktop host's ``workspace.json``.
+    The Windows and macOS folders are the ones that hold the desktop host's ``workspace.json`` and ``config.json``.
     """
     override = environ.get("ENDLESS_DATA_DIR")
     if override:
         return Path(override)
+    return _data_base(environ, platform, home or Path.home()) / _folder_name(platform)
+
+
+def previous_user_data_dir(environ: Mapping[str, str] = os.environ, platform: str = sys.platform, home: Path | None = None) -> Path:
+    """Where earlier builds kept the per-user state: ``EndlessControl`` (``endless-control`` on Linux)."""
+    return _data_base(environ, platform, home or Path.home()) / _folder_name(platform, previous=True)
+
+
+def previous_config_dir(environ: Mapping[str, str] = os.environ, platform: str = sys.platform, home: Path | None = None) -> Path:
+    """Where earlier builds kept the host's ``config.json``: the previous data folder, or on Linux
+    ``$XDG_CONFIG_HOME/endless-control``."""
     home = home or Path.home()
-    if platform == "win32":
-        appdata = environ.get("APPDATA")
-        return (Path(appdata) if appdata else home / "AppData" / "Roaming") / "EndlessControl"
-    if platform == "darwin":
-        return home / "Library" / "Application Support" / "EndlessControl"
-    data_home = environ.get("XDG_DATA_HOME")
-    # XDG requires an absolute path; a relative one is ignored.
-    base = Path(data_home) if data_home and PurePosixPath(data_home).is_absolute() else home / ".local" / "share"
-    return base / "endless-control"
+    if platform in ("win32", "darwin"):
+        return previous_user_data_dir(environ, platform, home)
+    return _xdg(environ, "XDG_CONFIG_HOME", home / ".config") / _folder_name(platform, previous=True)
 
 
 #: Locked for the life of the backend process that uses the per-user folder.
@@ -132,7 +162,7 @@ class MigrationReport:
     skipped: bool = False
 
 
-def _copy_new_file(source: Path, destination: Path) -> bool:
+def copy_new_file(source: Path, destination: Path) -> bool:
     """Copies ``source`` to ``destination`` unless that exists. A crash never leaves a partial file at ``destination``."""
     destination.parent.mkdir(parents=True, exist_ok=True)
     handle, temporary = tempfile.mkstemp(prefix=destination.name + ".", suffix=".migrating", dir=destination.parent)
@@ -161,7 +191,8 @@ def _files(item: Path) -> Iterable[Path]:
         yield from sorted(path for path in item.rglob("*") if path.is_file() and not path.name.endswith((".tmp", ".migrating")))
 
 
-def migrate_legacy_state(source: Path, destination: Path, names: Iterable[str] = LEGACY_ITEMS) -> MigrationReport:
+def migrate_legacy_state(source: Path, destination: Path, names: Iterable[str] = LEGACY_ITEMS,
+                         marker_name: str = MIGRATION_MARKER) -> MigrationReport:
     """Copies older state from ``source`` into ``destination`` once, file by file.
 
     Files that already exist in ``destination`` are kept. Folders are merged: their missing files are copied. After a
@@ -169,7 +200,7 @@ def migrate_legacy_state(source: Path, destination: Path, names: Iterable[str] =
     """
     report = MigrationReport()
     names = [name for name in names if (source / name).exists()]
-    marker = destination / MIGRATION_MARKER
+    marker = destination / marker_name
     try:
         same_folder = source.resolve() == destination.resolve()
     except OSError:
@@ -182,7 +213,7 @@ def migrate_legacy_state(source: Path, destination: Path, names: Iterable[str] =
         for path in _files(source / name):
             relative = path.relative_to(source)
             try:
-                copied = _copy_new_file(path, destination / relative)
+                copied = copy_new_file(path, destination / relative)
             except OSError as error:
                 log.warning("Could not copy %s into %s: %s", path, destination, error)
                 report.failed.append(relative.as_posix())

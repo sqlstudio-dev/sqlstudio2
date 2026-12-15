@@ -29,20 +29,30 @@ from unittest.mock import patch
 from app.database.connection_store import default_connections_file
 from app.migration.projects import default_projects_dir
 from app.modeling.model_library import default_state_file
-from app.user_data import MIGRATION_MARKER, migrate_legacy_state, user_data_dir
+from app.user_data import (MIGRATION_MARKER, PREVIOUS_FOLDER_MARKER, migrate_legacy_state, previous_config_dir,
+                           previous_user_data_dir, user_data_dir)
 
 
 class UserDataDirTests(unittest.TestCase):
     def test_platform_folders(self) -> None:
         home = Path("/home/ada")
-        self.assertEqual(user_data_dir({"APPDATA": r"C:\Users\ada\AppData\Roaming"}, "win32", home),
-                         Path(r"C:\Users\ada\AppData\Roaming") / "EndlessControl")
-        self.assertEqual(user_data_dir({}, "darwin", home), home / "Library" / "Application Support" / "EndlessControl")
-        self.assertEqual(user_data_dir({}, "linux", home), home / ".local" / "share" / "endless-control")
-        self.assertEqual(user_data_dir({"XDG_DATA_HOME": "/data"}, "linux", home), Path("/data") / "endless-control")
-        self.assertEqual(user_data_dir({"XDG_DATA_HOME": "relative"}, "linux", home), home / ".local" / "share" / "endless-control",
+        self.assertEqual(user_data_dir({"APPDATA": "C:/Users/ada/AppData/Roaming"}, "win32", home),
+                         Path("C:/Users/ada/AppData/Roaming") / "SQLStudio2")
+        self.assertEqual(user_data_dir({}, "darwin", home), home / "Library" / "Application Support" / "SQLStudio2")
+        self.assertEqual(user_data_dir({}, "linux", home), home / ".local" / "share" / "sqlstudio2")
+        self.assertEqual(user_data_dir({"XDG_DATA_HOME": "/data"}, "linux", home), Path("/data") / "sqlstudio2")
+        self.assertEqual(user_data_dir({"XDG_DATA_HOME": "relative"}, "linux", home), home / ".local" / "share" / "sqlstudio2",
                          "A relative XDG_DATA_HOME is ignored, as the XDG specification requires.")
         self.assertEqual(user_data_dir({"ENDLESS_DATA_DIR": "/elsewhere", "APPDATA": "C:/x"}, "win32", home), Path("/elsewhere"))
+
+    def test_folders_of_earlier_builds(self) -> None:
+        home = Path("/home/ada")
+        self.assertEqual(previous_user_data_dir({"APPDATA": "C:/Roaming"}, "win32", home), Path("C:/Roaming") / "EndlessControl")
+        self.assertEqual(previous_user_data_dir({}, "darwin", home), home / "Library" / "Application Support" / "EndlessControl")
+        self.assertEqual(previous_user_data_dir({"ENDLESS_DATA_DIR": "/x"}, "linux", home), home / ".local" / "share" / "endless-control")
+        self.assertEqual(previous_config_dir({}, "darwin", home), home / "Library" / "Application Support" / "EndlessControl")
+        self.assertEqual(previous_config_dir({}, "linux", home), home / ".config" / "endless-control")
+        self.assertEqual(previous_config_dir({"XDG_CONFIG_HOME": "/cfg"}, "linux", home), Path("/cfg") / "endless-control")
 
     def test_defaults_follow_the_data_folder_and_overrides_win(self) -> None:
         with patch.dict("os.environ", {"ENDLESS_DATA_DIR": "/state"}) as environ:
@@ -145,6 +155,34 @@ class LegacyMigrationTests(unittest.TestCase):
         report = migrate_legacy_state(self.legacy, self.data)
         self.assertEqual((report.copied, report.kept), (["modeling.json"], ["connection.json"]))
         self.assertTrue((self.data / MIGRATION_MARKER).exists())
+
+
+
+class PreviousFolderTests(unittest.TestCase):
+    """State of builds that named the per-user folder EndlessControl moves into SQLStudio2, as app.main does it."""
+
+    def test_state_and_marker_come_over_once_and_newer_files_stay(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="endless previous ") as temp:
+            previous, current = Path(temp) / "EndlessControl", Path(temp) / "SQLStudio2"
+            for name, text in (("connection.json", "old connections"), ("migration-projects/a.json", "{}"),
+                               (MIGRATION_MARKER, "{}"), ("backend.lock", ""), ("logs/backend.log", "old log")):
+                (previous / name).parent.mkdir(parents=True, exist_ok=True)
+                (previous / name).write_text(text, encoding="utf-8")
+            (current / "modeling.json").parent.mkdir(parents=True)
+            (current / "modeling.json").write_text("newer", encoding="utf-8")
+            (previous / "modeling.json").write_text("older", encoding="utf-8")
+
+            names = ["connection.json", "modeling.json", "model-recovery", "migration-projects", MIGRATION_MARKER]
+            report = migrate_legacy_state(previous, current, names, PREVIOUS_FOLDER_MARKER)
+
+            self.assertEqual(sorted(report.copied), ["connection.json", MIGRATION_MARKER, "migration-projects/a.json"])
+            self.assertEqual((current / "modeling.json").read_text(encoding="utf-8"), "newer")
+            self.assertFalse((current / "backend.lock").exists() or (current / "logs").exists(), "only state comes over")
+            self.assertTrue((current / PREVIOUS_FOLDER_MARKER).is_file())
+            self.assertTrue((previous / "connection.json").is_file(), "the earlier folder is left as it was")
+            (current / "connection.json").unlink()
+            self.assertTrue(migrate_legacy_state(previous, current, names, PREVIOUS_FOLDER_MARKER).skipped, "once only")
+            self.assertTrue(migrate_legacy_state(Path(temp) / "backend", current).skipped is True)
 
 
 if __name__ == "__main__":

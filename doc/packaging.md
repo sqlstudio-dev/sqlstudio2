@@ -4,7 +4,8 @@
 the native host, the React bundle, the FastAPI backend with its connector plugins and assistant helpers, and a private
 CPython runtime with the backend's dependencies. Users do not need Python, Node.js or a .NET runtime.
 
-Packages are built and tested on their target platform. Nothing is cross-compiled.
+Packages are built and tested on their target platform. Nothing is cross-compiled. Before a release ships, each
+artifact goes through [release acceptance](release-acceptance.md), which also records the results so far.
 
 | Target | Artifact (in `build/release/`) | Built with | Baseline |
 | --- | --- | --- | --- |
@@ -77,9 +78,9 @@ anyway.
 
   | OS | `config.json` |
   | --- | --- |
-  | Windows | `%APPDATA%\EndlessControl\config.json` |
-  | macOS | `~/Library/Application Support/EndlessControl/config.json` |
-  | Linux | `$XDG_CONFIG_HOME/endless-control/config.json` |
+  | Windows | `%APPDATA%\SQLStudio2\config.json` |
+  | macOS | `~/Library/Application Support/SQLStudio2/config.json` |
+  | Linux | `$XDG_CONFIG_HOME/sqlstudio2/config.json` |
 
   The child binds `127.0.0.1` itself and keeps that socket for Uvicorn. When the port is in use, it tries the next one,
   up to 65535. Any other bind error ends start-up. On Windows the socket is exclusive, and a port with a listener on
@@ -175,28 +176,35 @@ The backend never writes into the installation. Connection profiles (`connection
 
 | OS | Folder |
 | --- | --- |
-| Windows | `%APPDATA%\EndlessControl` (beside the host's `workspace.json`) |
-| macOS | `~/Library/Application Support/EndlessControl` (beside `workspace.json`) |
-| Linux | `$XDG_DATA_HOME/endless-control`, default `~/.local/share/endless-control` |
+| Windows | `%APPDATA%\SQLStudio2` (beside the host's `workspace.json`) |
+| macOS | `~/Library/Application Support/SQLStudio2` (beside `workspace.json`) |
+| Linux | `$XDG_DATA_HOME/sqlstudio2`, default `~/.local/share/sqlstudio2` |
 
 On Windows the host and the backend both read `%APPDATA%` from the environment, so they always agree on the folder.
-The WebView2 profile, which holds the page's storage, is in `%LOCALAPPDATA%\EndlessControl\WebView2`, never beside the
+The WebView2 profile, which holds the page's storage, is in `%LOCALAPPDATA%\SQLStudio2\WebView2`, never beside the
 installed executable. `ENDLESS_DATA_DIR` moves the whole folder. `ENDLESS_CONNECTIONS_FILE`, `ENDLESS_MODELING_FILE` and
 `ENDLESS_MIGRATIONS_DIR` still move single items. Model files stay in `Documents/Endless Models`
 (`ENDLESS_MODELS_DIR`).
 
 ### Migrating earlier state
 
-Earlier versions kept this state in `backend/`. On start, the backend copies it into the per-user folder
-(`app/user_data.py`):
+Earlier versions kept this state in `backend/`, and earlier builds named the per-user folders `EndlessControl`
+(`endless-control` on Linux). On start, the backend copies state from both into the per-user folder
+(`app/user_data.py`): first from the earlier per-user folder, then from `backend/`.
 
-- The originals in `backend/` are never changed or deleted.
+- The originals are never changed or deleted.
 - A file that already exists in the per-user folder is kept, because it is the newer one. Folders are merged file by
   file. Each copy is written to a temporary name and then linked into place, so a crash never leaves half a file.
 - `legacy-migration.json` in the per-user folder records what was copied and what was kept. Once it exists, nothing
   is copied again, so a project deleted later does not come back. If any copy fails, no marker is written and the
   copy is retried on the next start.
-- Items moved by an item override are not migrated.
+- Items moved by an item override are not migrated. With `ENDLESS_DATA_DIR`, the earlier per-user folder is not
+  read.
+- `previous-folder-migration.json` records the copy from the earlier per-user folder. Its `legacy-migration.json`
+  comes along, so state it already took from `backend/` is not copied again.
+- The launcher copies the earlier `config.json` (`$XDG_CONFIG_HOME/endless-control` on Linux) when there is none yet,
+  so the saved port and other settings carry over. The hosts read the earlier `workspace.json` until they write the
+  new one.
 
 ## Connectors and external prerequisites
 

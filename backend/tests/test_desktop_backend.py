@@ -365,6 +365,17 @@ class ConfigTests(LauncherTestCase):
         self.assertEqual(self.config.read_bytes(), before)
         self.assertEqual([path.name for path in self.config.parent.iterdir()], ["config.json"], "no temporary file is left")
 
+    def test_config_of_earlier_builds_is_adopted_once(self) -> None:
+        previous = self.folder / "EndlessControl"
+        previous.mkdir()
+        (previous / "config.json").write_text('{"backend": {"port": 8123}, "kept": true}', encoding="utf-8")
+        self.assertTrue(desktop_backend.adopt_previous_config(self.config, previous))
+        self.assertEqual(desktop_backend.configured_port(self.config), 8123)
+        self.write_config({"backend": {"port": 9000}})
+        self.assertFalse(desktop_backend.adopt_previous_config(self.config, previous), "a newer config.json is kept")
+        self.assertEqual(desktop_backend.configured_port(self.config), 9000)
+        self.assertFalse(desktop_backend.adopt_previous_config(self.folder / "other.json", self.folder / "missing"))
+
     def test_damaged_config_is_never_overwritten(self) -> None:
         self.config.parent.mkdir(parents=True)
         self.config.write_text("{ not json", encoding="utf-8")

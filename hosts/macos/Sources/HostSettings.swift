@@ -25,7 +25,8 @@
 import AppKit
 
 /// Settings in the host: the main window's place and size, kept in
-/// ~/Library/Application Support/EndlessControl/workspace.json. Other sections of the file are kept when one is written.
+/// ~/Library/Application Support/SQLStudio2/workspace.json. Other sections of the file are kept when one is written.
+/// Until it exists, the file of earlier builds (Application Support/EndlessControl) is read; that one is never written.
 final class HostSettings: NSObject, NSWindowDelegate {
     static let defaultSize = NSSize(width: 1120, height: 760)
     static let surface = NSColor(srgbRed: 0x1e / 255, green: 0x1e / 255, blue: 0x1e / 255, alpha: 1)
@@ -36,15 +37,16 @@ final class HostSettings: NSObject, NSWindowDelegate {
     private static let maxFileSize = 1024 * 1024
 
     private let fileURL: URL?
+    private let previousURL: URL?
     private weak var window: NSWindow?
     private var saveTimer: Timer?
     private var normalFrame: NSRect?
     private var restored = false
 
     override init() {
-        fileURL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
-            .appendingPathComponent("EndlessControl", isDirectory: true)
-            .appendingPathComponent("workspace.json")
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+        fileURL = support?.appendingPathComponent("SQLStudio2", isDirectory: true).appendingPathComponent("workspace.json")
+        previousURL = support?.appendingPathComponent("EndlessControl", isDirectory: true).appendingPathComponent("workspace.json")
         super.init()
     }
 
@@ -75,7 +77,8 @@ final class HostSettings: NSObject, NSWindowDelegate {
     // --- workspace.json: a missing or damaged file reads as empty ---
 
     private func load() -> [String: Any] {
-        guard let url = fileURL,
+        let current = fileURL.flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0 : nil }
+        guard let url = current ?? previousURL,
               let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, size <= HostSettings.maxFileSize,
               let data = try? Data(contentsOf: url),
               let value = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return [:] }

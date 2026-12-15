@@ -428,7 +428,7 @@ static void activate(GtkApplication *application, gpointer user_data) {
     if (backend_script_path) {
         backend_python = host_python(web_root);
         /* The per-user config.json beside workspace.json; the backend reads and saves backend.port there. */
-        backend_config = g_build_filename(g_get_user_config_dir(), "endless-control", "config.json", NULL);
+        backend_config = g_build_filename(g_get_user_config_dir(), "sqlstudio2", "config.json", NULL);
         start_backend();
     } else {
         show_app();

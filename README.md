@@ -172,9 +172,10 @@ All three hosts behave the same way:
 
 - **Trusted page only.** The web view shows the packaged app, or the development server named by `ENDLESS_CONTROL_WEB_URL`, which must be an HTTP(S) URL on this computer (`localhost`, `127.0.0.1` or `::1`). Navigation to any other page is blocked; `https` links and links that would open a new window go to the system browser.
 - **Remembered window.** The main window's place, size and maximized/full-screen state are saved to the `mainWindow` section of `workspace.json` and restored on the next launch. A window saved on a display that is no longer connected moves onto a remaining one. Linux keeps only size and state, because GTK 4 does not let applications position windows.
-  - Windows: `%APPDATA%\EndlessControl\workspace.json`
-  - macOS: `~/Library/Application Support/EndlessControl/workspace.json`
-  - Linux: `$XDG_CONFIG_HOME/endless-control/workspace.json` (usually `~/.config`)
+  - Windows: `%APPDATA%\SQLStudio2\workspace.json`
+  - macOS: `~/Library/Application Support/SQLStudio2/workspace.json`
+  - Linux: `$XDG_CONFIG_HOME/sqlstudio2/workspace.json` (usually `~/.config`)
+  - Earlier builds used `EndlessControl` (`endless-control` on Linux); that file is read until the new one exists.
 - **Dark chrome.** The title bar and the web view background match the app's dark theme, so the window does not flash white while it loads.
 
 ## Development

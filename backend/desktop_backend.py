@@ -132,6 +132,24 @@ def configured_port(path: Path) -> int:
     return port
 
 
+def adopt_previous_config(path: Path, previous: Path) -> bool:
+    """Copies config.json of the per-user folder of earlier builds (``previous``) to ``path`` when ``path`` does not
+    exist yet, so the saved port and other settings carry over. Never replaces a file; a failure only logs."""
+    from app.user_data import copy_new_file
+
+    source = previous / "config.json"
+    if path.exists() or not source.is_file():
+        return False
+    try:
+        copied = copy_new_file(source, path)
+    except OSError as error:
+        log.warning("Could not copy %s to %s: %s", source, path, error)
+        return False
+    if copied:
+        log.info("Copied %s from the earlier per-user folder", path.name)
+    return copied
+
+
 def save_port(path: Path, port: int) -> bool:
     """Writes ``backend.port`` and keeps every other field. False when the file already held that port.
 
@@ -330,7 +348,7 @@ def run(arguments: argparse.Namespace, reporter: Reporter, log_path: Path | None
     import uvicorn
 
     from app.desktop_credential import CREDENTIAL, require_credential
-    from app.user_data import DataDirInUse
+    from app.user_data import DataDirInUse, previous_config_dir
 
     def fail(reason: str, message: str) -> int:
         log.error("Start-up failed (%s): %s", reason, message)
@@ -355,6 +373,8 @@ def run(arguments: argparse.Namespace, reporter: Reporter, log_path: Path | None
         if not isinstance(credential, str) or not CREDENTIAL.fullmatch(credential):
             raise StartupError("handshake_failed", "The host did not give this launch a credential on stdin.")
         watch_lifeline(stop, stdin)
+        if not os.environ.get("ENDLESS_DATA_DIR"):
+            adopt_previous_config(config_path, previous_config_dir())
         sock = bind_first_free(configured_port(config_path))
         port = sock.getsockname()[1]
         log.info("Bound %s:%d", HOST, port)

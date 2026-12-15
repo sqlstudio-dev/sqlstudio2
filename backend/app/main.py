@@ -41,19 +41,28 @@ from app.migration.jobs import JobRunner
 from app.migration.projects import ProjectStore, default_projects_dir
 from app.modeling.model_library import ModelLibrary, default_models_dir, default_state_file
 from app.plugins.loader import load_plugins
-from app.user_data import LEGACY_ITEMS, claim_data_dir, legacy_data_dir, migrate_legacy_state, user_data_dir
+from app.user_data import (LEGACY_ITEMS, MIGRATION_MARKER, PREVIOUS_FOLDER_MARKER, claim_data_dir, legacy_data_dir,
+                           migrate_legacy_state, previous_user_data_dir, user_data_dir)
 
 log = logging.getLogger("endless.startup")
 
 
 def migrate_earlier_state() -> None:
-    """Copies state an earlier version kept in backend/ into the per-user folder, except items moved by an override."""
+    """Copies state earlier versions kept elsewhere into the per-user folder, except items moved by an override: first
+    from the per-user folder of earlier builds (EndlessControl) unless ENDLESS_DATA_DIR names the folder, then from
+    backend/. Neither replaces a file the per-user folder already has."""
     overrides = {"connection.json": "ENDLESS_CONNECTIONS_FILE", "modeling.json": "ENDLESS_MODELING_FILE",
                  "model-recovery": "ENDLESS_MODELING_FILE", "migration-projects": "ENDLESS_MIGRATIONS_DIR"}
     names = [name for name in LEGACY_ITEMS if not os.getenv(overrides[name])]
-    report = migrate_legacy_state(legacy_data_dir(), user_data_dir(), names)
-    if report.failed:
-        log.error("Could not copy %d file(s) of earlier state into %s; retrying on the next start", len(report.failed), user_data_dir())
+    destination = user_data_dir()
+    reports = []
+    if not os.getenv("ENDLESS_DATA_DIR"):
+        # The earlier folder's own marker comes along, so state it already took from backend/ is not copied again.
+        reports.append(migrate_legacy_state(previous_user_data_dir(), destination, [*names, MIGRATION_MARKER], PREVIOUS_FOLDER_MARKER))
+    reports.append(migrate_legacy_state(legacy_data_dir(), destination, names))
+    failed = sum(len(report.failed) for report in reports)
+    if failed:
+        log.error("Could not copy %d file(s) of earlier state into %s; retrying on the next start", failed, destination)
 
 
 # Before anything reads or writes per-user state: a second backend would mark this one's running migration executions

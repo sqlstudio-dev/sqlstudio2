@@ -376,7 +376,7 @@ internal static partial class DesktopTests
     {
         internal string AppData { get; } = Path.Combine(folder, "Roaming");
         internal string LocalAppData { get; } = Path.Combine(folder, "Local");
-        internal string Roaming => Path.Combine(AppData, "EndlessControl");
+        internal string Roaming => Path.Combine(AppData, "SQLStudio2");
         internal string Config => Path.Combine(Roaming, "config.json");
         internal string FixtureDatabase => Path.Combine(folder, "fixture database.duckdb");
 

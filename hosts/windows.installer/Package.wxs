@@ -24,7 +24,7 @@ along with this program; if not, write to the Free Software Foundation, Inc.,
 
 <!--
 Installs the staged application (host, web/dist, backend, runtime) read-only into Program Files, with a Start menu
-shortcut. Per-user state is never written here; it lives in %APPDATA%\EndlessControl.
+shortcut. Per-user state is never written here; it lives in %APPDATA%\SQLStudio2.
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package Name="SQLStudio2" Manufacturer="dev4fun" Version="$(ProductVersion)"
@@ -42,13 +42,15 @@ shortcut. Per-user state is never written here; it lives in %APPDATA%\EndlessCon
     <Feature Id="Application" Title="SQLStudio2">
       <Files Directory="INSTALLFOLDER" Include="$(StageDir)\**" />
 
+      <!-- Windows Installer treats the Start menu as per-user data, so the shortcut's key path is a per-user registry
+           value (ICE38, ICE43 and ICE57), as in the WiX shortcut guidance. -->
       <Component Id="StartMenuShortcut" Directory="ProgramMenuFolder">
         <!-- The same application id the host sets on its process, so pinned and running windows group together. -->
         <Shortcut Id="AppShortcut" Name="SQLStudio2" Description="SQL notebook and database console"
                   Target="[INSTALLFOLDER]WindowsHost.exe" WorkingDirectory="INSTALLFOLDER" Icon="AppIcon">
           <ShortcutProperty Key="System.AppUserModel.ID" Value="com.endlesscontrol.desktop" />
         </Shortcut>
-        <RegistryValue Root="HKLM" Key="Software\dev4fun\SQLStudio2" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
+        <RegistryValue Root="HKCU" Key="Software\dev4fun\SQLStudio2" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
       </Component>
     </Feature>
   </Package>

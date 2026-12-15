@@ -33,12 +33,16 @@ namespace EndlessControl.Windows;
 /// </summary>
 internal static class UserFolders
 {
-    /// <summary>%APPDATA%\EndlessControl: workspace.json, config.json and the backend's per-user data.</summary>
-    internal static string Roaming => Path.Combine(Resolve("APPDATA", Environment.SpecialFolder.ApplicationData), "EndlessControl");
+    /// <summary>%APPDATA%\SQLStudio2: workspace.json, config.json and the backend's per-user data.</summary>
+    internal static string Roaming => Path.Combine(Resolve("APPDATA", Environment.SpecialFolder.ApplicationData), "SQLStudio2");
 
-    /// <summary>%LOCALAPPDATA%\EndlessControl: the WebView2 profile (page storage and caches). Never the install folder,
+    /// <summary>%APPDATA%\EndlessControl, the per-user folder of earlier builds. Read, never written: the backend copies
+    /// its state over once (backend/app/user_data.py), and workspace.json is read from it until the new one exists.</summary>
+    internal static string PreviousRoaming => Path.Combine(Resolve("APPDATA", Environment.SpecialFolder.ApplicationData), "EndlessControl");
+
+    /// <summary>%LOCALAPPDATA%\SQLStudio2: the WebView2 profile (page storage and caches). Never the install folder,
     /// which is read-only under Program Files.</summary>
-    internal static string Local => Path.Combine(Resolve("LOCALAPPDATA", Environment.SpecialFolder.LocalApplicationData), "EndlessControl");
+    internal static string Local => Path.Combine(Resolve("LOCALAPPDATA", Environment.SpecialFolder.LocalApplicationData), "SQLStudio2");
 
     /// <summary>One running app per per-user data folder: the name of its single-instance claim.</summary>
     internal static string InstanceName(string roaming) =>
