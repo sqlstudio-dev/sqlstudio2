@@ -19,7 +19,7 @@ automated tests are described in [packaging.md](packaging.md).
 | --- | --- |
 | `pwsh ./build.ps1 -Target Package -AcceptWixEula` | MSI built; the package smoke test passed on the staged files |
 | Package smoke test against the installed copy in `C:\Program Files\SQLStudio2` | passed |
-| Backend tests (`backend/tests`) | launcher, credential, per-user state and migration tests pass. 17 modules fail to import because Starlette's test client wants `httpx2` (pre-existing, unrelated) |
+| Backend tests (`backend/tests`) | launcher, credential, per-user state and migration tests passed. 17 modules did not import because this `backend/.venv` lacked the development requirements; with them (`httpx2`), all 318 tests pass (21 skipped: opt-in live databases, signed-in assistant profiles and POSIX-only tests) |
 | Windows host tests, including the desktop app end to end (`hosts/windows.tests`) | passed |
 | Web tests, type check, build (`web`) | passed (run from a `D:\` working directory; see packaging.md) |
 
@@ -57,7 +57,7 @@ connections to real servers.
 | `pwsh ./build.ps1 -Target Lock` | `backend/packaging/linux-x64.lock.txt` generated (58 packages, CPython 3.14.10) |
 | `pwsh ./build.ps1 -Target Package` | .deb built with no compiler warnings; the package smoke test passed on the staged files |
 | Linux host tests (`meson test`) | passed |
-| Backend tests (`backend/tests`) | launcher and per-user state tests pass, also with ports 8000 and 8001 in TIME_WAIT. The same 17 modules fail to import because of `httpx2` |
+| Backend tests (`backend/tests`) | all 318 pass (19 skipped: opt-in live databases and signed-in assistant profiles), the launcher tests also with ports 8000 and 8001 in TIME_WAIT |
 
 ## Manual results: Linux, WSL
 

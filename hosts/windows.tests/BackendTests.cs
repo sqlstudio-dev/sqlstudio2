@@ -218,20 +218,21 @@ internal static class BackendTests
         throw new InvalidOperationException("The repository was not found above " + AppContext.BaseDirectory);
     }
 
+    /// <summary>
+    /// The first of <paramref name="count"/> consecutive ports that are free right now. They are taken from below the
+    /// dynamic range (49152–65535 by default), which Windows hands out in sequence to outgoing connections: a port
+    /// found there with port 0 is often taken by the next connection anyone opens, before the backend binds it.
+    /// Ports in excluded ranges (Hyper-V, WSL) fail to bind and are skipped.
+    /// </summary>
     internal static int FreePorts(int count)
     {
-        for (var attempt = 0; attempt < 100; attempt++)
+        const int Lowest = 20000, Highest = 45000;
+        for (var attempt = 0; attempt < 200; attempt++)
         {
-            int first;
-            using (var probe = new TcpListener(IPAddress.Loopback, 0))
-            {
-                probe.Start();
-                first = ((IPEndPoint)probe.LocalEndpoint).Port;
-            }
-            if (first + count > 65536) continue;
+            var first = Random.Shared.Next(Lowest, Highest - count);
             if (Enumerable.Range(first, count).All(port => CanBind(port) && CanBind(port, IPAddress.Any))) return first;
         }
-        throw new InvalidOperationException("No free consecutive ports.");
+        throw new InvalidOperationException($"No {count} free consecutive ports between {Lowest} and {Highest}.");
     }
 
     internal static Socket Listen(int port, IPAddress? address = null)

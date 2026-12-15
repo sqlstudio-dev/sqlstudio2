@@ -174,12 +174,16 @@ function Install-Backend([switch] $Development) {
         $created = $true
     }
     else { Assert-BackendPython $venvPython }
+    # The marker holds the hashes of the requirement files the development packages were installed from, so they are
+    # installed again whenever either file changes.
     $marker = 'backend/.venv/.endless-dev-requirements'
-    $needsDevelopment = $Development -and -not (Test-Path -LiteralPath $marker)
+    $fingerprint = (Get-FileHash -Algorithm SHA256 -LiteralPath 'backend/requirements.txt', 'backend/requirements-dev.txt').Hash -join ' '
+    $installed = if (Test-Path -LiteralPath $marker) { "$(Get-Content -LiteralPath $marker -Raw)".Trim() } else { '' }
+    $needsDevelopment = $Development -and $installed -ne $fingerprint
     if ($created -or $InstallDependencies -or $needsDevelopment) {
         $requirements = if ($Development) { 'backend/requirements-dev.txt' } else { 'backend/requirements.txt' }
         Invoke-BuildTool $venvPython @('-m', 'pip', 'install', '--disable-pip-version-check', '-r', $requirements)
-        if ($Development) { New-Item -ItemType File -Force -Path $marker | Out-Null }
+        if ($Development) { Set-Content -LiteralPath $marker -Value $fingerprint -NoNewline }
     }
     Write-Host "Backend environment: $(Join-Path $PSScriptRoot 'backend/.venv')" -ForegroundColor Green
 }
