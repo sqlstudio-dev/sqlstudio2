@@ -66,7 +66,12 @@ class PrepareWorkflowTests(unittest.TestCase):
         self.git("update-ref", "--no-deref", "HEAD", self.sha)
         self.git("update-ref", "refs/remotes/origin/main", other)
         self.git("update-ref", "refs/remotes/origin/develop", self.descendant)
-        self.version = version.read_version(version.ROOT)
+        for filename in ("VERSION", "scripts/version.py", *version.VERSION_FILES):
+            destination = self.root / filename
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(version.ROOT / filename, destination)
+        self.version = "1.1.0"
+        version.set_version(self.root, self.version)
         self.prepare = step_script("Validate release version")
 
     def git(self, *args: str) -> str:
@@ -87,10 +92,11 @@ class PrepareWorkflowTests(unittest.TestCase):
         (self.root / "outputs").unlink(missing_ok=True)
         return subprocess.run(
             ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", self.prepare],
-            cwd=version.ROOT,
+            cwd=self.root,
             env=self.env | {
                 "GITHUB_EVENT_NAME": event,
                 "GITHUB_REF_TYPE": ref_type,
+                "GITHUB_REF_NAME": ref_name,
                 "RELEASE_TAG": ref_name,
             },
             capture_output=True,
@@ -108,12 +114,18 @@ class PrepareWorkflowTests(unittest.TestCase):
     def test_branch_pushes_and_manual_runs_produce_test_builds(self) -> None:
         for event, ref in (
             ("push", "develop"),
-            ("push", "release/1.1.0"),
-            ("push", "hotfix/1.0.1"),
+            ("push", f"release/{self.version}"),
+            ("push", f"hotfix/{self.version}"),
             ("workflow_dispatch", "main"),
         ):
             with self.subTest(event=event, ref=ref):
                 self.assert_build_kind(self.run_prepare(event, "branch", ref), "test")
+
+    def test_branch_version_mismatch_prevents_test_build(self) -> None:
+        result = self.run_prepare("push", "branch", "release/1.2.0")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("python scripts/version.py set 1.2.0", result.stderr)
+        self.assertFalse((self.root / "outputs").exists())
 
     def test_tag_on_main_or_support_history_produces_release_build(self) -> None:
         tag = f"v{self.version}"

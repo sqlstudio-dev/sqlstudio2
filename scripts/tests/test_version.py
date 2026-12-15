@@ -23,7 +23,7 @@
 import io
 import os
 import unittest
-from contextlib import nullcontext, redirect_stderr
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -247,6 +247,29 @@ class VersionTests(unittest.TestCase):
         for tag in ("v1.1.0", "1.1.0-rc.1", "v1.1.0-rc.1+build"):
             with self.subTest(tag=tag):
                 self.assertEqual(self.run_command("tag-check", tag), 1)
+
+    def test_release_and_hotfix_branches_match_version(self) -> None:
+        for branch in ("release/1.0.0", "hotfix/1.0.0"):
+            with self.subTest(branch=branch):
+                self.assertEqual(self.run_command("branch-check", branch), 0)
+
+    def test_branch_version_mismatch_suggests_version_update(self) -> None:
+        self.assertEqual(self.run_command("branch-check", "release/1.2.0"), 1)
+        self.assertIn("VERSION is '1.0.0'", self.errors.getvalue())
+        self.assertIn("branch 'release/1.2.0' requires '1.2.0'", self.errors.getvalue())
+        self.assertIn("python scripts/version.py set 1.2.0", self.errors.getvalue())
+
+    def test_other_branches_skip_version_check(self) -> None:
+        (self.root / "VERSION").unlink()
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(self.run_command("branch-check", "develop"), 0)
+        self.assertIn("No version check applies to branch 'develop'", output.getvalue())
+
+    def test_malformed_release_branch_names_skip_version_check(self) -> None:
+        for branch in ("release/01.0.0", "release/1.0.0-rc.1", "release/1.0.0+build"):
+            with self.subTest(branch=branch), redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(self.run_command("branch-check", branch), 0)
+                self.assertIn(f"No version check applies to branch {branch!r}", output.getvalue())
 
 
 if __name__ == "__main__":

@@ -15,6 +15,8 @@ jobs:
     name: PR source branch
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      contents: read
     steps:
       - name: Check the source branch
         env:
@@ -29,3 +31,11 @@ jobs:
             exit 1
           fi
           echo "Allowed source: $HEAD_REPO:$HEAD_REF"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Check the source branch version
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+        run: python3 scripts/version.py branch-check "$HEAD_REF"

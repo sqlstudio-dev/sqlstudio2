@@ -37,6 +37,9 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           python scripts/version.py check
+          if [[ "$GITHUB_REF_TYPE" == branch ]]; then
+            python scripts/version.py branch-check "$GITHUB_REF_NAME"
+          fi
           version=$(tr -d '\r\n' < VERSION)
           sha=$(git rev-parse HEAD)
           build_kind='test'

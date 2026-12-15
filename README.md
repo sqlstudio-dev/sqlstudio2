@@ -186,6 +186,8 @@ CI runs on pushes and pull requests targeting `develop`, `main`, and `support/*`
 
 Release creates test builds on pushes to `develop`, `release/*`, and `hotfix/*` and on manual runs. Download the preview archives and `SHA256SUMS` from the `release-<version>` artifact within 14 days. See the [Release workflow](.github/workflows/release.yml).
 
+CI checks that `VERSION` matches the release or hotfix branch name on pull requests into `main` and during release test builds.
+
 Set the version with `python scripts/version.py set X.Y.Z`. The tool supports SemVer prereleases such as `1.1.0-rc.1`. Each major, minor, and patch component must be at most 65534 to fit in Windows assembly metadata.
 
 Tag official releases `vX.Y.Z` on `main` or on the applicable `support/*` branch for an older release. Only a pushed tag matching `VERSION` creates a production build and a draft GitHub release. Protect version tags against updates and deletion. Rerun a failed tag workflow to refresh the draft assets, and publish the draft once the workflow succeeds. All builds currently package preview archives. The bundled Python runtime, installers, and signing are tracked in #7 and #8.
