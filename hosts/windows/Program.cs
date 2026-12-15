@@ -200,9 +200,13 @@ internal sealed partial class MainForm : Form
         try
         {
             // The profile lives in the user's local folder; the default, beside the executable, is read-only once installed.
-            // WEBVIEW2_USER_DATA_FOLDER, when set (debugging), takes precedence.
+            // WEBVIEW2_USER_DATA_FOLDER, when set (debugging), takes precedence. The profile of earlier builds comes along once.
             if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("WEBVIEW2_USER_DATA_FOLDER")))
-                _webView.CreationProperties = new CoreWebView2CreationProperties { UserDataFolder = Path.Combine(UserFolders.Local, "WebView2") };
+            {
+                var profile = await Task.Run(() => WebViewProfile.Prepare(
+                    Path.Combine(UserFolders.Local, "WebView2"), Path.Combine(UserFolders.PreviousLocal, "WebView2")));
+                _webView.CreationProperties = new CoreWebView2CreationProperties { UserDataFolder = profile };
+            }
             await _webView.EnsureCoreWebView2Async();
             _webView.CoreWebView2.ProcessFailed += (_, failure) =>
             {

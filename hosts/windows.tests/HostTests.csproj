@@ -45,6 +45,7 @@ along with this program; if not, write to the Free Software Foundation, Inc.,
     <Compile Include="../windows/BackendProcess.cs" Link="BackendProcess.cs" />
     <Compile Include="../windows/SingleInstance.cs" Link="SingleInstance.cs" />
     <Compile Include="../windows/UserFolders.cs" Link="UserFolders.cs" />
+    <Compile Include="../windows/WebViewProfile.cs" Link="WebViewProfile.cs" />
   </ItemGroup>
   <!-- Desktop tests (DesktopTests.cs) run the real host: build it first, and find it in its own output folder. -->
   <PropertyGroup>

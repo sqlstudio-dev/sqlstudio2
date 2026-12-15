@@ -44,6 +44,10 @@ internal static class UserFolders
     /// which is read-only under Program Files.</summary>
     internal static string Local => Path.Combine(Resolve("LOCALAPPDATA", Environment.SpecialFolder.LocalApplicationData), "SQLStudio2");
 
+    /// <summary>%LOCALAPPDATA%\EndlessControl, where earlier builds kept the WebView2 profile. Read, never written: the
+    /// profile is copied over once (<see cref="WebViewProfile"/>).</summary>
+    internal static string PreviousLocal => Path.Combine(Resolve("LOCALAPPDATA", Environment.SpecialFolder.LocalApplicationData), "EndlessControl");
+
     /// <summary>One running app per per-user data folder: the name of its single-instance claim.</summary>
     internal static string InstanceName(string roaming) =>
         @"Local\com.endlesscontrol.desktop." +

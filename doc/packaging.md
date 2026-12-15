@@ -206,6 +206,12 @@ Earlier versions kept this state in `backend/`, and earlier builds named the per
 - The launcher copies the earlier `config.json` (`$XDG_CONFIG_HOME/endless-control` on Linux) when there is none yet,
   so the saved port and other settings carry over. The hosts read the earlier `workspace.json` until they write the
   new one.
+- Page storage (editor tabs and workspace state) lives in the web view's profile. On Windows, the host copies
+  `%LOCALAPPDATA%\EndlessControl\WebView2` without its caches into `%LOCALAPPDATA%\SQLStudio2\WebView2` once, before
+  WebView2 starts (`hosts/windows/WebViewProfile.cs`). It copies through a staging folder and renames it into place.
+  If the copy fails, for example while an earlier build still runs, that launch uses the earlier profile in place and
+  the copy is retried on the next start. WebKitGTK keeps its profile in `~/.local/share/endless-control`, named after
+  the unchanged executable, and WKWebView keys it by the unchanged bundle identifier, so nothing moves there.
 
 ## Connectors and external prerequisites
 

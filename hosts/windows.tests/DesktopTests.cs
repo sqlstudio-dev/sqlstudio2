@@ -70,6 +70,7 @@ internal static partial class DesktopTests
                 () => RestartAfterFallbackKeepsEditorState(check, install, user, port.Value));
             await Timed("start-up failure", () => StartupFailureIsShownInTheWindow(check, install, new Profile(Path.Combine(root, "users", "failing user"))));
             await Timed("read-only config", () => ReadOnlyConfigLeavesTheAppUsable(check, install, new Profile(Path.Combine(root, "users", "read only user"))));
+            await Timed("page storage of earlier builds", () => EarlierProfileKeepsPageStorage(check, install, new Profile(Path.Combine(root, "users", "upgrading user"))));
         }
         finally
         {
@@ -230,6 +231,41 @@ internal static partial class DesktopTests
         finally { File.SetAttributes(user.Config, FileAttributes.Normal); }
     }
 
+    /// <summary>An upgrade from builds that kept the WebView2 profile in %LOCALAPPDATA%\EndlessControl: the page's storage
+    /// comes along into %LOCALAPPDATA%\SQLStudio2, and the earlier profile is left as it was.</summary>
+    private static async Task EarlierProfileKeepsPageStorage(Action<bool, string> check, string install, Profile user)
+    {
+        using (var app = await App.Launch(install, user))
+        {
+            var page = await app.WaitForPage(check, "page storage of earlier builds");
+            if (page is null) return;
+            await page.Text("localStorage.setItem('endless.e2e.earlier', 'from an earlier build'), 'set'");
+            await app.Close(check, "page storage of earlier builds", await page.ApiPort());
+        }
+        var current = Path.Combine(user.LocalAppData, "SQLStudio2");
+        var previous = Path.Combine(user.LocalAppData, "EndlessControl");
+        // WebView2's browser processes let go of the profile shortly after the host exits.
+        var moved = await BackendTests.WaitUntil(() =>
+        {
+            try { Directory.Move(current, previous); return true; }
+            catch (IOException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
+        }, TimeSpan.FromSeconds(20));
+        check(moved, "The profile can be moved once the app is closed.");
+        if (!moved) return;
+
+        using (var app = await App.Launch(install, user))
+        {
+            var page = await app.WaitForPage(check, "page storage of earlier builds, after the upgrade");
+            if (page is null) return;
+            check(await page.Text("localStorage.getItem('endless.e2e.earlier')") == "from an earlier build",
+                "Page storage of earlier builds is kept after the upgrade.");
+            check(Directory.Exists(Path.Combine(current, "WebView2")), @"The profile now lives in %LOCALAPPDATA%\SQLStudio2.");
+            await app.Close(check, "page storage of earlier builds, after the upgrade", await page.ApiPort());
+        }
+        check(Directory.Exists(Path.Combine(previous, "WebView2", "EBWebView")), "The earlier profile is left in place.");
+    }
+
     // --- page scripts ---
 
     /// <summary>The API requests the page made by itself, by status.</summary>
@@ -383,7 +419,7 @@ internal static partial class DesktopTests
         internal int? SavedPort()
         {
             try { return JsonNode.Parse(File.ReadAllText(Config))?["backend"]?["port"]?.GetValue<int>(); }
-            catch (FileNotFoundException) { return null; }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { return null; }
         }
 
         internal void WriteConfig(string json)
@@ -427,7 +463,7 @@ internal static partial class DesktopTests
 
         internal static async Task<App> Launch(string install, Profile user, bool waitForWindow = true)
         {
-            var devTools = BackendTests.FreePorts(1);
+            var devTools = DevToolsPort(user.SavedPort() ?? 8000);
             var info = new ProcessStartInfo(Path.Combine(install, "WindowsHost.exe")) { UseShellExecute = false, WorkingDirectory = Path.GetTempPath() };
             foreach (var variable in new[] { "ENDLESS_CONTROL_WEB_URL", "ENDLESS_BACKEND_DIR", "ENDLESS_DATA_DIR", "ENDLESS_CONNECTIONS_FILE",
                                              "ENDLESS_MODELING_FILE", "ENDLESS_MIGRATIONS_DIR", "WEBVIEW2_USER_DATA_FOLDER", "ENDLESS_BACKEND_READY_TIMEOUT" })
@@ -444,16 +480,36 @@ internal static partial class DesktopTests
             return app;
         }
 
+        /// <summary>
+        /// A free port for WebView2's DevTools that the backend cannot take first. The backend walks up from its saved port
+        /// past busy ones while WebView2 starts. Windows hands out ports in sequence, so a port picked right after a held
+        /// saved port is often the next one up: the backend would bind it, and the page could never be found.
+        /// </summary>
+        private static int DevToolsPort(int backendStart)
+        {
+            const int BackendRange = 64;
+            for (var attempt = 0; attempt < 100; attempt++)
+            {
+                var port = BackendTests.FreePorts(1);
+                if (port < backendStart || port > backendStart + BackendRange) return port;
+            }
+            throw new InvalidOperationException($"No free port outside {backendStart}–{backendStart + BackendRange} for DevTools.");
+        }
+
         /// <summary>The packaged page, once the host gave it its backend configuration.</summary>
         internal async Task<Page?> WaitForPage(Action<bool, string> check, string scenario)
         {
             using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(2) };
             var watch = Stopwatch.StartNew();
+            // What the last attempt saw, for the failure message.
+            string seen = "nothing: the DevTools port never answered";
             while (watch.Elapsed < LaunchTimeout && !Process.HasExited)
             {
                 try
                 {
-                    var pages = JsonNode.Parse(await http.GetStringAsync($"http://127.0.0.1:{_devTools}/json/list"))!.AsArray();
+                    var listing = await http.GetStringAsync($"http://127.0.0.1:{_devTools}/json/list");
+                    seen = "pages " + listing.ReplaceLineEndings(" ");
+                    var pages = JsonNode.Parse(listing)!.AsArray();
                     var target = pages.FirstOrDefault(page => page?["type"]?.GetValue<string>() == "page" &&
                                                              page["url"]!.GetValue<string>().StartsWith(PackagedPage, StringComparison.Ordinal));
                     if (target is not null)
@@ -463,10 +519,14 @@ internal static partial class DesktopTests
                             return page;
                     }
                 }
-                catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or WebSocketException or JsonException) { }
+                catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or WebSocketException or JsonException)
+                {
+                    seen = $"{ex.GetType().Name}: {ex.Message}";
+                }
                 await Task.Delay(250);
             }
-            check(false, $"{scenario}: the packaged page did not load (host exited: {Process.HasExited}). Backend log:\n{_user.LogTail()}");
+            check(false, $"{scenario}: the packaged page did not load (host exited: {Process.HasExited}). Last seen: {seen}\n" +
+                         $"Backend log:\n{_user.LogTail()}");
             return null;
         }
 
