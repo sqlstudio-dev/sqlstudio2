@@ -41,8 +41,9 @@ internal static class Program
         GeometryTests();
         WorkspaceTests();
         AssistantTests().GetAwaiter().GetResult();
+        BundledRuntimeTests();
         if (_failures > 0) return 1;
-        Console.WriteLine("PASS: window geometry, workspace.json and isolated assistant pipes.");
+        Console.WriteLine("PASS: window geometry, workspace.json, isolated assistant pipes and the bundled runtime.");
         return 0;
     }
 
@@ -76,6 +77,29 @@ internal static class Program
             Check(cancelled["events"]![0]!["status"]!.GetValue<string>() == "cancelled", "Cancellation completes a pending turn.");
         }
         finally { Environment.SetEnvironmentVariable("ENDLESS_ASSISTANT_TEST_PROVIDER", previous); }
+    }
+
+    // The assistant helper runs on the runtime installed beside the app, wherever the app is and whatever the cwd.
+    private static void BundledRuntimeTests()
+    {
+        var previous = Environment.GetEnvironmentVariable("ENDLESS_ASSISTANT_PYTHON");
+        var folder = Path.Combine(Path.GetTempPath(), "endless host runtime " + Guid.NewGuid().ToString("N"));
+        try
+        {
+            Environment.SetEnvironmentVariable("ENDLESS_ASSISTANT_PYTHON", null);
+            Check(AssistantPipe.PythonExecutable(folder) == "python.exe", "Without a bundled runtime the host falls back to python.exe.");
+            var bundled = Path.Combine(folder, "runtime", "python.exe");
+            Directory.CreateDirectory(Path.GetDirectoryName(bundled)!);
+            File.WriteAllBytes(bundled, []);
+            Check(AssistantPipe.PythonExecutable(folder) == bundled, "The bundled runtime is used when it is installed.");
+            Environment.SetEnvironmentVariable("ENDLESS_ASSISTANT_PYTHON", @"C:\dev\python.exe");
+            Check(AssistantPipe.PythonExecutable(folder) == @"C:\dev\python.exe", "ENDLESS_ASSISTANT_PYTHON overrides the bundled runtime.");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("ENDLESS_ASSISTANT_PYTHON", previous);
+            if (Directory.Exists(folder)) Directory.Delete(folder, recursive: true);
+        }
     }
 
     // The main window's remembered geometry, on displays that come and go.

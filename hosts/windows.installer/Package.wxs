@@ -1,0 +1,55 @@
+<!--
+Copyright (c) 2026 dev4fun. All rights reserved.
+
+This program is free software; you can redistribute it and/or modify
+it under the terms of the GNU General Public License, version 2.0,
+as published by the Free Software Foundation.
+
+This program is designed to work with certain software (including
+but not limited to OpenSSL) that is licensed under separate terms, as
+designated in a particular file or component or in included license
+documentation.  The authors of MySQL hereby grant you an additional
+permission to link the program and your derivative works with the
+separately licensed software that they have either included with
+the program or referenced in the documentation.
+This program is distributed in the hope that it will be useful,  but
+WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See
+the GNU General Public License, version 2.0, for more details.
+
+You should have received a copy of the GNU General Public License
+along with this program; if not, write to the Free Software Foundation, Inc.,
+51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
+-->
+
+<!--
+Installs the staged application (host, web/dist, backend, runtime) read-only into Program Files, with a Start menu
+shortcut. Per-user state is never written here; it lives in %APPDATA%\EndlessControl.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="SQLStudio2" Manufacturer="dev4fun" Version="$(ProductVersion)"
+           UpgradeCode="521DC17D-6958-4B0B-8EA7-9D21E4037F53" Scope="perMachine" Compressed="yes">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of SQLStudio2 is already installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Icon Id="AppIcon" SourceFile="..\resources\SqlStudio.ico" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="SQLStudio2" />
+    </StandardDirectory>
+
+    <Feature Id="Application" Title="SQLStudio2">
+      <Files Directory="INSTALLFOLDER" Include="$(StageDir)\**" />
+
+      <Component Id="StartMenuShortcut" Directory="ProgramMenuFolder">
+        <!-- The same application id the host sets on its process, so pinned and running windows group together. -->
+        <Shortcut Id="AppShortcut" Name="SQLStudio2" Description="SQL notebook and database console"
+                  Target="[INSTALLFOLDER]WindowsHost.exe" WorkingDirectory="INSTALLFOLDER" Icon="AppIcon">
+          <ShortcutProperty Key="System.AppUserModel.ID" Value="com.endlesscontrol.desktop" />
+        </Shortcut>
+        <RegistryValue Root="HKLM" Key="Software\dev4fun\SQLStudio2" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </Feature>
+  </Package>
+</Wix>

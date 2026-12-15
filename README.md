@@ -187,7 +187,7 @@ From the repository root, run `pwsh ./build.ps1 -Target Test` for the web and ba
 
 In GitHub Actions, run **Release** manually for a dry run and download `release-<version>` from the run. Pushing a matching tag such as `v1.1.0` creates a draft GitHub release with the preview archives and `SHA256SUMS`. To retry a failed tag run, rerun the workflow to replace existing draft assets of the same name. Publish the draft only after the release run and any retries finish. Use a GitHub tag ruleset to protect version tags against updates and deletion.
 
-The archives use the current build outputs. The bundled Python runtime, installers, and signing are tracked in #7 and #8.
+The archives use the current build outputs. Installable release packages with a private Python runtime are built with `pwsh ./build.ps1 -Target Package`; see [doc/packaging.md](doc/packaging.md). Signing is tracked separately.
 
 ### Debug the desktop app in VS Code (Windows)
 
@@ -260,7 +260,7 @@ The MySQL CLI equivalent is `mysql --ssl-mode=VERIFY_IDENTITY --ssl-ca=company-c
 | DuckDB | `read_only`, `threads` | `read_only`, plus `threads` and `memory_limit` in the `config` dictionary | [DuckDB Python API](https://duckdb.org/docs/stable/clients/python/dbapi) |
 | Microsoft Access | `timeout`, `readonly` | pyodbc connection options include `timeout`, `readonly` and `autocommit`. The Access ODBC driver handles the file path (`DBQ`) and optional database password (`PWD`). | [pyodbc](https://github.com/mkleehammer/pyodbc/wiki/The-pyodbc-Module) |
 
-- **connection.json** (default `backend/connection.json`, override with `ENDLESS_CONNECTIONS_FILE`; gitignored) stores `{ "version": 1, "connections": [...] }` with id, name, type, host, port, username, database, default flag, lastConnected, and non-secret options such as serverVersion/useSSL. **Passwords are never written**; they are requested when a tile is opened and held in memory only for that session's reconnects.
+- **connection.json** (in the per-user data folder, see [doc/packaging.md](doc/packaging.md#per-user-state); override with `ENDLESS_CONNECTIONS_FILE`) stores `{ "version": 1, "connections": [...] }` with id, name, type, host, port, username, database, default flag, lastConnected, and non-secret options such as serverVersion/useSSL. **Passwords are never written**; they are requested when a tile is opened and held in memory only for that session's reconnects.
 - **First start**: when connection.json does not exist the backend imports SqlStudio's `connections.xml` from `%APPDATA%\MySQL\SqlStudio` (Windows), `~/Library/Application Support/MySQL/SqlStudio` (macOS) or `~/.config/MySQL/SqlStudio` (Linux), or the path in `SQLSTUDIO_CONNECTIONS_XML`. If nothing is found it seeds one "Local development" entry from the DB_* environment variables below. Imports keep the GRT connection id, so re-importing the same file never duplicates entries; `password` parameters are dropped and unknown drivers are skipped.
 - API: `GET /api/plugins`, `GET/POST /api/connections`, `DELETE /api/connections/{id}`, `POST /api/connections/import` (`{ "xml": "..." }`), and `POST /api/sessions` now takes `{ "connectionId", "password" }`. Connection failures return 503 with the driver's message (for example *Access denied*), unknown ids 404, unsupported engines 400.
 
@@ -476,7 +476,7 @@ connection, and switching between it and Connections keeps each workspace's tabs
 - A save based on an older revision than the file's is refused, so another window's save is never overwritten; Save As keeps both.
 - Unsaved changes are autosaved as recovery copies and offered when the model opens again.
 - The models folder defaults to `Documents/Endless Models`; `ENDLESS_MODELS_DIR` overrides it.
-- Recents are kept in `backend/modeling.json` (`ENDLESS_MODELING_FILE`) and recovery copies in `backend/model-recovery/`.
+- Recents are kept in `modeling.json` (`ENDLESS_MODELING_FILE`) and recovery copies in `model-recovery/` beside it, in the per-user data folder.
 - The desktop hosts have no native file dialog bridge yet, so paths are typed or chosen from the models folder.
 
 **Model tabs**

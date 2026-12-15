@@ -124,6 +124,29 @@ static gboolean is_local_development_url(const char *address) {
     return ok;
 }
 
+/* ENDLESS_CONTROL_WEB_ROOT when set; else the installed copy beside the executable (<prefix>/web/dist), so the app
+ * starts from any working directory; else ./web/dist for a development build run from the repository. */
+static gchar *resolve_web_root(void) {
+    const gchar *configured = g_getenv("ENDLESS_CONTROL_WEB_ROOT");
+    if (configured && *configured) return g_strdup(configured);
+    gchar *executable = g_file_read_link("/proc/self/exe", NULL);
+    if (executable) {
+        gchar *folder = g_path_get_dirname(executable);
+        gchar *installed = g_build_filename(folder, "web", "dist", NULL);
+        gchar *page = g_build_filename(installed, "index.html", NULL);
+        gboolean found = g_file_test(page, G_FILE_TEST_IS_REGULAR);
+        g_free(page);
+        g_free(folder);
+        g_free(executable);
+        if (found) return installed;
+        g_free(installed);
+    }
+    gchar *current_dir = g_get_current_dir();
+    gchar *web_root = g_build_filename(current_dir, "web", "dist", NULL);
+    g_free(current_dir);
+    return web_root;
+}
+
 static void activate(GtkApplication *application, gpointer user_data) {
     (void)user_data;
     if (main_window) {
@@ -131,13 +154,7 @@ static void activate(GtkApplication *application, gpointer user_data) {
         return;
     }
 
-    gchar *web_root = g_strdup(g_getenv("ENDLESS_CONTROL_WEB_ROOT"));
-    if (web_root == NULL || *web_root == '\0') {
-        gchar *current_dir = g_get_current_dir();
-        g_free(web_root);
-        web_root = g_build_filename(current_dir, "web", "dist", NULL);
-        g_free(current_dir);
-    }
+    gchar *web_root = resolve_web_root();
 
     gchar *page_path = g_build_filename(web_root, "index.html", NULL);
     const gchar *development_url = g_getenv("ENDLESS_CONTROL_WEB_URL");

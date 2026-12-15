@@ -199,11 +199,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         if let root = ProcessInfo.processInfo.environment["ENDLESS_CONTROL_WEB_ROOT"] {
             candidates.append(URL(fileURLWithPath: root, isDirectory: true).appendingPathComponent("index.html"))
         }
-        candidates.append(URL(fileURLWithPath: fileManager.currentDirectoryPath)
-            .appendingPathComponent("web/dist/index.html"))
+        // The installed app's own copy comes before the working directory, so launching it from anywhere shows it.
         if let resources = Bundle.main.resourceURL {
             candidates.append(resources.appendingPathComponent("web/dist/index.html"))
         }
+        candidates.append(URL(fileURLWithPath: fileManager.currentDirectoryPath)
+            .appendingPathComponent("web/dist/index.html"))
 
         return candidates.first { fileManager.fileExists(atPath: $0.path) }
     }

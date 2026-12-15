@@ -1,0 +1,157 @@
+# Copyright (c) 2026 dev4fun. All rights reserved.
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License, version 2.0,
+# as published by the Free Software Foundation.
+#
+# This program is designed to work with certain software (including
+# but not limited to OpenSSL) that is licensed under separate terms, as
+# designated in a particular file or component or in included license
+# documentation.  The authors of MySQL hereby grant you an additional
+# permission to link the program and your derivative works with the
+# separately licensed software that they have either included with
+# the program or referenced in the documentation.
+# This program is distributed in the hope that it will be useful,  but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See
+# the GNU General Public License, version 2.0, for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software Foundation, Inc.,
+# 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
+
+"""Where the backend keeps writable state, and the one-time move of state that older versions kept in ``backend/``.
+
+Writable state (connection profiles, modeling recents and recovery copies, migration projects) lives in a per-user
+folder, never beside the code: an installed app's folder is read-only and shared by every user of the computer.
+
+Older versions wrote that state into the ``backend`` folder. :func:`migrate_legacy_state` copies it into the per-user
+folder once. It never deletes or changes the originals, and it never replaces a file that already exists in the
+per-user folder, since that file is the newer one.
+"""
+
+import json
+import logging
+import os
+import shutil
+import sys
+import tempfile
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path, PurePosixPath
+
+log = logging.getLogger(__name__)
+
+#: The per-user state an older version kept in ``backend/``, by name in both folders.
+LEGACY_ITEMS = ("connection.json", "modeling.json", "model-recovery", "migration-projects")
+#: Written into the per-user folder once older state was looked at, so it is copied only once: a project deleted
+#: later must not come back from the old folder.
+MIGRATION_MARKER = "legacy-migration.json"
+
+
+def user_data_dir(environ: Mapping[str, str] = os.environ, platform: str = sys.platform, home: Path | None = None) -> Path:
+    """The per-user state folder: ``ENDLESS_DATA_DIR`` when set, otherwise the platform's application data folder.
+
+    The Windows and macOS folders are the ones that hold the desktop host's ``workspace.json``.
+    """
+    override = environ.get("ENDLESS_DATA_DIR")
+    if override:
+        return Path(override)
+    home = home or Path.home()
+    if platform == "win32":
+        appdata = environ.get("APPDATA")
+        return (Path(appdata) if appdata else home / "AppData" / "Roaming") / "EndlessControl"
+    if platform == "darwin":
+        return home / "Library" / "Application Support" / "EndlessControl"
+    data_home = environ.get("XDG_DATA_HOME")
+    # XDG requires an absolute path; a relative one is ignored.
+    base = Path(data_home) if data_home and PurePosixPath(data_home).is_absolute() else home / ".local" / "share"
+    return base / "endless-control"
+
+
+def legacy_data_dir() -> Path:
+    """The ``backend`` folder, where versions before the per-user folder kept their state."""
+    return Path(__file__).resolve().parents[1]
+
+
+@dataclass
+class MigrationReport:
+    """What :func:`migrate_legacy_state` did, as paths relative to the folders."""
+
+    copied: list[str] = field(default_factory=list)
+    #: Present in both folders: the per-user copy was kept and the old one left unused.
+    kept: list[str] = field(default_factory=list)
+    failed: list[str] = field(default_factory=list)
+    skipped: bool = False
+
+
+def _copy_new_file(source: Path, destination: Path) -> bool:
+    """Copies ``source`` to ``destination`` unless that exists. A crash never leaves a partial file at ``destination``."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    handle, temporary = tempfile.mkstemp(prefix=destination.name + ".", suffix=".migrating", dir=destination.parent)
+    os.close(handle)
+    try:
+        shutil.copy2(source, temporary)
+        try:
+            # A hard link creates the name only when it does not exist yet, so a file written meanwhile is never replaced.
+            os.link(temporary, destination)
+        except FileExistsError:
+            return False
+        except OSError:
+            # File systems without hard links: check, then rename. Only a concurrent writer can slip in between.
+            if destination.exists():
+                return False
+            os.replace(temporary, destination)
+        return True
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def _files(item: Path) -> Iterable[Path]:
+    if item.is_file():
+        yield item
+    elif item.is_dir():
+        yield from sorted(path for path in item.rglob("*") if path.is_file() and not path.name.endswith((".tmp", ".migrating")))
+
+
+def migrate_legacy_state(source: Path, destination: Path, names: Iterable[str] = LEGACY_ITEMS) -> MigrationReport:
+    """Copies older state from ``source`` into ``destination`` once, file by file.
+
+    Files that already exist in ``destination`` are kept. Folders are merged: their missing files are copied. After a
+    complete pass a marker is written, so later starts copy nothing; a pass with failures is retried on the next start.
+    """
+    report = MigrationReport()
+    names = [name for name in names if (source / name).exists()]
+    marker = destination / MIGRATION_MARKER
+    try:
+        same_folder = source.resolve() == destination.resolve()
+    except OSError:
+        same_folder = False
+    if not names or same_folder or marker.exists():
+        report.skipped = True
+        return report
+
+    for name in names:
+        for path in _files(source / name):
+            relative = path.relative_to(source)
+            try:
+                copied = _copy_new_file(path, destination / relative)
+            except OSError as error:
+                log.warning("Could not copy %s into %s: %s", path, destination, error)
+                report.failed.append(relative.as_posix())
+                continue
+            (report.copied if copied else report.kept).append(relative.as_posix())
+
+    for relative in report.kept:
+        log.warning("Kept %s in %s; the older copy in %s was not used", relative, destination, source)
+    if report.copied:
+        log.info("Copied %d file(s) of earlier state from %s to %s", len(report.copied), source, destination)
+    if not report.failed:
+        record = {"version": 1, "source": str(source), "migratedAt": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                  "copied": report.copied, "kept": report.kept}
+        temporary = marker.with_name(marker.name + ".tmp")
+        destination.mkdir(parents=True, exist_ok=True)
+        temporary.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+        os.replace(temporary, marker)
+    return report

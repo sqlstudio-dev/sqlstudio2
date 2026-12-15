@@ -21,6 +21,7 @@
 # 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
 
 import logging
+import os
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -39,8 +40,22 @@ from app.migration.jobs import JobRunner
 from app.migration.projects import ProjectStore, default_projects_dir
 from app.modeling.model_library import ModelLibrary, default_models_dir, default_state_file
 from app.plugins.loader import load_plugins
+from app.user_data import LEGACY_ITEMS, legacy_data_dir, migrate_legacy_state, user_data_dir
 
 log = logging.getLogger("endless.startup")
+
+
+def migrate_earlier_state() -> None:
+    """Copies state an earlier version kept in backend/ into the per-user folder, except items moved by an override."""
+    overrides = {"connection.json": "ENDLESS_CONNECTIONS_FILE", "modeling.json": "ENDLESS_MODELING_FILE",
+                 "model-recovery": "ENDLESS_MODELING_FILE", "migration-projects": "ENDLESS_MIGRATIONS_DIR"}
+    names = [name for name in LEGACY_ITEMS if not os.getenv(overrides[name])]
+    report = migrate_legacy_state(legacy_data_dir(), user_data_dir(), names)
+    if report.failed:
+        log.error("Could not copy %d file(s) of earlier state into %s; retrying on the next start", len(report.failed), user_data_dir())
+
+
+migrate_earlier_state()
 config = DatabaseConnectionConfig.from_environment()
 plugins = load_plugins()
 store = ConnectionStore(default_connections_file())

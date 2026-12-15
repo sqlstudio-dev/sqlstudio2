@@ -4,7 +4,7 @@
 #include <sys/random.h>
 
 typedef struct {
-    char *script, *token;
+    char *script, *python, *token;
     GSubprocess *child;
     gboolean pending;
     gboolean (*trusted)(const char *);
@@ -30,6 +30,7 @@ static void destroy(gpointer data) {
     Bridge *bridge = data;
     stop(bridge);
     g_free(bridge->script);
+    g_free(bridge->python);
     g_free(bridge);
 }
 
@@ -99,9 +100,8 @@ static gboolean message(WebKitUserContentManager *manager, JSCValue *value, WebK
         return TRUE;
     }
     if (!bridge->child) {
-        const char *python = g_getenv("ENDLESS_ASSISTANT_PYTHON");
         bridge->child = g_subprocess_new(G_SUBPROCESS_FLAGS_STDIN_PIPE | G_SUBPROCESS_FLAGS_STDOUT_PIPE,
-            NULL, python ? python : "python3", "-I", bridge->script, NULL);
+            NULL, bridge->python, "-I", bridge->script, NULL);
     }
     if (!bridge->child) {
         webkit_script_message_reply_return_error_message(reply, "Assistant runtime unavailable");
@@ -152,6 +152,14 @@ void assistant_attach(GtkWindow *window, WebKitWebView *view, const char *web_ro
     Bridge *bridge = g_new0(Bridge, 1);
     bridge->trusted = is_trusted;
     bridge->script = g_build_filename(web_root, "..", "..", "backend", "assistant_helper.py", NULL);
+    /* ENDLESS_ASSISTANT_PYTHON when set (development); else the private runtime installed beside the app
+     * (<prefix>/runtime/bin/python3); else python3 from PATH for a development build without one. */
+    const char *configured = g_getenv("ENDLESS_ASSISTANT_PYTHON");
+    gchar *bundled = g_build_filename(web_root, "..", "..", "runtime", "bin", "python3", NULL);
+    if (configured && *configured) bridge->python = g_strdup(configured);
+    else if (g_file_test(bundled, G_FILE_TEST_IS_EXECUTABLE)) bridge->python = g_steal_pointer(&bundled);
+    else bridge->python = g_strdup("python3");
+    g_free(bundled);
     g_object_set_data_full(G_OBJECT(view), "assistant", bridge, destroy);
     WebKitUserContentManager *manager = webkit_web_view_get_user_content_manager(view);
     g_signal_connect(manager, "script-message-with-reply-received::endlessAssistant", G_CALLBACK(message), view);
