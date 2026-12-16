@@ -38,6 +38,9 @@ from app.plugins.base import ConnectorPlugin
 
 STORE_VERSION = 1
 
+#: How far an external MCP client may use a connection; anything unknown is treated as "none".
+MCP_ACCESS_LEVELS = ("none", "read", "write")
+
 
 @dataclass(frozen=True)
 class ConnectionProfile:
@@ -53,6 +56,8 @@ class ConnectionProfile:
     options: dict[str, Any] = field(default_factory=dict)
     tls: VerifiedTLS | None = None
     parameters: dict[str, str] = field(default_factory=dict)
+    #: Sharing policy for the stdio MCP server. Absent in older files, which means "none".
+    mcpAccess: str = "none"
 
     def transport_kwargs(self, plugin: ConnectorPlugin) -> dict[str, Any]:
         kwargs: dict[str, Any] = plugin.driver_options(self.parameters) if self.parameters else {}
@@ -71,10 +76,15 @@ class ConnectionProfile:
             options={k: v for k, v in dict(data.get("options") or {}).items() if "password" not in k.lower()},
             tls=VerifiedTLS(**data["tls"]) if data.get("tls") is not None else None,
             parameters=data.get("parameters", {}),
+            mcpAccess=_mcp_access(data.get("mcpAccess")),
         )
 
     def to_json(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def _mcp_access(value: Any) -> str:
+    return value if value in MCP_ACCESS_LEVELS else "none"
 
 
 def default_connections_file() -> Path:
@@ -152,6 +162,7 @@ class ConnectionStore:
                                       username=profile.username, database=profile.database,
                                       tls=profile.tls if update_tls else current.tls,
                                       parameters=profile.parameters if update_parameters else current.parameters)
+                    # mcpAccess is deliberately not editable here: sharing is changed by its own explicit action.
                     if current.type != profile.type:
                         raise ValueError("The engine of an existing profile cannot be changed.")
                     self._connections[index] = updated
