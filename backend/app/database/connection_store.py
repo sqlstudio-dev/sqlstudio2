@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import time
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
@@ -58,6 +59,8 @@ class ConnectionProfile:
     parameters: dict[str, str] = field(default_factory=dict)
     #: Sharing policy for the stdio MCP server. Absent in older files, which means "none".
     mcpAccess: str = "none"
+    #: Neutral label the user approved for agents; the profile name is never shown unless it equals this.
+    mcpLabel: str = ""
 
     def transport_kwargs(self, plugin: ConnectorPlugin) -> dict[str, Any]:
         kwargs: dict[str, Any] = plugin.driver_options(self.parameters) if self.parameters else {}
@@ -77,6 +80,7 @@ class ConnectionProfile:
             tls=VerifiedTLS(**data["tls"]) if data.get("tls") is not None else None,
             parameters=data.get("parameters", {}),
             mcpAccess=_mcp_access(data.get("mcpAccess")),
+            mcpLabel=str(data.get("mcpLabel") or ""),
         )
 
     def to_json(self) -> dict[str, Any]:
@@ -102,13 +106,22 @@ class ConnectionStore:
     def exists(self) -> bool:
         return self.path.is_file()
 
-    def load(self) -> list[ConnectionProfile]:
+    def load(self, *, skip_invalid: bool = False) -> list[ConnectionProfile]:
+        """Read the file. ``skip_invalid`` drops entries that do not parse (read-only consumers such as the MCP server)."""
         with self._lock:
             self._connections = []
             if self.path.is_file():
                 data = json.loads(self.path.read_text(encoding="utf-8") or "{}")
                 entries = data.get("connections", data if isinstance(data, list) else [])
-                self._connections = [ConnectionProfile.from_json(entry) for entry in entries if isinstance(entry, dict)]
+                if skip_invalid:
+                    self._connections = []
+                    for entry in entries:
+                        try:
+                            self._connections.append(ConnectionProfile.from_json(entry))
+                        except (ValueError, TypeError, AttributeError, OverflowError):
+                            print("connection store: skipped an unreadable profile.", file=sys.stderr)
+                else:
+                    self._connections = [ConnectionProfile.from_json(entry) for entry in entries if isinstance(entry, dict)]
             self._loaded = True
             return list(self._connections)
 
@@ -163,6 +176,10 @@ class ConnectionStore:
                                       tls=profile.tls if update_tls else current.tls,
                                       parameters=profile.parameters if update_parameters else current.parameters)
                     # mcpAccess is deliberately not editable here: sharing is changed by its own explicit action.
+                    # A grant never follows a connection to a different endpoint or identity.
+                    if (updated.host, updated.port, updated.username, updated.database, updated.tls, updated.parameters) != \
+                            (current.host, current.port, current.username, current.database, current.tls, current.parameters):
+                        updated = replace(updated, mcpAccess="none", mcpLabel="")
                     if current.type != profile.type:
                         raise ValueError("The engine of an existing profile cannot be changed.")
                     self._connections[index] = updated

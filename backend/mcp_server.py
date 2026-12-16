@@ -25,7 +25,9 @@
 stdout belongs to the MCP protocol; diagnostics go to stderr. Only ``list_connections`` exists so far.
 """
 
+import hashlib
 import sys
+from collections import Counter
 from pathlib import Path
 
 # ``python -I`` leaves the script directory off sys.path, so add it for the ``app`` package.
@@ -36,16 +38,32 @@ from mcp.server.mcpserver import MCPServer  # noqa: E402
 from app.database.connection_store import ConnectionStore, default_connections_file  # noqa: E402
 
 
+def opaque_id(connection_id: str) -> str:
+    """Stable, opaque MCP id: profile ids may embed host:port (XML import), so they are never returned."""
+    return hashlib.sha256(connection_id.encode("utf-8")).hexdigest()[:16]
+
+
 def shared_connections(store: ConnectionStore) -> list[dict[str, str]]:
-    """Id, name and engine of every connection whose policy is not "none"; nothing else is ever exposed."""
+    """Opaque id, label and engine of every shared connection; nothing else is ever exposed.
+
+    The label is the user-approved ``mcpLabel``, else "<type> connection <n>"; the profile name is never returned
+    because blank names default to "<engine> @ host".
+    """
     try:
-        profiles = store.load()
-    except (OSError, ValueError, TypeError, AttributeError) as error:
+        profiles = store.load(skip_invalid=True)
+    except (OSError, ValueError, TypeError, AttributeError, OverflowError) as error:
         # Name only the error class: the message of a JSON error quotes file contents.
         print(f"sqlstudio2-mcp: cannot read the connection file ({type(error).__name__}); listing nothing.", file=sys.stderr)
         return []
-    return [{"id": profile.id, "name": profile.name, "type": profile.type}
-            for profile in profiles if profile.mcpAccess != "none"]
+    rows: list[dict[str, str]] = []
+    counts: Counter[str] = Counter()
+    for profile in profiles:
+        if profile.mcpAccess == "none":
+            continue
+        counts[profile.type] += 1
+        label = profile.mcpLabel or f"{profile.type} connection {counts[profile.type]}"
+        rows.append({"id": opaque_id(profile.id), "name": label, "type": profile.type})
+    return rows
 
 
 def create_server(store: ConnectionStore) -> MCPServer:

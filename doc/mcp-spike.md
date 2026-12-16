@@ -9,11 +9,15 @@ Answers to the six spike questions plus what the prototype proves. Prototype: `b
   It is added to `backend/requirements.txt` as `mcp>=2.3,<3`, the file's range style.
 - **API is v2, not v1**: `from mcp.server.mcpserver import MCPServer` (`mcp.server.fastmcp` raises on import). Clients use
   `mcp.Client(StdioServerParameters(...))`; tool results arrive as `result.structured_content`.
+- **Names and ids never leak endpoints** (review finding): blank names default to "<engine> @ host" and XML-imported ids can embed
+  `host:port`. The tool returns an opaque id (`sha256(profile.id)[:16]`, mapped back by scanning profiles per call) and the label
+  `mcpLabel`, set by the app when the user shares (default "<type> connection <n>"). The profile `name` is never returned.
 - A tool returning `list[dict]` is sent as one text block per item, so `list_connections` returns `{"connections": [...]}`.
 - `python -I` leaves the script directory off `sys.path`; `mcp_server.py` inserts `backend/` itself to import `app.*`.
   Importing `app.database.connection_store` is cheap (no driver is loaded), so the server can reuse the store.
 - `ConnectionProfile.mcpAccess` (`"none"` | `"read"` | `"write"`) is backward compatible: absent or unknown values read as
-  `"none"` (fail closed); `ConnectionStore.update()` keeps the stored value, so editing a profile can never widen sharing.
+  `"none"` (fail closed); `ConnectionStore.update()` keeps the stored value, so editing a profile can never widen sharing, and resets
+  it (with `mcpLabel`) to `"none"` when host, port, username, database, TLS or parameters (path options) change.
   Sharing needs its own explicit API/UI action. The file is re-read on every call, so revoking takes effect immediately.
 - The server config is the same `ENDLESS_CONNECTIONS_FILE` / `default_connections_file()` the app uses.
 
@@ -30,7 +34,9 @@ Passwords are never stored today (`connection_store.py` module docstring, `Conne
 
 **Recommendation:** keychain first, env var as the explicit fallback, password-less connections work with neither.
 - Writing: the app stores the password only when the user ticks "Allow AI agents to use this connection" (opt-in, so sharing is the
-  moment a secret is persisted). Entry: service `SQLStudio2`, account = connection id. Never written to `connection.json`.
+  moment a secret is persisted). The credential is bound to the connection's endpoint and identity (host, port, username, database,
+  path option, TLS): changing any of them drops the grant (`ConnectionStore.update()` resets `mcpAccess`/`mcpLabel`, prototype) and
+  must delete the keyring entry, so the user re-approves. Entry: service `SQLStudio2`, account = connection id. Never written to `connection.json`.
 - Reading: the server calls `keyring.get_password("SQLStudio2", id)` per session open; if the backend is `keyring.backends.fail.Keyring`
   or raises `KeyringError`, it falls back to `SQLSTUDIO_PASSWORD_<id>`, else connects without a password. On failure the error says
   "no stored password for connection <name>" without echoing any value.
@@ -54,7 +60,12 @@ Passwords are never stored today (`connection_store.py` module docstring, `Conne
   **read-only on this file** (it must not call `touch()` or `save()`), so lost updates cannot come from it. The server re-reads per call
   (small file) so no watcher is needed. If a second writer ever appears, add an advisory lock (`msvcrt.locking` / `fcntl.flock` on a
   `.lock` sibling). The shared `*.tmp` name is racy for two writers; use `tempfile.NamedTemporaryFile(dir=...)` then.
-- A missing, corrupt or partial file produces an empty list and one stderr line without file contents (implemented and tested in the prototype).
+- The app is the **only writer** of `mcpAccess`/`mcpLabel`; the server is read-only.
+- **Review finding:** an app instance holding cached profiles can overwrite an external change (e.g. a revoked grant) on its next save.
+  The real implementation must merge the on-disk policy fields under an advisory file lock before writing, or reject stale writes
+  (version/etag in the file).
+- A corrupt or partial file produces an empty list and one stderr line without file contents; one unparseable profile (e.g. port `1e999`)
+  is skipped with one stderr line while the others are listed; a missing file is a normal first run: empty list, no log (all tested).
 
 ## 3. Read-only per engine
 
@@ -69,6 +80,9 @@ All pgwire/MySQL connections run with `autocommit=True`.
 | DuckDB | `duckdb.connect(path, read_only=True)` (verified: INSERT and `ATTACH` of a new file fail) | `read_only=True` in `connect`, then `SET enable_external_access=false` and `SET lock_configuration=true` | Nothing | `COPY t TO '<file>'` and `INSTALL httpfs` **succeeded** on a `read_only=True` connection (verified); `enable_external_access=false` blocks the file write (verified). Multi-statement strings run all statements, so reject `;`-separated input at the tool |
 | ClickHouse | `readonly=1` setting on the session (`settings={"readonly": 1}`) | One setting in `connect` | RO user profile | `readonly=1` forbids changing the setting; use `readonly=2` only if settings must be tunable |
 
+DuckDB: `duckdb_connector.py` already exposes `read_only` (~12, 25); the MCP path must force `read_only=True` even if the saved profile says
+false, plus `enable_external_access=false` and `lock_configuration=true`.
+
 Rules for the tool: one statement per call (parse with the engine, not by splitting on `;`), autocommit explicit, cursors closed in `finally`.
 Write mode (`"write"`) is a separate opt-in per call and out of scope for the first release; keep the policy field but expose read tools only.
 
@@ -79,6 +93,9 @@ rows (default 1000). That protects memory but not time or bandwidth: `SELECT * F
 lock for the whole run and builds JSON for the first rows with no byte budget.
 
 For `run_query` add a bounded variant (a new function, leaving `execute_sql` for the editor):
+- **PostgreSQL cursor:** psycopg's default client-side cursor buffers the whole result before `fetchmany`, so use a named server-side cursor
+  inside the `READ ONLY` transaction.
+- **ClickHouse:** `ClickHouseCursor.close` drains the remaining rows (`clickhouse_connector.py` ~158); on truncation disconnect instead of draining.
 - **Rows:** `fetchmany` up to `max_rows + 1`; the extra row sets `truncated`. Then **stop**, do not drain; cancel the statement (below), or close and
   reopen the connection if the driver cannot cancel. Report `truncated: true` without a total.
 - **Bytes:** sum the serialized size per row (`len(json.dumps(row))`) and stop at a byte budget (e.g. 256 KB), also truncating long cell values.
