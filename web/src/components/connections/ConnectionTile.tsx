@@ -26,6 +26,7 @@ import { Trash2 } from 'lucide-react';
 import type { MouseEvent } from 'react';
 import type { ConnectionProfile, ConnectorPlugin } from '../../models/sql';
 import { connectionEndpoint } from '../../models/connectionFields';
+import { McpBadge, isShared } from './McpBadge';
 import { Watermark } from './Watermark';
 
 interface ConnectionTileProps { connection: ConnectionProfile; plugin?: ConnectorPlugin; onOpen: (event: MouseEvent<HTMLButtonElement>) => void; onRemove: () => void; menuOpen?: boolean }
@@ -37,7 +38,7 @@ export function ConnectionTile({ connection, plugin, onOpen, onRemove, menuOpen 
   return <article className={`connection-tile${plugin && !plugin.available ? ' unavailable' : ''}`}>
     <button type="button" className="tile-open" onClick={onOpen} aria-haspopup="menu" aria-expanded={menuOpen} aria-label={`Open ${connection.name}`} title={plugin?.unavailableReason ?? `Open ${connection.name}`}>
       <Watermark kind={plugin?.watermark ?? connection.type} />
-      <header><strong>{connection.name}</strong>{connection.default && <em>default</em>}</header>
+      <header><strong>{connection.name}</strong>{connection.default && <em>default</em>}{isShared(connection) && <McpBadge />}</header>
       <span className="tile-endpoint">{connection.username ? `${connection.username}@` : ''}{connectionEndpoint(connection)}</span>
       <span className="tile-detail">{connection.port > 0 ? connection.database || 'no default schema' : ''}{version && ` · v${version}`}</span>
       <footer><span>{plugin?.name ?? connection.type}</span><span>last used {lastUsed(connection.lastConnected)}</span></footer>

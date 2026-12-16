@@ -45,7 +45,7 @@ Passwords are never stored today (`connection_store.py` module docstring, `Conne
 - Passwords are held only in the opened connection's memory, never logged or returned.
 - `keyring` 25.7.0: MIT, Requires-Python >=3.9, actively maintained (jaraco). Pure Python; `pip --dry-run` against the venv resolves
   cleanly and adds only `jaraco.classes`, `jaraco.context`, `jaraco.functools`, `more-itertools` (+ `SecretStorage`/`jeepney` on Linux,
-  `pywin32-ctypes` on Windows). Not yet added to requirements (decision pending); add `keyring>=25,<26` with the implementation.
+  `pywin32-ctypes` on Windows). Added to `backend/requirements.txt` as `keyring>=25,<26`.
 - Packaging check needed: PyInstaller-style bundles need the platform backend modules included explicitly.
 
 ## 2. Shared connection location and sharing policy
@@ -141,7 +141,17 @@ to a running app for one Claude Code conversation. The new server is a separate,
 
 ## Next steps
 
-1. Decide keychain + env fallback (section 1) and add `keyring`.
+1. ~~Decide keychain + env fallback (section 1) and add `keyring`.~~ Done: `keyring` is a requirement; the app writes the entry (the server-side read is the next step).
 2. Move `connection.json` to the per-user folder after PR #15 lands.
 3. Implement read-only `connect` for PostgreSQL, then bounded `run_query` and `inspect_schema` (plus PostgreSQL metadata), then MySQL/SQLite/DuckDB.
-4. Add the per-connection sharing switch to the app (the only writer of `mcpAccess`).
+4. ~~Add the per-connection sharing switch to the app (the only writer of `mcpAccess`).~~ Done, see below.
+
+## Sharing switch (app side)
+
+- `PUT /api/connections/{id}/mcp` with `{access: "none"|"read", label?, password?}` grants or revokes sharing (`ConnectionStore.set_mcp_access`:
+  a new random `mcpId` per grant, label trimmed to 120 chars). `"write"` is rejected with 422. A password is stored in the system keychain
+  (`app/database/mcp_secrets.py`, service `SQLStudio2`, account = `mcpId`) and never returned or logged; if the keychain is unusable the request fails
+  with 503 and the connection stays unshared. The keychain entry is deleted on revoke, re-grant, endpoint change and connection delete (a failed delete is only logged).
+- `GET /api/mcp/client-config` returns the `mcpServers` JSON to paste into an MCP client (interpreter, absolute path of `mcp_server.py`, `ENDLESS_CONNECTIONS_FILE`); it holds no secrets.
+- UI: "AI agent access (MCP)" in a connection's actions menu (sidebar and connections page) opens a dialog with Off / Read only access, the label shown to agents,
+  an optional keychain password and "Copy client configuration". Shared connections carry an "MCP" badge, and the edit dialog warns that endpoint changes stop sharing.

@@ -20,16 +20,22 @@
 # along with this program; if not, write to the Free Software Foundation, Inc.,
 # 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
 
+import sys
+from pathlib import Path
 from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Response
 from starlette.concurrency import run_in_threadpool
 
+from app.database import mcp_secrets
 from app.database.connection_import import ConnectionImportError, parse_connections_xml
 from app.database.connection_store import ConnectionProfile, ConnectionStore
-from app.models.responses import ConnectionCreateRequest, ConnectionImportRequest
+from app.models.responses import ConnectionCreateRequest, ConnectionImportRequest, McpAccessRequest
 from app.plugins.loader import PluginRegistry
 from app.plugins.tls import VerifiedTLS
+
+
+MCP_SERVER_SCRIPT = Path(__file__).resolve().parents[2] / "mcp_server.py"
 
 
 def create_connections_router(store: ConnectionStore, plugins: PluginRegistry) -> APIRouter:
@@ -80,6 +86,7 @@ def create_connections_router(store: ConnectionStore, plugins: PluginRegistry) -
 
     @router.put("/connections/{connection_id}")
     async def edit_connection(connection_id: str, request: ConnectionCreateRequest) -> dict[str, object]:
+        previous = await run_in_threadpool(store.get, connection_id)
         try:
             profile = await run_in_threadpool(store.update, profile_from(request, connection_id),
                                               update_tls="tls" in request.model_fields_set,
@@ -88,12 +95,44 @@ def create_connections_router(store: ConnectionStore, plugins: PluginRegistry) -
             raise HTTPException(status_code=422, detail=str(error)) from error
         if profile is None:
             raise HTTPException(status_code=404, detail="Connection not found.")
+        if previous is not None and previous.mcpId and previous.mcpId != profile.mcpId:
+            await run_in_threadpool(mcp_secrets.delete_password, previous.mcpId)  # the endpoint changed: the grant is gone
         return profile.to_json()
+
+    @router.put("/connections/{connection_id}/mcp")
+    async def set_mcp_access(connection_id: str, request: McpAccessRequest) -> dict[str, object]:
+        if request.access == "write":
+            raise HTTPException(status_code=422, detail="Write access for AI agents is not available yet.")
+        previous = await run_in_threadpool(store.get, connection_id)
+        if previous is None:
+            raise HTTPException(status_code=404, detail="Connection not found.")
+        profile = await run_in_threadpool(store.set_mcp_access, connection_id, request.access, request.label)
+        if profile is None:
+            raise HTTPException(status_code=404, detail="Connection not found.")
+        if previous.mcpId:
+            await run_in_threadpool(mcp_secrets.delete_password, previous.mcpId)
+        if request.access == "read" and request.password:
+            try:
+                await run_in_threadpool(mcp_secrets.store_password, profile.mcpId, request.password)
+            except mcp_secrets.KeychainUnavailableError as error:
+                await run_in_threadpool(store.set_mcp_access, connection_id, "none")
+                raise HTTPException(status_code=503, detail=f"{error} The connection was not shared.") from error
+        return profile.to_json()
+
+    @router.get("/mcp/client-config")
+    async def mcp_client_config() -> dict[str, object]:
+        """Configuration to paste into an MCP client; it contains paths only, never a password."""
+        return {"mcpServers": {"sqlstudio2": {
+            "command": sys.executable, "args": [str(MCP_SERVER_SCRIPT)],
+            "env": {"ENDLESS_CONNECTIONS_FILE": str(store.path.resolve())}}}}
 
     @router.delete("/connections/{connection_id}", status_code=204)
     async def remove_connection(connection_id: str) -> Response:
+        previous = await run_in_threadpool(store.get, connection_id)
         if not await run_in_threadpool(store.remove, connection_id):
             raise HTTPException(status_code=404, detail="Connection not found.")
+        if previous is not None and previous.mcpId:
+            await run_in_threadpool(mcp_secrets.delete_password, previous.mcpId)
         return Response(status_code=204)
 
     @router.post("/connections/import")

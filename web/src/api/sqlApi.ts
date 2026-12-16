@@ -25,7 +25,7 @@
 import { ApiError } from './apiError';
 import type { MetadataKind, MetadataRequestBody, MetadataResponse } from '../models/metadata';
 import type { CapabilitiesResponse, DdlResponse, DefinitionResponse, PlanResponse, TableDraft } from '../models/tableDesigner';
-import type { ConnectionImportResult, ConnectionInput, ConnectionProfile, ConnectorPlugin, SqlExecutionResponse, SqlSession, TimeSeriesQueryRequest, TimeSeriesQueryResponse } from '../models/sql';
+import type { ConnectionImportResult, ConnectionInput, ConnectionProfile, ConnectorPlugin, McpAccessInput, McpClientConfig, SqlExecutionResponse, SqlSession, TimeSeriesQueryRequest, TimeSeriesQueryResponse } from '../models/sql';
 
 const apiBase = (import.meta.env.VITE_API_URL ?? 'http://127.0.0.1:8000').replace(/\/$/, '');
 
@@ -130,6 +130,8 @@ export const sqlApi = {
   listConnections: () => request<ConnectionProfile[]>('/api/connections'),
   createConnection: (input: ConnectionInput) => request<ConnectionProfile>('/api/connections', { method: 'POST', body: JSON.stringify(input) }),
   updateConnection: (id: string, input: ConnectionInput) => request<ConnectionProfile>('/api/connections/' + encodeURIComponent(id), { method: 'PUT', body: JSON.stringify(input) }),
+  setMcpAccess: (id: string, input: McpAccessInput) => request<ConnectionProfile>('/api/connections/' + encodeURIComponent(id) + '/mcp', { method: 'PUT', body: JSON.stringify(input) }),
+  mcpClientConfig: () => request<McpClientConfig>('/api/mcp/client-config'),
   deleteConnection: (id: string) => request<void>('/api/connections/' + encodeURIComponent(id), { method: 'DELETE' }),
   importConnections: (xml: string) => request<ConnectionImportResult>('/api/connections/import', { method: 'POST', body: JSON.stringify({ xml }) }),
   createSession: (connectionId: string, password: string, profile?: ConnectionProfile) => request<SqlSession>('/api/sessions', {

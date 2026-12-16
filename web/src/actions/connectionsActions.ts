@@ -23,7 +23,7 @@
  */
 
 import { sqlApi } from '../api/sqlApi';
-import type { ConnectionImportResult, ConnectionInput, ConnectionProfile } from '../models/sql';
+import type { ConnectionImportResult, ConnectionInput, ConnectionProfile, McpAccessInput } from '../models/sql';
 import type { ConnectionsAction } from '../reducers/connectionsReducer';
 
 type Dispatch = (action: ConnectionsAction) => void;
@@ -60,4 +60,11 @@ export async function importConnections(xml: string, dispatch: Dispatch): Promis
   const result = await sqlApi.importConnections(xml);
   dispatch({ type: 'CONNECTIONS_IMPORTED', connections: result.connections });
   return result;
+}
+
+/** Grants or revokes sharing with MCP clients; the password goes to the system keychain and is never returned. */
+export async function setMcpAccess(id: string, input: McpAccessInput, dispatch: Dispatch): Promise<ConnectionProfile> {
+  const connection = await sqlApi.setMcpAccess(id, input);
+  dispatch({ type: 'CONNECTION_UPDATED', connection });
+  return connection;
 }

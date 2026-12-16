@@ -69,6 +69,13 @@ class ConnectionCreateRequest(BaseModel):
     tls: VerifiedTLSRequest | None = None
 
 
+class McpAccessRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    access: Literal["none", "read", "write"]
+    label: str = Field(default="", max_length=4096)
+    password: str | None = Field(default=None, max_length=4096, repr=False)
+
+
 class ConnectionImportRequest(BaseModel):
     xml: str = Field(min_length=1, max_length=5_000_000)
 

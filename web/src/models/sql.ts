@@ -50,7 +50,12 @@ export interface ConnectionProfile {
   tls?: { caFile: string } | null;
   id: string; name: string; type: string; host: string; port: number; username: string; database: string;
   default: boolean; lastConnected: number | null; options: Record<string, string | number | boolean>;
+  /** Sharing with external AI agents over MCP; absent in profiles from older backends, which means 'none'. */
+  mcpAccess?: McpAccess; mcpLabel?: string; mcpId?: string;
 }
+export type McpAccess = 'none' | 'read' | 'write';
+export interface McpAccessInput { access: McpAccess; label?: string; password?: string }
+export interface McpClientConfig { mcpServers: Record<string, { command: string; args: string[]; env: Record<string, string> }> }
 export interface ConnectionInput {
   parameters?: Record<string, string>;
   name: string; type: string; host: string; port: number; username: string; database: string;

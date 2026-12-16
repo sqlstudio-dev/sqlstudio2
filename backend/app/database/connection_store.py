@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import sys
 import time
 from dataclasses import asdict, dataclass, field, replace
@@ -41,6 +42,9 @@ STORE_VERSION = 1
 
 #: How far an external MCP client may use a connection; anything unknown is treated as "none".
 MCP_ACCESS_LEVELS = ("none", "read", "write")
+#: Levels the app can grant today; "write" comes with the write tools.
+MCP_GRANTABLE_LEVELS = ("none", "read")
+MCP_LABEL_MAX_LENGTH = 120
 
 
 @dataclass(frozen=True)
@@ -214,6 +218,31 @@ class ConnectionStore:
                         self._connections[index] = current
                         raise
                     return updated
+            return None
+
+    def set_mcp_access(self, connection_id: str, access: str, label: str = "") -> ConnectionProfile | None:
+        """Grant or revoke sharing with MCP clients. Every grant gets a new random ``mcpId``; None if the id is unknown."""
+        if access not in MCP_GRANTABLE_LEVELS:
+            raise ValueError(f"MCP access '{access}' cannot be granted.")
+        with self._lock:
+            for index, current in enumerate(self.list()):
+                if current.id != connection_id:
+                    continue
+                if access == "none":
+                    updated = replace(current, mcpAccess="none", mcpLabel="", mcpId="")
+                else:
+                    cleaned = label.strip()[:MCP_LABEL_MAX_LENGTH].strip()
+                    siblings = sum(1 for c in self._connections if c.type == current.type and c.mcpAccess != "none"
+                                   and c.id != current.id)
+                    updated = replace(current, mcpAccess=access, mcpId=secrets.token_hex(8),
+                                      mcpLabel=cleaned or f"{current.type} connection {siblings + 1}")
+                self._connections[index] = updated
+                try:
+                    self.save()
+                except OSError:
+                    self._connections[index] = current
+                    raise
+                return updated
             return None
 
     def remove(self, connection_id: str) -> bool:
