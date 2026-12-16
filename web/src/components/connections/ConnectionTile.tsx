@@ -36,7 +36,7 @@ const lastUsed = (seconds: number | null) => seconds ? new Date(seconds * 1000).
 export function ConnectionTile({ connection, plugin, onOpen, onRemove, menuOpen = false }: ConnectionTileProps) {
   const version = typeof connection.options.serverVersion === 'string' ? connection.options.serverVersion : '';
   return <article className={`connection-tile${plugin && !plugin.available ? ' unavailable' : ''}`}>
-    <button type="button" className="tile-open" onClick={onOpen} aria-haspopup="menu" aria-expanded={menuOpen} aria-label={`Open ${connection.name}`} title={plugin?.unavailableReason ?? `Open ${connection.name}`}>
+    <button type="button" className="tile-open" onClick={onOpen} aria-haspopup="menu" aria-expanded={menuOpen} aria-label={`Open ${connection.name}`} aria-description={isShared(connection) ? 'Shared with AI agents' : undefined} title={plugin?.unavailableReason ?? `Open ${connection.name}`}>
       <Watermark kind={plugin?.watermark ?? connection.type} />
       <header><strong>{connection.name}</strong>{connection.default && <em>default</em>}{isShared(connection) && <McpBadge />}</header>
       <span className="tile-endpoint">{connection.username ? `${connection.username}@` : ''}{connectionEndpoint(connection)}</span>

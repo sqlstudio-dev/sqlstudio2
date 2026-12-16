@@ -23,6 +23,7 @@
  */
 
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { setMcpAccess as setMcpAccessAction } from '../src/actions/connectionsActions';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { sqlApi } from '../src/api/sqlApi';
 import { McpAccessDialog } from '../src/components/connections/McpAccessDialog';
@@ -37,6 +38,8 @@ const profile: ConnectionProfile = {
   id: 'c1', name: 'prod', type: 'postgresql', host: 'db.internal', port: 5432, username: 'app', database: 'main',
   default: false, lastConnected: null, options: {}, mcpAccess: 'none', mcpLabel: '', mcpId: '',
 };
+
+const expected = { host: 'db.internal', port: 5432, username: 'app', database: 'main', tls: null, parameters: {} };
 
 function renderDialog(connection: ConnectionProfile, setMcpAccess = vi.fn()) {
   const value = { state: { ...initialConnectionsState, status: 'ready', connections: [connection] }, setMcpAccess } as unknown as ConnectionsContextValue;
@@ -55,7 +58,7 @@ describe('AI agent access dialog', () => {
     expect(password.type).toBe('password');
     fireEvent.change(password, { target: { value: 'pw-1' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
-    await waitFor(() => expect(setMcpAccess).toHaveBeenCalledWith('c1', { access: 'read', label: 'Analytics', password: 'pw-1' }));
+    await waitFor(() => expect(setMcpAccess).toHaveBeenCalledWith('c1', { access: 'read', label: 'Analytics', password: 'pw-1', expected }));
     await waitFor(() => expect(password.value).toBe(''));
   });
 
@@ -64,7 +67,7 @@ describe('AI agent access dialog', () => {
       vi.fn().mockRejectedValueOnce(new Error('No usable system keychain was found.')).mockResolvedValue(profile));
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     expect((await screen.findByRole('alert')).textContent).toContain('No usable system keychain');
-    expect(setMcpAccess).toHaveBeenLastCalledWith('c1', { access: 'read', label: 'Analytics' });
+    expect(setMcpAccess).toHaveBeenLastCalledWith('c1', { access: 'read', label: 'Analytics', expected });
     fireEvent.click(screen.getByRole('radio', { name: 'Off' }));
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     await waitFor(() => expect(setMcpAccess).toHaveBeenLastCalledWith('c1', { access: 'none' }));
@@ -78,6 +81,36 @@ describe('AI agent access dialog', () => {
     renderDialog({ ...profile, mcpAccess: 'read', mcpLabel: 'x', mcpId: 'a'.repeat(16) });
     fireEvent.click(screen.getByRole('button', { name: 'Copy client configuration' }));
     await waitFor(() => expect(writeText).toHaveBeenCalledWith(JSON.stringify(config, null, 2)));
+  });
+
+  it('falls back to the copy command when the async clipboard API is missing and reports a failed copy', async () => {
+    vi.spyOn(sqlApi, 'mcpClientConfig').mockResolvedValue({ mcpServers: {} });
+    Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true });
+    const exec = vi.fn().mockReturnValue(true);
+    Object.defineProperty(document, 'execCommand', { value: exec, configurable: true });
+    renderDialog({ ...profile, mcpAccess: 'read', mcpLabel: 'x', mcpId: 'a'.repeat(16) });
+    fireEvent.click(screen.getByRole('button', { name: 'Copy client configuration' }));
+    await waitFor(() => expect(exec).toHaveBeenCalledWith('copy'));
+    expect((await screen.findByRole('status')).textContent).toContain('copied');
+    exec.mockReturnValue(false);
+    fireEvent.click(screen.getByRole('button', { name: 'Copy client configuration' }));
+    expect((await screen.findByRole('alert')).textContent).toContain('Clipboard access is unavailable');
+  });
+
+  it('refreshes the connection after a failed grant so the badge matches the backend', async () => {
+    const shared = { ...profile, mcpAccess: 'read' as const, mcpLabel: 'x', mcpId: 'a'.repeat(16) };
+    vi.spyOn(sqlApi, 'setMcpAccess').mockRejectedValue(new Error('No usable system keychain'));
+    vi.spyOn(sqlApi, 'listConnections').mockResolvedValue([profile]);
+    const dispatch = vi.fn();
+    await expect(setMcpAccessAction(shared.id, { access: 'read', expected }, dispatch)).rejects.toThrow('keychain');
+    expect(dispatch).toHaveBeenCalledWith({ type: 'CONNECTION_UPDATED', connection: profile });
+  });
+
+  it('adds the sharing status to the accessible description of the tile', () => {
+    const { rerender } = render(<ConnectionTile connection={profile} onOpen={vi.fn()} onRemove={vi.fn()} />);
+    expect(screen.getByRole('button', { name: 'Open prod' }).getAttribute('aria-description')).toBeNull();
+    rerender(<ConnectionTile connection={{ ...profile, mcpAccess: 'read' }} onOpen={vi.fn()} onRemove={vi.fn()} />);
+    expect(screen.getByRole('button', { name: 'Open prod' }).getAttribute('aria-description')).toBe('Shared with AI agents');
   });
 
   it('marks only shared connections with the MCP badge', () => {

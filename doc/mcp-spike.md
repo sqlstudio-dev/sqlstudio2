@@ -148,10 +148,14 @@ to a running app for one Claude Code conversation. The new server is a separate,
 
 ## Sharing switch (app side)
 
-- `PUT /api/connections/{id}/mcp` with `{access: "none"|"read", label?, password?}` grants or revokes sharing (`ConnectionStore.set_mcp_access`:
-  a new random `mcpId` per grant, label trimmed to 120 chars). `"write"` is rejected with 422. A password is stored in the system keychain
-  (`app/database/mcp_secrets.py`, service `SQLStudio2`, account = `mcpId`) and never returned or logged; if the keychain is unusable the request fails
-  with 503 and the connection stays unshared. The keychain entry is deleted on revoke, re-grant, endpoint change and connection delete (a failed delete is only logged).
+- `PUT /api/connections/{id}/mcp` with `{access: "none"|"read", label?, password?, expected}` grants or revokes sharing (`ConnectionStore.set_mcp_access`:
+  a new random `mcpId` per grant, label trimmed to 120 chars, default label = first unused `<type> connection <n>`). `"write"` is rejected with 422;
+  validation errors use a fixed message and never echo the request (it may hold the password). A read grant must carry `expected` (host, port, username,
+  database, tls, parameters as the dialog showed them); a mismatch returns 409 "The connection changed; reopen the dialog." and stores nothing.
+  Grant, revoke, endpoint edit and delete run serialized under one per-store lock. A grant first stores the password in the system keychain
+  (`app/database/mcp_secrets.py`, service `SQLStudio2`, account = `mcpId`), then saves the grant (a failed save removes the new entry), and only then
+  deletes the previous entry. If the keychain is unusable (no, null or empty backend, or the write fails) the request fails with 503, nothing is stored and
+  an existing grant is left as it was. The entry is also deleted on revoke, endpoint change and connection delete; a failed delete is only logged (class name).
 - `GET /api/mcp/client-config` returns the `mcpServers` JSON to paste into an MCP client (interpreter, absolute path of `mcp_server.py`, `ENDLESS_CONNECTIONS_FILE`); it holds no secrets.
 - UI: "AI agent access (MCP)" in a connection's actions menu (sidebar and connections page) opens a dialog with Off / Read only access, the label shown to agents,
   an optional keychain password and "Copy client configuration". Shared connections carry an "MCP" badge, and the edit dialog warns that endpoint changes stop sharing.

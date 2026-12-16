@@ -30,8 +30,8 @@ from __future__ import annotations
 import logging
 
 import keyring
-from keyring.backends import fail
-from keyring.errors import KeyringError, PasswordDeleteError
+from keyring.backends import chainer, fail, null
+from keyring.errors import KeyringError
 
 KEYCHAIN_SERVICE = "SQLStudio2"
 
@@ -44,9 +44,14 @@ class KeychainUnavailableError(RuntimeError):
 
 def _usable_backend() -> bool:
     try:
-        return not isinstance(keyring.get_keyring(), fail.Keyring)
+        backend = keyring.get_keyring()
     except KeyringError:
         return False
+    if isinstance(backend, (fail.Keyring, null.Keyring)):
+        return False
+    if isinstance(backend, chainer.ChainerBackend):
+        return any(not isinstance(b, (fail.Keyring, null.Keyring)) for b in backend.backends)
+    return True
 
 
 def store_password(mcp_id: str, password: str) -> None:
@@ -54,17 +59,20 @@ def store_password(mcp_id: str, password: str) -> None:
         raise KeychainUnavailableError("No usable system keychain was found on this machine.")
     try:
         keyring.set_password(KEYCHAIN_SERVICE, mcp_id, password)
-    except KeyringError as error:
+    except (KeyringError, OSError) as error:
         raise KeychainUnavailableError("The system keychain refused to store the password.") from error
 
 
 def delete_password(mcp_id: str) -> None:
-    """Remove the entry for a grant that no longer exists; a missing entry or unusable keychain is not an error here."""
+    """Remove the entry of a grant that no longer exists.
+
+    A missing entry is not an error; any other failure is logged (class name only) and never raised.
+    """
     if not mcp_id:
         return
     try:
+        if keyring.get_password(KEYCHAIN_SERVICE, mcp_id) is None:
+            return  # password-less grant: nothing to delete
         keyring.delete_password(KEYCHAIN_SERVICE, mcp_id)
-    except PasswordDeleteError:
-        pass  # no entry (password-less grant)
-    except KeyringError as error:
-        logger.warning("Could not delete the keychain entry of a revoked MCP grant (%s).", type(error).__name__)
+    except Exception as error:  # noqa: BLE001 - backends raise arbitrary errors; the caller must not fail on cleanup
+        logger.warning("Could not delete the keychain entry of an MCP grant (%s).", type(error).__name__)

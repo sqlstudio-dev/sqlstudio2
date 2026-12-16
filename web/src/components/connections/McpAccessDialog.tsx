@@ -26,6 +26,7 @@ import { useRef, useState, type FormEvent } from 'react';
 import { sqlApi } from '../../api/sqlApi';
 import { useConnections } from '../../hooks/useConnections';
 import type { McpAccess } from '../../models/sql';
+import { copyText } from '../../editor/clipboard';
 import { Modal } from '../ui/Modal';
 
 interface McpAccessDialogProps { connectionId: string; onClose: () => void }
@@ -50,8 +51,10 @@ export function McpAccessDialog({ connectionId, onClose }: McpAccessDialogProps)
     setSaving(true); setError(null); setMessage(null);
     const password = passwordInput.current?.value ?? '';
     try {
+      const expected = { host: connection.host, port: connection.port, username: connection.username, database: connection.database,
+        tls: connection.tls ?? null, parameters: connection.parameters ?? {} };
       await setMcpAccess(connection.id, access === 'read'
-        ? { access, label: label.trim(), ...(password ? { password } : {}) } : { access });
+        ? { access, label: label.trim(), expected, ...(password ? { password } : {}) } : { access });
       setMessage(access === 'read' ? 'Shared with AI agents.' : 'Sharing is off.');
     } catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not change sharing.'); }
     finally { if (passwordInput.current) passwordInput.current.value = ''; setSaving(false); }
@@ -59,10 +62,11 @@ export function McpAccessDialog({ connectionId, onClose }: McpAccessDialogProps)
   const copyConfiguration = async () => {
     setError(null); setMessage(null);
     try {
-      await navigator.clipboard.writeText(JSON.stringify(await sqlApi.mcpClientConfig(), null, 2));
-      setMessage('Client configuration copied to the clipboard.');
+      const text = JSON.stringify(await sqlApi.mcpClientConfig(), null, 2);
+      if (await copyText(text)) setMessage('Client configuration copied to the clipboard.');
+      else setError('Clipboard access is unavailable.');
     } catch (cause) {
-      setError(cause instanceof Error && !(cause instanceof DOMException) ? cause.message : 'Clipboard access is unavailable.');
+      setError(cause instanceof Error ? cause.message : 'Could not load the client configuration.');
     }
   };
 

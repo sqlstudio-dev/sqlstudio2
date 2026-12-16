@@ -30,6 +30,7 @@ import secrets
 import sys
 import time
 from dataclasses import asdict, dataclass, field, replace
+from itertools import count
 from pathlib import Path
 from threading import RLock
 from typing import Any
@@ -126,6 +127,9 @@ class ConnectionStore:
     def __init__(self, path: Path) -> None:
         self.path = path
         self._lock = RLock()
+        #: Serializes every operation that changes an MCP grant together with its keychain entry (grant, revoke,
+        #: endpoint edit, delete). Held across keychain calls, so it is separate from the short-lived ``_lock``.
+        self.mcp_lock = RLock()
         self._connections: list[ConnectionProfile] = []
         self._loaded = False
 
@@ -220,8 +224,12 @@ class ConnectionStore:
                     return updated
             return None
 
-    def set_mcp_access(self, connection_id: str, access: str, label: str = "") -> ConnectionProfile | None:
-        """Grant or revoke sharing with MCP clients. Every grant gets a new random ``mcpId``; None if the id is unknown."""
+    def set_mcp_access(self, connection_id: str, access: str, label: str = "",
+                       mcp_id: str | None = None) -> ConnectionProfile | None:
+        """Grant or revoke sharing with MCP clients; None if the id is unknown.
+
+        Every grant gets a random ``mcpId`` (the caller may supply the one it already used for the keychain entry).
+        """
         if access not in MCP_GRANTABLE_LEVELS:
             raise ValueError(f"MCP access '{access}' cannot be granted.")
         with self._lock:
@@ -232,10 +240,10 @@ class ConnectionStore:
                     updated = replace(current, mcpAccess="none", mcpLabel="", mcpId="")
                 else:
                     cleaned = label.strip()[:MCP_LABEL_MAX_LENGTH].strip()
-                    siblings = sum(1 for c in self._connections if c.type == current.type and c.mcpAccess != "none"
-                                   and c.id != current.id)
-                    updated = replace(current, mcpAccess=access, mcpId=secrets.token_hex(8),
-                                      mcpLabel=cleaned or f"{current.type} connection {siblings + 1}")
+                    taken = {c.mcpLabel for c in self._connections if c.mcpAccess != "none" and c.id != current.id}
+                    number = next(n for n in count(1) if f"{current.type} connection {n}" not in taken)
+                    updated = replace(current, mcpAccess=access, mcpId=mcp_id or secrets.token_hex(8),
+                                      mcpLabel=cleaned or f"{current.type} connection {number}")
                 self._connections[index] = updated
                 try:
                     self.save()

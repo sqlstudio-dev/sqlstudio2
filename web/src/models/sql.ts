@@ -54,7 +54,9 @@ export interface ConnectionProfile {
   mcpAccess?: McpAccess; mcpLabel?: string; mcpId?: string;
 }
 export type McpAccess = 'none' | 'read' | 'write';
-export interface McpAccessInput { access: McpAccess; label?: string; password?: string }
+/** The endpoint the dialog showed; the backend refuses a grant (409) if the connection changed since. */
+export interface McpExpectedEndpoint { host: string; port: number; username: string; database: string; tls: { caFile: string } | null; parameters: Record<string, string> }
+export interface McpAccessInput { access: McpAccess; label?: string; password?: string; expected?: McpExpectedEndpoint }
 export interface McpClientConfig { mcpServers: Record<string, { command: string; args: string[]; env: Record<string, string> }> }
 export interface ConnectionInput {
   parameters?: Record<string, string>;
