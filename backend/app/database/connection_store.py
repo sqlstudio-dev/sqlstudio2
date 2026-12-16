@@ -61,6 +61,8 @@ class ConnectionProfile:
     mcpAccess: str = "none"
     #: Neutral label the user approved for agents; the profile name is never shown unless it equals this.
     mcpLabel: str = ""
+    #: Random per-grant id (16 hex chars) the MCP server returns instead of ``id``; cleared with the grant.
+    mcpId: str = ""
 
     def transport_kwargs(self, plugin: ConnectorPlugin) -> dict[str, Any]:
         kwargs: dict[str, Any] = plugin.driver_options(self.parameters) if self.parameters else {}
@@ -80,7 +82,7 @@ class ConnectionProfile:
             tls=VerifiedTLS(**data["tls"]) if data.get("tls") is not None else None,
             parameters=data.get("parameters", {}),
             mcpAccess=_mcp_access(data.get("mcpAccess")),
-            mcpLabel=str(data.get("mcpLabel") or ""),
+            mcpLabel=_text_or_empty(data.get("mcpLabel")), mcpId=_text_or_empty(data.get("mcpId")),
         )
 
     def to_json(self) -> dict[str, Any]:
@@ -89,6 +91,21 @@ class ConnectionProfile:
 
 def _mcp_access(value: Any) -> str:
     return value if value in MCP_ACCESS_LEVELS else "none"
+
+
+def _text_or_empty(value: Any) -> str:
+    """A str that survives UTF-8 encoding (no lone surrogates); anything else becomes ""."""
+    if not isinstance(value, str):
+        return ""
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return ""
+    return value
+
+
+def _has_valid_id(entry: Any) -> bool:
+    return isinstance(entry, dict) and bool(_text_or_empty(entry.get("id")))
 
 
 def default_connections_file() -> Path:
@@ -116,6 +133,9 @@ class ConnectionStore:
                 if skip_invalid:
                     self._connections = []
                     for entry in entries:
+                        if not _has_valid_id(entry):
+                            print("connection store: skipped an unreadable profile.", file=sys.stderr)
+                            continue
                         try:
                             self._connections.append(ConnectionProfile.from_json(entry))
                         except (ValueError, TypeError, AttributeError, OverflowError):
@@ -179,7 +199,7 @@ class ConnectionStore:
                     # A grant never follows a connection to a different endpoint or identity.
                     if (updated.host, updated.port, updated.username, updated.database, updated.tls, updated.parameters) != \
                             (current.host, current.port, current.username, current.database, current.tls, current.parameters):
-                        updated = replace(updated, mcpAccess="none", mcpLabel="")
+                        updated = replace(updated, mcpAccess="none", mcpLabel="", mcpId="")
                     if current.type != profile.type:
                         raise ValueError("The engine of an existing profile cannot be changed.")
                     self._connections[index] = updated

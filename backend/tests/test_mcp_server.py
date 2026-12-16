@@ -33,7 +33,14 @@ from mcp.client.stdio import StdioServerParameters
 
 SERVER = Path(__file__).resolve().parents[1] / "mcp_server.py"
 sys.path.insert(0, str(SERVER.parent))
-from mcp_server import opaque_id  # noqa: E402
+
+
+def mid(n: int) -> str:
+    return f"{n:016x}"
+
+
+def shared(connection_id: str, name: str, n: int, **extra: object) -> dict[str, object]:
+    return profile(connection_id, name, mcpAccess="read", mcpId=mid(n), **extra)
 
 
 def profile(connection_id: str, name: str, **extra: object) -> dict[str, object]:
@@ -61,23 +68,23 @@ class McpServerStdioTest(unittest.TestCase):
 
     def test_only_shared_connections_are_listed_without_secrets(self) -> None:
         tools, rows, text = self.call_list_connections([
-            profile("a", "Shared read", mcpAccess="read"),
-            profile("b", "Shared write", mcpAccess="write"),
+            profile("a", "Shared read", mcpAccess="read", mcpId=mid(1)),
+            profile("b", "Shared write", mcpAccess="write", mcpId=mid(2)),
             profile("c", "Explicitly none", mcpAccess="none"),
             profile("d", "No policy field"),
             profile("e", "Unknown policy", mcpAccess="admin"),
         ])
         self.assertEqual(tools, ["list_connections"])
-        self.assertEqual(rows, [{"id": opaque_id("a"), "name": "postgresql connection 1", "type": "postgresql"},
-                                {"id": opaque_id("b"), "name": "postgresql connection 2", "type": "postgresql"}])
+        self.assertEqual(rows, [{"id": mid(1), "name": "postgresql connection 1", "type": "postgresql"},
+                                {"id": mid(2), "name": "postgresql connection 2", "type": "postgresql"}])
         for leaked in ("db.internal.example", "app_user", "secretdb", "5432", "password", "options", "Shared"):
             self.assertNotIn(leaked, text)
 
     def test_ids_and_blank_names_never_leak_endpoints(self) -> None:
         _, rows, text = self.call_list_connections([
-            profile("pg:db.example.com:5432", "postgresql @ db.example.com", mcpAccess="read", mcpLabel="Reporting"),
-            profile("/var/data/app.sqlite", "", type="sqlite", database="/var/data/app.sqlite", mcpAccess="read"),
-            profile("x", "Approved", mcpAccess="read", mcpLabel="Approved"),
+            profile("pg:db.example.com:5432", "postgresql @ db.example.com", mcpAccess="read", mcpId=mid(1), mcpLabel="Reporting"),
+            profile("/var/data/app.sqlite", "", type="sqlite", database="/var/data/app.sqlite", mcpAccess="read", mcpId=mid(2)),
+            profile("x", "Approved", mcpAccess="read", mcpId=mid(3), mcpLabel="Approved"),
         ])
         self.assertEqual([row["name"] for row in rows], ["Reporting", "sqlite connection 1", "Approved"])
         for leaked in ("db.example.com", "5432", "/var/data", "app.sqlite", "app_user", "secretdb", "pg:", "postgresql @"):
@@ -119,12 +126,12 @@ class McpBadProfileTest(unittest.TestCase):
         from mcp_server import shared_connections
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "connection.json"
-            path.write_text('{"connections": [' + json.dumps(profile("good", "G", mcpAccess="read")) + ', '
-                            + json.dumps(profile("bad", "B", mcpAccess="read")).replace("5432", "1e999") + ']}', encoding="utf-8")
+            path.write_text('{"connections": [' + json.dumps(profile("good", "G", mcpAccess="read", mcpId=mid(1))) + ', '
+                            + json.dumps(profile("bad", "B", mcpAccess="read", mcpId=mid(2))).replace("5432", "1e999") + ']}', encoding="utf-8")
             log = io.StringIO()
             with redirect_stderr(log):
                 rows = shared_connections(ConnectionStore(path))
-            self.assertEqual([row["id"] for row in rows], [opaque_id("good")])
+            self.assertEqual([row["id"] for row in rows], [mid(1)])
             self.assertEqual(len(log.getvalue().splitlines()), 1)
             self.assertNotIn("db.internal.example", log.getvalue())
 
@@ -152,7 +159,7 @@ class McpAccessPolicyTest(unittest.TestCase):
 
     def test_update_resets_grant_only_when_the_endpoint_or_identity_changes(self) -> None:
         from app.database.connection_store import ConnectionProfile, ConnectionStore
-        shared = profile("b", "Shared", mcpAccess="write", mcpLabel="Reporting")
+        shared = profile("b", "Shared", mcpAccess="write", mcpId=mid(7), mcpLabel="Reporting")
         for change, resets in ({"name": "Renamed"}, False), ({"host": "other.example"}, True), ({"port": 5433}, True), \
                 ({"username": "someone"}, True), ({"database": "other"}, True), ({"parameters": {"path": "/x.db"}}, True):
             with self.subTest(change=change), tempfile.TemporaryDirectory() as directory:
@@ -160,8 +167,48 @@ class McpAccessPolicyTest(unittest.TestCase):
                 path.write_text(json.dumps({"version": 1, "connections": [shared]}))
                 store = ConnectionStore(path)
                 edited = store.update(ConnectionProfile.from_json({**shared, **change}))
-                self.assertEqual((edited.mcpAccess, edited.mcpLabel), ("none", "") if resets else ("write", "Reporting"))
+                self.assertEqual((edited.mcpAccess, edited.mcpLabel, edited.mcpId),
+                                 ("none", "", "") if resets else ("write", "Reporting", mid(7)))
                 self.assertEqual(ConnectionStore(path).load()[0].mcpAccess, edited.mcpAccess)
+
+
+class McpMixedFileTest(unittest.TestCase):
+    def rows_for(self, text: str) -> tuple[list[dict[str, str]], str]:
+        from contextlib import redirect_stderr
+        from app.database.connection_store import ConnectionStore
+        from mcp_server import shared_connections
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "connection.json"
+            path.write_text(text, encoding="utf-8")
+            log = io.StringIO()
+            with redirect_stderr(log):
+                return shared_connections(ConnectionStore(path)), log.getvalue()
+
+    def test_mixed_file_returns_exactly_the_valid_shared_rows(self) -> None:
+        entries = [
+            json.dumps(shared("ok1", "One", 1)),
+            json.dumps(profile("unshared", "U", mcpId=mid(2))),
+            json.dumps(profile("noid", "N", mcpAccess="read")),
+            json.dumps(profile("badid", "B", mcpAccess="read", mcpId="ABCDEF0123456789")),
+            json.dumps(profile("shortid", "S", mcpAccess="read", mcpId="abc")),
+            json.dumps(profile("numid", "N", mcpAccess="read", mcpId=5)),
+            '"just a string"', "42", "null", "[1]",
+            json.dumps(shared("", "empty id", 3)),
+            json.dumps({**shared("x", "non-string id", 4), "id": 7}),
+            '{"id": "\\ud800", "name": "lone surrogate", "type": "postgresql", "mcpAccess": "read", "mcpId": "%s"}' % mid(5),
+            json.dumps(shared("overflow", "O", 6)).replace("5432", "1e999"),
+            json.dumps(shared("ok2", "Two", 8)),
+        ]
+        rows, log = self.rows_for('{"connections": [' + ", ".join(entries) + "]}")
+        self.assertEqual([row["id"] for row in rows], [mid(1), mid(8)])
+        self.assertNotIn("db.internal.example", log)
+        self.assertNotIn("lone surrogate", log)
+
+    def test_non_string_label_falls_back_to_the_neutral_label(self) -> None:
+        for label in ({"a": 1}, ["x"], 5, True, None, "\ud800"):
+            with self.subTest(label=label):
+                rows, _ = self.rows_for(json.dumps({"connections": [shared("a", "A", 1, mcpLabel=label)]}))
+                self.assertEqual([row["name"] for row in rows], ["postgresql connection 1"])
 
 
 if __name__ == "__main__":

@@ -10,14 +10,16 @@ Answers to the six spike questions plus what the prototype proves. Prototype: `b
 - **API is v2, not v1**: `from mcp.server.mcpserver import MCPServer` (`mcp.server.fastmcp` raises on import). Clients use
   `mcp.Client(StdioServerParameters(...))`; tool results arrive as `result.structured_content`.
 - **Names and ids never leak endpoints** (review finding): blank names default to "<engine> @ host" and XML-imported ids can embed
-  `host:port`. The tool returns an opaque id (`sha256(profile.id)[:16]`, mapped back by scanning profiles per call) and the label
-  `mcpLabel`, set by the app when the user shares (default "<type> connection <n>"). The profile `name` is never returned.
+  `host:port`. The tool returns `mcpId`, a random per-grant id (`secrets.token_hex(8)`, 16 lowercase hex chars) that the app sets when it grants
+  access, plus the label `mcpLabel`, set by the app when the user shares (default "<type> connection <n>"). The id is random, so it
+  reveals nothing about the profile, and a re-grant gives a new id. Profiles without a valid `mcpId` are skipped (fail closed). Non-string
+  labels read as "" (neutral label). The profile `name` is never returned.
 - A tool returning `list[dict]` is sent as one text block per item, so `list_connections` returns `{"connections": [...]}`.
 - `python -I` leaves the script directory off `sys.path`; `mcp_server.py` inserts `backend/` itself to import `app.*`.
   Importing `app.database.connection_store` is cheap (no driver is loaded), so the server can reuse the store.
 - `ConnectionProfile.mcpAccess` (`"none"` | `"read"` | `"write"`) is backward compatible: absent or unknown values read as
   `"none"` (fail closed); `ConnectionStore.update()` keeps the stored value, so editing a profile can never widen sharing, and resets
-  it (with `mcpLabel`) to `"none"` when host, port, username, database, TLS or parameters (path options) change.
+  it (with `mcpLabel` and `mcpId`) to `"none"` when host, port, username, database, TLS or parameters (path options) change.
   Sharing needs its own explicit API/UI action. The file is re-read on every call, so revoking takes effect immediately.
 - The server config is the same `ENDLESS_CONNECTIONS_FILE` / `default_connections_file()` the app uses.
 
@@ -35,7 +37,7 @@ Passwords are never stored today (`connection_store.py` module docstring, `Conne
 **Recommendation:** keychain first, env var as the explicit fallback, password-less connections work with neither.
 - Writing: the app stores the password only when the user ticks "Allow AI agents to use this connection" (opt-in, so sharing is the
   moment a secret is persisted). The credential is bound to the connection's endpoint and identity (host, port, username, database,
-  path option, TLS): changing any of them drops the grant (`ConnectionStore.update()` resets `mcpAccess`/`mcpLabel`, prototype) and
+  path option, TLS): changing any of them drops the grant (`ConnectionStore.update()` resets `mcpAccess`/`mcpLabel`/`mcpId`, prototype) and
   must delete the keyring entry, so the user re-approves. Entry: service `SQLStudio2`, account = connection id. Never written to `connection.json`.
 - Reading: the server calls `keyring.get_password("SQLStudio2", id)` per session open; if the backend is `keyring.backends.fail.Keyring`
   or raises `KeyringError`, it falls back to `SQLSTUDIO_PASSWORD_<id>`, else connects without a password. On failure the error says
