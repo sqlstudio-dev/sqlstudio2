@@ -2,6 +2,7 @@ name: Release
 
 on:
   push:
+    branches: [develop, 'release/**', 'hotfix/**']
     tags: ['v*']
   workflow_dispatch:
 
@@ -9,8 +10,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: false
+  # A separate group for each tag run also protects pending runs.
+  group: release-${{ github.ref_type == 'tag' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.ref_type == 'branch' }}
 
 jobs:
   prepare:
@@ -19,10 +21,11 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
       sha: ${{ steps.version.outputs.sha }}
-      publish: ${{ steps.version.outputs.publish }}
+      build-kind: ${{ steps.version.outputs.build-kind }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -34,15 +37,35 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           python scripts/version.py check
+          if [[ "$GITHUB_REF_TYPE" == branch ]]; then
+            python scripts/version.py branch-check "$GITHUB_REF_NAME"
+          fi
           version=$(tr -d '\r\n' < VERSION)
-          publish=false
+          sha=$(git rev-parse HEAD)
+          build_kind='test'
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then
             python scripts/version.py tag-check "$RELEASE_TAG"
+            branches=$(git for-each-ref --format='%(refname)' refs/remotes/origin/main refs/remotes/origin/support)
+            eligible=false
+            while IFS= read -r branch; do
+              case "$branch" in
+                refs/remotes/origin/main|refs/remotes/origin/support/*)
+                  if git merge-base --is-ancestor "$sha" "$branch"; then
+                    eligible=true
+                    break
+                  fi
+                  ;;
+              esac
+            done <<< "$branches"
+            if [[ "$eligible" != true ]]; then
+              printf 'Tag %s must point to a commit on origin/main or an origin/support/* branch.\n' "$RELEASE_TAG" >&2
+              exit 1
+            fi
             if [[ "$GITHUB_EVENT_NAME" == push ]]; then
-              publish=true
+              build_kind=release
             fi
           fi
-          printf 'version=%s\nsha=%s\npublish=%s\n' "$version" "$GITHUB_SHA" "$publish" >> "$GITHUB_OUTPUT"
+          printf 'version=%s\nsha=%s\nbuild-kind=%s\n' "$version" "$sha" "$build_kind" >> "$GITHUB_OUTPUT"
 
   web:
     needs: prepare
@@ -76,6 +99,7 @@ jobs:
           name: release-web-dist
           path: web/dist
           if-no-files-found: error
+          retention-days: ${{ needs.prepare.outputs.build-kind == 'test' && 14 || 0 }}
           overwrite: true
 
   build:
@@ -106,7 +130,10 @@ jobs:
       - name: Install Linux native build dependencies
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
+          # The build only needs the Ubuntu repositories.
+          sudo find /etc/apt/sources.list.d -maxdepth 1 \( -name '*.list' -o -name '*.sources' \) \
+            ! -name ubuntu.sources -delete
+          sudo apt-get update -o Acquire::Retries=3 -o APT::Update::Error-Mode=any
           sudo apt-get install -y pkg-config meson ninja-build libgtk-4-dev libwebkitgtk-6.0-dev
       - name: Build native host
         shell: pwsh
@@ -116,6 +143,7 @@ jobs:
       - name: Assemble and verify preview archive
         env:
           RELEASE_SHA: ${{ needs.prepare.outputs.sha }}
+          BUILD_KIND: ${{ needs.prepare.outputs.build-kind }}
           RUNNER_IMAGE: ${{ matrix.os }}
           WEB_NODE_VERSION: ${{ needs.web.outputs.node }}
         run: python scripts/package-preview.py
@@ -125,6 +153,7 @@ jobs:
           path: release-assets/*
           if-no-files-found: error
           compression-level: 0
+          retention-days: ${{ needs.prepare.outputs.build-kind == 'test' && 14 || 0 }}
           overwrite: true
 
   checksums:
@@ -155,10 +184,11 @@ jobs:
           path: release-assets/*
           if-no-files-found: error
           compression-level: 0
+          retention-days: ${{ needs.prepare.outputs.build-kind == 'test' && 14 || 0 }}
           overwrite: true
 
   publish:
-    if: needs.prepare.outputs.publish == 'true'
+    if: needs.prepare.outputs.build-kind == 'release'
     needs: [prepare, web, build, checksums]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
