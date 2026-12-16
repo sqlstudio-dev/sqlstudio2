@@ -72,7 +72,7 @@ class McpServerStdioTest(unittest.TestCase):
             profile("b", "Shared write", mcpAccess="write", mcpId=mid(2)),
             profile("c", "Explicitly none", mcpAccess="none"),
             profile("d", "No policy field"),
-            profile("e", "Unknown policy", mcpAccess="admin"),
+            profile("e", "Unknown policy", mcpAccess="admin", mcpId=mid(5)),
         ])
         self.assertEqual(tools, ["list_connections"])
         self.assertEqual(rows, [{"id": mid(1), "name": "postgresql connection 1", "type": "postgresql"},
@@ -203,6 +203,51 @@ class McpMixedFileTest(unittest.TestCase):
         self.assertEqual([row["id"] for row in rows], [mid(1), mid(8)])
         self.assertNotIn("db.internal.example", log)
         self.assertNotIn("lone surrogate", log)
+
+    def test_bad_type_id_and_label_entries_are_skipped_or_neutralised(self) -> None:
+        entries = [
+            json.dumps(shared("ok1", "One", 1)),
+            json.dumps(shared("objtype", "OBJTYPE-SECRET", 2, type={"x": "OBJTYPE-SECRET"})),
+            json.dumps(shared("listtype", "LT", 3, type=["postgresql"])),
+            json.dumps(shared("emptytype", "ET", 4, type="")),
+            '{"id": "surtype", "name": "S", "type": "\\ud800", "mcpAccess": "read", "mcpId": "%s"}' % mid(5),
+            json.dumps(shared("x", "BADID-SECRET", 6, id={"y": "BADID-SECRET"})),
+            json.dumps(shared("lbl", "L", 7, mcpLabel={"z": "BADLABEL-SECRET"})),
+            json.dumps(shared("ok2", "Two", 8)),
+        ]
+        rows, log = self.rows_for('{"connections": [' + ", ".join(entries) + "]}")
+        self.assertEqual([row["id"] for row in rows], [mid(1), mid(7), mid(8)])
+        self.assertEqual(rows[1]["name"], "postgresql connection 2")
+        output = json.dumps(rows) + log
+        for leaked in ("SECRET", "surtype", "ud800", "objtype"):
+            self.assertNotIn(leaked, output)
+
+    def test_repaired_id_never_inherits_the_grant_across_save_and_mcp_reload(self) -> None:
+        from app.database.connection_store import ConnectionStore
+        from mcp_server import shared_connections
+        for bad_id in (7, "", "\ud800"):
+            with self.subTest(bad_id=bad_id), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "connection.json"
+                path.write_text(json.dumps({"version": 1, "connections": [
+                    shared("k", "Keep", 1), shared("x", "Broken", 2, id=bad_id, mcpLabel="Label")]}))
+                store = ConnectionStore(path)
+                repaired = store.load()[1]
+                self.assertEqual((repaired.mcpAccess, repaired.mcpLabel, repaired.mcpId), ("none", "", ""))
+                store.touch("k")
+                self.assertEqual([row["id"] for row in shared_connections(ConnectionStore(path))], [mid(1)])
+
+    def test_numeric_id_keeps_its_string_form_across_loads_while_its_grant_is_cleared(self) -> None:
+        from app.database.connection_store import ConnectionStore
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "connection.json"
+            path.write_text(json.dumps({"version": 1, "connections": [
+                shared("x", "Numeric", 1, id=7, mcpLabel="Label")]}))
+            store = ConnectionStore(path)
+            first = store.load()[0]
+            self.assertEqual((first.id, first.mcpAccess, first.mcpLabel, first.mcpId), ("7", "none", "", ""))
+            store.touch("7")
+            self.assertEqual([c.id for c in ConnectionStore(path).load()], ["7"])
+            self.assertEqual([c.id for c in ConnectionStore(path).load()], ["7"])
 
     def test_non_string_label_falls_back_to_the_neutral_label(self) -> None:
         for label in ({"a": 1}, ["x"], 5, True, None, "\ud800"):

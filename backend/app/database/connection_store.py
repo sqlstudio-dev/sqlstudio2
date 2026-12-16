@@ -72,6 +72,8 @@ class ConnectionProfile:
 
     @classmethod
     def from_json(cls, data: dict[str, Any]) -> "ConnectionProfile":
+        # Ids keep their historical str() form; only a raw non-empty UTF-8 string id may carry a sharing grant.
+        valid_id = bool(_text_or_empty(data.get("id")))
         return cls(
             id=str(data.get("id") or uuid4()), name=str(data.get("name") or "Connection"),
             type=str(data.get("type") or "mysql").lower(), host=str(data.get("host") or "127.0.0.1"),
@@ -81,8 +83,9 @@ class ConnectionProfile:
             options={k: v for k, v in dict(data.get("options") or {}).items() if "password" not in k.lower()},
             tls=VerifiedTLS(**data["tls"]) if data.get("tls") is not None else None,
             parameters=data.get("parameters", {}),
-            mcpAccess=_mcp_access(data.get("mcpAccess")),
-            mcpLabel=_text_or_empty(data.get("mcpLabel")), mcpId=_text_or_empty(data.get("mcpId")),
+            mcpAccess=_mcp_access(data.get("mcpAccess")) if valid_id else "none",
+            mcpLabel=_text_or_empty(data.get("mcpLabel")) if valid_id else "",
+            mcpId=_text_or_empty(data.get("mcpId")) if valid_id else "",
         )
 
     def to_json(self) -> dict[str, Any]:
@@ -104,8 +107,9 @@ def _text_or_empty(value: Any) -> str:
     return value
 
 
-def _has_valid_id(entry: Any) -> bool:
-    return isinstance(entry, dict) and bool(_text_or_empty(entry.get("id")))
+def _is_readable_entry(entry: Any) -> bool:
+    """Raw fields the MCP output derives from must already be non-empty UTF-8 strings; nothing is stringified."""
+    return isinstance(entry, dict) and all(_text_or_empty(entry.get(key)) for key in ("id", "type"))
 
 
 def default_connections_file() -> Path:
@@ -133,7 +137,7 @@ class ConnectionStore:
                 if skip_invalid:
                     self._connections = []
                     for entry in entries:
-                        if not _has_valid_id(entry):
+                        if not _is_readable_entry(entry):
                             print("connection store: skipped an unreadable profile.", file=sys.stderr)
                             continue
                         try:

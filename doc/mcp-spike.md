@@ -34,7 +34,7 @@ Passwords are never stored today (`connection_store.py` module docstring, `Conne
 | Env var in the MCP client config (`SQLSTUDIO_PASSWORD_<id>`) | Yes, everywhere | Password sits in plaintext in the client config (`~/.claude.json`, `.cursor/mcp.json`) and is inherited by child processes | Fallback for Linux without keyring and CI |
 | Password-less only (SQLite/DuckDB files, `.pgpass`, peer/trust auth) | Yes | No secret stored by us | Supported as-is; no work needed |
 
-**Recommendation:** keychain first, env var as the explicit fallback, password-less connections work with neither.
+**Decision:** the OS keychain via `keyring` is the password source; an env var in the MCP client config is the fallback; password-less connections need neither.
 - Writing: the app stores the password only when the user ticks "Allow AI agents to use this connection" (opt-in, so sharing is the
   moment a secret is persisted). The credential is bound to the connection's endpoint and identity (host, port, username, database,
   path option, TLS): changing any of them drops the grant (`ConnectionStore.update()` resets `mcpAccess`/`mcpLabel`/`mcpId`, prototype) and
