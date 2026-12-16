@@ -31,16 +31,16 @@ Passwords are never stored today (`connection_store.py` module docstring, `Conne
 | Option | Works headless | Security | Verdict |
 |---|---|---|---|
 | OS keychain via `keyring` | Windows Credential Manager, macOS Keychain yes; Linux needs a running Secret Service (GNOME Keyring/KWallet) and a D-Bus session, so not on headless/SSH/containers | Best at rest; the OS can gate access per app. Any process of the same user can still read an entry (macOS prompts, Windows does not) | **Recommended primary** |
-| Env var in the MCP client config (`SQLSTUDIO_PASSWORD_<id>`) | Yes, everywhere | Password sits in plaintext in the client config (`~/.claude.json`, `.cursor/mcp.json`) and is inherited by child processes | Fallback for Linux without keyring and CI |
+| Env var in the MCP client config (`SQLSTUDIO_PASSWORD_<mcpId>`) | Yes, everywhere | Password sits in plaintext in the client config (`~/.claude.json`, `.cursor/mcp.json`) and is inherited by child processes | Fallback for Linux without keyring and CI |
 | Password-less only (SQLite/DuckDB files, `.pgpass`, peer/trust auth) | Yes | No secret stored by us | Supported as-is; no work needed |
 
 **Decision:** the OS keychain via `keyring` is the password source; an env var in the MCP client config is the fallback; password-less connections need neither.
 - Writing: the app stores the password only when the user ticks "Allow AI agents to use this connection" (opt-in, so sharing is the
   moment a secret is persisted). The credential is bound to the connection's endpoint and identity (host, port, username, database,
   path option, TLS): changing any of them drops the grant (`ConnectionStore.update()` resets `mcpAccess`/`mcpLabel`/`mcpId`, prototype) and
-  must delete the keyring entry, so the user re-approves. Entry: service `SQLStudio2`, account = connection id. Never written to `connection.json`.
-- Reading: the server calls `keyring.get_password("SQLStudio2", id)` per session open; if the backend is `keyring.backends.fail.Keyring`
-  or raises `KeyringError`, it falls back to `SQLSTUDIO_PASSWORD_<id>`, else connects without a password. On failure the error says
+  must delete the keyring entry, so the user re-approves. Entry: service `SQLStudio2`, account = the per-grant `mcpId` (not the profile id), so a host change or re-grant needs a new secret. Each grant is provisioned separately. Never written to `connection.json`.
+- Reading: the server calls `keyring.get_password("SQLStudio2", mcpId)` per session open; if the backend is `keyring.backends.fail.Keyring`
+  or raises `KeyringError`, it falls back to `SQLSTUDIO_PASSWORD_<mcpId>`, else connects without a password. On failure the error says
   "no stored password for connection <name>" without echoing any value.
 - Passwords are held only in the opened connection's memory, never logged or returned.
 - `keyring` 25.7.0: MIT, Requires-Python >=3.9, actively maintained (jaraco). Pure Python; `pip --dry-run` against the venv resolves

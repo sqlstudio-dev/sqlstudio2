@@ -236,6 +236,26 @@ class McpMixedFileTest(unittest.TestCase):
                 store.touch("k")
                 self.assertEqual([row["id"] for row in shared_connections(ConnectionStore(path))], [mid(1)])
 
+    def test_object_typed_grant_is_not_revived_by_an_app_load_and_save(self) -> None:
+        from app.database.connection_store import ConnectionStore
+        from mcp_server import shared_connections
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "connection.json"
+            path.write_text(json.dumps({"version": 1, "connections": [
+                shared("k", "Keep", 1),
+                shared("t", "Typed", 2, type={"host": "db.internal.example"}, mcpLabel="Label")]}))
+            self.assertEqual([row["id"] for row in shared_connections(ConnectionStore(path))], [mid(1)])
+            store = ConnectionStore(path)
+            coerced = store.load()[1]
+            self.assertEqual((coerced.mcpAccess, coerced.mcpLabel, coerced.mcpId), ("none", "", ""))
+            store.touch("k")
+            from contextlib import redirect_stdout
+            output = io.StringIO()
+            with redirect_stdout(output):
+                rows = shared_connections(ConnectionStore(path))
+            self.assertEqual([row["id"] for row in rows], [mid(1)])
+            self.assertNotIn("db.internal.example", json.dumps(rows) + output.getvalue())
+
     def test_numeric_id_keeps_its_string_form_across_loads_while_its_grant_is_cleared(self) -> None:
         from app.database.connection_store import ConnectionStore
         with tempfile.TemporaryDirectory() as directory:

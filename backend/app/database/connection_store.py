@@ -72,8 +72,9 @@ class ConnectionProfile:
 
     @classmethod
     def from_json(cls, data: dict[str, Any]) -> "ConnectionProfile":
-        # Ids keep their historical str() form; only a raw non-empty UTF-8 string id may carry a sharing grant.
-        valid_id = bool(_text_or_empty(data.get("id")))
+        # Ids and types keep their historical str() form; only an entry whose raw id and type are both non-empty
+        # UTF-8 strings may carry a sharing grant.
+        readable = _is_readable_entry(data)
         return cls(
             id=str(data.get("id") or uuid4()), name=str(data.get("name") or "Connection"),
             type=str(data.get("type") or "mysql").lower(), host=str(data.get("host") or "127.0.0.1"),
@@ -83,9 +84,9 @@ class ConnectionProfile:
             options={k: v for k, v in dict(data.get("options") or {}).items() if "password" not in k.lower()},
             tls=VerifiedTLS(**data["tls"]) if data.get("tls") is not None else None,
             parameters=data.get("parameters", {}),
-            mcpAccess=_mcp_access(data.get("mcpAccess")) if valid_id else "none",
-            mcpLabel=_text_or_empty(data.get("mcpLabel")) if valid_id else "",
-            mcpId=_text_or_empty(data.get("mcpId")) if valid_id else "",
+            mcpAccess=_mcp_access(data.get("mcpAccess")) if readable else "none",
+            mcpLabel=_text_or_empty(data.get("mcpLabel")) if readable else "",
+            mcpId=_text_or_empty(data.get("mcpId")) if readable else "",
         )
 
     def to_json(self) -> dict[str, Any]:
