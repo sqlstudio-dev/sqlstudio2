@@ -43,6 +43,7 @@ SEMVER = re.compile(
     rf"(?:-{PRERELEASE_ID}(?:\.{PRERELEASE_ID})*)?"
     rf"(?:\+{BUILD_ID}(?:\.{BUILD_ID})*)?"
 )
+RELEASE_BRANCH = re.compile(rf"(?:release|hotfix)/(?P<version>{NUMBER}\.{NUMBER}\.{NUMBER})")
 
 # Target the declarations in their existing formats so comments, dependency
 # versions, and the macOS build number are preserved byte for byte.
@@ -301,6 +302,9 @@ def main(argv: list[str] | None = None, *, root: Path = ROOT) -> int:
     commands.add_parser("tag-check", help="verify a release tag against VERSION").add_argument(
         "tag"
     )
+    commands.add_parser(
+        "branch-check", help="verify a release or hotfix branch against VERSION"
+    ).add_argument("branch")
     args = parser.parse_args(argv)
 
     try:
@@ -308,6 +312,18 @@ def main(argv: list[str] | None = None, *, root: Path = ROOT) -> int:
             return 0 if check_versions(root) else 1
         if args.command == "set":
             set_version(root, args.version)
+        elif args.command == "branch-check":
+            match = RELEASE_BRANCH.fullmatch(args.branch)
+            if match is None:
+                print(f"No version check applies to branch {args.branch!r}.")
+                return 0
+            expected = match["version"]
+            actual = read_version(root)
+            if actual != expected:
+                raise ValueError(
+                    f"VERSION is {actual!r}, but branch {args.branch!r} requires {expected!r}. "
+                    f"Run `python scripts/version.py set {expected}`."
+                )
         else:
             expected = f"v{read_version(root)}"
             if args.tag != expected:

@@ -175,19 +175,28 @@ All three hosts behave the same way:
 
 ## Development
 
-### Continuous integration
+### Branching and releases
 
-[CI](.github/workflows/ci.yml) runs on pull requests into and pushes to `develop` and `main`, and can also be started manually. It typechecks, tests, and builds the web app with Node 24, runs the Python 3.12 backend suite on Linux, Windows, and macOS, and uses the same web bundle to build all three native hosts. It also runs the Windows host tests. **CI result** requires these checks to pass. The Linux Python 3.14 run is advisory, and live tests are opt-in.
+- `develop` holds the next release and `main` holds released versions. Both require an approving review and a passing **CI result**. Use merge commits only for pull requests into either branch to keep their histories connected through releases and hotfixes. Start `feature/*` and `bugfix/*` from `develop`, open their pull requests back into `develop`, and delete each branch after merging.
+- Start `release/X.Y.Z` from `develop` and set its version first with `python scripts/version.py set X.Y.Z`. Start `hotfix/X.Y.Z` from `main`. Open pull requests from each branch into both `main` and `develop`. In each case, merge into `main` before resolving conflicts in the other pull request, since fixes on the shared source branch also change the `main` pull request. Delete the branch after both merges. The **PR source branch** check on `main` accepts only these branches from this repository, with a plain SemVer version.
+- If an unreleased `release/X.Y.Z` branch exists when you make a hotfix, open the hotfix pull requests into `main` and into that release branch instead of `develop`. Keep the release version when resolving the version conflict. The release back-merge brings the fix into `develop`.
+- Use optional `support/*` branches for long-lived maintenance of older releases. Open maintenance pull requests into the applicable support branch.
+
+CI runs on pushes and pull requests targeting `develop`, `main`, and `support/*`. It typechecks, tests, and builds the web app with Node 24, runs the Python 3.12 backend suite and builds the native hosts on Linux, Windows, and macOS, and runs the Windows host tests. **CI result** aggregates these checks. The Linux Python 3.14 run is advisory, and live database tests are opt-in. See the [CI workflow](.github/workflows/ci.yml).
+
+Release creates test builds on pushes to `develop`, `release/*`, and `hotfix/*` and on manual runs. Download the preview archives and `SHA256SUMS` from the `release-<version>` artifact within 14 days. See the [Release workflow](.github/workflows/release.yml).
+
+CI checks that `VERSION` matches the release or hotfix branch name on pull requests into `main` and during release test builds.
+
+Set the version with `python scripts/version.py set X.Y.Z`. The tool supports SemVer prereleases such as `1.1.0-rc.1`. Each major, minor, and patch component must be at most 65534 to fit in Windows assembly metadata.
+
+Tag official releases `vX.Y.Z` on `main` or on the applicable `support/*` branch for an older release. Only a pushed tag matching `VERSION` creates a production build and a draft GitHub release. Protect version tags against updates and deletion. Rerun a failed tag workflow to refresh the draft assets, and publish the draft once the workflow succeeds. All builds currently package preview archives. The bundled Python runtime, installers, and signing are tracked in #7 and #8.
+
+Cleanup removes caches from closed pull requests and artifacts from superseded CI pull request builds. Manual runs default to dry-run mode. See the [Cleanup workflow](.github/workflows/cleanup.yml).
+
+### Local checks
 
 From the repository root, run `pwsh ./build.ps1 -Target Test` for the web and backend suites and, on Windows with .NET 10 installed, the host tests. The local Windows host tests also require `python.exe` (Python 3.12 or newer) on `PATH` or `ENDLESS_ASSISTANT_PYTHON` set to the path of a Python 3.12 or newer interpreter. Run `pwsh ./build.ps1 -Target React` followed by `pwsh ./build.ps1 -Target Native -Configuration Release` to build the bundle and the host for your OS. To run the suites directly, use `npm ci`, `npm run typecheck`, `npm test`, and `npm run build` in `web/`, or run `python -m unittest discover -s tests -v` from `backend/` in a Python 3.12 venv with `requirements-dev.txt` installed.
-
-### Releases
-
-`VERSION` is the release version source. Run `python scripts/version.py set X.Y.Z` from the repository root to bump it and update the app's version declarations. SemVer prereleases such as `1.1.0-rc.1` are supported. Each major, minor, and patch component must be at most 65534 to fit in Windows assembly metadata.
-
-In GitHub Actions, run **Release** manually for a dry run and download `release-<version>` from the run. Pushing a matching tag such as `v1.1.0` creates a draft GitHub release with the preview archives and `SHA256SUMS`. To retry a failed tag run, rerun the workflow to replace existing draft assets of the same name. Publish the draft only after the release run and any retries finish. Use a GitHub tag ruleset to protect version tags against updates and deletion.
-
-The archives use the current build outputs. The bundled Python runtime, installers, and signing are tracked in #7 and #8.
 
 ### Debug the desktop app in VS Code (Windows)
 
