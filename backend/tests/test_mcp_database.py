@@ -259,7 +259,7 @@ class PluginLoadingTest(ServiceCase):
 
 class UnsupportedEngineTest(ServiceCase):
     def test_other_engines_get_a_clear_error_and_no_connection(self) -> None:
-        for connection_type in ("sqlite", "duckdb", "clickhouse", "oracle"):
+        for connection_type in ("clickhouse", "oracle", "mssql"):
             with self.subTest(type=connection_type):
                 service = self.service(self.write(profile(type=connection_type)))
                 for call in (service.run_query, service.inspect_schema):
@@ -269,7 +269,7 @@ class UnsupportedEngineTest(ServiceCase):
                 self.assertEqual(self.engine.passwords, [])
 
     def test_unsupported_types_do_not_import_any_driver(self) -> None:
-        service = McpDatabaseService(self.write(profile(type="sqlite")))
+        service = McpDatabaseService(self.write(profile(type="clickhouse")))
         with self.assertRaises(McpToolError):
             service.run_query(MCP_ID, "select 1")
         self.assertEqual(service._loaded, {})
@@ -696,7 +696,7 @@ class McpToolSchemaTest(StoreCase):
     def test_the_query_tool_documents_read_only_limits_and_the_recommended_role(self) -> None:
         tools = {tool.name: tool for tool in self.call([])}
         description = tools["run_query"].description
-        for expected in ("read-only", "dedicated read-only database role", "200", "1000", "truncated", "PostgreSQL", "MySQL", "MariaDB"):
+        for expected in ("read-only", "dedicated read-only database role", "200", "1000", "truncated", "PostgreSQL", "MySQL", "MariaDB", "SQLite", "DuckDB"):
             self.assertIn(expected, description)
 
     def test_an_unknown_or_unshared_id_gives_one_error_over_stdio(self) -> None:
@@ -709,9 +709,9 @@ class McpToolSchemaTest(StoreCase):
                     self.assertEqual(result.content[0].text, f"Error executing tool {tool}: {UNKNOWN_CONNECTION}")
 
     def test_unsupported_engines_and_empty_sql_fail_cleanly_over_stdio(self) -> None:
-        result = self.call([profile(type="sqlite")], "run_query", {"connection_id": MCP_ID, "sql": "select 1"})
+        result = self.call([profile(type="clickhouse")], "run_query", {"connection_id": MCP_ID, "sql": "select 1"})
         self.assertTrue(result.is_error)
-        self.assertIn("Not supported yet for sqlite connections.", result.content[0].text)
+        self.assertIn("Not supported yet for clickhouse connections.", result.content[0].text)
         result = self.call([profile()], "run_query", {"connection_id": MCP_ID, "sql": "   "})
         self.assertTrue(result.is_error)
         self.assertIn("sql must not be empty.", result.content[0].text)

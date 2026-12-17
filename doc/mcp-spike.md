@@ -78,8 +78,8 @@ All pgwire/MySQL connections run with `autocommit=True`.
 |---|---|---|---|---|
 | PostgreSQL | Read-only DB role; connection option `options=-c default_transaction_read_only=on`; `BEGIN READ ONLY` per query | Pass `default_transaction_read_only=on` and `statement_timeout` in `connect` options for MCP sessions; execute inside an explicit `READ ONLY` transaction and roll back | A dedicated role with `SELECT` only (strongly advised) | `SET default_transaction_read_only=off` or `SET TRANSACTION READ WRITE` undoes the session setting, so it is **not** a security boundary. `COPY ... TO PROGRAM`/`FROM PROGRAM` and `pg_read_server_files` need superuser or `pg_execute_server_program`, so the RO role closes them. `dblink`/FDW, `SELECT` on volatile functions with side effects, `LO_*`, `pg_terminate_backend`, `LOCK TABLE`, advisory locks |
 | MySQL/MariaDB | **Implemented.** No session mode is a boundary, so the boundary is the account: `run_query` is refused unless `SHOW GRANTS` (user and roles) holds only read privileges (allowlist, fail closed). Layers: `SET SESSION TRANSACTION READ ONLY`, `START TRANSACTION READ ONLY` per call, `max_execution_time` (MySQL) / `max_statement_time` (MariaDB), one statement (multi-statement and local-file client flags verified off), first-keyword allowlist | Probed live, MySQL 8.4 and MariaDB 11.8, same result on both: in a `READ ONLY` transaction INSERT/UPDATE/DELETE/REPLACE, all DDL (CREATE/DROP/ALTER/TRUNCATE, so no implicit commit), CREATE TEMPORARY TABLE, `SELECT … FOR UPDATE`, `LOCK TABLES … WRITE`, `CALL` of a procedure whose first write is not preceded by `COMMIT`, `PREPARE` of a write, GRANT/CREATE USER fail with 1792. **They do not fail:** `SET SESSION TRANSACTION READ WRITE`, `SET SESSION transaction_read_only=0`, `COMMIT`, `START TRANSACTION`, `HANDLER … OPEN`, `LOCK TABLES … READ`, `GET_LOCK`, `DO SLEEP()`, `SET @x`, `SAVEPOINT`, `EXPLAIN ANALYZE`, `ANALYZE TABLE` (MySQL: reports an error row only). **A `CALL` of a procedure that runs `COMMIT; SET SESSION TRANSACTION READ WRITE; START TRANSACTION; INSERT …` writes and persists on both servers**: the read-only transaction is not a boundary. `INTO OUTFILE/DUMPFILE` needs `FILE`, `LOAD DATA INFILE` is refused without it, `LOAD DATA LOCAL` is off in client and server. A user with only `SELECT` cannot do any of it: INSERT/UPDATE/DELETE/`CALL`/`LOCK TABLES`/`SELECT … FOR UPDATE`/`ANALYZE TABLE` give 1142/1370/1044. | A user with `GRANT SELECT` only (README has the statement) | `GET_LOCK` and `SLEEP` remain possible for a read-only user (bounded by the time limit and the closed connection); privileges of roles that are granted but not default count too (stricter than needed); MySQL partial revokes are ignored (stricter); `max_execution_time` covers `SELECT` only, other statements rely on the watchdog (`KILL QUERY`) |
-| SQLite | `sqlite3.connect("file:<path>?mode=ro", uri=True)` (verified: writes fail with "attempt to write a readonly database"); `PRAGMA query_only=ON` is extra | New code path: `connect` builds a URI from the profile path; also `set_authorizer` to deny `ATTACH`/`DETACH`/`PRAGMA` writes | Nothing | `ATTACH` of another file would reopen it writable unless denied via the authorizer (verified `ATTACH ':memory:'` works in `mode=ro`). `load_extension` is off by default. `executescript` must not be used; `execute` accepts one statement |
-| DuckDB | `duckdb.connect(path, read_only=True)` (verified: INSERT and `ATTACH` of a new file fail) | `read_only=True` in `connect`, then `SET enable_external_access=false` and `SET lock_configuration=true` | Nothing | `COPY t TO '<file>'` and `INSTALL httpfs` **succeeded** on a `read_only=True` connection (verified); `enable_external_access=false` blocks the file write (verified). Multi-statement strings run all statements, so reject `;`-separated input at the tool |
+| SQLite | **Implemented.** `sqlite3.connect("file:<path>?mode=ro", uri=True)` (path percent-encoded via `Path.as_uri()`) plus an authorizer that allows only SELECT/READ/RECURSIVE, harmless functions and a short list of catalog pragmas; `PRAGMA query_only=ON`, `setconfig` DEFENSIVE on / TRUSTED_SCHEMA off / load extension off, `setlimit` ATTACHED=0 and LENGTH=64 MB, progress handler for the time limit | `connect` builds the URI from the profile path (driver options of the profile are not used) | Nothing | Probed (SQLite 3.55, Python 3.12) in "SQLite and DuckDB tools" below. `mode=ro` alone is **not** enough: `PRAGMA query_only=OFF`, `writable_schema=1`, `BEGIN` and `ATTACH ':memory:'` succeed on it, and `VACUUM INTO '<file>'` **creates a file**. The authorizer stops all of them. A WAL database gets `-wal`/`-shm` sidecar files |
+| DuckDB | **Implemented.** `duckdb.connect(path, read_only=True, config={enable_external_access: False, lock_configuration: True, autoinstall/autoload_known_extensions: False, memory_limit, max_temp_directory_size})`; settings read back before any SQL; the SQL must parse (`duckdb.extract_statements`) to exactly one SELECT or EXPLAIN statement | `read_only` forced (the profile's value is ignored); `threads` kept | Nothing | Probed (DuckDB 2.0.1): `read_only=True` alone lets COPY TO and INSTALL succeed (re-verified in the first spike), with the config they fail. A second process holding the file for writing blocks us with an IO error that quotes path, PID and user (mapped to a fixed message). Remains: the file path via `duckdb_databases()`, whole 2,048-row chunks in memory |
 | ClickHouse | `readonly=1` setting on the session (`settings={"readonly": 1}`) | One setting in `connect` | RO user profile | `readonly=1` forbids changing the setting; use `readonly=2` only if settings must be tunable |
 
 DuckDB: `duckdb_connector.py` already exposes `read_only` (~12, 25); the MCP path must force `read_only=True` even if the saved profile says
@@ -109,11 +109,11 @@ For `run_query` add a bounded variant (a new function, leaving `execute_sql` for
 |---|---|---|
 | psycopg (PostgreSQL) | `connection.cancel_safe()` (pgwire.py:105) | Separate socket; works on a running statement |
 | PyMySQL (MySQL/MariaDB) | `KILL QUERY` from a second connection (mysql_connector.py:449) | Needs the password in memory for the side channel; a user may always kill its own queries |
-| SQLite | `Connection.interrupt()` exists but no plugin wires it | Add `cancel` = `interrupt()`; call from another thread |
-| DuckDB | `Connection.interrupt()` exists but is not wired | Add `cancel` = `interrupt()` |
+| SQLite | `Connection.interrupt()`; **wired** through `McpEngine.cancel_action` (the plugin is unchanged) | Thread safe (verified); a progress handler adds the statement time limit |
+| DuckDB | `Connection.interrupt()`; **wired** the same way | Thread safe (verified, also while fetching); a timer adds the statement time limit; idle interrupts are harmless |
 | ClickHouse | `clickhouse-driver` `cancel()` is not wired | Use `max_execution_time` instead |
 
-Base `ConnectorPlugin.cancel` raises `UnsupportedCapabilityError`, so SQLite and DuckDB cannot cancel today.
+Base `ConnectorPlugin.cancel` raises `UnsupportedCapabilityError`; the SQLite and DuckDB plugins still have no `cancel`, the MCP engines call `interrupt()` themselves (`McpEngine.cancel_action`), which leaves the editor untouched.
 
 ## 5. Reuse
 
@@ -145,7 +145,7 @@ to a running app for one Claude Code conversation. The new server is a separate,
    (`mcp_secrets.resolve_password`: keychain, then `SQLSTUDIO_PASSWORD_<mcpId>`, then none).
 2. Move `connection.json` to the per-user folder after PR #15 lands.
 3. ~~Implement read-only `connect` for PostgreSQL, then bounded `run_query` and `inspect_schema` (plus PostgreSQL metadata).~~ Done, see "PostgreSQL tools" below.
-   Also done: MySQL and MariaDB, see "MySQL and MariaDB tools" below. Still open: SQLite, DuckDB (section 3 has the per-engine recipe), ClickHouse.
+   Also done: MySQL and MariaDB, see "MySQL and MariaDB tools" below, and SQLite and DuckDB, see "SQLite and DuckDB tools". Still open: ClickHouse (section 3 has the per-engine recipe).
 4. ~~Add the per-connection sharing switch to the app (the only writer of `mcpAccess`).~~ Done, see below.
 5. Verify the launch command on Windows and Linux and record one end-to-end run with an external MCP client in the pull request (issue #5, last criterion).
 
@@ -216,6 +216,45 @@ Tests: `backend/tests/test_mcp_mysql.py` (no database) and `backend/tests/test_m
   returned as null; other defaults are returned as the server reports them (MariaDB quotes string literals, MySQL does not).
 - **Open.** Live-verify with a TLS-required account and with `NO_BACKSLASH_ESCAPES` in `sql_mode`; Amazon Aurora/Vitess-style proxies that do not support `SHOW GRANTS … USING`
   are refused (fail closed). The unit-test fake cursor mirrors `SSCursor.close()` draining; if PyMySQL changes this, the live "huge result" test is the safety net.
+
+## SQLite and DuckDB tools
+
+Code: `backend/app/mcp_db/sqlite.py` (`SqliteEngine`), `duckdb.py` (`DuckDbEngine`) and `files.py` (the profile's path to an existing file), registered in `service.default_engines()`.
+Tests: `backend/tests/test_mcp_file_databases.py` (68 tests on temporary files, no services; a set shared by both engines plus engine specifics, and one stdio run).
+
+- **Seam change.** `McpEngine.cancel_action(plugin, connection, profile, password)` returns what stops a running statement; the default is the old `plugin.cancel(...)`, so PostgreSQL and
+  MySQL are unchanged. SQLite returns `connection.interrupt`; DuckDB wraps the connection in a small session (connection, statement timer, expiry flag) and returns its `interrupt`.
+- **Boundary.** SQLite: open mode `mode=ro` plus the authorizer (`sqlite.authorize`, default deny). DuckDB: `read_only=True` plus `enable_external_access=false` plus
+  `lock_configuration=true`, all given at `connect` (a later `SET` would fail on a second connection to the same file in one process, because DuckDB shares one instance per path and
+  requires equal configuration). The statement check (DuckDB: parser, SELECT/EXPLAIN only) is an extra layer; a test runs the DuckDB write attempts with that check lifted to show that the
+  database refuses them itself.
+- **Probes, SQLite 3.55 / Python 3.12 (all on a temporary file; `mode=ro` only unless noted).** Fail: INSERT/UPDATE/DELETE/CREATE/DROP/VACUUM/ANALYZE/`PRAGMA journal_mode=wal`/`PRAGMA user_version=3`
+  ("attempt to write a readonly database"). **Succeed:** `PRAGMA query_only=off`, `PRAGMA writable_schema=1`, `BEGIN`, `REINDEX`, `CREATE TEMP TABLE`, `ATTACH ':memory:'`, and `VACUUM INTO '<path>'`, which
+  writes a complete copy of the database to a new file (with `query_only=ON` it fails but still leaves an empty file). So `query_only` and the open mode alone are not the boundary. With the
+  authorizer all of these are refused; `VACUUM INTO` reaches the authorizer as an `ATTACH` of the target (so no file is created; tested). `PRAGMA` as a table-valued function
+  (`SELECT * FROM pragma_database_list`) goes through the same `SQLITE_PRAGMA` check (verified by logging every authorizer call). `SELECT fts3_tokenizer('simple')` ran unchecked; denied by the authorizer
+  and by `DBCONFIG_ENABLE_FTS3_TOKENIZER`. `load_extension` fails ("not authorized"). `readfile`, `writefile`, `edit`, `zipfile`, `fileio`, `sqlite_dbpage` do not exist in this build (`pragma_function_list`,
+  `pragma_module_list`; a test fails if a build adds them). `pragma_database_list` prints the absolute path: not on the pragma list. One statement per call: `Connection.execute` raises
+  `ProgrammingError` for a second statement (no `sqlite_errorcode`, so it is told apart from SQL errors), a trailing `;` is fine. A missing file with `mode=ro` raises "unable to open database file" and is not
+  created; a directory gives "disk I/O error"; junk gives "file is not a database" (all pre-checked or mapped to fixed messages). `randomblob(100000000)` fails with "string or blob too big" under the 64 MB limit. `trusted_schema=OFF`
+  does not break views that call `random()`, `datetime('now')`, `json_extract` (checked). WAL: the first read-only open of a closed WAL database creates `-wal` and `-shm`; the main file's hash is unchanged.
+  `Connection.interrupt()` from a `threading.Timer` stops a recursive CTE in 0.51 s for a 0.5 s timer; the progress handler (every 10,000 VM steps, returns non-zero after the deadline) stops a 12-way cross join in 0.50 s.
+- **Probes, DuckDB 2.0.1.** With the config above on a read-only open: writes fail with "attached in read-only mode"; `ATTACH ':memory:'` fails ("Cannot launch in-memory database in read-only mode");
+  `COPY … TO`, `EXPORT DATABASE`, `INSTALL`, `ATTACH '<file>'`, `CREATE SECRET`, `duckdb_secrets()`, `duckdb_extensions()`, `read_csv/read_text/read_blob/read_json/read_parquet/read_duckdb`, `glob`, a quoted
+  file or https URL after `FROM`, and `sniff_csv` give `PermissionException` ("file system operations are disabled by configuration"; the messages quote the path or the home directory, so they are mapped to a fixed text);
+  `LOAD` fails ("Loading external extensions is disabled"); `SET`, `RESET` and `PRAGMA threads=1` fail ("the configuration has been locked"); the table functions `enable_logging()`, `enable_profiling()`, `add_grammar_extension()`
+  fail the same way. **Succeed:** `CREATE TEMP TABLE` (the temp catalog is in memory), `CHECKPOINT`, `VACUUM`, `ANALYZE`, `SELECT * FROM checkpoint()` and `truncate_duckdb_logs()` (all no-ops on the file) and `EXPLAIN ANALYZE`; the
+  statement-type check refuses the first group anyway. `SELECT 1; SELECT 2` runs both and returns the last result; `duckdb.extract_statements` counts the statements first
+  (`SELECT 1;;` is one statement). Statement types: `WITH`, `VALUES`, `FROM x`, `DESCRIBE`, `SUMMARIZE`, `SHOW` are `SELECT`; `PRAGMA`, `CALL`, `SET`, `COPY`, `LOAD`, `ATTACH`, `EXPORT`, `VACUUM` have their own types. `interrupt()`
+  from a timer stops `count(*) FROM range(10000000000)` in 0.51 s, also during `fetchmany`; an interrupt while idle does not affect the next query. `fetchmany` is lazy (`execute` returns at once for a 300-million-row query). A second program
+  with the file open for writing: `IOException "Could not set lock on file "<path>": Conflicting lock is held in <python> (PID n) by user <name>"` (mapped to the fixed in-use message); read-only openers in two programs coexist (tested).
+  Same-process connections to one file must use equal configuration (`ConnectionException` otherwise). **Remains:** `pragma database_list` and `duckdb_databases()` return the absolute path of the file (a test pins this down so the README stays true); `allowed_directories`
+  lists the `<file>.tmp` spill folder. Memory: `SELECT repeat('x', 5000000) FROM range(2048)` peaked at about 1.6 GB RSS with the default, `memory_limit=1GB` and `512MB` alike (DuckDB builds whole 2,048-row chunks; the driver then cuts cells),
+  so large cells are bounded only by the time limit; documented in the README with the `substr` advice.
+- **Errors.** SQLite maps `sqlite_errorcode` (AUTH and READONLY, BUSY and LOCKED, NOMEM, NOTADB and CORRUPT, CANTOPEN and IOERR, INTERRUPT; plain ERROR keeps the message, 200 characters). DuckDB maps the exception class (`InterruptException`, `IOException` by text
+  into in-use, not found, not a database, `PermissionException`, read-only text, `OutOfMemoryException`; parser, catalog, binder, conversion, type and similar keep the first line of the message). Paths never appear in an answer or on stderr (tests).
+- **Result types.** SQLite gives no column types, so `columns[].type` is the storage class seen in the returned rows (`mixed` when it varies, `null` when all are NULL).
+- **Open.** An end-to-end run on Windows (`Path.as_uri()` for drive and UNC paths, DuckDB's file lock semantics there). The `-wal`/`-shm` sidecars of a read-only WAL open are SQLite's behaviour; `immutable=1` would avoid them but is unsafe while a writer is active.
 
 ## Sharing switch (app side)
 

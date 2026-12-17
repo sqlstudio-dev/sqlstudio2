@@ -22,8 +22,8 @@
 
 """Local stdio MCP server (``python -I backend/mcp_server.py``) that works without the desktop app.
 
-stdout belongs to the MCP protocol; diagnostics go to stderr. Tools: ``list_connections``, and for PostgreSQL
-``inspect_schema`` and ``run_query`` for PostgreSQL, MySQL and MariaDB (read-only, bounded; see README, "MCP server").
+stdout belongs to the MCP protocol; diagnostics go to stderr. Tools: ``list_connections``, and ``inspect_schema`` and
+``run_query`` for PostgreSQL, MySQL, MariaDB, SQLite and DuckDB (read-only, bounded; see README, "MCP server").
 """
 
 import json
@@ -68,7 +68,8 @@ def tool_result(data: dict[str, Any]) -> CallToolResult:
 
 
 READ_ONLY_NOTE = ("PostgreSQL: the database enforces read-only access, but a dedicated read-only database role is strongly recommended. "
-                  "MySQL and MariaDB: the query is refused unless the connection's database user has read privileges only.")
+                  "MySQL and MariaDB: the query is refused unless the connection's database user has read privileges only. "
+                  "SQLite and DuckDB: the file is opened read-only and cannot reach other files.")
 
 
 def create_server(store: ConnectionStore, service: McpDatabaseService | None = None) -> MCPServer:
@@ -81,7 +82,7 @@ def create_server(store: ConnectionStore, service: McpDatabaseService | None = N
         # Re-read on every call: the policy is checked per call, not cached at startup.
         return {"connections": shared_connections(store)}
 
-    @server.tool(description="Inspect the schema of a shared connection (PostgreSQL, MySQL, MariaDB). Without schema and table: "
+    @server.tool(description="Inspect the schema of a shared connection (PostgreSQL, MySQL, MariaDB, SQLite, DuckDB; SQLite has one schema, main). Without schema and table: "
                              "the readable tables and views of every non-system schema (at most 500, with a truncated flag). "
                              "With schema only: that schema's tables. With schema and table: the columns (name, type, nullable, "
                              "default) and primary key.")
@@ -90,10 +91,10 @@ def create_server(store: ConnectionStore, service: McpDatabaseService | None = N
         return tool_result(await run_cancellable(lambda token: database.inspect_schema(connection_id, schema, table, token)))
 
     @server.tool(description="Run one read-only SQL statement (SELECT, VALUES or WITH ... SELECT) on a shared connection "
-                             "(PostgreSQL, MySQL, MariaDB). " + READ_ONLY_NOTE + f" Results are bounded: at most {DEFAULT_ROWS} rows by "
+                             "(PostgreSQL, MySQL, MariaDB, SQLite, DuckDB). " + READ_ONLY_NOTE + f" Results are bounded: at most {DEFAULT_ROWS} rows by "
                              f"default (max_rows up to {MAX_ROWS}), about 256 KB of data, long text cut at 4096 characters, 30 s per query. "
                              "Returns columns (name, type), rows, row_count and truncated (with truncated_reason 'rows' or 'bytes'); "
-                             "refine the query (WHERE, LIMIT, fewer columns) when truncated; select left(col, 200) or length(col) instead of huge "
+                             "refine the query (WHERE, LIMIT, fewer columns) when truncated; select left(col, 200) (substr in SQLite) or length(col) instead of huge "
                              "text, json or binary values. Inspect the schema first.")
     async def run_query(connection_id: str, sql: str, max_rows: int | None = None) -> Annotated[CallToolResult, dict[str, Any]]:
         """connection_id: the id from list_connections. sql: a single statement. max_rows: optional row cap."""

@@ -607,9 +607,9 @@ class ErrorMessageTest(ServiceCase):
 
 
 class WiringTest(ServiceCase):
-    def test_the_default_engines_serve_mysql_and_mariadb_and_load_only_their_driver_file(self) -> None:
+    def test_the_default_engines_load_only_the_driver_file_of_the_one_in_use(self) -> None:
         engines = default_engines()
-        self.assertEqual(set(engines), {"postgresql", "mysql", "mariadb"})
+        self.assertEqual(set(engines), {"postgresql", "mysql", "mariadb", "sqlite", "duckdb"})
         self.assertEqual((engines["mysql"].plugin_file, engines["mariadb"].plugin_file), ("mysql_connector.py", "mariadb_connector.py"))
         self.assertTrue(all(isinstance(engine, McpEngine) for engine in engines.values()))
         service = McpDatabaseService(self.write(profile(type="mariadb")))

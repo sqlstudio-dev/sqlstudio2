@@ -20,11 +20,13 @@
 # along with this program; if not, write to the Free Software Foundation, Inc.,
 # 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
 
-"""What an engine must provide to serve the MCP database tools. One subclass per supported connector (PostgreSQL first)."""
+"""What an engine must provide to serve the MCP database tools. One subclass per supported connector."""
 
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Callable
+from functools import partial
 from typing import Any
 
 from app.database.connection_store import ConnectionProfile
@@ -55,6 +57,10 @@ class McpEngine(ABC):
     @abstractmethod
     def translate_error(self, error: BaseException, cancel_reason: str | None, limits: QueryLimits) -> McpToolError:
         """A short message for a driver failure that leaves out everything about the endpoint and the login."""
+
+    def cancel_action(self, plugin: ConnectorPlugin, connection: Any, profile: ConnectionProfile, password: str) -> Callable[[], object]:
+        """What stops the statement running on ``connection``; called from another thread, possibly after the call ended."""
+        return partial(plugin.cancel, connection, profile.host, profile.port, profile.username, password)
 
     def log_label(self, error: BaseException) -> str:
         """What the stderr log says about a driver failure: class name and SQLSTATE, never the message."""

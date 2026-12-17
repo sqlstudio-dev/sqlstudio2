@@ -28,7 +28,6 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Mapping
-from functools import partial
 from typing import Any
 
 from app.database.connection_store import ConnectionProfile, ConnectionStore
@@ -38,9 +37,11 @@ from app.mcp_db.cancel import CancelToken
 from app.mcp_db.engine import McpEngine, UnsupportedEngineError
 from app.mcp_db.errors import McpToolError
 from app.mcp_db.limits import MAX_CONCURRENT_CALLS, MAX_SQL_CHARS, QueryLimits
+from app.mcp_db.duckdb import DuckDbEngine
 from app.mcp_db.mysql import MariaDbEngine, MySqlEngine
 from app.mcp_db.postgres import PostgresEngine
 from app.mcp_db.results import resolve_max_rows
+from app.mcp_db.sqlite import SqliteEngine
 from app.plugins.base import ConnectorPlugin
 from app.plugins.loader import PluginRegistry, load_plugins
 
@@ -48,8 +49,8 @@ SLOT_POLL_SECONDS = 0.1
 
 
 def default_engines() -> dict[str, McpEngine]:
-    """Engines by connector plugin id. Add SQLite or DuckDB here when their engine exists."""
-    return {engine.engine_id: engine for engine in (PostgresEngine(), MySqlEngine(), MariaDbEngine())}
+    """Engines by connector plugin id. Add another engine here when it exists."""
+    return {engine.engine_id: engine for engine in (PostgresEngine(), MySqlEngine(), MariaDbEngine(), SqliteEngine(), DuckDbEngine())}
 
 
 class McpDatabaseService:
@@ -126,7 +127,7 @@ class McpDatabaseService:
         try:
             watchdog.start()
             connection = engine.connect(plugin, profile, password, self.limits)
-            token.attach(partial(plugin.cancel, connection, profile.host, profile.port, profile.username, password))
+            token.attach(engine.cancel_action(plugin, connection, profile, password))
             token.raise_if_cancelled()
             result = operation(engine, plugin, connection)
             # A cancelled statement can still end normally (MySQL's SLEEP() returns 1 when killed); that result is not valid.
