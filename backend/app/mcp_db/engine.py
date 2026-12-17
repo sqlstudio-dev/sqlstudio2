@@ -56,6 +56,10 @@ class McpEngine(ABC):
     def translate_error(self, error: BaseException, cancel_reason: str | None, limits: QueryLimits) -> McpToolError:
         """A short message for a driver failure that leaves out everything about the endpoint and the login."""
 
+    def log_label(self, error: BaseException) -> str:
+        """What the stderr log says about a driver failure: class name and SQLSTATE, never the message."""
+        return f"{type(error).__name__}, {getattr(error, 'sqlstate', None)}"
+
     def finish(self, plugin: ConnectorPlugin, connection: Any) -> None:
         """End the work: roll back what the session may still hold, then close it. Never raises."""
         plugin.close(connection)

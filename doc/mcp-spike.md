@@ -77,7 +77,7 @@ All pgwire/MySQL connections run with `autocommit=True`.
 | Engine | Database-enforced option | What to add | User must configure | Remaining risks |
 |---|---|---|---|---|
 | PostgreSQL | Read-only DB role; connection option `options=-c default_transaction_read_only=on`; `BEGIN READ ONLY` per query | Pass `default_transaction_read_only=on` and `statement_timeout` in `connect` options for MCP sessions; execute inside an explicit `READ ONLY` transaction and roll back | A dedicated role with `SELECT` only (strongly advised) | `SET default_transaction_read_only=off` or `SET TRANSACTION READ WRITE` undoes the session setting, so it is **not** a security boundary. `COPY ... TO PROGRAM`/`FROM PROGRAM` and `pg_read_server_files` need superuser or `pg_execute_server_program`, so the RO role closes them. `dblink`/FDW, `SELECT` on volatile functions with side effects, `LO_*`, `pg_terminate_backend`, `LOCK TABLE`, advisory locks |
-| MySQL/MariaDB | `SET SESSION TRANSACTION READ ONLY` plus `START TRANSACTION READ ONLY`; read-only user (`GRANT SELECT`) | `init_command` for the session setting, `max_execution_time` (MySQL) / `max_statement_time` (MariaDB) | RO user without `FILE`, `SUPER` | A client can run `SET SESSION TRANSACTION READ WRITE`; `SELECT ... INTO OUTFILE/DUMPFILE` needs `FILE` privilege; `multi_statements` is off in PyMySQL by default (keep it off); user variables and `GET_LOCK` still work |
+| MySQL/MariaDB | **Implemented.** No session mode is a boundary, so the boundary is the account: `run_query` is refused unless `SHOW GRANTS` (user and roles) holds only read privileges (allowlist, fail closed). Layers: `SET SESSION TRANSACTION READ ONLY`, `START TRANSACTION READ ONLY` per call, `max_execution_time` (MySQL) / `max_statement_time` (MariaDB), one statement (multi-statement and local-file client flags verified off), first-keyword allowlist | Probed live, MySQL 8.4 and MariaDB 11.8, same result on both: in a `READ ONLY` transaction INSERT/UPDATE/DELETE/REPLACE, all DDL (CREATE/DROP/ALTER/TRUNCATE, so no implicit commit), CREATE TEMPORARY TABLE, `SELECT … FOR UPDATE`, `LOCK TABLES … WRITE`, `CALL` of a procedure whose first write is not preceded by `COMMIT`, `PREPARE` of a write, GRANT/CREATE USER fail with 1792. **They do not fail:** `SET SESSION TRANSACTION READ WRITE`, `SET SESSION transaction_read_only=0`, `COMMIT`, `START TRANSACTION`, `HANDLER … OPEN`, `LOCK TABLES … READ`, `GET_LOCK`, `DO SLEEP()`, `SET @x`, `SAVEPOINT`, `EXPLAIN ANALYZE`, `ANALYZE TABLE` (MySQL: reports an error row only). **A `CALL` of a procedure that runs `COMMIT; SET SESSION TRANSACTION READ WRITE; START TRANSACTION; INSERT …` writes and persists on both servers**: the read-only transaction is not a boundary. `INTO OUTFILE/DUMPFILE` needs `FILE`, `LOAD DATA INFILE` is refused without it, `LOAD DATA LOCAL` is off in client and server. A user with only `SELECT` cannot do any of it: INSERT/UPDATE/DELETE/`CALL`/`LOCK TABLES`/`SELECT … FOR UPDATE`/`ANALYZE TABLE` give 1142/1370/1044. | A user with `GRANT SELECT` only (README has the statement) | `GET_LOCK` and `SLEEP` remain possible for a read-only user (bounded by the time limit and the closed connection); privileges of roles that are granted but not default count too (stricter than needed); MySQL partial revokes are ignored (stricter); `max_execution_time` covers `SELECT` only, other statements rely on the watchdog (`KILL QUERY`) |
 | SQLite | `sqlite3.connect("file:<path>?mode=ro", uri=True)` (verified: writes fail with "attempt to write a readonly database"); `PRAGMA query_only=ON` is extra | New code path: `connect` builds a URI from the profile path; also `set_authorizer` to deny `ATTACH`/`DETACH`/`PRAGMA` writes | Nothing | `ATTACH` of another file would reopen it writable unless denied via the authorizer (verified `ATTACH ':memory:'` works in `mode=ro`). `load_extension` is off by default. `executescript` must not be used; `execute` accepts one statement |
 | DuckDB | `duckdb.connect(path, read_only=True)` (verified: INSERT and `ATTACH` of a new file fail) | `read_only=True` in `connect`, then `SET enable_external_access=false` and `SET lock_configuration=true` | Nothing | `COPY t TO '<file>'` and `INSTALL httpfs` **succeeded** on a `read_only=True` connection (verified); `enable_external_access=false` blocks the file write (verified). Multi-statement strings run all statements, so reject `;`-separated input at the tool |
 | ClickHouse | `readonly=1` setting on the session (`settings={"readonly": 1}`) | One setting in `connect` | RO user profile | `readonly=1` forbids changing the setting; use `readonly=2` only if settings must be tunable |
@@ -145,7 +145,7 @@ to a running app for one Claude Code conversation. The new server is a separate,
    (`mcp_secrets.resolve_password`: keychain, then `SQLSTUDIO_PASSWORD_<mcpId>`, then none).
 2. Move `connection.json` to the per-user folder after PR #15 lands.
 3. ~~Implement read-only `connect` for PostgreSQL, then bounded `run_query` and `inspect_schema` (plus PostgreSQL metadata).~~ Done, see "PostgreSQL tools" below.
-   Still open: MySQL/MariaDB, SQLite, DuckDB (section 3 has the per-engine recipe), ClickHouse.
+   Also done: MySQL and MariaDB, see "MySQL and MariaDB tools" below. Still open: SQLite, DuckDB (section 3 has the per-engine recipe), ClickHouse.
 4. ~~Add the per-connection sharing switch to the app (the only writer of `mcpAccess`).~~ Done, see below.
 5. Verify the launch command on Windows and Linux and record one end-to-end run with an external MCP client in the pull request (issue #5, last criterion).
 
@@ -178,6 +178,36 @@ Code: `backend/app/mcp_db/` (tools are registered in `backend/mcp_server.py`). T
 - **Metadata.** `inspect_schema` queries `pg_catalog` with bound parameters only. Relations are listed when the role has `SELECT` on the table or any column,
   as `information_schema` does, but materialized views and partitioned tables are included. System schemas are excluded unless named.
 - **Wire size.** The SDK returns structured content and a text copy of it, so a maximal result costs about twice the 256 KB budget on the wire.
+
+## MySQL and MariaDB tools
+
+Code: `backend/app/mcp_db/mysql.py` (`MySqlEngine`, `MariaDbEngine`) and `grants.py` (pure `SHOW GRANTS` parsing), registered in `service.default_engines()`.
+Tests: `backend/tests/test_mcp_mysql.py` (no database) and `backend/tests/test_mcp_mysql_live.py` (opt-in, `MCP_MYSQL_LIVE_TEST=1`; run against MySQL 8.4 and MariaDB 11.8).
+
+- **Account check (the boundary).** `SHOW GRANTS` lines are tokenised with quotes and parenthesised column lists masked, so a table, column or role name cannot end the
+  privilege list early. Every privilege outside a small allowlist (`SELECT`, `USAGE`, `SHOW VIEW`, `SHOW DATABASES`, `PROCESS`, `REFERENCES`, `SHOW_ROUTINE`, monitor
+  privileges) and `GRANT OPTION` refuses; so does an unreadable line, a failed query, more than 2,000 lines or more than 50 roles. `CREATE TEMPORARY TABLES` and
+  `LOCK TABLES` are refused on purpose: a read-only analyst does not need them, and an allowlist stays correct when a server adds privileges. MySQL: roles come from the
+  role-grant lines (`GRANT r@h TO u`) plus `@@mandatory_roles`, expanded in one `SHOW GRANTS FOR CURRENT_USER() USING …` (nested roles are included; verified).
+  MariaDB shows a role's privileges only while it is active and `SHOW GRANTS FOR role` needs access to `mysql`, so each directly granted role is activated with `SET ROLE`,
+  its grants read, and the login's role restored (`SET ROLE DEFAULT` does not exist there). `PUBLIC` grants appear in MariaDB's `SHOW GRANTS` (verified). MariaDB's lines
+  carry the password hash; no line is ever logged or returned (stderr gets privilege names only).
+- **Session.** `connect` sets `SET SESSION TRANSACTION READ ONLY` and the time limit, `read_timeout`/`write_timeout` = watchdog + 10 s so a dead server cannot hold a worker
+  forever, and checks the client flags. `run_query` starts `START TRANSACTION READ ONLY`, runs the statement on an `SSCursor` and reads with `collect_rows`.
+- **No draining.** `SSCursor.close()` reads the rest of an unfinished result, and garbage collection runs it too (measured: a 25 million row cross join took 24 s to
+  "stop" after 10 rows because the cursor was released). On a cut, an error or a cancel the cursor is detached from its connection (`cursor.connection = None`) and
+  `finish` closes the connection without a command, then clears `unbuffered_active` so the result's `__del__` never reads the closed socket. The server notices the
+  closed socket and ends the statement (live test: no session left). A quiet connection gets `ROLLBACK` before the close.
+- **Cancel.** `plugin.cancel` is `KILL QUERY <thread>` over a second connection. A killed `SELECT SLEEP()` returns 1 instead of failing, so the service now discards any
+  result that arrives after a cancel was requested and reports the cancel (all engines).
+- **Errors.** Mapped by server error code: timeouts (3024, 1969), read-only (1792, 1290) and privilege errors (1044, 1142, 1227, 1370, …) get fixed texts because their
+  messages quote the user and client host; connection-class codes (1045, 1049, 2003, 2013, …) give the generic connection message; a short allowlist of SQL errors (1064,
+  1054, 1146, …) keeps the server's message (200 characters). stderr gets class name and error code.
+- **inspect_schema.** `information_schema.TABLES/COLUMNS/KEY_COLUMN_USAGE` with bound parameters (PyMySQL escapes client side, and honours `NO_BACKSLASH_ESCAPES`);
+  `information_schema` already hides what the account cannot read, including columns without a column grant (verified). MariaDB's `'NULL'` default of a nullable column is
+  returned as null; other defaults are returned as the server reports them (MariaDB quotes string literals, MySQL does not).
+- **Open.** Live-verify with a TLS-required account and with `NO_BACKSLASH_ESCAPES` in `sql_mode`; Amazon Aurora/Vitess-style proxies that do not support `SHOW GRANTS … USING`
+  are refused (fail closed). The unit-test fake cursor mirrors `SSCursor.close()` draining; if PyMySQL changes this, the live "huge result" test is the safety net.
 
 ## Sharing switch (app side)
 

@@ -38,6 +38,7 @@ from app.mcp_db.cancel import CancelToken
 from app.mcp_db.engine import McpEngine, UnsupportedEngineError
 from app.mcp_db.errors import McpToolError
 from app.mcp_db.limits import MAX_CONCURRENT_CALLS, MAX_SQL_CHARS, QueryLimits
+from app.mcp_db.mysql import MariaDbEngine, MySqlEngine
 from app.mcp_db.postgres import PostgresEngine
 from app.mcp_db.results import resolve_max_rows
 from app.plugins.base import ConnectorPlugin
@@ -47,8 +48,8 @@ SLOT_POLL_SECONDS = 0.1
 
 
 def default_engines() -> dict[str, McpEngine]:
-    """Engines by connector plugin id. Add MySQL, SQLite or DuckDB here when their engine exists."""
-    return {engine.engine_id: engine for engine in (PostgresEngine(),)}
+    """Engines by connector plugin id. Add SQLite or DuckDB here when their engine exists."""
+    return {engine.engine_id: engine for engine in (PostgresEngine(), MySqlEngine(), MariaDbEngine())}
 
 
 class McpDatabaseService:
@@ -127,12 +128,16 @@ class McpDatabaseService:
             connection = engine.connect(plugin, profile, password, self.limits)
             token.attach(partial(plugin.cancel, connection, profile.host, profile.port, profile.username, password))
             token.raise_if_cancelled()
-            return operation(engine, plugin, connection)
+            result = operation(engine, plugin, connection)
+            # A cancelled statement can still end normally (MySQL's SLEEP() returns 1 when killed); that result is not valid.
+            if token.reason is not None:
+                raise engine.translate_error(RuntimeError("cancelled"), token.reason, self.limits)
+            return result
         except McpToolError:
             raise
         except Exception as error:
             # Class name only: driver messages quote the host, the user and the database.
-            print(f"sqlstudio2-mcp: {tool} failed ({type(error).__name__}, {getattr(error, 'sqlstate', None)}).", file=sys.stderr)
+            print(f"sqlstudio2-mcp: {tool} failed ({engine.log_label(error)}).", file=sys.stderr)
             raise engine.translate_error(error, token.reason, self.limits) from None
         finally:
             watchdog.cancel()
