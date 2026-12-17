@@ -64,6 +64,9 @@ UNVERIFIED_ACCOUNT_MESSAGE = ("Cannot verify that this connection's database use
                               "Share a read-only user to enable them.")
 STATEMENT_MESSAGE = ("run_query takes one read-only statement that starts with {keywords} "
                      "(EXPLAIN ANALYZE is not allowed).")
+SHOW_MESSAGE = ("SHOW is limited to TABLES, FULL TABLES, COLUMNS, FULL COLUMNS, INDEX, CREATE TABLE, CREATE VIEW, "
+                "TABLE STATUS and DATABASES; use SELECT on information_schema for anything else.")
+HINT_MESSAGE = "The optimizer hints MAX_EXECUTION_TIME and SET_VAR are not allowed."
 
 #: Server error codes whose message only talks about the agent's own SQL (names it used, syntax, data it wrote in literals).
 SQL_ERRORS = frozenset({1046, 1052, 1054, 1064, 1065, 1066, 1109, 1111, 1140, 1146, 1241, 1242, 1248, 1267, 1292, 1305, 1318, 1582,
@@ -74,8 +77,18 @@ READ_ONLY_ERRORS = frozenset({1290, 1792})
 CONNECTION_ERRORS = frozenset({1040, 1042, 1043, 1045, 1049, 1129, 1130, 2002, 2003, 2005, 2006, 2013, 2026, 2055})
 TIMEOUT_ERRORS = frozenset({3024, 1969})  # MySQL max_execution_time, MariaDB max_statement_time
 
+#: What ``SHOW`` may be followed by (first words after it). Everything else (GRANTS, CREATE USER, PROCESSLIST, VARIABLES, STATUS,
+#: BINLOG EVENTS, REPLICA STATUS, ...) can reveal credentials, other sessions' SQL or server internals.
+SHOW_FORMS = frozenset({
+    ("TABLES",), ("DATABASES",), ("SCHEMAS",), ("COLUMNS",), ("FIELDS",), ("INDEX",), ("INDEXES",), ("KEYS",),
+    ("FULL", "TABLES"), ("FULL", "COLUMNS"), ("FULL", "FIELDS"), ("CREATE", "TABLE"), ("CREATE", "VIEW"), ("TABLE", "STATUS"),
+})
+#: Statements whose ANALYZE variant runs the statement; DESCRIBE and DESC are synonyms of EXPLAIN.
+EXPLAIN_WORDS = frozenset({"EXPLAIN", "DESCRIBE", "DESC"})
+#: Optimizer hints that raise the server-side time limit or set session variables for one statement.
+_LIMIT_HINT = re.compile(r"/\*\+(?:[^*]|\*(?!/))*?\b(?:MAX_EXECUTION_TIME|SET_VAR)\s*\(", re.IGNORECASE)
 _COMMENT_OR_SPACE = re.compile(r"\s+|--(?=\s)[^\n]*|#[^\n]*|/\*(?![!+M])(?:[^*]|\*(?!/))*\*/")
-_WORD = re.compile(r"[A-Za-z]+")
+_WORD = re.compile(r"[A-Za-z]+(?![\w$])")  # a whole word: ``analyze_me`` is a name, not ANALYZE
 
 
 def detach(cursor: Any) -> None:
@@ -96,13 +109,13 @@ def _skip_filler(sql: str, position: int, parentheses: bool) -> int:
             return position
 
 
-def leading_keywords(sql: str) -> list[str]:
-    """Upper-case first two words of the statement, after whitespace, plain comments and opening parentheses.
+def leading_keywords(sql: str, count: int = 2) -> list[str]:
+    """Upper-case first ``count`` words of the statement, after whitespace, plain comments and opening parentheses.
 
     An executable comment (``/*! ... */``, ``/*M! ... */``) is not skipped, so a statement hidden in one has no keyword.
     """
     position, words = 0, []
-    while len(words) < 2:
+    while len(words) < count:
         position = _skip_filler(sql, position, parentheses=not words)
         match = _WORD.match(sql, position)
         if match is None:
@@ -186,10 +199,17 @@ class MySqlEngine(McpEngine):
             if not drained:
                 detach(cursor)
 
+    def keyword_list(self) -> str:
+        return ", ".join(self.keywords[:-1]) + " or " + self.keywords[-1]
+
     def require_allowed_statement(self, sql: str) -> None:
-        words = leading_keywords(sql)
-        if not words or words[0] not in self.keywords or (words[0] == "EXPLAIN" and words[1:2] == ["ANALYZE"]):
-            raise McpToolError(STATEMENT_MESSAGE.format(keywords=", ".join(self.keywords[:-1]) + " or " + self.keywords[-1]))
+        words = leading_keywords(sql, 3)
+        if not words or words[0] not in self.keywords or (words[0] in EXPLAIN_WORDS and words[1:2] == ["ANALYZE"]):
+            raise McpToolError(STATEMENT_MESSAGE.format(keywords=self.keyword_list()))
+        if words[0] == "SHOW" and not any(tuple(words[1:1 + size]) in SHOW_FORMS for size in (1, 2)):
+            raise McpToolError(SHOW_MESSAGE)
+        if _LIMIT_HINT.search(sql):
+            raise McpToolError(HINT_MESSAGE)
 
     # -- the account ------------------------------------------------------------------------------------------------
 
@@ -316,7 +336,7 @@ class MySqlEngine(McpEngine):
             return McpToolError("The database user of this connection is not allowed to do that.")
         if code in SQL_ERRORS:
             message = str(error.args[1]).strip()[:MESSAGE_CHARS] if len(error.args) > 1 else ""
-            hint = f" {STATEMENT_MESSAGE.format(keywords='SELECT, WITH, VALUES, TABLE, SHOW, DESCRIBE or EXPLAIN')}" if code == 1064 else ""
+            hint = f" {STATEMENT_MESSAGE.format(keywords=self.keyword_list())}" if code == 1064 else ""
             return McpToolError(f"The database rejected the SQL ({code}): {message}{hint}".rstrip())
         if code in CONNECTION_ERRORS or isinstance(error, pymysql.InterfaceError):
             return McpToolError("Could not use the database. Check that the server is reachable and that the stored "
@@ -340,17 +360,22 @@ class MariaDbEngine(MySqlEngine):
     def grant_lines(self, connection: Any) -> list[str]:
         """Own grants, then those of each granted role, read by activating it: MariaDB shows only active roles' privileges.
 
-        The session's active role is restored afterwards, so the query runs with the roles the login gave it."""
-        own = self._show_grants(connection)
-        roles = self._roles_of(own)
-        if not roles:
-            return own
+        No role is active for the first ``SHOW GRANTS``, so its lines are the login's own and every role in it is directly granted
+        (an active default role would add its nested roles, which the login cannot ``SET``). Nested roles are included in what
+        ``SHOW GRANTS`` shows while their parent is active. The session's own active role is restored afterwards, so the query
+        runs with the roles the login gave it."""
         initial = self._query(connection, "SELECT CURRENT_ROLE()")[0][0]
-        lines = list(own)
+        changed = False
         try:
-            for role in roles:
+            if initial:
+                changed = True
+                self._query(connection, "SET ROLE NONE")
+            lines = self._show_grants(connection)
+            for role in self._roles_of(lines):
+                changed = True
                 self._query(connection, f"SET ROLE {role.quoted()}")
                 lines += self._show_grants(connection)
         finally:
-            self._query(connection, f"SET ROLE {Role(str(initial)).quoted()}" if initial else "SET ROLE NONE")
+            if changed:
+                self._query(connection, f"SET ROLE {Role(str(initial)).quoted()}" if initial else "SET ROLE NONE")
         return lines

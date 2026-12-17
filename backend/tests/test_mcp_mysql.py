@@ -36,7 +36,7 @@ from pymysql.constants import CLIENT
 from app.database.connection_store import ConnectionStore
 from app.mcp_db.engine import McpEngine
 from app.mcp_db.errors import McpToolError
-from app.mcp_db.grants import Role, UnreadableGrantError, parse_grant, parse_role_list, unsafe_privileges
+from app.mcp_db.grants import Role, Target, UnreadableGrantError, parse_grant, parse_role_list, unsafe_privileges
 from app.mcp_db.limits import SCHEMA_OBJECTS, QueryLimits
 from app.mcp_db.mysql import MariaDbEngine, MySqlEngine, leading_keywords
 from app.mcp_db.service import McpDatabaseService, default_engines
@@ -53,7 +53,9 @@ def unsafe(*lines: str) -> list[str]:
 class GrantParsingTest(unittest.TestCase):
     def test_read_only_grants_are_safe(self) -> None:
         self.assertEqual(unsafe("GRANT USAGE ON *.* TO `ro`@`%`", "GRANT SELECT ON `app`.* TO `ro`@`%`",
-                                "GRANT SELECT, SHOW VIEW, PROCESS, REFERENCES ON *.* TO `ro`@`%`",
+                                "GRANT SHOW DATABASES, REFERENCES, SHOW_ROUTINE, REPLICATION CLIENT ON *.* TO `ro`@`%`",
+                                "GRANT SELECT, SHOW VIEW ON `mysql_app`.* TO `ro`@`%`", "GRANT SELECT ON `my\\_sql`.`t` TO `ro`@`%`",
+                                "GRANT SELECT ON `app`.`mysql` TO `ro`@`%`", "GRANT SELECT ON `mysql2`.* TO `ro`@`%`", "GRANT SELECT ON `sys2`.* TO `ro`@`%`",
                                 "GRANT SELECT (`id`, `name`) ON `app`.`t` TO `ro`@`%`", "GRANT SELECT ON `app`.`t` TO PUBLIC",
                                 f"GRANT USAGE ON *.* TO `ro`@`%` IDENTIFIED BY PASSWORD '{PASSWORD_HASH}'",
                                 "GRANT `reader` TO `ro`@`%`", "GRANT `r1`@`%`,`r2`@`%` TO `ro`@`%`",
@@ -68,6 +70,39 @@ class GrantParsingTest(unittest.TestCase):
         self.assertEqual(unsafe("GRANT INSERT (`a`), UPDATE (`b`) ON `app`.`t` TO `u`@`%`"), ["INSERT", "UPDATE"])
         self.assertEqual(unsafe("GRANT EXECUTE ON PROCEDURE `app`.`p` TO `u`@`%`"), ["EXECUTE"])
         self.assertEqual(unsafe("GRANT PROXY ON ''@'' TO `u`@`%`"), ["PROXY"])
+
+    def test_process_is_not_a_read_only_privilege(self) -> None:
+        self.assertEqual(unsafe("GRANT PROCESS ON *.* TO `ro`@`%`"), ["PROCESS"])
+
+    def test_reading_every_database_or_the_credential_schema_is_unsafe(self) -> None:
+        self.assertEqual(unsafe("GRANT SELECT ON *.* TO `ro`@`%`"), ["SELECT ON *.*"])
+        self.assertEqual(unsafe("GRANT SHOW VIEW, SELECT ON *.* TO `ro`@`%`"), ["SELECT ON *.*", "SHOW VIEW ON *.*"])
+        self.assertEqual(unsafe("GRANT SELECT ON `mysql`.* TO `ro`@`%`"), ["SELECT ON the mysql schema"])
+        self.assertEqual(unsafe("GRANT SELECT ON `mysql`.`user` TO `ro`@`%`"), ["SELECT ON the mysql schema"])
+        self.assertEqual(unsafe("GRANT SELECT (`authentication_string`) ON `mysql`.`user` TO `ro`@`%`"), ["SELECT ON the mysql schema"])
+        self.assertEqual(unsafe("GRANT SHOW VIEW ON `MySQL`.* TO `ro`@`%`"), ["SHOW VIEW ON the mysql schema"])
+        # a schema grant is a pattern: these names include `mysql`
+        for pattern in ("my%", "%sql", "%", "mysq_", "m_s_l", "mysql%"):
+            with self.subTest(pattern=pattern):
+                self.assertEqual(unsafe(f"GRANT SELECT ON `{pattern}`.* TO `ro`@`%`"), ["SELECT ON the mysql schema"])
+        self.assertEqual(unsafe("GRANT SELECT ON `performance_schema`.* TO `ro`@`%`"), ["SELECT ON the performance_schema schema"])
+        self.assertEqual(unsafe("GRANT SELECT ON `performance_schema`.`events_statements_history` TO `ro`@`%`"), ["SELECT ON the performance_schema schema"])
+        self.assertEqual(unsafe("GRANT SHOW VIEW ON `sys`.* TO `ro`@`%`"), ["SHOW VIEW ON the sys schema"])
+        self.assertEqual(unsafe("GRANT SELECT ON `SYS`.`session` TO `ro`@`%`"), ["SELECT ON the sys schema"])
+        for pattern in ("perf%", "performance\\_schema", "s_s", "sy%"):
+            with self.subTest(pattern=pattern):
+                self.assertEqual(len(unsafe(f"GRANT SELECT ON `{pattern}`.* TO `ro`@`%`")), 1)
+        self.assertEqual(unsafe("GRANT SELECT ON `system`.* TO `ro`@`%`", "GRANT SELECT ON `performance`.* TO `ro`@`%`"), [])
+        self.assertEqual(unsafe("GRANT SELECT ON *.* TO `ro`@`%` IDENTIFIED BY PASSWORD '*D821809F681A40A6E379B50D0463EFAE20BDD122'"),
+                         ["SELECT ON *.*"])
+        self.assertEqual(unsafe("GRANT SELECT ON `app`.* TO `ro`@`%`", "GRANT SELECT ON `mysql`.`user` TO `ro`@`%`"), ["SELECT ON the mysql schema"])
+
+    def test_a_target_this_module_cannot_read_is_an_error_when_a_read_privilege_depends_on_it(self) -> None:
+        for line in ("GRANT SELECT ON `app` TO `u`@`%`", "GRANT SELECT ON app.t TO `u`@`%`", "GRANT SELECT ON *.`t`.x TO `u`@`%`", "GRANT SELECT ON  TO `u`"):
+            with self.subTest(line=line), self.assertRaises(UnreadableGrantError):
+                parse_grant(line)
+        self.assertEqual(parse_grant("GRANT SELECT ON TABLE `a``b`.`c` TO `u`").target, Target("a`b", "c"))
+        self.assertEqual(parse_grant("GRANT SELECT ON *.* TO `u`").target, Target(None, None))
 
     def test_the_grant_option_is_unsafe(self) -> None:
         self.assertEqual(unsafe("GRANT SELECT ON `app`.* TO `u`@`%` WITH GRANT OPTION"), ["GRANT OPTION"])
@@ -213,7 +248,7 @@ class AccountCheckTest(unittest.TestCase):
                 self.assertIn("Cannot verify", message)
                 self.assertNotIn(PASSWORD_HASH, message + log)
 
-    def test_mariadb_activates_each_granted_role_and_restores_the_login_role(self) -> None:
+    def test_mariadb_reads_the_grants_without_a_role_then_activates_each_granted_role_and_restores_the_login_role(self) -> None:
         state = {"role": "default_role"}
 
         def set_role(sql: str, args: Any) -> tuple[Any, list[Any]]:
@@ -222,6 +257,8 @@ class AccountCheckTest(unittest.TestCase):
 
         def grants(sql: str, args: Any) -> tuple[Any, list[Any]]:
             rows = [*self.RO, "GRANT `writer` TO `ro`@`%`", "GRANT `default_role` TO `ro`@`%`"]
+            if state["role"] == "default_role":  # an active role adds its own lines, including the roles granted to it
+                rows += ["GRANT `nested` TO `default_role`", "GRANT SELECT ON `app`.* TO `default_role`"]
             if state["role"] == "writer":
                 rows.append("GRANT INSERT ON `app`.* TO `writer`")
             return (("g", 253),), [(row,) for row in rows]
@@ -229,7 +266,8 @@ class AccountCheckTest(unittest.TestCase):
         responses = {"SHOW GRANTS": grants, "SELECT CURRENT_ROLE()": ["default_role"], "SET ROLE": set_role}
         message, _, connection = self.check(MariaDbEngine(), responses)
         self.assertEqual(message, self.WRITER)
-        self.assertEqual(connection.sql(), ["SHOW GRANTS", "SELECT CURRENT_ROLE()", "SET ROLE `writer`", "SHOW GRANTS",
+        # SET ROLE NONE first: the nested role is not a role of the login, so it is never SET
+        self.assertEqual(connection.sql(), ["SELECT CURRENT_ROLE()", "SET ROLE NONE", "SHOW GRANTS", "SET ROLE `writer`", "SHOW GRANTS",
                                             "SET ROLE `default_role`", "SHOW GRANTS", "SET ROLE `default_role`"])
         self.assertEqual(state["role"], "default_role")
 
@@ -237,7 +275,20 @@ class AccountCheckTest(unittest.TestCase):
         responses = {"SHOW GRANTS": [*self.RO, "GRANT `reader` TO `ro`@`%`"], "SELECT CURRENT_ROLE()": [(None,)], "SET ROLE": []}
         message, _, connection = self.check(MariaDbEngine(), responses)
         self.assertIsNone(message)
-        self.assertEqual(connection.sql()[-1], "SET ROLE NONE")
+        self.assertEqual(connection.sql(), ["SELECT CURRENT_ROLE()", "SHOW GRANTS", "SET ROLE `reader`", "SHOW GRANTS", "SET ROLE NONE"])
+
+    def test_mariadb_without_roles_changes_nothing(self) -> None:
+        message, _, connection = self.check(MariaDbEngine(), {"SHOW GRANTS": self.RO, "SELECT CURRENT_ROLE()": [(None,)]})
+        self.assertIsNone(message)
+        self.assertEqual(connection.sql(), ["SELECT CURRENT_ROLE()", "SHOW GRANTS"])
+
+    def test_a_global_select_refuses_with_the_documented_message_and_names_only_a_fixed_text(self) -> None:
+        for grant in ("GRANT SELECT ON *.* TO `ro`@`%`", "GRANT SELECT ON `mysql`.* TO `ro`@`%`", "GRANT SELECT ON `mysql`.`user` TO `ro`@`%`"):
+            with self.subTest(grant=grant):
+                message, log, _ = self.check(MySqlEngine(), {"SHOW GRANTS": [grant], "SELECT @@GLOBAL.mandatory_roles": [""]})
+                self.assertEqual(message, self.WRITER)
+                self.assertIn("SELECT ON ", log)
+                self.assertNotIn("user", log)
 
 
 class StatementAllowlistTest(unittest.TestCase):
@@ -250,16 +301,44 @@ class StatementAllowlistTest(unittest.TestCase):
     def test_only_reads_are_allowed(self) -> None:
         engine = MySqlEngine()
         for sql in ("select 1", "WITH c AS (SELECT 1) SELECT * FROM c", "VALUES ROW(1)", "TABLE t", "show tables", "DESCRIBE t", "desc t",
-                    "EXPLAIN SELECT 1", "(SELECT 1) UNION (SELECT 2)", "-- note\nSELECT 1"):
+                    "EXPLAIN SELECT 1", "(SELECT 1) UNION (SELECT 2)", "-- note\nSELECT 1", "SELECT /*+ NO_ICP(t) */ 1", "EXPLAIN FORMAT=JSON SELECT 1",
+                    "DESCRIBE analyze_me"):
             with self.subTest(sql=sql):
                 engine.require_allowed_statement(sql)
         for sql in ("insert into t values (1)", "UPDATE t SET a = 1", "DELETE FROM t", "CALL p()", "SET @a = 1", "DO SLEEP(1)", "LOCK TABLES t READ",
                     "HANDLER t OPEN", "START TRANSACTION", "COMMIT", "EXPLAIN ANALYZE SELECT 1", "explain  analyze select 1", "ANALYZE SELECT 1",
+                    "DESC ANALYZE SELECT 1", "describe analyze select 1", "DESCRIBE\n/* c */ ANALYZE FORMAT=TREE SELECT 1",
                     "/*!50000 DELETE FROM t */", "SELECTION", "  ", "USE other", "LOAD DATA INFILE 'x' INTO TABLE t", "GRANT SELECT ON *.* TO u",
                     "FLUSH TABLES", "KILL 1", "REPLACE INTO t VALUES (1)", "PREPARE s FROM 'DELETE FROM t'"):
             with self.subTest(sql=sql), self.assertRaises(McpToolError) as caught:
                 engine.require_allowed_statement(sql)
             self.assertIn("starts with SELECT", str(caught.exception))
+
+    def test_show_is_limited_to_what_describes_the_schema(self) -> None:
+        for engine in (MySqlEngine(), MariaDbEngine()):
+            for sql in ("SHOW TABLES", "show full tables from app", "SHOW COLUMNS FROM t", "SHOW FULL COLUMNS FROM t", "SHOW FIELDS FROM t",
+                        "SHOW INDEX FROM t", "SHOW INDEXES FROM t", "SHOW KEYS FROM t", "SHOW CREATE TABLE t", "SHOW CREATE VIEW v",
+                        "SHOW TABLE STATUS", "SHOW DATABASES LIKE 'a%'", "SHOW SCHEMAS", "/* c */ SHOW\n  TABLES", "SHOW TABLES;"):
+                with self.subTest(sql=sql):
+                    engine.require_allowed_statement(sql)
+            for sql in ("SHOW GRANTS", "show grants for root@localhost", "SHOW GRANTS FOR CURRENT_USER()", "SHOW CREATE USER root", "SHOW CREATE USER CURRENT_USER()",
+                        "SHOW PROCESSLIST", "SHOW FULL PROCESSLIST", "SHOW PRIVILEGES", "SHOW VARIABLES", "SHOW GLOBAL VARIABLES", "SHOW STATUS",
+                        "SHOW BINLOG EVENTS", "SHOW MASTER STATUS", "SHOW REPLICA STATUS", "SHOW SLAVE STATUS", "SHOW ENGINE INNODB STATUS",
+                        "SHOW CREATE EVENT e", "SHOW CREATE PROCEDURE p", "SHOW CREATE TRIGGER t", "SHOW CREATE", "SHOW FULL", "SHOW", "SHOW EXTENDED TABLES",
+                        "SHOW TABLE", "SHOW TRIGGERS", "SHOW OPEN TABLES", "SHOW WARNINGS", "SHOW PLUGINS", "SHOW GRANTSX"):
+                with self.subTest(sql=sql), self.assertRaises(McpToolError) as caught:
+                    engine.require_allowed_statement(sql)
+                self.assertIn("SHOW is limited to", str(caught.exception))
+
+    def test_optimizer_hints_that_lift_the_time_limit_are_refused(self) -> None:
+        engine = MySqlEngine()
+        for sql in ("SELECT /*+ MAX_EXECUTION_TIME(100000) */ SLEEP(10)", "select /*+max_execution_time (5) */ 1", "SELECT /*+ NO_ICP(t) SET_VAR(foo=1) */ 1",
+                    "SELECT 1 FROM (SELECT /*+ SET_VAR(sort_buffer_size = 16M) */ 2) d", "WITH c AS (SELECT 1) SELECT /*+\nMAX_EXECUTION_TIME(1)\n*/ * FROM c"):
+            with self.subTest(sql=sql), self.assertRaises(McpToolError) as caught:
+                engine.require_allowed_statement(sql)
+            self.assertIn("MAX_EXECUTION_TIME", str(caught.exception))
+        for sql in ("SELECT /*+ NO_ICP(t) */ 1", "SELECT 1 /* MAX_EXECUTION_TIME(5) */", "SELECT 'x' AS set_var_name"):
+            engine.require_allowed_statement(sql)
 
     def test_mariadb_has_no_table_statement(self) -> None:
         MySqlEngine().require_allowed_statement("TABLE t")
@@ -486,6 +565,15 @@ class ErrorMessageTest(ServiceCase):
                 self.assertEqual(len(log.splitlines()), 1)
         self.assertIn("OperationalError, 1045", self.fail(pymysql.err.OperationalError(1045, raw))[1])
         self.assertIn("RuntimeError, None", self.fail(RuntimeError(raw))[1])
+
+    def test_the_syntax_error_hint_lists_the_keywords_of_the_engine(self) -> None:
+        syntax = pymysql.err.ProgrammingError(1064, "You have an error in your SQL syntax near 'x'")
+        limits = QueryLimits(30, 35)
+        mysql = str(MySqlEngine().translate_error(syntax, None, limits))
+        mariadb = str(MariaDbEngine().translate_error(syntax, None, limits))
+        self.assertIn("SELECT, WITH, VALUES, TABLE, SHOW, DESCRIBE, DESC or EXPLAIN", mysql)
+        self.assertIn("SELECT, WITH, VALUES, SHOW, DESCRIBE, DESC or EXPLAIN", mariadb)
+        self.assertNotIn("TABLE,", mariadb)
 
     def test_driver_failure_kinds_map_to_short_messages(self) -> None:
         engine, limits = MySqlEngine(), QueryLimits(30, 35)

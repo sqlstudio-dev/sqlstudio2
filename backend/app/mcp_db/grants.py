@@ -35,15 +35,21 @@ from dataclasses import dataclass
 
 #: Privileges that cannot change data or schema. Everything else (INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, INDEX, TRIGGER,
 #: EVENT, EXECUTE, ALTER/CREATE ROUTINE, FILE, SUPER, LOCK TABLES, CREATE TEMPORARY TABLES, ALL PRIVILEGES, PROXY, every
-#: ``*_ADMIN`` and other dynamic privilege, ...) makes the account unfit for ``run_query``.
+#: ``*_ADMIN`` and other dynamic privilege, ...) makes the account unfit for ``run_query``. ``PROCESS`` is left out on purpose:
+#: it shows the SQL text of other sessions.
 SAFE_PRIVILEGES = frozenset({
-    "USAGE", "SELECT", "SHOW VIEW", "SHOW DATABASES", "PROCESS", "REFERENCES", "SHOW_ROUTINE",
+    "USAGE", "SELECT", "SHOW VIEW", "SHOW DATABASES", "REFERENCES", "SHOW_ROUTINE",
     "REPLICATION CLIENT", "BINLOG MONITOR", "REPLICA MONITOR", "SLAVE MONITOR",
 })
+#: Safe privileges that read object contents. They are unsafe on every database (``*.*``) and on the schemas below: ``mysql``
+#: holds the password hashes of all accounts, ``performance_schema`` and ``sys`` show the SQL text of other sessions.
+OBJECT_READ_PRIVILEGES = frozenset({"SELECT", "SHOW VIEW"})
+PROTECTED_SCHEMAS = ("mysql", "performance_schema", "sys")
 GRANT_OPTION = "GRANT OPTION"
 MAX_ROLES = 50
 _MASK = "\0"
 _IDENTIFIER = re.compile(r"^\s*`((?:[^`]|``)*)`(?:@`((?:[^`]|``)*)`)?\s*$")
+_TARGET = re.compile(r"^(?:(?:TABLE|PROCEDURE|FUNCTION)\s+)?(\*|`(?:[^`]|``)*`)\.(\*|`(?:[^`]|``)*`)$", re.IGNORECASE)
 
 
 class UnreadableGrantError(ValueError):
@@ -63,10 +69,26 @@ class Role:
 
 
 @dataclass(frozen=True)
+class Target:
+    """The ``ON`` part of a grant: ``schema`` is ``None`` for ``*.*``; ``table`` is ``None`` for a whole schema."""
+
+    schema: str | None
+    table: str | None = None
+
+    def reaches_protected(self) -> str | None:
+        """``"*.*"`` for every database, else the first protected schema the name (a pattern with ``%`` and ``_``) can match."""
+        if self.schema is None:
+            return "*.*"
+        pattern = _schema_pattern(self.schema)
+        return next((f"the {name} schema" for name in PROTECTED_SCHEMAS if pattern.fullmatch(name)), None)
+
+
+@dataclass(frozen=True)
 class GrantLine:
     privileges: tuple[str, ...] = ()
     roles: tuple[Role, ...] = ()
     grant_option: bool = False
+    target: Target | None = None  #: only read for lines that carry an object-read privilege; ``None`` otherwise
 
 
 def _mask(text: str) -> str:
@@ -108,6 +130,21 @@ def _mask(text: str) -> str:
     return "".join(out)
 
 
+def _schema_pattern(name: str) -> re.Pattern[str]:
+    """A schema grant is a pattern: ``%`` and ``_`` are wildcards unless escaped with a backslash. Case is ignored (fail closed)."""
+    parts: list[str] = []
+    i = 0
+    while i < len(name):
+        char = name[i]
+        if char == "\\" and i + 1 < len(name):
+            parts.append(re.escape(name[i + 1]))
+            i += 2
+            continue
+        parts.append(".*" if char == "%" else "." if char == "_" else re.escape(char))
+        i += 1
+    return re.compile("".join(parts), re.IGNORECASE | re.DOTALL)
+
+
 def _split_commas(masked: str) -> list[tuple[int, int]]:
     spans, start = [], 0
     for index, char in enumerate(masked):
@@ -145,6 +182,18 @@ def parse_role_list(text: str) -> list[Role]:
     return roles
 
 
+def parse_target(text: str) -> Target:
+    """``*.*``, ``db.*``, ``db.tbl`` (quoted with backticks, as ``SHOW GRANTS`` prints them), optionally after TABLE/PROCEDURE/FUNCTION."""
+    match = _TARGET.match(text.strip())
+    if match is None:
+        raise UnreadableGrantError("unreadable grant target")
+
+    def name(part: str) -> str | None:
+        return None if part == "*" else part[1:-1].replace("``", "`")
+
+    return Target(name(match.group(1)), name(match.group(2)))
+
+
 def parse_grant(line: str) -> GrantLine | None:
     """One ``SHOW GRANTS`` line: its privileges or the roles it grants; ``None`` for lines that grant nothing.
 
@@ -174,14 +223,19 @@ def parse_grant(line: str) -> GrantLine | None:
             raise UnreadableGrantError("empty privilege")
         names.append(name)
     tail = " ".join(masked[to_start:].replace(_MASK, " ").split()).upper()
-    return GrantLine(privileges=tuple(names), grant_option=GRANT_OPTION in tail)
+    target = parse_target(text[on.end():to_start]) if OBJECT_READ_PRIVILEGES.intersection(names) else None
+    return GrantLine(privileges=tuple(names), grant_option=GRANT_OPTION in tail, target=target)
 
 
 def unsafe_privileges(lines: Iterable[GrantLine]) -> list[str]:
-    """Sorted names of every privilege outside ``SAFE_PRIVILEGES`` (and GRANT OPTION) the lines carry."""
+    """Sorted names of every privilege outside ``SAFE_PRIVILEGES`` (and GRANT OPTION) the lines carry, plus ``SELECT ON *.*`` style
+    entries for a read privilege on every database or on a protected schema. The names are fixed texts, never parts of a line."""
     found: set[str] = set()
     for line in lines:
         found.update(name for name in line.privileges if name not in SAFE_PRIVILEGES)
+        where = line.target.reaches_protected() if line.target is not None else None
+        if where is not None:
+            found.update(f"{name} ON {where}" for name in line.privileges if name in OBJECT_READ_PRIVILEGES)
         if line.grant_option:
             found.add(GRANT_OPTION)
     return sorted(found)

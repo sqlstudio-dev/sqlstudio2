@@ -29,6 +29,7 @@ Set ``MCP_MYSQL_LIVE_TEST=1`` and ``MCP_MYSQL_HOST``, ``MCP_MYSQL_PORT``, ``MCP_
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -68,7 +69,16 @@ ACCOUNTS = {
     "mcp_live_roleless": [],
     "mcp_live_rolew": ["GRANT SELECT ON {s}.* TO '{u}'@'%'"],
     "mcp_live_rolero": [],
+    "mcp_live_global": ["GRANT SELECT ON *.* TO '{u}'@'%'"],
+    "mcp_live_mysqlschema": ["GRANT SELECT ON {s}.* TO '{u}'@'%'", "GRANT SELECT ON mysql.* TO '{u}'@'%'"],
+    "mcp_live_perfschema": ["GRANT SELECT ON {s}.* TO '{u}'@'%'", "GRANT SELECT ON performance_schema.* TO '{u}'@'%'"],
+    "mcp_live_process": ["GRANT SELECT ON {s}.* TO '{u}'@'%'", "GRANT PROCESS ON *.* TO '{u}'@'%'"],
+    "mcp_live_nested": [],
+    "mcp_live_nestedw": [],
 }
+ROLES = ("mcp_live_writer", "mcp_live_reader", "mcp_live_outer", "mcp_live_outerw")
+#: What a MariaDB ``SHOW GRANTS`` or ``SHOW CREATE USER`` prints for the connection's own account; no result may carry it.
+SECRET = re.compile(r"PASSWORD '|\*[0-9A-F]{40}")
 #: Upper bound for anything the server does asynchronously; polls return as soon as the condition holds.
 DEADLINE_SECONDS = 10.0
 MCP_ID = "0123456789abcdef"
@@ -138,7 +148,15 @@ class McpMysqlLiveTest(unittest.TestCase):
         cls.admin_execute("GRANT mcp_live_writer TO 'mcp_live_rolew'@'%'")
         cls.admin_execute("GRANT mcp_live_reader TO 'mcp_live_rolero'@'%'")
         cls.admin_execute("GRANT mcp_live_reader TO 'mcp_live_roleless'@'%'")
-        for account, role in (("mcp_live_rolero", "mcp_live_reader"), ("mcp_live_roleless", "mcp_live_reader")):
+        # A default role that holds another role: the nested one is not a role of the login (MariaDB lists it in SHOW GRANTS).
+        cls.admin_execute("CREATE ROLE mcp_live_outer")
+        cls.admin_execute("GRANT mcp_live_reader TO mcp_live_outer")
+        cls.admin_execute("GRANT mcp_live_outer TO 'mcp_live_nested'@'%'")
+        cls.admin_execute("CREATE ROLE mcp_live_outerw")
+        cls.admin_execute("GRANT mcp_live_writer TO mcp_live_outerw")
+        cls.admin_execute("GRANT mcp_live_outerw TO 'mcp_live_nestedw'@'%'")
+        for account, role in (("mcp_live_rolero", "mcp_live_reader"), ("mcp_live_roleless", "mcp_live_reader"),
+                              ("mcp_live_nested", "mcp_live_outer"), ("mcp_live_nestedw", "mcp_live_outerw")):
             cls.admin_execute(f"SET DEFAULT ROLE {role} FOR '{account}'@'%'" if cls.maria else f"SET DEFAULT ROLE {role} TO '{account}'@'%'")
 
     @classmethod
@@ -158,7 +176,7 @@ class McpMysqlLiveTest(unittest.TestCase):
             cls.admin_execute(f"DROP DATABASE IF EXISTS {database}")
         for account in ACCOUNTS:
             cls.admin_execute(f"DROP USER IF EXISTS '{account}'@'%'")
-        for role in ("mcp_live_writer", "mcp_live_reader"):
+        for role in ROLES:
             cls.admin_execute(f"DROP ROLE IF EXISTS {role}")
 
     @classmethod
@@ -191,13 +209,25 @@ class McpMysqlLiveTest(unittest.TestCase):
                     **{f"SQLSTUDIO_PASSWORD_{mcp_id}": password for mcp_id, password in passwords.items()}}
         self.RO = self.ids["mcp_live_ro"]
         self.service = self.make_service()
+        self.replies: list[str] = []
+        self.addCleanup(self.assert_no_credentials_returned)
+
+    def assert_no_credentials_returned(self) -> None:
+        for reply in self.replies:
+            self.assertIsNone(SECRET.search(reply), "a reply carries a password hash")
 
     def make_service(self, **engine_options: Any) -> McpDatabaseService:
         engines = {"mysql": MySqlEngine(**engine_options), "mariadb": MariaDbEngine(**engine_options)}
         return McpDatabaseService(ConnectionStore(self.path), engines=engines, password_source=lambda mcp_id: self.passwords.get(mcp_id, ""))
 
     def query(self, sql: str, max_rows: int | None = None, connection: str | None = None) -> dict[str, Any]:
-        return self.service.run_query(connection or self.RO, sql, max_rows)
+        try:
+            result = self.service.run_query(connection or self.RO, sql, max_rows)
+        except McpToolError as error:
+            self.replies.append(str(error))
+            raise
+        self.replies.append(json.dumps(result, default=str))
+        return result
 
     def count(self, table: str) -> int:
         return self.sql(f"SELECT COUNT(*) FROM {SCHEMA}.{table}")[0][0]
@@ -324,7 +354,8 @@ class McpMysqlLiveTest(unittest.TestCase):
         self.assert_no_sessions()
 
     def test_an_account_that_can_modify_data_is_refused_by_name_of_its_privileges_not_by_the_sql(self) -> None:
-        for account in ("mcp_live_rw", "mcp_live_exec", "mcp_live_grant", "mcp_live_rolew"):
+        for account in ("mcp_live_rw", "mcp_live_exec", "mcp_live_grant", "mcp_live_rolew", "mcp_live_nestedw", "mcp_live_global",
+                        "mcp_live_mysqlschema", "mcp_live_perfschema", "mcp_live_process"):
             with self.subTest(account=account), self.assertRaises(McpToolError) as caught:
                 self.query("SELECT 1", connection=self.ids[account])
             self.assertEqual(str(caught.exception), "This connection's database user can modify data; share a read-only user to enable queries.")
@@ -339,6 +370,40 @@ class McpMysqlLiveTest(unittest.TestCase):
             self.query(f"SELECT a FROM {SCHEMA}.colgrant", connection=self.ids["mcp_live_col"])
         self.assertEqual(self.query(f"SELECT COUNT(*) FROM {SCHEMA}.customers", connection=self.ids["mcp_live_rolero"])["rows"], [[2]])
         self.assertEqual(self.query(f"SELECT COUNT(*) FROM {SCHEMA}.customers", connection=self.ids["mcp_live_roleless"])["rows"], [[2]])
+
+    def test_a_read_privilege_on_every_database_would_expose_every_password_hash_and_is_refused(self) -> None:
+        for account in ("mcp_live_global", "mcp_live_mysqlschema", "mcp_live_perfschema"):
+            with self.subTest(account=account), self.assertRaises(McpToolError) as caught:
+                self.query("SELECT user, host FROM mysql.user", connection=self.ids[account])
+            self.assertIn("can modify data", str(caught.exception))
+
+    def test_a_nested_default_role_is_judged_by_what_it_grants(self) -> None:
+        self.assertEqual(self.query(f"SELECT COUNT(*) FROM {SCHEMA}.customers", connection=self.ids["mcp_live_nested"])["rows"], [[2]])
+        with self.assertRaises(McpToolError) as caught:
+            self.query("SELECT 1", connection=self.ids["mcp_live_nestedw"])
+        self.assertIn("can modify data", str(caught.exception))
+        self.assert_no_sessions()
+
+    def test_show_grants_and_show_create_user_are_refused_and_no_hash_is_returned(self) -> None:
+        for sql in ("SHOW GRANTS", "SHOW GRANTS FOR CURRENT_USER()", "SHOW GRANTS FOR 'mcp_live_ro'@'%'", "SHOW GRANTS FOR root@'%'",
+                    "SHOW CREATE USER CURRENT_USER()", "SHOW CREATE USER 'mcp_live_ro'@'%'", "SHOW CREATE USER root@'%'",
+                    "SHOW PROCESSLIST", "SHOW FULL PROCESSLIST", "SHOW VARIABLES", "SHOW GLOBAL STATUS", "SHOW PRIVILEGES",
+                    "SHOW BINLOG EVENTS", "SHOW ENGINE INNODB STATUS"):
+            with self.subTest(sql=sql), self.assertRaises(McpToolError) as caught:
+                self.query(sql)
+            self.assertIn("SHOW is limited to", str(caught.exception))
+        self.assertTrue(self.replies and all(SECRET.search(reply) is None for reply in self.replies))
+        # the account's own grants do carry the hash on MariaDB, so this really is what the refusal keeps back
+        self.assertEqual(any(SECRET.search(str(row[0])) for row in self.sql("SHOW GRANTS FOR 'mcp_live_ro'@'%'")), self.maria)
+
+    def test_show_still_describes_the_schema(self) -> None:
+        for sql, expected in ((f"SHOW TABLES FROM {SCHEMA}", "customers"), (f"SHOW FULL TABLES FROM {SCHEMA}", "big_orders"),
+                              (f"SHOW COLUMNS FROM {SCHEMA}.customers", "name"), (f"SHOW FULL COLUMNS FROM {SCHEMA}.customers", "name"),
+                              (f"SHOW INDEX FROM {SCHEMA}.customers", "id"), (f"SHOW CREATE TABLE {SCHEMA}.customers", "CREATE TABLE"),
+                              (f"SHOW TABLE STATUS FROM {SCHEMA}", "customers"),
+                              ("SHOW DATABASES", SCHEMA), (f"DESCRIBE {SCHEMA}.customers", "name"), (f"EXPLAIN SELECT * FROM {SCHEMA}.customers", "customers")):
+            with self.subTest(sql=sql):
+                self.assertIn(expected, json.dumps(self.query(sql)["rows"]))
 
     def test_the_transaction_layer_alone_stops_writes_but_not_a_procedure_that_commits(self) -> None:
         """Why the account check exists: with it and the keyword check switched off, a writable account can still write through ``CALL``."""
@@ -370,6 +435,16 @@ class McpMysqlLiveTest(unittest.TestCase):
             with self.subTest(sql=sql[:30]), self.assertRaises(McpToolError):
                 self.query(sql or " ")
         self.assertEqual(self.query("/* note */ (SELECT 1) UNION (SELECT 2)")["row_count"], 2)
+
+    def test_explain_analyze_in_any_spelling_and_limit_hints_are_refused_before_the_server(self) -> None:
+        started = time.monotonic()
+        for sql in (f"EXPLAIN ANALYZE SELECT * FROM {SCHEMA}.customers", f"DESC ANALYZE SELECT * FROM {SCHEMA}.customers",
+                    f"DESCRIBE ANALYZE SELECT * FROM {SCHEMA}.customers", "SELECT /*+ MAX_EXECUTION_TIME(100000) */ SLEEP(10)",
+                    "SELECT /*+ SET_VAR(max_execution_time=100000) */ SLEEP(10)"):
+            with self.subTest(sql=sql[:50]), self.assertRaises(McpToolError):
+                self.query(sql)
+        self.assertLess(time.monotonic() - started, 5)  # nothing slept: the statements never reached the server
+        self.assert_no_sessions()
 
     # -- limits --------------------------------------------------------------------------------------------------------
 

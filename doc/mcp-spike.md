@@ -185,13 +185,20 @@ Code: `backend/app/mcp_db/mysql.py` (`MySqlEngine`, `MariaDbEngine`) and `grants
 Tests: `backend/tests/test_mcp_mysql.py` (no database) and `backend/tests/test_mcp_mysql_live.py` (opt-in, `MCP_MYSQL_LIVE_TEST=1`; run against MySQL 8.4 and MariaDB 11.8).
 
 - **Account check (the boundary).** `SHOW GRANTS` lines are tokenised with quotes and parenthesised column lists masked, so a table, column or role name cannot end the
-  privilege list early. Every privilege outside a small allowlist (`SELECT`, `USAGE`, `SHOW VIEW`, `SHOW DATABASES`, `PROCESS`, `REFERENCES`, `SHOW_ROUTINE`, monitor
-  privileges) and `GRANT OPTION` refuses; so does an unreadable line, a failed query, more than 2,000 lines or more than 50 roles. `CREATE TEMPORARY TABLES` and
+  privilege list early. Every privilege outside a small allowlist (`SELECT`, `USAGE`, `SHOW VIEW`, `SHOW DATABASES`, `REFERENCES`, `SHOW_ROUTINE`, monitor
+  privileges) and `GRANT OPTION` refuses; `PROCESS` is not on it (it shows other sessions' SQL). `GrantLine` keeps the `ON` target: `SELECT` or `SHOW VIEW` on `*.*`, on
+  a `mysql`, `performance_schema` or `sys` schema pattern (`mysql`, `my%`, `%`; `%` and `_` are wildcards, case ignored) or on any table or column of it refuses, because `mysql.user` holds every account's
+  password hash and the other two expose other sessions' statements (a global `SELECT` is the usual "read-only user" recipe; verified: it returned the root hashes on both servers). stderr gets fixed texts such as `SELECT ON *.*`; so does an unreadable line, a failed query, more than 2,000 lines or more than 50 roles. `CREATE TEMPORARY TABLES` and
   `LOCK TABLES` are refused on purpose: a read-only analyst does not need them, and an allowlist stays correct when a server adds privileges. MySQL: roles come from the
   role-grant lines (`GRANT r@h TO u`) plus `@@mandatory_roles`, expanded in one `SHOW GRANTS FOR CURRENT_USER() USING …` (nested roles are included; verified).
   MariaDB shows a role's privileges only while it is active and `SHOW GRANTS FOR role` needs access to `mysql`, so each directly granted role is activated with `SET ROLE`,
-  its grants read, and the login's role restored (`SET ROLE DEFAULT` does not exist there). `PUBLIC` grants appear in MariaDB's `SHOW GRANTS` (verified). MariaDB's lines
-  carry the password hash; no line is ever logged or returned (stderr gets privilege names only).
+  its grants read, and the login's role restored (`SET ROLE DEFAULT` does not exist there). The first `SHOW GRANTS` runs after `SET ROLE NONE`: with a default role
+  active, MariaDB also lists that role's nested roles, which the login cannot `SET` (error 1959), so the account would be refused for no reason. `PUBLIC` grants appear in MariaDB's `SHOW GRANTS` (verified). MariaDB's lines
+  carry the password hash; the check never logs or returns a line (stderr gets privilege names only), and `run_query` cannot reach one either: `SHOW` is limited to an
+  allowlist (`TABLES`, `FULL TABLES`, `COLUMNS`/`FIELDS`, `FULL COLUMNS`, `INDEX`/`INDEXES`/`KEYS`, `CREATE TABLE`, `CREATE VIEW`, `TABLE STATUS`, `DATABASES`/`SCHEMAS`), so
+  `SHOW GRANTS` and `SHOW CREATE USER` (both print `IDENTIFIED BY PASSWORD '*…'` on MariaDB; probed) are refused on both engines. The live tests assert that no reply
+  contains `PASSWORD '` or a 40-digit hex hash. `EXPLAIN`, `DESCRIBE` and `DESC` followed by `ANALYZE` are refused (they execute the statement), and so are the optimizer
+  hints `MAX_EXECUTION_TIME(` and `SET_VAR(`, which can lift the server time limit up to the watchdog.
 - **Session.** `connect` sets `SET SESSION TRANSACTION READ ONLY` and the time limit, `read_timeout`/`write_timeout` = watchdog + 10 s so a dead server cannot hold a worker
   forever, and checks the client flags. `run_query` starts `START TRANSACTION READ ONLY`, runs the statement on an `SSCursor` and reads with `collect_rows`.
 - **No draining.** `SSCursor.close()` reads the rest of an unfinished result, and garbage collection runs it too (measured: a 25 million row cross join took 24 s to
@@ -199,7 +206,8 @@ Tests: `backend/tests/test_mcp_mysql.py` (no database) and `backend/tests/test_m
   `finish` closes the connection without a command, then clears `unbuffered_active` so the result's `__del__` never reads the closed socket. The server notices the
   closed socket and ends the statement (live test: no session left). A quiet connection gets `ROLLBACK` before the close.
 - **Cancel.** `plugin.cancel` is `KILL QUERY <thread>` over a second connection. A killed `SELECT SLEEP()` returns 1 instead of failing, so the service now discards any
-  result that arrives after a cancel was requested and reports the cancel (all engines).
+  result that arrives after a cancel was requested and reports the cancel (all engines). Only a client or watchdog cancel is detected this way: a statement cut by the
+  server's own limit (`max_execution_time`) can still return normally.
 - **Errors.** Mapped by server error code: timeouts (3024, 1969), read-only (1792, 1290) and privilege errors (1044, 1142, 1227, 1370, …) get fixed texts because their
   messages quote the user and client host; connection-class codes (1045, 1049, 2003, 2013, …) give the generic connection message; a short allowlist of SQL errors (1064,
   1054, 1146, …) keeps the server's message (200 characters). stderr gets class name and error code.
