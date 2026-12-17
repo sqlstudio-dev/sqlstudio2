@@ -545,7 +545,7 @@ class DuckDbTest(CommonBehaviour, FileDatabaseCase):
         "SELECT * FROM sniff_csv('{outside}/secret.csv')", "SELECT * FROM read_csv('https://example.com/x.csv')",
         "SELECT * FROM query('SELECT * FROM read_text(''{outside}/secret.txt'')')", "COPY (SELECT 1) TO '{outside}/out.csv'",
         "COPY customers TO '{outside}/out.parquet' (FORMAT parquet)", "EXPORT DATABASE '{outside}/export'", "ATTACH '{outside}/other.db' AS other",
-        "SELECT * FROM read_duckdb('{outside}/other.duckdb')", "SELECT * FROM duckdb_secrets()", "SELECT * FROM duckdb_extensions()", "INSTALL httpfs", "LOAD '{outside}/x.duckdb_extension'",
+        "SELECT * FROM read_duckdb('{outside}/other.duckdb')", "SELECT * FROM duckdb_extensions()", "INSTALL httpfs", "LOAD '{outside}/x.duckdb_extension'",
     )
 
     def create(self, path: Path) -> None:
@@ -583,8 +583,57 @@ class DuckDbTest(CommonBehaviour, FileDatabaseCase):
             self.assertEqual(service.run_query(MCP_ID, "SELECT count(*) FROM customers")["rows"], [[3]])
         self.assertEqual(self.snapshot(), before)
 
-    def test_the_threads_option_is_kept(self) -> None:
-        self.assertEqual(self.service(parameters={"threads": "1"}).run_query(MCP_ID, "SELECT current_setting('threads')")["rows"], [[1]])
+    def test_saved_options_are_ignored_so_two_profiles_of_one_file_can_run_together(self) -> None:
+        default = self.service().run_query(MCP_ID, "SELECT current_setting('threads')")["rows"]
+        self.assertEqual(self.service(parameters={"threads": "1"}).run_query(MCP_ID, "SELECT current_setting('threads')")["rows"], default)
+        services = [self.service(parameters={"threads": threads}) for threads in ("1", "2")]
+        started = threading.Barrier(2)
+        outcomes: list[Any] = []
+
+        def work(service: McpDatabaseService) -> None:
+            try:
+                started.wait(timeout=10)
+                outcomes.append(service.run_query(MCP_ID, "SELECT count(*) FROM range(3000000) t(i) WHERE i % 7 = 3")["rows"])
+            except Exception as error:  # noqa: BLE001 - reported below
+                outcomes.append(error)
+
+        workers = [threading.Thread(target=work, args=(service,)) for service in services]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=60)
+        self.assertEqual(outcomes, [[[428571]]] * 2)
+
+    def test_the_secret_directory_is_beside_the_file_and_is_never_created(self) -> None:
+        before = self.snapshot()
+        row = self.service().run_query(MCP_ID, "SELECT current_setting('secret_directory'), current_setting('allow_persistent_secrets')")["rows"]
+        self.assertEqual(row, [[f"{self.db}.secrets", False]])
+        self.assertNotIn(str(Path.home()), row[0][0])
+        # Without a readable secret directory the secret functions answer with nothing instead of an error naming the home directory.
+        self.assertEqual(self.service().run_query(MCP_ID, "SELECT * FROM duckdb_secrets()")["rows"], [])
+        self.assertEqual(sorted(path.name for path in self.dir.iterdir()), [self.db.name])
+        self.assertEqual(self.snapshot(), before)
+
+    def test_explain_is_accepted_only_for_a_plain_select_without_analyze(self) -> None:
+        service = self.service()
+        for sql in ("EXPLAIN SELECT * FROM customers", "explain with c as (select 1 a) select a from c;", "EXPLAIN VALUES (1)",
+                    "EXPLAIN /* plan */ SELECT 1", "EXPLAIN (FORMAT JSON) SELECT 1", "EXPLAIN SELECT 1 AS analyze", "EXPLAIN SELECT 'ANALYZE'"):
+            with self.subTest(sql=sql):
+                self.assertTrue(service.run_query(MCP_ID, sql)["rows"])
+        for sql in ("EXPLAIN ANALYZE SELECT * FROM customers", "explain analyse select 1", "EXPLAIN (ANALYZE) SELECT 1", "EXPLAIN (ANALYZE false) SELECT 1",
+                    "EXPLAIN (FORMAT JSON, ANALYZE) SELECT 1", "EXPLAIN ANALYZE CHECKPOINT", "EXPLAIN CHECKPOINT", "EXPLAIN /* x */ ANALYZE SELECT 1",
+                    "EXPLAIN INSERT INTO customers VALUES (9, 'x', 'y')", "EXPLAIN (FORMAT JSON) DELETE FROM customers",
+                    "EXPLAIN PRAGMA version", "EXPLAIN SELECT 1; EXPLAIN ANALYZE SELECT 1"):
+            with self.subTest(sql=sql):
+                self.assertEqual(self.refused(sql, service), duckdb_engine.STATEMENT_MESSAGE)
+        for sql in ("EXPLAIN", "EXPLAIN VERBOSE ANALYZE SELECT 1"):  # not valid DuckDB syntax; refused as such
+            with self.subTest(sql=sql):
+                self.assertTrue(self.refused(sql, service).startswith("The database rejected the SQL"))
+
+    def test_explain_analyze_that_would_create_objects_is_refused_before_it_runs(self) -> None:
+        service = self.service()
+        self.refused("EXPLAIN ANALYZE CREATE TEMP TABLE big AS SELECT * FROM range(10)", service)
+        self.assertEqual(service.run_query(MCP_ID, "SELECT count(*) FROM duckdb_tables() WHERE temporary")["rows"], [[0]])
 
     def test_external_access_and_the_configuration_are_locked_before_any_user_sql(self) -> None:
         row = self.service().run_query(MCP_ID, "SELECT current_setting('enable_external_access'), current_setting('lock_configuration'), "
@@ -596,7 +645,7 @@ class DuckDbTest(CommonBehaviour, FileDatabaseCase):
             self.assertEqual(self.refused("SELECT 1"), "The database request failed.")
         self.assertEqual(self.service().run_query(MCP_ID, "SELECT 1")["rows"], [[1]])
 
-    def test_only_one_select_or_explain_statement_is_accepted(self) -> None:
+    def test_only_one_select_statement_is_accepted(self) -> None:
         for sql in ("SET threads = 2", "PRAGMA version", "CALL pragma_version()", "INSTALL httpfs", "CHECKPOINT", "CREATE TEMP TABLE z AS SELECT 1"):
             with self.subTest(sql=sql):
                 self.assertEqual(self.refused(sql), duckdb_engine.STATEMENT_MESSAGE)

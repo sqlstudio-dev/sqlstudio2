@@ -26,7 +26,9 @@ The file is opened with ``read_only=True`` whatever the saved profile says, and 
 ``enable_external_access=false`` (no reading or writing of other files, no ``COPY``, ``ATTACH``, ``EXPORT``, extension
 install or load, persistent secrets) and ``lock_configuration=true`` (the agent cannot ``SET`` them back); the values are read
 back before any user SQL runs. DuckDB executes every statement of a multi-statement string, so the SQL is parsed first and
-must be exactly one ``SELECT`` or ``EXPLAIN`` (an extra layer: the database already refuses what writes). DuckDB has no
+must be exactly one ``SELECT``, or an ``EXPLAIN`` of a plain ``SELECT`` without ``ANALYZE`` (an extra layer: the database already
+refuses what writes). The profile's saved options are all ignored, so two profiles of one file always ask for the same
+configuration, which DuckDB requires of connections to one file in a process. DuckDB has no
 statement timeout, so a timer interrupts the connection at the call's limit; ``Connection.interrupt()`` is thread safe and
 also serves the watchdog and a client cancel.
 """
@@ -51,15 +53,20 @@ except ImportError:  # pragma: no cover - the driver is optional; the service re
     duckdb = None  # type: ignore[assignment]
 
 #: Applied when the file is opened. Extension auto-install and auto-load are off so that no statement can fetch or run code.
+#: ``secret_directory`` is added per file (see ``DuckDbEngine.connect``): its default lies in the OS user's home directory, which
+#: ``current_setting('secret_directory')`` would reveal.
 FIXED_CONFIG: dict[str, Any] = {"enable_external_access": False, "lock_configuration": True,
                                 "autoinstall_known_extensions": False, "autoload_known_extensions": False,
                                 "allow_community_extensions": False, "allow_unsigned_extensions": False,
-                                "memory_limit": "2GB", "max_temp_directory_size": "2GB"}
+                                "memory_limit": "2GB", "max_temp_directory_size": "2GB", "allow_persistent_secrets": False}
 #: Settings read back after connecting; each must have this value or the connection is refused.
 VERIFIED = {"enable_external_access": False, "lock_configuration": True}
 MESSAGE_CHARS = 200
 NOT_FOUND = "Table or view not found, or not readable by this connection."
-STATEMENT_MESSAGE = "run_query takes exactly one SELECT or EXPLAIN statement (VALUES, WITH ... SELECT, DESCRIBE and SUMMARIZE are fine)."
+STATEMENT_MESSAGE = ("run_query takes exactly one SELECT statement, or EXPLAIN of one without ANALYZE "
+                     "(VALUES, WITH ... SELECT, DESCRIBE and SUMMARIZE are fine).")
+#: Keywords that make EXPLAIN run the statement it explains.
+EXECUTING_KEYWORDS = frozenset({"ANALYZE", "ANALYSE"})
 
 TABLES_SQL = """
 SELECT schema_name, name, kind FROM (
@@ -121,15 +128,15 @@ class DuckDbEngine(McpEngine):
     connection_types = ("duckdb",)
     plugin_file = "duckdb_connector.py"
     #: ``SELECT`` covers VALUES, WITH, FROM-first, DESCRIBE, SUMMARIZE and SHOW; everything else (PRAGMA, CALL, SET, COPY, ...) is refused.
+    #: ``EXPLAIN`` is accepted only through ``explained_sql``, which checks what it explains.
     statement_types = ("SELECT", "EXPLAIN")
 
     def connect(self, plugin: ConnectorPlugin, profile: ConnectionProfile, password: str, limits: QueryLimits) -> DuckDbSession:
         path = database_file(profile)
-        options = profile.transport_kwargs(plugin)
-        config = dict(FIXED_CONFIG)
-        if "threads" in options:  # the only saved option that is kept; ``read_only`` is forced and ignored
-            config["threads"] = options["threads"]
         # Same-process connections to one file must use one configuration, so everything is set here and not by later SET statements.
+        # No saved option is kept (``read_only`` is forced, ``threads`` would differ between two profiles of one file), and the
+        # secret directory is a fixed name beside the file that is never created because persistent secrets are off.
+        config = {**FIXED_CONFIG, "secret_directory": f"{path}.secrets"}
         connection = plugin.api.connect(database=str(path), read_only=True, config=config)
         session = DuckDbSession(connection, limits.statement_timeout_seconds)
         try:
@@ -157,6 +164,8 @@ class DuckDbEngine(McpEngine):
         statements = duckdb.extract_statements(sql)
         if len(statements) != 1 or statements[0].type.name not in self.statement_types:
             raise McpToolError(STATEMENT_MESSAGE)
+        if statements[0].type.name == "EXPLAIN":
+            self.check_explain(sql)
         driver = connection.connection
         driver.execute(sql)
         if driver.description is None:
@@ -168,6 +177,36 @@ class DuckDbEngine(McpEngine):
             return driver.fetchmany(size)
 
         return {"columns": columns, **collect_rows(fetch, max_rows)}
+
+    @staticmethod
+    def check_explain(sql: str) -> None:
+        """Accept ``EXPLAIN [(options)] [VERBOSE] <statement>`` only when ``ANALYZE`` is absent and the statement is one ``SELECT``.
+
+        ``EXPLAIN ANALYZE`` executes whatever follows it, so the parser's ``EXPLAIN`` type says nothing about the statement. The
+        options and the explained statement are told apart with DuckDB's own tokenizer, and the statement is parsed again alone.
+        """
+        tokens = [(offset, kind) for offset, kind in duckdb.tokenize(sql) if kind != duckdb.token_type.comment]
+        ends = [offset for offset, _ in tokens[1:]] + [len(sql)]
+        words = [sql[start:end].strip().upper() for (start, _), end in zip(tokens, ends)]
+        position = 1  # words[0] is EXPLAIN
+        if words[position:position + 1] == ["("]:  # an option list: it may contain ANALYZE, with or without a value
+            depth = 0
+            for position, word in enumerate(words[position:], start=position):
+                if word in EXECUTING_KEYWORDS:
+                    raise McpToolError(STATEMENT_MESSAGE)
+                depth += (word == "(") - (word == ")")
+                if depth == 0:
+                    break
+            else:
+                raise McpToolError(STATEMENT_MESSAGE)
+            position += 1
+        while position < len(words) and words[position] == "VERBOSE":
+            position += 1
+        if position >= len(words) or words[position] in EXECUTING_KEYWORDS:
+            raise McpToolError(STATEMENT_MESSAGE)
+        explained = duckdb.extract_statements(sql[tokens[position][0]:])
+        if len(explained) != 1 or explained[0].type.name != "SELECT":
+            raise McpToolError(STATEMENT_MESSAGE)
 
     # -- inspect_schema --------------------------------------------------------------------------------------------
 
