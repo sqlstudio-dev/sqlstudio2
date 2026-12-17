@@ -1,0 +1,598 @@
+# Copyright (c) 2026 dev4fun. All rights reserved.
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License, version 2.0,
+# as published by the Free Software Foundation.
+#
+# This program is designed to work with certain software (including
+# but not limited to OpenSSL) that is licensed under separate terms, as
+# designated in a particular file or component or in included license
+# documentation.  The authors of MySQL hereby grant you an additional
+# permission to link the program and your derivative works with the
+# separately licensed software that they have either included with
+# the program or referenced in the documentation.
+# This program is distributed in the hope that it will be useful,  but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See
+# the GNU General Public License, version 2.0, for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software Foundation, Inc.,
+# 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
+
+"""MCP database tools without a database: access checks, credentials, errors, limits, cancellation and the stdio tool schemas."""
+
+import io
+import json
+import os
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from contextlib import redirect_stderr
+from datetime import datetime, timezone
+from decimal import Decimal
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import patch
+
+import anyio
+import psycopg
+from mcp import Client
+from mcp.client.stdio import StdioServerParameters
+
+from app.database import mcp_secrets
+from app.database.connection_store import ConnectionStore
+from app.mcp_db.cancel import CancelToken, run_cancellable
+from app.mcp_db.engine import McpEngine
+from app.mcp_db.errors import UNKNOWN_CONNECTION, McpToolError
+from app.mcp_db.limits import BYTE_BUDGET, CELL_CHARS, MAX_ROWS, QueryLimits
+from app.mcp_db.postgres import PostgresEngine
+from app.mcp_db.results import collect_rows, resolve_max_rows
+from app.mcp_db.service import McpDatabaseService
+from app.plugins.loader import PluginRegistry, load_plugins
+
+SERVER = Path(__file__).resolve().parents[1] / "mcp_server.py"
+HOST, USER, DATABASE, PASSWORD = "db.internal.example", "app_user", "secretdb", "s3cret-pw-value"
+MCP_ID = "0123456789abcdef"
+
+
+def profile(connection_id: str = "internal-id", **extra: object) -> dict[str, object]:
+    return {"id": connection_id, "name": "Reporting", "type": "postgresql", "host": HOST, "port": 5432,
+            "username": USER, "database": DATABASE, "mcpAccess": "read", "mcpId": MCP_ID, **extra}
+
+
+class StoreCase(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name) / "connection.json"
+
+    def write(self, *profiles: dict[str, object]) -> ConnectionStore:
+        self.path.write_text(json.dumps({"version": 1, "connections": list(profiles)}), encoding="utf-8")
+        return ConnectionStore(self.path)
+
+
+class FakeConnection:
+    def __init__(self) -> None:
+        self.closed = False
+
+
+class FakePlugin:
+    id = "postgresql"
+    name = "PostgreSQL"
+    aliases = ("postgres",)
+
+    def __init__(self) -> None:
+        self.cancelled = threading.Event()
+        self.cancel_calls = 0
+        self.closed: list[FakeConnection] = []
+
+    def availability(self) -> str | None:
+        return None
+
+    def cancel(self, connection: Any, host: str, port: int, username: str, password: str) -> bool:
+        self.cancel_calls += 1
+        self.cancelled.set()
+        return True
+
+    def close(self, connection: FakeConnection) -> None:
+        connection.closed = True
+        self.closed.append(connection)
+
+
+class FakeEngine(McpEngine):
+    engine_id = "postgresql"
+    connection_types = ("postgresql", "postgres")
+    plugin_file = "postgresql_connector.py"
+
+    def __init__(self) -> None:
+        self.passwords: list[str] = []
+        self.finished = 0
+        self.block_until_cancelled: threading.Event | None = None
+        self.connect_error: Exception | None = None
+        self.operation_error: Exception | None = None
+
+    def connect(self, plugin: Any, profile: Any, password: str, limits: QueryLimits) -> FakeConnection:
+        self.passwords.append(password)
+        if self.connect_error:
+            raise self.connect_error
+        return FakeConnection()
+
+    def inspect_schema(self, connection: Any, schema: str | None, table: str | None) -> dict[str, Any]:
+        return {"schemas": [], "schema_argument": schema, "table_argument": table}
+
+    def run_query(self, plugin: Any, connection: Any, sql: str, max_rows: int) -> dict[str, Any]:
+        if self.block_until_cancelled is not None:
+            self.block_until_cancelled.wait(10)
+            raise RuntimeError("cancelled")
+        if self.operation_error:
+            raise self.operation_error
+        return {"rows": [[1]], "sql": sql, "max_rows": max_rows}
+
+    def translate_error(self, error: BaseException, cancel_reason: str | None, limits: QueryLimits) -> McpToolError:
+        return McpToolError(f"fake error ({cancel_reason})")
+
+    def finish(self, plugin: Any, connection: FakeConnection) -> None:
+        self.finished += 1
+        plugin.close(connection)
+
+
+class ServiceCase(StoreCase):
+    def service(self, store: ConnectionStore, engine: McpEngine | None = None, plugin: FakePlugin | None = None,
+                limits: QueryLimits | None = None, password: str = "") -> McpDatabaseService:
+        self.engine = engine or FakeEngine()
+        self.plugin = plugin or FakePlugin()
+        return McpDatabaseService(store, limits=limits, engines={"postgresql": self.engine}, plugins=PluginRegistry([self.plugin]),
+                                  password_source=lambda mcp_id: password)
+
+
+class AccessTest(ServiceCase):
+    def assert_unknown(self, connection_id: Any, store: ConnectionStore) -> None:
+        service = self.service(store)
+        for call in (lambda: service.run_query(connection_id, "select 1"), lambda: service.inspect_schema(connection_id)):
+            with self.assertRaises(McpToolError) as caught:
+                call()
+            self.assertEqual(str(caught.exception), UNKNOWN_CONNECTION)
+        self.assertEqual(self.engine.passwords, [])  # nothing was connected
+
+    def test_missing_unshared_and_invalid_ids_all_give_the_same_error(self) -> None:
+        store = self.write(profile("a"), profile("b", mcpAccess="none", mcpId="aaaaaaaaaaaaaaaa"),
+                           profile("c", mcpId="not-a-valid-id"), profile("d", mcpId=""))
+        for connection_id in ("ffffffffffffffff",       # no such grant
+                              "aaaaaaaaaaaaaaaa",       # known id, but not shared
+                              "not-a-valid-id", "", "A" * 16, "a",
+                              "a",                      # the profile's own id is not a credential
+                              5, None, ["0123456789abcdef"]):
+            with self.subTest(connection_id=connection_id):
+                self.assert_unknown(connection_id, store)
+
+    def test_an_id_held_by_two_profiles_is_refused(self) -> None:
+        self.assert_unknown(MCP_ID, self.write(profile("a"), profile("b")))
+
+    def test_access_is_checked_before_the_arguments(self) -> None:
+        service = self.service(self.write(profile()))
+        with self.assertRaises(McpToolError) as caught:
+            service.run_query("ffffffffffffffff", "")
+        self.assertEqual(str(caught.exception), UNKNOWN_CONNECTION)
+
+    def test_a_grant_revoked_between_calls_stops_working(self) -> None:
+        store = self.write(profile())
+        service = self.service(store)
+        self.assertEqual(service.run_query(MCP_ID, "select 1")["rows"], [[1]])
+        self.write(profile(mcpAccess="none", mcpId=""))
+        with self.assertRaises(McpToolError) as caught:
+            service.run_query(MCP_ID, "select 1")
+        self.assertEqual(str(caught.exception), UNKNOWN_CONNECTION)
+
+    def test_a_regranted_connection_needs_the_new_id(self) -> None:
+        service = self.service(self.write(profile()))
+        self.write(profile(mcpId="fedcba9876543210"))
+        with self.assertRaises(McpToolError):
+            service.run_query(MCP_ID, "select 1")
+        self.assertEqual(service.run_query("fedcba9876543210", "select 1")["rows"], [[1]])
+
+    def test_an_unreadable_file_grants_nothing_and_logs_only_the_error_class(self) -> None:
+        self.path.write_text('{"connections": [SECRET-TOKEN', encoding="utf-8")
+        log = io.StringIO()
+        with redirect_stderr(log):
+            self.assert_unknown(MCP_ID, ConnectionStore(self.path))
+        self.assertNotIn("SECRET-TOKEN", log.getvalue())
+
+    def test_inputs_are_validated_after_access(self) -> None:
+        service = self.service(self.write(profile()))
+        for sql in ("", "  \n\t ", None, "x" * 100_001):
+            with self.subTest(sql=str(sql)[:10]), self.assertRaises(McpToolError):
+                service.run_query(MCP_ID, sql)
+        for max_rows in (0, -1, True, "5", 2.5):
+            with self.subTest(max_rows=max_rows), self.assertRaises(McpToolError):
+                service.run_query(MCP_ID, "select 1", max_rows)
+        with self.assertRaises(McpToolError):
+            service.inspect_schema(MCP_ID, "", "t")
+        self.assertEqual(self.engine.passwords, [])
+
+    def test_max_rows_defaults_and_is_capped(self) -> None:
+        service = self.service(self.write(profile()))
+        self.assertEqual(service.run_query(MCP_ID, "select 1")["max_rows"], 200)
+        self.assertEqual(service.run_query(MCP_ID, "select 1", 10_000)["max_rows"], MAX_ROWS)
+        self.assertEqual(service.run_query(MCP_ID, "select 1", 7)["max_rows"], 7)
+
+
+class UnsupportedEngineTest(ServiceCase):
+    def test_other_engines_get_a_clear_error_and_no_connection(self) -> None:
+        for connection_type in ("mysql", "sqlite", "duckdb", "clickhouse"):
+            with self.subTest(type=connection_type):
+                service = self.service(self.write(profile(type=connection_type)))
+                for call in (service.run_query, service.inspect_schema):
+                    with self.assertRaises(McpToolError) as caught:
+                        call(MCP_ID, "select 1") if call == service.run_query else call(MCP_ID)
+                    self.assertEqual(str(caught.exception), f"Not supported yet for {connection_type} connections.")
+                self.assertEqual(self.engine.passwords, [])
+
+    def test_unsupported_types_do_not_import_any_driver(self) -> None:
+        service = McpDatabaseService(self.write(profile(type="mysql")))
+        with self.assertRaises(McpToolError):
+            service.run_query(MCP_ID, "select 1")
+        self.assertEqual(service._loaded, {})
+
+    def test_the_postgres_alias_is_served(self) -> None:
+        service = self.service(self.write(profile(type="postgres")))
+        self.assertEqual(service.run_query(MCP_ID, "select 1")["rows"], [[1]])
+
+
+class PasswordSourceTest(StoreCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.entries: dict[tuple[str, str], str] = {}
+        self.raises: Exception | None = None
+
+        def get_password(service: str, account: str) -> str | None:
+            if self.raises:
+                raise self.raises
+            return self.entries.get((service, account))
+
+        patcher = patch.object(mcp_secrets, "keyring", SimpleNamespace(get_password=get_password))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        environment = patch.dict(os.environ, {}, clear=False)
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop(mcp_secrets.PASSWORD_ENV_PREFIX + MCP_ID, None)
+
+    def connect_with(self) -> str:
+        engine = FakeEngine()
+        service = McpDatabaseService(self.write(profile()), engines={"postgresql": engine}, plugins=PluginRegistry([FakePlugin()]))
+        service.run_query(MCP_ID, "select 1")
+        return engine.passwords[-1]
+
+    def test_keychain_wins_over_the_environment(self) -> None:
+        self.entries[("SQLStudio2", MCP_ID)] = "from-keychain"
+        os.environ[mcp_secrets.PASSWORD_ENV_PREFIX + MCP_ID] = "from-env"
+        self.assertEqual(self.connect_with(), "from-keychain")
+
+    def test_environment_is_used_without_a_keychain_entry(self) -> None:
+        os.environ[mcp_secrets.PASSWORD_ENV_PREFIX + MCP_ID] = "from-env"
+        self.assertEqual(self.connect_with(), "from-env")
+
+    def test_a_broken_keychain_falls_back_to_the_environment_and_logs_only_the_class(self) -> None:
+        self.raises = RuntimeError(f"keychain locked, password={PASSWORD}")
+        os.environ[mcp_secrets.PASSWORD_ENV_PREFIX + MCP_ID] = "from-env"
+        with self.assertLogs(mcp_secrets.logger, "WARNING") as logged:
+            self.assertEqual(self.connect_with(), "from-env")
+        self.assertNotIn(PASSWORD, "\n".join(logged.output))
+        self.assertIn("RuntimeError", "\n".join(logged.output))
+
+    def test_no_source_means_a_password_less_login(self) -> None:
+        self.assertEqual(self.connect_with(), "")
+
+    def test_the_entry_is_keyed_by_grant_not_by_profile(self) -> None:
+        self.entries[("SQLStudio2", "internal-id")] = "wrong"
+        os.environ[mcp_secrets.PASSWORD_ENV_PREFIX + "internal-id"] = "wrong"
+        self.assertEqual(self.connect_with(), "")
+
+
+class ErrorMessageTest(ServiceCase):
+    """No error text or log line may carry the endpoint, the login or the password."""
+
+    LEAKS = (HOST, "10.1.2.3", "5432", USER, DATABASE, PASSWORD, "postgresql://", "password authentication")
+
+    def real_service(self, plugin_error: BaseException, password: str = PASSWORD) -> McpDatabaseService:
+        class Plugin(FakePlugin):
+            def connect(self, *args: Any, **kwargs: Any) -> Any:
+                raise plugin_error
+
+        return McpDatabaseService(self.write(profile()), engines={"postgresql": PostgresEngine()}, plugins=PluginRegistry([Plugin()]),
+                                  password_source=lambda mcp_id: password)
+
+    def fail(self, error: BaseException) -> tuple[str, str]:
+        log = io.StringIO()
+        with redirect_stderr(log), self.assertRaises(McpToolError) as caught:
+            self.real_service(error).run_query(MCP_ID, "select 1")
+        self.assertIsNone(caught.exception.__cause__)
+        self.assertTrue(caught.exception.__suppress_context__)  # the driver's message never reaches a traceback
+        return str(caught.exception), log.getvalue()
+
+    def test_connection_failures_are_generic(self) -> None:
+        raw = (f'connection failed: connection to server at "{HOST}" (10.1.2.3), port 5432 failed: FATAL:  password '
+               f'authentication failed for user "{USER}" (database "{DATABASE}", password {PASSWORD})')
+        for error in (psycopg.OperationalError(raw), psycopg.errors.InvalidPassword(raw), psycopg.InterfaceError(raw),
+                      RuntimeError(raw), OSError(raw), ValueError(f"postgresql://{USER}:{PASSWORD}@{HOST}/{DATABASE}")):
+            with self.subTest(error=type(error).__name__):
+                message, log = self.fail(error)
+                for leaked in self.LEAKS:
+                    self.assertNotIn(leaked, message)
+                    self.assertNotIn(leaked, log)
+                self.assertIn(type(error).__name__, log)
+                self.assertEqual(len(log.splitlines()), 1)
+
+    def test_driver_failure_kinds_map_to_short_messages(self) -> None:
+        engine, limits = PostgresEngine(), QueryLimits(30, 35)
+        cases = [
+            (psycopg.errors.QueryCanceled("x"), None, "exceeded its time limit of 30 s"),
+            (RuntimeError("x"), "timeout", "exceeded its time limit of 35 s"),
+            (psycopg.errors.QueryCanceled("x"), "client", "was cancelled"),
+            (psycopg.errors.ReadOnlySqlTransaction("x"), None, "read-only"),
+            (psycopg.errors.InsufficientPrivilege("x"), None, "not allowed"),
+            (psycopg.errors.UndefinedTable("x"), None, "(42P01)"),
+            (psycopg.errors.DiskFull("x"), None, "The database request failed."),
+        ]
+        for error, reason, expected in cases:
+            with self.subTest(expected=expected):
+                self.assertIn(expected, str(engine.translate_error(error, reason, limits)))
+
+    def test_sql_diagnostics_are_kept_short_and_only_for_sql_errors(self) -> None:
+        engine = PostgresEngine()
+        error = psycopg.errors.UndefinedColumn("x")
+        with patch.object(type(error), "diag", SimpleNamespace(message_primary='column "nope" does not exist' + "!" * 500)):
+            message = str(engine.translate_error(error, None, QueryLimits()))
+        self.assertIn('column "nope" does not exist', message)
+        self.assertLess(len(message), 300)
+
+
+class PostgresConnectTest(StoreCase):
+    def connect(self, **extra: object) -> tuple[dict[str, Any], SimpleNamespace]:
+        plugin = load_plugins(only={"postgresql_connector.py"}).for_type("postgresql")
+        captured: dict[str, Any] = {}
+        connection = SimpleNamespace(autocommit=True, read_only=None)
+
+        def fake_connect(*args: Any, **kwargs: Any) -> SimpleNamespace:
+            captured["args"], captured["kwargs"] = args, kwargs
+            return connection
+
+        parsed = ConnectionStore(self.path)
+        self.write(profile(**extra))
+        loaded = parsed.load()[0]
+        with patch.object(plugin, "connect", fake_connect):
+            PostgresEngine().connect(plugin, loaded, PASSWORD, QueryLimits(12.5, 20))
+        return captured, connection
+
+    def test_the_session_is_read_only_time_limited_and_named(self) -> None:
+        captured, connection = self.connect()
+        self.assertEqual(captured["args"], (HOST, 5432, USER, PASSWORD, DATABASE))
+        self.assertEqual(captured["kwargs"]["options"], "-c default_transaction_read_only=on -c statement_timeout=12500")
+        self.assertEqual(captured["kwargs"]["application_name"], "sqlstudio2-mcp")
+        self.assertFalse(connection.autocommit)
+        self.assertTrue(connection.read_only)
+
+    def test_profile_parameters_are_kept_but_the_application_name_is_ours(self) -> None:
+        captured, _ = self.connect(parameters={"application_name": "mine", "connect_timeout": "3"})
+        self.assertEqual(captured["kwargs"]["application_name"], "sqlstudio2-mcp")
+        self.assertEqual(captured["kwargs"]["connect_timeout"], 3)
+
+
+class ResultLimitsTest(unittest.TestCase):
+    @staticmethod
+    def source(rows: list[list[Any]]) -> tuple[Any, list[int]]:
+        position, calls = 0, []
+
+        def fetchmany(size: int) -> list[list[Any]]:
+            nonlocal position
+            calls.append(size)
+            batch = rows[position:position + size]
+            position += len(batch)
+            return batch
+
+        return fetchmany, calls
+
+    def test_max_rows_validation(self) -> None:
+        self.assertEqual(resolve_max_rows(None), 200)
+        self.assertEqual(resolve_max_rows(1), 1)
+        self.assertEqual(resolve_max_rows(MAX_ROWS), MAX_ROWS)
+        self.assertEqual(resolve_max_rows(MAX_ROWS + 1), MAX_ROWS)
+        for bad in (0, -5, True, "3", 1.5):
+            with self.subTest(bad=bad), self.assertRaises(McpToolError):
+                resolve_max_rows(bad)
+
+    def test_row_limit_stops_after_one_extra_row_and_never_drains(self) -> None:
+        fetchmany, calls = self.source([[n] for n in range(100_000)])
+        result = collect_rows(fetchmany, 300)
+        self.assertEqual((result["row_count"], result["truncated"], result["truncated_reason"]), (300, True, "rows"))
+        self.assertLessEqual(sum(calls), 301)
+        self.assertEqual(calls[-1], 45)  # the last request asks for exactly the one row that proves the cut
+
+    def test_a_result_that_fits_is_not_truncated(self) -> None:
+        fetchmany, _ = self.source([[1], [2], [3]])
+        result = collect_rows(fetchmany, 3)
+        self.assertEqual(result, {"rows": [[1], [2], [3]], "row_count": 3, "truncated": False})
+        self.assertEqual(collect_rows(self.source([])[0], 5), {"rows": [], "row_count": 0, "truncated": False})
+
+    def test_byte_budget_stops_before_the_row_that_does_not_fit(self) -> None:
+        wide = [["x" * 1000] * 60 for _ in range(50)]  # about 60 KB per row
+        fetchmany, calls = self.source(wide)
+        result = collect_rows(fetchmany, 1000)
+        self.assertEqual((result["truncated"], result["truncated_reason"]), (True, "bytes"))
+        self.assertEqual(result["row_count"], 4)
+        self.assertLessEqual(len(json.dumps(result["rows"]).encode()), BYTE_BUDGET)
+        self.assertEqual(len(calls), 1)  # one batch was read ahead; the other 46 rows stay on the server
+
+    def test_long_text_is_cut_with_a_marker_and_counted(self) -> None:
+        result = collect_rows(self.source([["y" * (CELL_CHARS + 500), "short"]])[0], 10)
+        cell = result["rows"][0][0]
+        self.assertTrue(cell.startswith("y" * CELL_CHARS + "…"))
+        self.assertIn(f"{CELL_CHARS + 500} characters in total", cell)
+        self.assertEqual(result["rows"][0][1], "short")
+        self.assertEqual(result["cells_truncated"], 1)
+        self.assertFalse(result["truncated"])
+
+    def test_cells_are_typed_json(self) -> None:
+        moment = datetime(2026, 12, 17, 8, 30, tzinfo=timezone.utc)
+        row = [None, True, 7, 2**60, 1.5, float("inf"), Decimal("10.50"), moment, b"\x00\x01", {"a": [1, "é"]}, [1, 2]]
+        result = collect_rows(self.source([row])[0], 10)
+        self.assertEqual(result["rows"][0], [None, True, 7, str(2**60), 1.5, "inf", "10.50", moment.isoformat(),
+                                             {"binary": True, "size": 2}, '{"a": [1, "é"]}', "[1, 2]"])
+        json.dumps(result)
+
+
+class CancellationTest(ServiceCase):
+    def test_the_watchdog_cancels_a_call_that_runs_too_long_and_cleans_up(self) -> None:
+        engine = FakeEngine()
+        plugin = FakePlugin()
+        engine.block_until_cancelled = plugin.cancelled
+        service = self.service(self.write(profile()), engine, plugin, QueryLimits(30, 0.2))
+        started = time.monotonic()
+        with self.assertRaises(McpToolError) as caught:
+            service.run_query(MCP_ID, "select pg_sleep(60)")
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(str(caught.exception), "fake error (timeout)")
+        self.assertEqual(plugin.cancel_calls, 1)
+        self.assertEqual((engine.finished, [c.closed for c in plugin.closed]), (1, [True]))
+
+    def test_a_finished_call_leaves_no_watchdog_behind(self) -> None:
+        service = self.service(self.write(profile()), limits=QueryLimits(30, 0.2))
+        service.run_query(MCP_ID, "select 1")
+        time.sleep(0.5)
+        self.assertEqual(self.plugin.cancel_calls, 0)
+        self.assertEqual(self.engine.finished, 1)
+
+    def test_the_connection_is_closed_when_the_work_fails(self) -> None:
+        engine = FakeEngine()
+        engine.operation_error = RuntimeError("boom")
+        service = self.service(self.write(profile()), engine)
+        with self.assertRaises(McpToolError):
+            service.run_query(MCP_ID, "select 1")
+        self.assertEqual((engine.finished, self.plugin.closed[0].closed), (1, True))
+
+    def test_a_failed_connect_has_nothing_to_close(self) -> None:
+        engine = FakeEngine()
+        engine.connect_error = RuntimeError("down")
+        service = self.service(self.write(profile()), engine)
+        with self.assertRaises(McpToolError):
+            service.run_query(MCP_ID, "select 1")
+        self.assertEqual((engine.finished, self.plugin.closed), (0, []))
+
+    def test_a_cancel_requested_before_the_connection_exists_still_cancels(self) -> None:
+        token = CancelToken()
+        token.request("client")
+        service = self.service(self.write(profile()))
+        with self.assertRaises(McpToolError):
+            service.run_query(MCP_ID, "select 1", token=token)
+        self.assertEqual((self.plugin.cancel_calls, self.engine.finished), (1, 1))
+
+    def test_token_runs_the_cancel_once_attached_and_keeps_the_first_reason(self) -> None:
+        calls: list[int] = []
+        token = CancelToken()
+        token.attach(lambda: calls.append(1))
+        token.request("timeout")
+        token.request("client")
+        self.assertEqual(token.reason, "timeout")
+        token.detach()
+        token.request("client")  # after the work ended: nothing to cancel, no error
+        self.assertEqual(len(calls), 2)
+
+    def test_a_failing_driver_cancel_is_swallowed(self) -> None:
+        token = CancelToken()
+
+        def broken() -> None:
+            raise RuntimeError("connection already closed")
+
+        token.attach(broken)
+        token.request("client")
+
+    def test_an_mcp_cancellation_cancels_the_database_work(self) -> None:
+        finished = threading.Event()
+        seen: list[str | None] = []
+
+        def work(token: CancelToken) -> str:
+            while token.reason is None:
+                time.sleep(0.01)
+            seen.append(token.reason)
+            finished.set()
+            return "done"
+
+        async def main() -> None:
+            with anyio.move_on_after(0.3):
+                await run_cancellable(work)
+            await anyio.to_thread.run_sync(finished.wait, 5)
+
+        anyio.run(main)
+        self.assertEqual(seen, ["client"])
+
+
+EXPECTED_TOOLS = {"list_connections", "inspect_schema", "run_query"}
+
+
+class McpToolSchemaTest(StoreCase):
+    def call(self, connections: list[dict[str, object]], tool: str | None = None, arguments: dict[str, Any] | None = None) -> Any:
+        self.write(*connections)
+        parameters = StdioServerParameters(command=sys.executable, args=["-I", str(SERVER)],
+                                           env={"ENDLESS_CONNECTIONS_FILE": str(self.path),
+                                                "PYTHON_KEYRING_BACKEND": "keyring.backends.null.Keyring"})
+
+        async def run() -> Any:
+            async with Client(parameters) as client:
+                if tool is None:
+                    return (await client.list_tools()).tools
+                return await client.call_tool(tool, arguments or {})
+
+        return anyio.run(run)
+
+    def test_the_three_tools_have_typed_schemas(self) -> None:
+        tools = {tool.name: tool for tool in self.call([])}
+        self.assertEqual(set(tools), EXPECTED_TOOLS)
+        schema = lambda name: tools[name].input_schema  # noqa: E731
+        self.assertEqual(schema("inspect_schema")["required"], ["connection_id"])
+        self.assertEqual(set(schema("inspect_schema")["properties"]), {"connection_id", "schema", "table"})
+        self.assertEqual(schema("run_query")["required"], ["connection_id", "sql"])
+        self.assertEqual(set(schema("run_query")["properties"]), {"connection_id", "sql", "max_rows"})
+        self.assertEqual(schema("run_query")["properties"]["sql"]["type"], "string")
+        self.assertIn({"type": "integer"}, schema("run_query")["properties"]["max_rows"]["anyOf"])
+        self.assertEqual(schema("list_connections")["properties"], {})
+
+    def test_the_query_tool_documents_read_only_limits_and_the_recommended_role(self) -> None:
+        tools = {tool.name: tool for tool in self.call([])}
+        description = tools["run_query"].description
+        for expected in ("read-only", "dedicated read-only database role", "200", "1000", "truncated", "PostgreSQL"):
+            self.assertIn(expected, description)
+
+    def test_an_unknown_or_unshared_id_gives_one_error_over_stdio(self) -> None:
+        connections = [profile(), profile("other", mcpAccess="none", mcpId="aaaaaaaaaaaaaaaa")]
+        for tool, arguments in (("run_query", {"sql": "select 1"}), ("inspect_schema", {})):
+            for connection_id in ("ffffffffffffffff", "aaaaaaaaaaaaaaaa", "internal-id"):
+                with self.subTest(tool=tool, connection_id=connection_id):
+                    result = self.call(connections, tool, {"connection_id": connection_id, **arguments})
+                    self.assertTrue(result.is_error)
+                    self.assertEqual(result.content[0].text, f"Error executing tool {tool}: {UNKNOWN_CONNECTION}")
+
+    def test_unsupported_engines_and_empty_sql_fail_cleanly_over_stdio(self) -> None:
+        result = self.call([profile(type="mysql")], "run_query", {"connection_id": MCP_ID, "sql": "select 1"})
+        self.assertTrue(result.is_error)
+        self.assertIn("Not supported yet for mysql connections.", result.content[0].text)
+        result = self.call([profile()], "run_query", {"connection_id": MCP_ID, "sql": "   "})
+        self.assertTrue(result.is_error)
+        self.assertIn("sql must not be empty.", result.content[0].text)
+        for leaked in (HOST, USER, DATABASE):
+            self.assertNotIn(leaked, result.content[0].text)
+
+    def test_a_database_that_is_down_returns_a_generic_error_over_stdio(self) -> None:
+        # Nothing listens on this port; the driver error names the host, port and user.
+        result = self.call([profile(host="127.0.0.1", port=1)], "inspect_schema", {"connection_id": MCP_ID})
+        self.assertTrue(result.is_error)
+        text = result.content[0].text
+        for leaked in ("127.0.0.1", "port 1", USER, DATABASE, "refused"):
+            self.assertNotIn(leaked, text)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -273,6 +273,61 @@ The MySQL CLI equivalent is `mysql --ssl-mode=VERIFY_IDENTITY --ssl-ca=company-c
 - **First start**: when connection.json does not exist the backend imports SqlStudio's `connections.xml` from `%APPDATA%\MySQL\SqlStudio` (Windows), `~/Library/Application Support/MySQL/SqlStudio` (macOS) or `~/.config/MySQL/SqlStudio` (Linux), or the path in `SQLSTUDIO_CONNECTIONS_XML`. If nothing is found it seeds one "Local development" entry from the DB_* environment variables below. Imports keep the GRT connection id, so re-importing the same file never duplicates entries; `password` parameters are dropped and unknown drivers are skipped.
 - API: `GET /api/plugins`, `GET/POST /api/connections`, `DELETE /api/connections/{id}`, `POST /api/connections/import` (`{ "xml": "..." }`), and `POST /api/sessions` now takes `{ "connectionId", "password" }`. Connection failures return 503 with the driver's message (for example *Access denied*), unknown ids 404, unsupported engines 400.
 
+### MCP server (AI agents)
+
+`backend/mcp_server.py` is a separate local stdio MCP server. An MCP client (Claude Code, Claude Desktop, Cursor, …) launches it, so it works with the desktop app closed. It never listens on a network port. stdout carries only MCP messages; diagnostics go to stderr, never with passwords, hosts or users. It offers three tools:
+
+| Tool | What it does |
+|---|---|
+| `list_connections` | The connections you shared: `id`, label and connector type, nothing else. |
+| `inspect_schema(connection_id, schema?, table?)` | No arguments: the readable tables and views of every non-system schema (at most 500, with a `truncated` flag). With `schema`: that schema's tables (system schemas such as `information_schema` only when named). With `schema` and `table`: columns (name, type, nullable, default) and primary key. |
+| `run_query(connection_id, sql, max_rows?)` | One read-only `SELECT`, `VALUES` or `WITH … SELECT`. Returns `columns` (name, type), `rows`, `row_count`, `truncated` and, when cut, `truncated_reason` (`rows` or `bytes`). |
+
+`inspect_schema` and `run_query` support **PostgreSQL** (type `postgresql`). Other engines answer `Not supported yet for <type> connections.`; MySQL, SQLite and DuckDB follow, one engine at a time.
+
+**Client configuration.** Open **AI agent access (MCP)** in a connection's menu and choose **Copy client configuration**, then paste the result into the client's MCP settings. It looks like this (macOS/Linux; on Windows the interpreter is `backend\.venv\Scripts\python.exe`):
+
+~~~json
+{ "mcpServers": { "sqlstudio2": {
+    "command": "/path/to/backend/.venv/bin/python",
+    "args": ["/path/to/backend/mcp_server.py"],
+    "env": { "ENDLESS_CONNECTIONS_FILE": "/path/to/connection.json" } } } }
+~~~
+
+The launch command is `python -I backend/mcp_server.py` with `ENDLESS_CONNECTIONS_FILE` pointing at the same `connection.json` the app uses (`-I`, isolated mode, is optional; the script finds its own `app` package). Claude Code can register it with `claude mcp add sqlstudio2 -e ENDLESS_CONNECTIONS_FILE=/path/to/connection.json -- /path/to/backend/.venv/bin/python -I /path/to/backend/mcp_server.py`.
+
+**Share and revoke.** In the connection's menu choose **AI agent access (MCP)**, select **Read only access**, check the label agents will see, optionally enter the password and save. The server rereads `connection.json` on every call: setting the access back to **Off**, deleting the connection, or editing its host, port, user, database, TLS or parameters (which drops the grant) takes effect on the next call. Every grant has its own random `id`, which is the `connection_id` of the tools; an unknown, unshared or revoked id gets the same answer, `Unknown or unshared connection.`
+
+**Password.** Looked up per call, first match wins: (1) the system keychain entry the sharing dialog stores (service `SQLStudio2`, account = the grant's `id`); (2) the environment variable `SQLSTUDIO_PASSWORD_<id>` in the client's `env` block, for machines without a usable keychain (the password is then readable in the client configuration); (3) none, for trust or peer authentication and `.pgpass`. The password is never written to `connection.json`, logged or returned.
+
+**Read-only is enforced by PostgreSQL**, not by inspecting the SQL. Each call opens its own connection (`default_transaction_read_only=on`, `statement_timeout`, `application_name=sqlstudio2-mcp`), starts a `READ ONLY` transaction, runs the statement through a server-side cursor (`DECLARE … CURSOR`, which accepts one `SELECT`/`VALUES`-style query and rejects anything else, including a second statement) and always rolls back and closes. Because a session setting can be undone by whoever can run SQL, **use a dedicated database role that can only read**, for example:
+
+~~~sql
+CREATE ROLE sqlstudio_agent LOGIN PASSWORD '...' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION;
+ALTER ROLE sqlstudio_agent SET default_transaction_read_only = on;
+GRANT CONNECT ON DATABASE reporting TO sqlstudio_agent;
+GRANT USAGE ON SCHEMA public TO sqlstudio_agent;
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO sqlstudio_agent;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO sqlstudio_agent;
+~~~
+
+Grant `SELECT` only on what agents may see, and never add the role to `pg_read_server_files`, `pg_write_server_files`, `pg_execute_server_program` or a superuser role. `inspect_schema` lists only relations the role may read.
+
+**Limits** (fixed): 200 rows by default, 1,000 at most (`max_rows`); about 256 KB of serialized rows (the row that would not fit ends the result); text cells cut at 4,096 characters with a marker (`cells_truncated` counts them); statements up to 100,000 characters; 30 seconds per query on the server plus a client watchdog 5 seconds later that cancels through a separate connection. Reading stops one row past the limit; the rest of a large result is never fetched. When the MCP client cancels a call or disconnects, the running query is cancelled and its connection closed, and the next call works. Errors are short and generic (`Could not use the database…`); SQL errors keep PostgreSQL's own message about the statement, so an agent can fix it.
+
+Example, as an agent sees it:
+
+~~~text
+list_connections()                          -> {"connections": [{"id": "9f2c41d07ab3e655", "name": "Reporting", "type": "postgresql"}]}
+inspect_schema("9f2c41d07ab3e655")          -> {"schemas": [{"name": "public", "tables": [{"name": "orders", "kind": "table"}, ...]}], "truncated": false, ...}
+inspect_schema("9f2c41d07ab3e655", "public", "orders")
+                                            -> {"columns": [{"name": "id", "type": "integer", "nullable": false, ...}, {"name": "placed_at", ...}], "primary_key": ["id"], ...}
+run_query("9f2c41d07ab3e655", "SELECT count(*) FROM public.orders WHERE placed_at >= now() - interval '7 days'")
+                                            -> {"columns": [{"name": "count", "type": "int8"}], "rows": [[1284]], "row_count": 1, "truncated": false}
+~~~
+
+Tests: `backend/.venv/bin/python -m unittest tests.test_mcp_database tests.test_mcp_server` (no database). The live checks need a PostgreSQL server where the login may create a schema and a role: set `MCP_PG_LIVE_TEST=1` and `MCP_PG_HOST`, `MCP_PG_PORT`, `MCP_PG_USER`, `MCP_PG_PASSWORD`, `MCP_PG_DATABASE`, then run `-m unittest tests.test_mcp_postgres_live -v` from `backend/`. Design notes and the plan for other engines: [`doc/mcp-spike.md`](doc/mcp-spike.md).
+
 ### Start the app (PowerShell, from the repository root)
 
 Requires Python 3.12+ and an existing MySQL, MariaDB, PostgreSQL, QuestDB, or Microsoft SQL Server server. Python 3.12 is the target for the packaged runtime.

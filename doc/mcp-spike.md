@@ -141,10 +141,43 @@ to a running app for one Claude Code conversation. The new server is a separate,
 
 ## Next steps
 
-1. ~~Decide keychain + env fallback (section 1) and add `keyring`.~~ Done: `keyring` is a requirement; the app writes the entry (the server-side read is the next step).
+1. ~~Decide keychain + env fallback (section 1) and add `keyring`.~~ Done: `keyring` is a requirement; the app writes the entry and the server reads it
+   (`mcp_secrets.resolve_password`: keychain, then `SQLSTUDIO_PASSWORD_<mcpId>`, then none).
 2. Move `connection.json` to the per-user folder after PR #15 lands.
-3. Implement read-only `connect` for PostgreSQL, then bounded `run_query` and `inspect_schema` (plus PostgreSQL metadata), then MySQL/SQLite/DuckDB.
+3. ~~Implement read-only `connect` for PostgreSQL, then bounded `run_query` and `inspect_schema` (plus PostgreSQL metadata).~~ Done, see "PostgreSQL tools" below.
+   Still open: MySQL/MariaDB, SQLite, DuckDB (section 3 has the per-engine recipe), ClickHouse.
 4. ~~Add the per-connection sharing switch to the app (the only writer of `mcpAccess`).~~ Done, see below.
+5. Verify the launch command on Windows and Linux and record one end-to-end run with an external MCP client in the pull request (issue #5, last criterion).
+
+## PostgreSQL tools (`inspect_schema`, `run_query`)
+
+Code: `backend/app/mcp_db/` (tools are registered in `backend/mcp_server.py`). Tests: `backend/tests/test_mcp_database.py` (no database) and
+`backend/tests/test_mcp_postgres_live.py` (opt-in, `MCP_PG_LIVE_TEST=1`). User documentation: README, "MCP server (AI agents)".
+
+- **Per-engine seam.** `engine.McpEngine` is the contract (`connect`, `inspect_schema`, `run_query`, `translate_error`, `finish`; plus the connection
+  types and the one plugin file it needs). `service.McpDatabaseService` owns everything engine independent: grant check, password, watchdog, cancellation,
+  cleanup, one connection per call. Another engine is one `McpEngine` subclass registered in `service.default_engines()`; an unregistered type answers
+  `Not supported yet for <type> connections.` before any driver is imported (`load_plugins(only=...)` imports just the engine's plugin file).
+  `results.collect_rows` (row and byte budget, cell cut, typed cells through `cell_to_json`) is shared.
+- **Access.** `access.find_shared_profile` re-reads the store per call; unknown, unshared, malformed, duplicate ids all give `Unknown or unshared connection.`.
+  The grant is checked before the arguments. The server never writes `connection.json` (no `touch`, no `SessionManager.create`).
+- **Read-only (PostgreSQL).** Connection options `default_transaction_read_only=on`, `statement_timeout`, `application_name=sqlstudio2-mcp`; psycopg `read_only=True`
+  (every transaction starts `BEGIN READ ONLY`); the user's SQL goes through a named server-side cursor (`DECLARE`), which takes one SELECT/VALUES-type statement, so a
+  second statement, `COMMIT`, `SET TRANSACTION READ WRITE` or a data-modifying `WITH` is a database error (verified live). Always `ROLLBACK` and close. The session
+  setting is not a boundary on its own; the documented SELECT-only role is the real one.
+- **Bounds.** 200 rows default, 1000 cap, 256 KB of serialized rows, 4096-character cells, 30 s `statement_timeout`, watchdog at 35 s. `fetchmany(max_rows + 1)`
+  in batches of at most 256; reading stops at the first row past a limit. One read-ahead batch is the most that is fetched beyond a byte cut.
+- **Cancellation.** The tools are `async` and run the blocking driver code on a worker thread with `abandon_on_cancel=True`; on MCP cancellation the awaiting
+  task is released at once and `CancelToken.request("client")` calls the plugin's `cancel` (`cancel_safe`, a separate socket). The worker's `finally` rolls back and
+  closes. The SDK's own sync-tool offload is not cancellable, so a plain `def` tool would wait for the whole query. A client that disconnects (stdin EOF)
+  cancels the in-flight calls the same way and the server exits (verified live: the session is gone, exit 0). The watchdog uses the same token.
+- **Errors.** `McpToolError` (a `ToolError`, so the SDK returns `isError` with the message and logs without traceback). Driver messages quote host, user and
+  database, so they are mapped by type: connection and driver failures, privileges, read-only violations and timeouts get fixed texts; only SQLSTATE classes 42, 22, 21, 0A
+  and 25 (syntax, undefined names, data errors) keep PostgreSQL's primary message (cut at 200 characters), which describes the agent's own statement. stderr gets the
+  exception class and SQLSTATE only, and the exception chain is suppressed (`from None`).
+- **Metadata.** `inspect_schema` queries `pg_catalog` with bound parameters only. Relations are listed when the role has `SELECT` on the table or any column,
+  as `information_schema` does, but materialized views and partitioned tables are included. System schemas are excluded unless named.
+- **Wire size.** The SDK returns structured content and a text copy of it, so a maximal result costs about twice the 256 KB budget on the wire.
 
 ## Sharing switch (app side)
 

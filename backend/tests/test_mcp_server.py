@@ -74,7 +74,7 @@ class McpServerStdioTest(unittest.TestCase):
             profile("d", "No policy field"),
             profile("e", "Unknown policy", mcpAccess="admin", mcpId=mid(5)),
         ])
-        self.assertEqual(tools, ["list_connections"])
+        self.assertEqual(tools, ["list_connections", "inspect_schema", "run_query"])
         self.assertEqual(rows, [{"id": mid(1), "name": "postgresql connection 1", "type": "postgresql"},
                                 {"id": mid(2), "name": "postgresql connection 2", "type": "postgresql"}])
         for leaked in ("db.internal.example", "app_user", "secretdb", "5432", "password", "options", "Shared"):

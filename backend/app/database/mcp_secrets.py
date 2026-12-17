@@ -28,12 +28,15 @@ Passwords never reach ``connection.json``, logs or API responses; error messages
 from __future__ import annotations
 
 import logging
+import os
 
 import keyring
 from keyring.backends import chainer, fail, null
 from keyring.errors import KeyringError, PasswordDeleteError
 
 KEYCHAIN_SERVICE = "SQLStudio2"
+#: Fallback for machines without a usable keychain: ``SQLSTUDIO_PASSWORD_<mcpId>`` in the MCP client configuration.
+PASSWORD_ENV_PREFIX = "SQLSTUDIO_PASSWORD_"
 
 logger = logging.getLogger(__name__)
 
@@ -82,3 +85,20 @@ def delete_password(mcp_id: str) -> None:
             logger.warning("Could not delete the keychain entry of an MCP grant (%s).", type(error).__name__)
     except Exception as error:  # noqa: BLE001 - backends raise arbitrary errors; the caller must not fail on cleanup
         logger.warning("Could not delete the keychain entry of an MCP grant (%s).", type(error).__name__)
+
+
+def read_password(mcp_id: str) -> str | None:
+    """The keychain entry of a grant, or None when there is none or the keychain cannot be read (class name logged only)."""
+    try:
+        return keyring.get_password(KEYCHAIN_SERVICE, mcp_id)
+    except Exception as error:  # noqa: BLE001 - a missing backend, a locked keychain and a refused prompt all mean "no entry"
+        logger.warning("Could not read the keychain entry of an MCP grant (%s).", type(error).__name__)
+        return None
+
+
+def resolve_password(mcp_id: str) -> str:
+    """Password for a grant: keychain entry, else ``SQLSTUDIO_PASSWORD_<mcpId>``, else empty (password-less login)."""
+    stored = read_password(mcp_id)
+    if stored is not None:
+        return stored
+    return os.environ.get(PASSWORD_ENV_PREFIX + mcp_id, "")

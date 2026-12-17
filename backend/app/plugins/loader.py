@@ -23,6 +23,7 @@
 import importlib.util
 import logging
 import os
+from collections.abc import Collection
 from pathlib import Path
 
 from app.plugins.base import ConnectorPlugin
@@ -57,14 +58,16 @@ class PluginRegistry:
         return [plugin.to_json() for plugin in self._plugins.values()]
 
 
-def load_plugins(directory: Path | None = None) -> PluginRegistry:
-    """Import every ``*_connector.py`` in ``directory`` and collect its ``plugin``."""
+def load_plugins(directory: Path | None = None, only: Collection[str] | None = None) -> PluginRegistry:
+    """Import every ``*_connector.py`` in ``directory`` (or just the file names in ``only``) and collect its ``plugin``."""
     directory = directory or default_plugins_dir()
     plugins: list[ConnectorPlugin] = []
     if not directory.is_dir():
         log.warning("Plugin directory %s does not exist; no database engines loaded", directory)
         return PluginRegistry(plugins)
     for path in sorted(directory.glob("*" + PLUGIN_SUFFIX)):
+        if only is not None and path.name not in only:
+            continue
         module_name = "endless_plugins." + path.stem
         try:
             spec = importlib.util.spec_from_file_location(module_name, path)
