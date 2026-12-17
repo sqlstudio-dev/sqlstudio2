@@ -23,7 +23,7 @@
  */
 
 import { sqlApi } from '../api/sqlApi';
-import type { ConnectionImportResult, ConnectionInput, ConnectionProfile } from '../models/sql';
+import type { ConnectionImportResult, ConnectionInput, ConnectionProfile, McpAccessInput } from '../models/sql';
 import type { ConnectionsAction } from '../reducers/connectionsReducer';
 
 type Dispatch = (action: ConnectionsAction) => void;
@@ -60,4 +60,25 @@ export async function importConnections(xml: string, dispatch: Dispatch): Promis
   const result = await sqlApi.importConnections(xml);
   dispatch({ type: 'CONNECTIONS_IMPORTED', connections: result.connections });
   return result;
+}
+
+/** Re-reads one connection after a failed mutation; if the refresh itself fails the original error still wins. */
+async function refreshConnection(id: string, dispatch: Dispatch): Promise<void> {
+  try {
+    const connection = (await sqlApi.listConnections()).find((item) => item.id === id);
+    dispatch(connection ? { type: 'CONNECTION_UPDATED', connection } : { type: 'CONNECTION_REMOVED', id });
+  } catch { /* keep the current state */ }
+}
+
+/** Grants or revokes sharing with MCP clients; the password goes to the system keychain and is never returned. */
+export async function setMcpAccess(id: string, input: McpAccessInput, dispatch: Dispatch): Promise<ConnectionProfile> {
+  let connection: ConnectionProfile;
+  try {
+    connection = await sqlApi.setMcpAccess(id, input);
+  } catch (error) {
+    await refreshConnection(id, dispatch);  // a failed grant may have changed or cleared sharing: show the backend's state
+    throw error;
+  }
+  dispatch({ type: 'CONNECTION_UPDATED', connection });
+  return connection;
 }

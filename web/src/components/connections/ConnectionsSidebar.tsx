@@ -33,6 +33,8 @@ import { LoadingProgress } from '../ui/LoadingProgress';
 import { connectionEndpoint } from '../../models/connectionFields';
 import { ConnectDialog } from './ConnectDialog';
 import { groupByEngine } from './groupByEngine';
+import { McpBadge, isShared } from './McpBadge';
+import { McpAccessDialog } from './McpAccessDialog';
 import { TreeActionsMenu } from './TreeActionsMenu';
 
 type TreeKey = `group:${string}` | `connection:${string}`;
@@ -55,6 +57,7 @@ export function ConnectionsSidebar({ id, hidden }: { id: string; hidden: boolean
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [focusedKey, setFocusedKey] = useState<TreeKey | null>(null);
   const [menu, setMenu] = useState<{ connection: ConnectionProfile; x: number; y: number } | null>(null);
+  const [sharing, setSharing] = useState<string | null>(null);
   const [connecting, setConnecting] = useState<{ connection: ConnectionProfile; tool: WorkspaceTool } | null>(null);
   const items = useRef(new Map<TreeKey, HTMLLIElement>());
 
@@ -161,13 +164,13 @@ export function ConnectionsSidebar({ id, hidden }: { id: string; hidden: boolean
                 const row = rows.find((item) => item.key === key)!;
                 const isSelected = connection.id === selected?.id;
                 return <li key={connection.id} role="treeitem" aria-level={2} aria-selected={isSelected} aria-label={connection.name}
-                  aria-description={connectionEndpoint(connection)} aria-haspopup="menu" tabIndex={tabStop === key ? 0 : -1}
+                  aria-description={isShared(connection) ? `${connectionEndpoint(connection)}, shared with AI agents` : connectionEndpoint(connection)} aria-haspopup="menu" tabIndex={tabStop === key ? 0 : -1}
                   ref={(element) => { if (element) items.current.set(key, element); else items.current.delete(key); }}
                   onKeyDown={(event) => onKeyDown(event, row)} onClick={(event) => onClick(event, row)}
                   onFocus={(event) => { if (event.target === event.currentTarget) setFocusedKey(key); }}
                   onContextMenu={(event) => { event.preventDefault(); event.stopPropagation(); setFocusedKey(key); openMenu(connection, event.currentTarget, { x: event.clientX, y: event.clientY }); }}>
                   <div className={`tree-row tree-connection${isSelected ? ' selected' : ''}`}><Database size={13} aria-hidden="true" />
-                    <span>{connection.name}</span><small>{connectionEndpoint(connection)}</small></div>
+                    <span>{connection.name}</span>{isShared(connection) && <McpBadge />}<small>{connectionEndpoint(connection)}</small></div>
                 </li>;
               })}
             </ul>}
@@ -186,7 +189,9 @@ export function ConnectionsSidebar({ id, hidden }: { id: string; hidden: boolean
       })}
     </div>
     {menu && <TreeActionsMenu connection={menu.connection} tools={toolsFor(pluginFor(state.plugins, menu.connection))} x={menu.x} y={menu.y} onChoose={(tool) => startOpen(menu.connection, tool)}
+      onShare={() => { const { id } = menu.connection; items.current.get(`connection:${id}`)?.focus(); setMenu(null); setSharing(id); }}
       onClose={() => { const key: TreeKey = `connection:${menu.connection.id}`; setMenu(null); items.current.get(key)?.focus(); }} />}
+    {sharing && <McpAccessDialog connectionId={sharing} onClose={() => setSharing(null)} />}
     {connecting && <ConnectDialog connection={connecting.connection} destinations={[connecting.tool]} onClose={() => setConnecting(null)}
       onConnect={(password, tool) => { const { connection } = connecting; setConnecting(null); workspaces.open(tool, connection, password); }} />}
   </aside>;

@@ -1,0 +1,161 @@
+# MCP spike (issue #5)
+
+Answers to the six spike questions plus what the prototype proves. Prototype: `backend/mcp_server.py`
+(`python -I backend/mcp_server.py`, stdio, `list_connections` only) and `backend/tests/test_mcp_server.py`.
+
+## Prototype findings
+
+- `mcp` 2.3.0 installs next to `requirements.txt` unchanged (fastapi 0.168.1, starlette 1.10.0, pydantic 2.14.4, anyio 4.16.0).
+  It is added to `backend/requirements.txt` as `mcp>=2.3,<3`, the file's range style.
+- **API is v2, not v1**: `from mcp.server.mcpserver import MCPServer` (`mcp.server.fastmcp` raises on import). Clients use
+  `mcp.Client(StdioServerParameters(...))`; tool results arrive as `result.structured_content`.
+- **Names and ids never leak endpoints** (review finding): blank names default to "<engine> @ host" and XML-imported ids can embed
+  `host:port`. The tool returns `mcpId`, a random per-grant id (`secrets.token_hex(8)`, 16 lowercase hex chars) that the app sets when it grants
+  access, plus the label `mcpLabel`, set by the app when the user shares (default "<type> connection <n>"). The id is random, so it
+  reveals nothing about the profile, and a re-grant gives a new id. Profiles without a valid `mcpId` are skipped (fail closed). Non-string
+  labels read as "" (neutral label). The profile `name` is never returned.
+- A tool returning `list[dict]` is sent as one text block per item, so `list_connections` returns `{"connections": [...]}`.
+- `python -I` leaves the script directory off `sys.path`; `mcp_server.py` inserts `backend/` itself to import `app.*`.
+  Importing `app.database.connection_store` is cheap (no driver is loaded), so the server can reuse the store.
+- `ConnectionProfile.mcpAccess` (`"none"` | `"read"` | `"write"`) is backward compatible: absent or unknown values read as
+  `"none"` (fail closed); `ConnectionStore.update()` keeps the stored value, so editing a profile can never widen sharing, and resets
+  it (with `mcpLabel` and `mcpId`) to `"none"` when host, port, username, database, TLS or parameters (path options) change.
+  Sharing needs its own explicit API/UI action. The file is re-read on every call, so revoking takes effect immediately.
+- The server config is the same `ENDLESS_CONNECTIONS_FILE` / `default_connections_file()` the app uses.
+
+## 1. Password source when the app is closed
+
+Passwords are never stored today (`connection_store.py` module docstring, `ConnectionProfile.from_json` drops `password` options;
+`api/sql.py` takes the password per `POST /api/sessions`).
+
+| Option | Works headless | Security | Verdict |
+|---|---|---|---|
+| OS keychain via `keyring` | Windows Credential Manager, macOS Keychain yes; Linux needs a running Secret Service (GNOME Keyring/KWallet) and a D-Bus session, so not on headless/SSH/containers | Best at rest; the OS can gate access per app. Any process of the same user can still read an entry (macOS prompts, Windows does not) | **Recommended primary** |
+| Env var in the MCP client config (`SQLSTUDIO_PASSWORD_<mcpId>`) | Yes, everywhere | Password sits in plaintext in the client config (`~/.claude.json`, `.cursor/mcp.json`) and is inherited by child processes | Fallback for Linux without keyring and CI |
+| Password-less only (SQLite/DuckDB files, `.pgpass`, peer/trust auth) | Yes | No secret stored by us | Supported as-is; no work needed |
+
+**Decision:** the OS keychain via `keyring` is the password source; an env var in the MCP client config is the fallback; password-less connections need neither.
+- Writing: the app stores the password only when the user ticks "Allow AI agents to use this connection" (opt-in, so sharing is the
+  moment a secret is persisted). The credential is bound to the connection's endpoint and identity (host, port, username, database,
+  path option, TLS): changing any of them drops the grant (`ConnectionStore.update()` resets `mcpAccess`/`mcpLabel`/`mcpId`, prototype) and
+  must delete the keyring entry, so the user re-approves. Entry: service `SQLStudio2`, account = the per-grant `mcpId` (not the profile id), so a host change or re-grant needs a new secret. Each grant is provisioned separately. Never written to `connection.json`.
+- Reading: the server calls `keyring.get_password("SQLStudio2", mcpId)` per session open; if the backend is `keyring.backends.fail.Keyring`
+  or raises `KeyringError`, it falls back to `SQLSTUDIO_PASSWORD_<mcpId>`, else connects without a password. On failure the error says
+  "no stored password for connection <name>" without echoing any value.
+- Passwords are held only in the opened connection's memory, never logged or returned.
+- `keyring` 25.7.0: MIT, Requires-Python >=3.9, actively maintained (jaraco). Pure Python; `pip --dry-run` against the venv resolves
+  cleanly and adds only `jaraco.classes`, `jaraco.context`, `jaraco.functools`, `more-itertools` (+ `SecretStorage`/`jeepney` on Linux,
+  `pywin32-ctypes` on Windows). Added to `backend/requirements.txt` as `keyring>=25,<26`.
+- Packaging check needed: PyInstaller-style bundles need the platform backend modules included explicitly.
+
+## 2. Shared connection location and sharing policy
+
+- Today `connection.json` lives next to the backend (`connection_store.py:80`, `parents[2] / "connection.json"`), which an installed app
+  and a separately launched MCP server would not agree on. Move to the per-user folder (as PR #15's `user_data_dir()` does: `ENDLESS_DATA_DIR` override, else
+  `%APPDATA%\SQLStudio2`, `~/Library/Application Support/SQLStudio2`, `$XDG_DATA_HOME/sqlstudio2` on Linux), keep `ENDLESS_CONNECTIONS_FILE`
+  as an override, and let the MCP client config pass it explicitly. Do not import PR #15 code; resolve the folder through one small function
+  that PR #15 can replace.
+- The policy lives in the same file as a per-connection field (`mcpAccess`, done in the prototype): one source of truth, no second file
+  to drift, revocation by deleting a connection also removes sharing. `STORE_VERSION` can stay 1 (additive field).
+- Concurrency: `save()` already writes `*.tmp` + `os.replace`, which is atomic, so the server never sees a half-written file. Gaps:
+  the in-process `RLock` does not cover two processes, and both app and server are read-modify-write only if the server writes. The server is
+  **read-only on this file** (it must not call `touch()` or `save()`), so lost updates cannot come from it. The server re-reads per call
+  (small file) so no watcher is needed. If a second writer ever appears, add an advisory lock (`msvcrt.locking` / `fcntl.flock` on a
+  `.lock` sibling). The shared `*.tmp` name is racy for two writers; use `tempfile.NamedTemporaryFile(dir=...)` then.
+- The app is the **only writer** of `mcpAccess`/`mcpLabel`; the server is read-only.
+- **Review finding:** an app instance holding cached profiles can overwrite an external change (e.g. a revoked grant) on its next save.
+  The real implementation must merge the on-disk policy fields under an advisory file lock before writing, or reject stale writes
+  (version/etag in the file).
+- A corrupt or partial file produces an empty list and one stderr line without file contents; one unparseable profile (e.g. port `1e999`)
+  is skipped with one stderr line while the others are listed; a missing file is a normal first run: empty list, no log (all tested).
+
+## 3. Read-only per engine
+
+No plugin offers a read-only mode today. `is_read_only_statement` (base.py:109) is a leading-keyword check, useful only as an extra layer.
+All pgwire/MySQL connections run with `autocommit=True`.
+
+| Engine | Database-enforced option | What to add | User must configure | Remaining risks |
+|---|---|---|---|---|
+| PostgreSQL | Read-only DB role; connection option `options=-c default_transaction_read_only=on`; `BEGIN READ ONLY` per query | Pass `default_transaction_read_only=on` and `statement_timeout` in `connect` options for MCP sessions; execute inside an explicit `READ ONLY` transaction and roll back | A dedicated role with `SELECT` only (strongly advised) | `SET default_transaction_read_only=off` or `SET TRANSACTION READ WRITE` undoes the session setting, so it is **not** a security boundary. `COPY ... TO PROGRAM`/`FROM PROGRAM` and `pg_read_server_files` need superuser or `pg_execute_server_program`, so the RO role closes them. `dblink`/FDW, `SELECT` on volatile functions with side effects, `LO_*`, `pg_terminate_backend`, `LOCK TABLE`, advisory locks |
+| MySQL/MariaDB | `SET SESSION TRANSACTION READ ONLY` plus `START TRANSACTION READ ONLY`; read-only user (`GRANT SELECT`) | `init_command` for the session setting, `max_execution_time` (MySQL) / `max_statement_time` (MariaDB) | RO user without `FILE`, `SUPER` | A client can run `SET SESSION TRANSACTION READ WRITE`; `SELECT ... INTO OUTFILE/DUMPFILE` needs `FILE` privilege; `multi_statements` is off in PyMySQL by default (keep it off); user variables and `GET_LOCK` still work |
+| SQLite | `sqlite3.connect("file:<path>?mode=ro", uri=True)` (verified: writes fail with "attempt to write a readonly database"); `PRAGMA query_only=ON` is extra | New code path: `connect` builds a URI from the profile path; also `set_authorizer` to deny `ATTACH`/`DETACH`/`PRAGMA` writes | Nothing | `ATTACH` of another file would reopen it writable unless denied via the authorizer (verified `ATTACH ':memory:'` works in `mode=ro`). `load_extension` is off by default. `executescript` must not be used; `execute` accepts one statement |
+| DuckDB | `duckdb.connect(path, read_only=True)` (verified: INSERT and `ATTACH` of a new file fail) | `read_only=True` in `connect`, then `SET enable_external_access=false` and `SET lock_configuration=true` | Nothing | `COPY t TO '<file>'` and `INSTALL httpfs` **succeeded** on a `read_only=True` connection (verified); `enable_external_access=false` blocks the file write (verified). Multi-statement strings run all statements, so reject `;`-separated input at the tool |
+| ClickHouse | `readonly=1` setting on the session (`settings={"readonly": 1}`) | One setting in `connect` | RO user profile | `readonly=1` forbids changing the setting; use `readonly=2` only if settings must be tunable |
+
+DuckDB: `duckdb_connector.py` already exposes `read_only` (~12, 25); the MCP path must force `read_only=True` even if the saved profile says
+false, plus `enable_external_access=false` and `lock_configuration=true`.
+
+Rules for the tool: one statement per call (parse with the engine, not by splitting on `;`), autocommit explicit, cursors closed in `finally`.
+Write mode (`"write"`) is a separate opt-in per call and out of scope for the first release; keep the policy field but expose read tools only.
+
+## 4. Limits and cancellation
+
+`execute_sql` (`services/sql_executor.py`) fetches 256 rows at a time and **drains the whole result** to count it, keeping only `result_limit`
+rows (default 1000). That protects memory but not time or bandwidth: `SELECT * FROM huge` still runs to completion. It also holds the session
+lock for the whole run and builds JSON for the first rows with no byte budget.
+
+For `run_query` add a bounded variant (a new function, leaving `execute_sql` for the editor):
+- **PostgreSQL cursor:** psycopg's default client-side cursor buffers the whole result before `fetchmany`, so use a named server-side cursor
+  inside the `READ ONLY` transaction.
+- **ClickHouse:** `ClickHouseCursor.close` drains the remaining rows (`clickhouse_connector.py` ~158); on truncation disconnect instead of draining.
+- **Rows:** `fetchmany` up to `max_rows + 1`; the extra row sets `truncated`. Then **stop**, do not drain; cancel the statement (below), or close and
+  reopen the connection if the driver cannot cancel. Report `truncated: true` without a total.
+- **Bytes:** sum the serialized size per row (`len(json.dumps(row))`) and stop at a byte budget (e.g. 256 KB), also truncating long cell values.
+- **Time:** server-side limit first (`statement_timeout`, `max_execution_time`, `max_statement_time`, ClickHouse `max_execution_time`), plus a client
+  watchdog thread that calls cancel after N seconds.
+- Cancellation per driver (existing `plugin.cancel`):
+
+| Driver | Cancel | Note |
+|---|---|---|
+| psycopg (PostgreSQL) | `connection.cancel_safe()` (pgwire.py:105) | Separate socket; works on a running statement |
+| PyMySQL (MySQL/MariaDB) | `KILL QUERY` from a second connection (mysql_connector.py:449) | Needs the password in memory for the side channel; a user may always kill its own queries |
+| SQLite | `Connection.interrupt()` exists but no plugin wires it | Add `cancel` = `interrupt()`; call from another thread |
+| DuckDB | `Connection.interrupt()` exists but is not wired | Add `cancel` = `interrupt()` |
+| ClickHouse | `clickhouse-driver` `cancel()` is not wired | Use `max_execution_time` instead |
+
+Base `ConnectorPlugin.cancel` raises `UnsupportedCapabilityError`, so SQLite and DuckDB cannot cancel today.
+
+## 5. Reuse
+
+Without FastAPI the server can use directly: `ConnectionStore` (done), `PluginRegistry`/`load_plugins` (`app/plugins/loader.py`),
+`SqlSession.connect` (needs the password argument) and `plugin.describe_columns`, `error_details`, `cancel`; `cell_to_json` for typed cells.
+
+What lives in FastAPI and must be extracted or avoided:
+- `api/sql.py::create_session` mixes the HTTP mapping with the real work; `SessionManager.create` is already framework free and reusable. The
+  manager calls `store.touch()` (a write); the server needs a read-only variant, so add a `touch: bool` flag or use `SqlSession.connect` directly.
+- `execute_sql` is reusable but unbounded (section 4); write the bounded variant beside it and share the row-to-JSON code.
+- `metadata_service.fetch_metadata` is reusable (takes a `SqlSession` and `MetadataRequest`) but depends on `plugin.schema_browser()`.
+  **Gap:** only MySQL/MariaDB, SQL Server, Oracle and InfluxDB implement it; PostgreSQL (pgwire), SQLite and DuckDB do not, so `inspect_schema`
+  needs `metadata()` for those three (`information_schema.columns`/`tables` for PostgreSQL and DuckDB, `sqlite_master` + `PRAGMA table_info` for SQLite),
+  which is also what the editor's schema tree will want. Ids passed to catalog queries must be bound parameters or quoted via `pgwire.quote`.
+- `api/connections.py` (`profile_from`, validation) is used only by the app and is not needed by the read-only server.
+
+## 6. Relation to `backend/assistant_claude_mcp.py`
+
+That file is a hand-written, loopback HTTP JSON-RPC endpoint (bearer secret, `Host` check, one pending tool call) that forwards **editor** tools
+to a running app for one Claude Code conversation. The new server is a separate, long-lived stdio process that talks to databases and works without the app.
+- Share: nothing at runtime. Optionally the tool-description wording and JSON schemas.
+- Do not share: transport, auth model (loopback secret vs. stdio trust), lifetime, and the trust boundary (the editor endpoint acts on the user's open
+  document; the new one touches databases). Keep them in separate modules. The internal endpoint could later move to the SDK, but that is out of scope.
+- The SDK's `MCPServer` is the choice for the new server; this does not change the internal endpoint.
+
+## Next steps
+
+1. ~~Decide keychain + env fallback (section 1) and add `keyring`.~~ Done: `keyring` is a requirement; the app writes the entry (the server-side read is the next step).
+2. Move `connection.json` to the per-user folder after PR #15 lands.
+3. Implement read-only `connect` for PostgreSQL, then bounded `run_query` and `inspect_schema` (plus PostgreSQL metadata), then MySQL/SQLite/DuckDB.
+4. ~~Add the per-connection sharing switch to the app (the only writer of `mcpAccess`).~~ Done, see below.
+
+## Sharing switch (app side)
+
+- `PUT /api/connections/{id}/mcp` with `{access: "none"|"read", label?, password?, expected}` grants or revokes sharing (`ConnectionStore.set_mcp_access`:
+  a new random `mcpId` per grant, label trimmed to 120 chars, default label = first unused `<type> connection <n>`). `"write"` is rejected with 422;
+  validation errors use a fixed message and never echo the request (it may hold the password). A read grant must carry `expected` (host, port, username,
+  database, tls, parameters as the dialog showed them; compared for equality only, so no length limits); a mismatch returns 409 "The connection changed; reopen the dialog." and stores nothing.
+  Grant, revoke, endpoint edit and delete run serialized under one per-store lock. A grant first stores the password in the system keychain
+  (`app/database/mcp_secrets.py`, service `SQLStudio2`, account = `mcpId`), then saves the grant (a failed save removes the new entry), and only then
+  deletes the previous entry. If the keychain is unusable (no, null or empty backend, or the write fails) the request fails with 503, nothing is stored and
+  an existing grant is left as it was (the message then says "The previous grant is unchanged."; a first grant says "The connection was not shared."). The entry is also deleted on revoke, endpoint change and connection delete: the delete runs first and the secret is read only after a failed delete, to tell a missing entry (silent) from a refused one (warning, class name only).
+- `GET /api/mcp/client-config` returns the `mcpServers` JSON to paste into an MCP client (interpreter, absolute path of `mcp_server.py`, `ENDLESS_CONNECTIONS_FILE`); it holds no secrets.
+- UI: "AI agent access (MCP)" in a connection's actions menu (sidebar and connections page) opens a dialog with Off / Read only access, the label shown to agents,
+  an optional keychain password and "Copy client configuration". The dialog shows the endpoint it opened with and keeps sending it, so after a 409 every Save fails until it is reopened. The client configuration is fetched when the dialog opens (shared connections only) so the copy runs inside the click. Shared connections carry an "MCP" badge, and the edit dialog warns that endpoint changes stop sharing.

@@ -26,8 +26,11 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
+import sys
 import time
 from dataclasses import asdict, dataclass, field, replace
+from itertools import count
 from pathlib import Path
 from threading import RLock
 from typing import Any
@@ -37,6 +40,12 @@ from app.plugins.tls import VerifiedTLS
 from app.plugins.base import ConnectorPlugin
 
 STORE_VERSION = 1
+
+#: How far an external MCP client may use a connection; anything unknown is treated as "none".
+MCP_ACCESS_LEVELS = ("none", "read", "write")
+#: Levels the app can grant today; "write" comes with the write tools.
+MCP_GRANTABLE_LEVELS = ("none", "read")
+MCP_LABEL_MAX_LENGTH = 120
 
 
 @dataclass(frozen=True)
@@ -53,6 +62,12 @@ class ConnectionProfile:
     options: dict[str, Any] = field(default_factory=dict)
     tls: VerifiedTLS | None = None
     parameters: dict[str, str] = field(default_factory=dict)
+    #: Sharing policy for the stdio MCP server. Absent in older files, which means "none".
+    mcpAccess: str = "none"
+    #: Neutral label the user approved for agents; the profile name is never shown unless it equals this.
+    mcpLabel: str = ""
+    #: Random per-grant id (16 hex chars) the MCP server returns instead of ``id``; cleared with the grant.
+    mcpId: str = ""
 
     def transport_kwargs(self, plugin: ConnectorPlugin) -> dict[str, Any]:
         kwargs: dict[str, Any] = plugin.driver_options(self.parameters) if self.parameters else {}
@@ -62,6 +77,9 @@ class ConnectionProfile:
 
     @classmethod
     def from_json(cls, data: dict[str, Any]) -> "ConnectionProfile":
+        # Ids and types keep their historical str() form; only an entry whose raw id and type are both non-empty
+        # UTF-8 strings may carry a sharing grant.
+        readable = _is_readable_entry(data)
         return cls(
             id=str(data.get("id") or uuid4()), name=str(data.get("name") or "Connection"),
             type=str(data.get("type") or "mysql").lower(), host=str(data.get("host") or "127.0.0.1"),
@@ -71,10 +89,33 @@ class ConnectionProfile:
             options={k: v for k, v in dict(data.get("options") or {}).items() if "password" not in k.lower()},
             tls=VerifiedTLS(**data["tls"]) if data.get("tls") is not None else None,
             parameters=data.get("parameters", {}),
+            mcpAccess=_mcp_access(data.get("mcpAccess")) if readable else "none",
+            mcpLabel=_text_or_empty(data.get("mcpLabel")) if readable else "",
+            mcpId=_text_or_empty(data.get("mcpId")) if readable else "",
         )
 
     def to_json(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def _mcp_access(value: Any) -> str:
+    return value if value in MCP_ACCESS_LEVELS else "none"
+
+
+def _text_or_empty(value: Any) -> str:
+    """A str that survives UTF-8 encoding (no lone surrogates); anything else becomes ""."""
+    if not isinstance(value, str):
+        return ""
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return ""
+    return value
+
+
+def _is_readable_entry(entry: Any) -> bool:
+    """Raw fields the MCP output derives from must already be non-empty UTF-8 strings; nothing is stringified."""
+    return isinstance(entry, dict) and all(_text_or_empty(entry.get(key)) for key in ("id", "type"))
 
 
 def default_connections_file() -> Path:
@@ -86,19 +127,34 @@ class ConnectionStore:
     def __init__(self, path: Path) -> None:
         self.path = path
         self._lock = RLock()
+        #: Serializes every operation that changes an MCP grant together with its keychain entry (grant, revoke,
+        #: endpoint edit, delete). Held across keychain calls, so it is separate from the short-lived ``_lock``.
+        self.mcp_lock = RLock()
         self._connections: list[ConnectionProfile] = []
         self._loaded = False
 
     def exists(self) -> bool:
         return self.path.is_file()
 
-    def load(self) -> list[ConnectionProfile]:
+    def load(self, *, skip_invalid: bool = False) -> list[ConnectionProfile]:
+        """Read the file. ``skip_invalid`` drops entries that do not parse (read-only consumers such as the MCP server)."""
         with self._lock:
             self._connections = []
             if self.path.is_file():
                 data = json.loads(self.path.read_text(encoding="utf-8") or "{}")
                 entries = data.get("connections", data if isinstance(data, list) else [])
-                self._connections = [ConnectionProfile.from_json(entry) for entry in entries if isinstance(entry, dict)]
+                if skip_invalid:
+                    self._connections = []
+                    for entry in entries:
+                        if not _is_readable_entry(entry):
+                            print("connection store: skipped an unreadable profile.", file=sys.stderr)
+                            continue
+                        try:
+                            self._connections.append(ConnectionProfile.from_json(entry))
+                        except (ValueError, TypeError, AttributeError, OverflowError):
+                            print("connection store: skipped an unreadable profile.", file=sys.stderr)
+                else:
+                    self._connections = [ConnectionProfile.from_json(entry) for entry in entries if isinstance(entry, dict)]
             self._loaded = True
             return list(self._connections)
 
@@ -152,6 +208,11 @@ class ConnectionStore:
                                       username=profile.username, database=profile.database,
                                       tls=profile.tls if update_tls else current.tls,
                                       parameters=profile.parameters if update_parameters else current.parameters)
+                    # mcpAccess is deliberately not editable here: sharing is changed by its own explicit action.
+                    # A grant never follows a connection to a different endpoint or identity.
+                    if (updated.host, updated.port, updated.username, updated.database, updated.tls, updated.parameters) != \
+                            (current.host, current.port, current.username, current.database, current.tls, current.parameters):
+                        updated = replace(updated, mcpAccess="none", mcpLabel="", mcpId="")
                     if current.type != profile.type:
                         raise ValueError("The engine of an existing profile cannot be changed.")
                     self._connections[index] = updated
@@ -161,6 +222,35 @@ class ConnectionStore:
                         self._connections[index] = current
                         raise
                     return updated
+            return None
+
+    def set_mcp_access(self, connection_id: str, access: str, label: str = "",
+                       mcp_id: str | None = None) -> ConnectionProfile | None:
+        """Grant or revoke sharing with MCP clients; None if the id is unknown.
+
+        Every grant gets a random ``mcpId`` (the caller may supply the one it already used for the keychain entry).
+        """
+        if access not in MCP_GRANTABLE_LEVELS:
+            raise ValueError(f"MCP access '{access}' cannot be granted.")
+        with self._lock:
+            for index, current in enumerate(self.list()):
+                if current.id != connection_id:
+                    continue
+                if access == "none":
+                    updated = replace(current, mcpAccess="none", mcpLabel="", mcpId="")
+                else:
+                    cleaned = label.strip()[:MCP_LABEL_MAX_LENGTH].strip()
+                    taken = {c.mcpLabel for c in self._connections if c.mcpAccess != "none" and c.id != current.id}
+                    number = next(n for n in count(1) if f"{current.type} connection {n}" not in taken)
+                    updated = replace(current, mcpAccess=access, mcpId=mcp_id or secrets.token_hex(8),
+                                      mcpLabel=cleaned or f"{current.type} connection {number}")
+                self._connections[index] = updated
+                try:
+                    self.save()
+                except OSError:
+                    self._connections[index] = current
+                    raise
+                return updated
             return None
 
     def remove(self, connection_id: str) -> bool:
