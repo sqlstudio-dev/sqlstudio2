@@ -89,6 +89,13 @@ class McpPostgresLiveTest(unittest.TestCase):
             f"CREATE TABLE {SCHEMA}.numbers AS SELECT g AS n, repeat('x', 100) AS filler FROM generate_series(1, 5000) g",
             f"CREATE TABLE {SCHEMA}.documents AS SELECT 1 AS id, repeat('long text ', 1000) AS body",
             f"CREATE TABLE {SCHEMA}.wide AS SELECT g AS id, {', '.join(f'repeat(chr(97 + {c} % 26), 1000) AS c{c}' for c in range(40))} FROM generate_series(1, 60) g",
+            f"CREATE TABLE {SCHEMA}.events (id integer, day date) PARTITION BY RANGE (day)",
+            *(f"CREATE TABLE {SCHEMA}.events_{month} PARTITION OF {SCHEMA}.events "
+              f"FOR VALUES FROM ('2026-{month:02d}-01') TO ('2026-{month + 1:02d}-01')" for month in (1, 2, 3)),
+            f"INSERT INTO {SCHEMA}.events VALUES (1, '2026-01-15'), (2, '2026-02-15'), (3, '2026-03-15')",
+            f"CREATE TABLE {SCHEMA}.colgrant (a integer, b integer, c integer)",
+            f"INSERT INTO {SCHEMA}.colgrant VALUES (1, 2, 3)",
+            f"CREATE TABLE {SCHEMA}.blobs AS SELECT g AS id, repeat('b', 1000000) AS body FROM generate_series(1, 120) g",
             f"CREATE SEQUENCE {SCHEMA}.ticket",
             f"INSERT INTO {SCHEMA}.customers VALUES (1, 'Ada', NULL), (2, 'Grace', 'vip')",
             f"INSERT INTO {SCHEMA}.orders (order_id, line, customer_id, total, meta) VALUES "
@@ -99,6 +106,7 @@ class McpPostgresLiveTest(unittest.TestCase):
             cls.admin.execute(f"CREATE ROLE {ROLE} LOGIN PASSWORD '{ROLE_PASSWORD}'")
             cls.admin.execute(f"GRANT USAGE ON SCHEMA {SCHEMA} TO {ROLE}")
             cls.admin.execute(f"GRANT SELECT ON {SCHEMA}.orders, {SCHEMA}.numbers TO {ROLE}")
+            cls.admin.execute(f"GRANT SELECT (b) ON {SCHEMA}.colgrant TO {ROLE}")
             cls.role_ready = True
         except psycopg.Error:
             cls.role_ready = False
@@ -162,7 +170,10 @@ class McpPostgresLiveTest(unittest.TestCase):
         async def run() -> tuple[Any, Any, Any, Any]:
             async with Client(parameters) as client:
                 connections = (await client.call_tool("list_connections", {})).structured_content["connections"]
-                tables = (await client.call_tool("inspect_schema", {"connection_id": MCP_ID, "schema": SCHEMA})).structured_content
+                listing = await client.call_tool("inspect_schema", {"connection_id": MCP_ID, "schema": SCHEMA})
+                self.assertEqual(json.loads(listing.content[0].text), listing.structured_content)  # one compact text copy
+                self.assertNotIn("\n", listing.content[0].text)
+                tables = listing.structured_content
                 columns = (await client.call_tool("inspect_schema", {"connection_id": MCP_ID, "schema": SCHEMA, "table": "orders"})).structured_content
                 answer = (await client.call_tool("run_query", {
                     "connection_id": MCP_ID,
@@ -270,13 +281,23 @@ class McpPostgresLiveTest(unittest.TestCase):
         if not self.role_ready:
             self.skipTest("The login cannot create roles")
         tables = self.service.inspect_schema(RO_MCP_ID)["schemas"]
-        self.assertEqual([t["name"] for s in tables if s["name"] == SCHEMA for t in s["tables"]], ["numbers", "orders"])
+        self.assertEqual([t["name"] for s in tables if s["name"] == SCHEMA for t in s["tables"]], ["colgrant", "numbers", "orders"])
         self.assertEqual(self.query("SELECT count(*) FROM " + SCHEMA + ".orders", connection=RO_MCP_ID)["rows"], [[3]])
         with self.assertRaises(McpToolError) as caught:
             self.query("SELECT * FROM " + SCHEMA + ".customers", connection=RO_MCP_ID)
         self.assertIn("not allowed", str(caught.exception))
         with self.assertRaises(McpToolError):
             self.service.inspect_schema(RO_MCP_ID, SCHEMA, "customers")
+
+    def test_a_role_with_a_column_grant_sees_only_those_columns(self) -> None:
+        if not self.role_ready:
+            self.skipTest("The login cannot create roles")
+        columns = self.service.inspect_schema(RO_MCP_ID, SCHEMA, "colgrant")["columns"]
+        self.assertEqual([column["name"] for column in columns], ["b"])
+        self.assertEqual(self.query(f"SELECT b FROM {SCHEMA}.colgrant", connection=RO_MCP_ID)["rows"], [[2]])
+        with self.assertRaises(McpToolError):
+            self.query(f"SELECT a FROM {SCHEMA}.colgrant", connection=RO_MCP_ID)
+        self.assertEqual([column["name"] for column in self.service.inspect_schema(MCP_ID, SCHEMA, "colgrant")["columns"]], ["a", "b", "c"])
 
     # -- limits --------------------------------------------------------------------------------------------------------
 
@@ -309,6 +330,14 @@ class McpPostgresLiveTest(unittest.TestCase):
         self.assertIn("10000 characters in total", cell)
         self.assertLess(len(cell), CELL_CHARS + 100)
         self.assertEqual((document["cells_truncated"], document["truncated"]), (1, False))
+
+    def test_large_cells_are_read_in_small_batches_and_cut(self) -> None:
+        # 120 rows of 1 MB: the old fixed batch would have materialized all of them before cutting any cell.
+        result = self.query(f"SELECT id, body FROM {SCHEMA}.blobs ORDER BY id", 1000)
+        self.assertEqual((result["truncated_reason"], result["cells_truncated"]), ("bytes", result["row_count"]))
+        self.assertLess(result["row_count"], 120)
+        self.assertTrue(result["rows"][0][1].endswith("[truncated, 1000000 characters in total]"))
+        self.assert_no_sessions()
 
     def test_values_are_typed(self) -> None:
         result = self.query(f"SELECT order_id, total, placed IS NOT NULL AS has_time, meta, '{{1,2}}'::int[] AS arr, "
@@ -353,6 +382,18 @@ class McpPostgresLiveTest(unittest.TestCase):
         self.assertEqual(tables["big_orders"], "view")
         self.assertIn("Mixed Case", tables)
         self.assertFalse(result["truncated"])
+
+    def test_partitions_are_counted_on_their_parent_and_not_listed(self) -> None:
+        for result in (self.service.inspect_schema(MCP_ID), self.service.inspect_schema(MCP_ID, SCHEMA)):
+            tables = {t["name"]: t for s in result["schemas"] if s["name"] == SCHEMA for t in s["tables"]}
+            self.assertEqual(tables["events"], {"name": "events", "kind": "table", "partitions": 3})
+            self.assertNotIn("partitions", tables["orders"])
+            self.assertFalse([name for name in tables if name.startswith("events_")])
+        # a partition is still reachable by its own name, and the parent can be queried
+        partition = self.service.inspect_schema(MCP_ID, SCHEMA, "events_2")
+        self.assertEqual((partition["kind"], [c["name"] for c in partition["columns"]]), ("table", ["id", "day"]))
+        self.assertEqual(self.service.inspect_schema(MCP_ID, SCHEMA, "events")["kind"], "table")
+        self.assertEqual(self.query(f"SELECT count(*) FROM {SCHEMA}.events")["rows"], [[3]])
 
     def test_a_system_schema_is_listed_only_when_asked_for(self) -> None:
         result = self.service.inspect_schema(MCP_ID, "information_schema")

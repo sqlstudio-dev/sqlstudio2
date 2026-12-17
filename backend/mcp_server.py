@@ -26,15 +26,17 @@ stdout belongs to the MCP protocol; diagnostics go to stderr. Tools: ``list_conn
 ``inspect_schema`` and ``run_query`` (database-enforced read-only, bounded; see README, "MCP server").
 """
 
+import json
 import sys
 from collections import Counter
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 # ``python -I`` leaves the script directory off sys.path, so add it for the ``app`` package.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from mcp.server.mcpserver import MCPServer  # noqa: E402
+from mcp.types import CallToolResult, TextContent  # noqa: E402
 
 from app.database.connection_store import ConnectionStore, default_connections_file  # noqa: E402
 from app.mcp_db.access import load_shared_profiles  # noqa: E402
@@ -59,6 +61,12 @@ def shared_connections(store: ConnectionStore) -> list[dict[str, str]]:
     return rows
 
 
+def tool_result(data: dict[str, Any]) -> CallToolResult:
+    """Structured result plus a compact JSON text copy; the SDK's own text copy is indented and several times larger."""
+    text = json.dumps(data, ensure_ascii=False, separators=(",", ":"), default=str)
+    return CallToolResult(content=[TextContent(type="text", text=text)], structured_content=data)
+
+
 READ_ONLY_NOTE = ("The database enforces read-only access, but a dedicated read-only database role is strongly recommended "
                   "for every shared connection.")
 
@@ -77,18 +85,19 @@ def create_server(store: ConnectionStore, service: McpDatabaseService | None = N
                              "the readable tables and views of every non-system schema (at most 500, with a truncated flag). "
                              "With schema only: that schema's tables. With schema and table: the columns (name, type, nullable, "
                              "default) and primary key.")
-    async def inspect_schema(connection_id: str, schema: str | None = None, table: str | None = None) -> dict[str, Any]:
+    async def inspect_schema(connection_id: str, schema: str | None = None, table: str | None = None) -> Annotated[CallToolResult, dict[str, Any]]:
         """connection_id: the id from list_connections. schema/table: exact names as stored (case-sensitive)."""
-        return await run_cancellable(lambda token: database.inspect_schema(connection_id, schema, table, token))
+        return tool_result(await run_cancellable(lambda token: database.inspect_schema(connection_id, schema, table, token)))
 
     @server.tool(description="Run one read-only SQL statement (SELECT, VALUES or WITH ... SELECT) on a shared connection "
                              "(PostgreSQL only for now). " + READ_ONLY_NOTE + f" Results are bounded: at most {DEFAULT_ROWS} rows by "
                              f"default (max_rows up to {MAX_ROWS}), about 256 KB of data, long text cut at 4096 characters, 30 s per query. "
                              "Returns columns (name, type), rows, row_count and truncated (with truncated_reason 'rows' or 'bytes'); "
-                             "refine the query (WHERE, LIMIT, fewer columns) when truncated. Inspect the schema first.")
-    async def run_query(connection_id: str, sql: str, max_rows: int | None = None) -> dict[str, Any]:
+                             "refine the query (WHERE, LIMIT, fewer columns) when truncated; select left(col, 200) or length(col) instead of huge "
+                             "text, jsonb or bytea values. Inspect the schema first.")
+    async def run_query(connection_id: str, sql: str, max_rows: int | None = None) -> Annotated[CallToolResult, dict[str, Any]]:
         """connection_id: the id from list_connections. sql: a single statement. max_rows: optional row cap."""
-        return await run_cancellable(lambda token: database.run_query(connection_id, sql, max_rows, token))
+        return tool_result(await run_cancellable(lambda token: database.run_query(connection_id, sql, max_rows, token)))
 
     return server
 

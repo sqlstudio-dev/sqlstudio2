@@ -48,11 +48,14 @@ from app.database.connection_store import ConnectionStore
 from app.mcp_db.cancel import CancelToken, run_cancellable
 from app.mcp_db.engine import McpEngine
 from app.mcp_db.errors import UNKNOWN_CONNECTION, McpToolError
-from app.mcp_db.limits import BYTE_BUDGET, CELL_CHARS, MAX_ROWS, QueryLimits
+from app.mcp_db.limits import BYTE_BUDGET, CELL_CHARS, FETCH_BATCH, FETCH_BYTES, FIRST_FETCH, MAX_ROWS, QueryLimits
 from app.mcp_db.postgres import PostgresEngine
-from app.mcp_db.results import collect_rows, resolve_max_rows
+from app.mcp_db.results import collect_rows, next_fetch_size, resolve_max_rows
+from app.mcp_db.access import find_shared_profile
 from app.mcp_db.service import McpDatabaseService
 from app.plugins.loader import PluginRegistry, load_plugins
+
+import mcp_server  # noqa: E402 - the stdio entry point; importing it only defines the server factory
 
 SERVER = Path(__file__).resolve().parents[1] / "mcp_server.py"
 HOST, USER, DATABASE, PASSWORD = "db.internal.example", "app_user", "secretdb", "s3cret-pw-value"
@@ -114,6 +117,10 @@ class FakeEngine(McpEngine):
         self.block_until_cancelled: threading.Event | None = None
         self.connect_error: Exception | None = None
         self.operation_error: Exception | None = None
+        self.gate: threading.Event | None = None
+        self.running = 0
+        self.peak = 0
+        self._count_lock = threading.Lock()
 
     def connect(self, plugin: Any, profile: Any, password: str, limits: QueryLimits) -> FakeConnection:
         self.passwords.append(password)
@@ -130,6 +137,15 @@ class FakeEngine(McpEngine):
             raise RuntimeError("cancelled")
         if self.operation_error:
             raise self.operation_error
+        if self.gate is not None:
+            with self._count_lock:
+                self.running += 1
+                self.peak = max(self.peak, self.running)
+            try:
+                self.gate.wait(10)
+            finally:
+                with self._count_lock:
+                    self.running -= 1
         return {"rows": [[1]], "sql": sql, "max_rows": max_rows}
 
     def translate_error(self, error: BaseException, cancel_reason: str | None, limits: QueryLimits) -> McpToolError:
@@ -218,6 +234,27 @@ class AccessTest(ServiceCase):
         self.assertEqual(service.run_query(MCP_ID, "select 1")["max_rows"], 200)
         self.assertEqual(service.run_query(MCP_ID, "select 1", 10_000)["max_rows"], MAX_ROWS)
         self.assertEqual(service.run_query(MCP_ID, "select 1", 7)["max_rows"], 7)
+
+
+class PluginLoadingTest(ServiceCase):
+    def test_simultaneous_first_calls_load_the_connector_once(self) -> None:
+        store = self.write(profile())
+        service = McpDatabaseService(store, engines={"postgresql": FakeEngine()}, password_source=lambda mcp_id: "")
+        loads: list[int] = []
+
+        def slow_load(only: set[str]) -> PluginRegistry:
+            loads.append(1)
+            time.sleep(0.2)
+            return PluginRegistry([FakePlugin()])
+
+        shared_profile = find_shared_profile(store, MCP_ID)
+        with patch("app.mcp_db.service.load_plugins", slow_load):
+            threads = [threading.Thread(target=service._engine_for, args=(shared_profile,)) for _ in range(8)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(10)
+        self.assertEqual(len(loads), 1)
 
 
 class UnsupportedEngineTest(ServiceCase):
@@ -409,8 +446,8 @@ class ResultLimitsTest(unittest.TestCase):
         fetchmany, calls = self.source([[n] for n in range(100_000)])
         result = collect_rows(fetchmany, 300)
         self.assertEqual((result["row_count"], result["truncated"], result["truncated_reason"]), (300, True, "rows"))
-        self.assertLessEqual(sum(calls), 301)
-        self.assertEqual(calls[-1], 45)  # the last request asks for exactly the one row that proves the cut
+        self.assertEqual(sum(calls), 301)
+        self.assertEqual(calls, [FIRST_FETCH, FETCH_BATCH, 41])  # the last request asks for exactly the one row that proves the cut
 
     def test_a_result_that_fits_is_not_truncated(self) -> None:
         fetchmany, _ = self.source([[1], [2], [3]])
@@ -425,7 +462,34 @@ class ResultLimitsTest(unittest.TestCase):
         self.assertEqual((result["truncated"], result["truncated_reason"]), (True, "bytes"))
         self.assertEqual(result["row_count"], 4)
         self.assertLessEqual(len(json.dumps(result["rows"]).encode()), BYTE_BUDGET)
-        self.assertEqual(len(calls), 1)  # one batch was read ahead; the other 46 rows stay on the server
+        self.assertEqual(calls, [FIRST_FETCH, 1])  # the room left for one more row, plus the row that proves the cut
+        self.assertEqual(sum(calls), 5)  # the other 45 rows stay on the server
+
+    def test_fetch_sizes_shrink_after_large_rows_and_bound_memory(self) -> None:
+        large = 100_000  # bytes per row as received; the cell is shown as a few dozen bytes
+        fetchmany, calls = self.source([[b"\x00" * large] for _ in range(60)])
+        result = collect_rows(fetchmany, 50)
+        self.assertEqual((result["row_count"], result["truncated_reason"]), (50, "rows"))
+        self.assertEqual(calls[0], FIRST_FETCH)
+        self.assertEqual(set(calls[1:-1]), {FETCH_BYTES // large})  # 2 rows, not 256; the last ask is the one proving the cut
+        self.assertLessEqual(max(calls[1:]) * large, FETCH_BYTES)
+
+    def test_a_row_larger_than_the_fetch_budget_is_fetched_alone(self) -> None:
+        fetchmany, calls = self.source([["z" * 3_000_000] for _ in range(10)])
+        result = collect_rows(fetchmany, 8)
+        self.assertEqual((result["row_count"], result["cells_truncated"]), (8, 8))
+        self.assertEqual(set(calls[1:]), {1})
+
+    def test_next_fetch_size_follows_row_size_and_remaining_budget(self) -> None:
+        wanted = 1000
+        sizes = [next_fetch_size(wanted, BYTE_BUDGET, 100, received) for received in (100, 1000, 10_000, 100_000, 1_000_000, 10_000_000)]
+        self.assertEqual(sizes[0], FETCH_BATCH)
+        self.assertEqual(sizes, sorted(sizes, reverse=True))
+        self.assertEqual(sizes[-1], 1)
+        self.assertEqual(next_fetch_size(wanted, 0, 500, 500), 1)  # budget used up: only the row that proves the cut
+        self.assertEqual(next_fetch_size(wanted, 1000, 500, 500), 3)
+        self.assertEqual(next_fetch_size(7, BYTE_BUDGET, 10, 10), 7)  # never more than the rows still wanted
+        self.assertEqual(next_fetch_size(wanted, BYTE_BUDGET, 0, 0), FETCH_BATCH)
 
     def test_long_text_is_cut_with_a_marker_and_counted(self) -> None:
         result = collect_rows(self.source([["y" * (CELL_CHARS + 500), "short"]])[0], 10)
@@ -458,6 +522,62 @@ class CancellationTest(ServiceCase):
         self.assertEqual(str(caught.exception), "fake error (timeout)")
         self.assertEqual(plugin.cancel_calls, 1)
         self.assertEqual((engine.finished, [c.closed for c in plugin.closed]), (1, [True]))
+
+    def test_parallel_calls_share_a_few_database_slots(self) -> None:
+        engine = FakeEngine()
+        engine.gate = threading.Event()
+        service = self.service(self.write(profile()), engine, limits=QueryLimits(30, 20))
+        service._slots = threading.BoundedSemaphore(2)
+        results: list[dict[str, Any]] = []
+        threads = [threading.Thread(target=lambda: results.append(service.run_query(MCP_ID, "select 1"))) for _ in range(6)]
+        for thread in threads:
+            thread.start()
+        deadline = time.monotonic() + 5
+        while engine.running < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        time.sleep(0.2)  # the other four had time to start; none may have got in
+        self.assertEqual((engine.running, engine.peak), (2, 2))
+        engine.gate.set()
+        for thread in threads:
+            thread.join(10)
+        self.assertEqual((len(results), engine.peak, engine.finished), (6, 2, 6))
+
+    def test_a_call_that_finds_no_free_slot_gives_up_with_a_clear_error(self) -> None:
+        engine = FakeEngine()
+        engine.gate = threading.Event()
+        service = self.service(self.write(profile()), engine, limits=QueryLimits(30, 0.5), )
+        service._slots = threading.BoundedSemaphore(1)
+        holder = threading.Thread(target=lambda: service.run_query(MCP_ID, "select 1"))
+        holder.start()
+        while engine.running < 1:
+            time.sleep(0.01)
+        started = time.monotonic()
+        with self.assertRaisesRegex(McpToolError, "Too many database calls"):
+            service.run_query(MCP_ID, "select 2")
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(engine.passwords.__len__(), 1)  # the refused call never connected
+        engine.gate.set()
+        holder.join(10)
+        self.assertEqual(service.run_query(MCP_ID, "select 3")["sql"], "select 3")  # the slot is free again
+
+    def test_a_call_cancelled_while_it_waits_for_a_slot_leaves_at_once(self) -> None:
+        engine = FakeEngine()
+        engine.gate = threading.Event()
+        service = self.service(self.write(profile()), engine, limits=QueryLimits(30, 20))
+        service._slots = threading.BoundedSemaphore(1)
+        holder = threading.Thread(target=lambda: service.run_query(MCP_ID, "select 1"))
+        holder.start()
+        while engine.running < 1:
+            time.sleep(0.01)
+        token = CancelToken()
+        threading.Timer(0.2, token.request, args=("client",)).start()
+        started = time.monotonic()
+        with self.assertRaisesRegex(McpToolError, "cancelled"):
+            service.run_query(MCP_ID, "select 2", None, token)
+        self.assertLess(time.monotonic() - started, 3)
+        engine.gate.set()
+        holder.join(10)
+        self.assertEqual(len(engine.passwords), 1)
 
     def test_a_finished_call_leaves_no_watchdog_behind(self) -> None:
         service = self.service(self.write(profile()), limits=QueryLimits(30, 0.2))
@@ -533,6 +653,17 @@ class CancellationTest(ServiceCase):
 EXPECTED_TOOLS = {"list_connections", "inspect_schema", "run_query"}
 
 
+class ToolResultTest(unittest.TestCase):
+    def test_the_text_copy_is_compact_json_next_to_the_structured_result(self) -> None:
+        data = {"columns": [{"name": "n", "type": "int4"}], "rows": [[1, "é"], [2, None]], "row_count": 2, "truncated": False}
+        result = mcp_server.tool_result(data)
+        text = result.content[0].text
+        self.assertEqual(text, '{"columns":[{"name":"n","type":"int4"}],"rows":[[1,"é"],[2,null]],"row_count":2,"truncated":false}')
+        self.assertEqual(json.loads(text), data)
+        self.assertEqual(result.structured_content, data)
+        self.assertFalse(result.is_error)
+
+
 class McpToolSchemaTest(StoreCase):
     def call(self, connections: list[dict[str, object]], tool: str | None = None, arguments: dict[str, Any] | None = None) -> Any:
         self.write(*connections)
@@ -559,6 +690,8 @@ class McpToolSchemaTest(StoreCase):
         self.assertEqual(schema("run_query")["properties"]["sql"]["type"], "string")
         self.assertIn({"type": "integer"}, schema("run_query")["properties"]["max_rows"]["anyOf"])
         self.assertEqual(schema("list_connections")["properties"], {})
+        for name in ("inspect_schema", "run_query"):  # the compact text copy keeps the structured output schema
+            self.assertEqual(tools[name].output_schema["type"], "object")
 
     def test_the_query_tool_documents_read_only_limits_and_the_recommended_role(self) -> None:
         tools = {tool.name: tool for tool in self.call([])}

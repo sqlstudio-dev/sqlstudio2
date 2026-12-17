@@ -53,10 +53,13 @@ MESSAGE_CHARS = 200
 _READABLE = "(has_table_privilege(c.oid, 'SELECT') OR has_any_column_privilege(c.oid, 'SELECT'))"
 _KINDS = "c.relkind = ANY(%s::\"char\"[])"
 
+# Partitions are left out of the listing (a time-series table can have thousands) and counted on their parent instead; they
+# stay reachable by schema and table name.
 TABLES_SQL = f"""
-SELECT n.nspname, c.relname, c.relkind
+SELECT n.nspname, c.relname, c.relkind,
+       CASE WHEN c.relkind = 'p' THEN (SELECT count(*) FROM pg_inherits i WHERE i.inhparent = c.oid) END
 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-WHERE {_KINDS} AND {_READABLE}
+WHERE {_KINDS} AND {_READABLE} AND NOT c.relispartition
   AND (n.nspname = %s OR (%s::text IS NULL AND n.nspname <> ALL(%s) AND n.nspname NOT LIKE 'pg\\_temp\\_%%'
                           AND n.nspname NOT LIKE 'pg\\_toast\\_temp\\_%%'))
 ORDER BY n.nspname, c.relname
@@ -70,6 +73,7 @@ JOIN pg_class c ON c.oid = a.attrelid
 JOIN pg_namespace n ON n.oid = c.relnamespace
 LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
 WHERE n.nspname = %s AND c.relname = %s AND {_KINDS} AND {_READABLE}
+  AND (has_table_privilege(c.oid, 'SELECT') OR has_column_privilege(c.oid, a.attnum, 'SELECT'))
   AND a.attnum > 0 AND NOT a.attisdropped
 ORDER BY a.attnum
 LIMIT %s
@@ -128,9 +132,12 @@ class PostgresEngine(McpEngine):
         cursor.execute(TABLES_SQL, (list(RELATION_KINDS), schema, schema, list(SYSTEM_SCHEMAS), SCHEMA_OBJECTS + 1))
         rows = cursor.fetchall()
         truncated = len(rows) > SCHEMA_OBJECTS
-        schemas: dict[str, list[dict[str, str]]] = {}
-        for schema_name, name, kind in rows[:SCHEMA_OBJECTS]:
-            schemas.setdefault(schema_name, []).append({"name": name, "kind": RELATION_KINDS[kind]})
+        schemas: dict[str, list[dict[str, Any]]] = {}
+        for schema_name, name, kind, partitions in rows[:SCHEMA_OBJECTS]:
+            entry: dict[str, Any] = {"name": name, "kind": RELATION_KINDS[kind]}
+            if kind == "p":
+                entry["partitions"] = partitions
+            schemas.setdefault(schema_name, []).append(entry)
         return {"schemas": [{"name": name, "tables": tables} for name, tables in schemas.items()],
                 "object_count": min(len(rows), SCHEMA_OBJECTS), "truncated": truncated}
 

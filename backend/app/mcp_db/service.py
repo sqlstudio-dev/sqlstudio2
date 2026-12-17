@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import sys
 import threading
+import time
 from collections.abc import Callable, Mapping
 from functools import partial
 from typing import Any
@@ -36,11 +37,13 @@ from app.mcp_db.access import find_shared_profile
 from app.mcp_db.cancel import CancelToken
 from app.mcp_db.engine import McpEngine, UnsupportedEngineError
 from app.mcp_db.errors import McpToolError
-from app.mcp_db.limits import MAX_SQL_CHARS, QueryLimits
+from app.mcp_db.limits import MAX_CONCURRENT_CALLS, MAX_SQL_CHARS, QueryLimits
 from app.mcp_db.postgres import PostgresEngine
 from app.mcp_db.results import resolve_max_rows
 from app.plugins.base import ConnectorPlugin
 from app.plugins.loader import PluginRegistry, load_plugins
+
+SLOT_POLL_SECONDS = 0.1
 
 
 def default_engines() -> dict[str, McpEngine]:
@@ -50,12 +53,16 @@ def default_engines() -> dict[str, McpEngine]:
 
 class McpDatabaseService:
     def __init__(self, store: ConnectionStore, *, limits: QueryLimits | None = None, engines: Mapping[str, McpEngine] | None = None,
-                 plugins: PluginRegistry | None = None, password_source: Callable[[str], str] = resolve_password) -> None:
+                 plugins: PluginRegistry | None = None, password_source: Callable[[str], str] = resolve_password,
+                 max_concurrent_calls: int = MAX_CONCURRENT_CALLS) -> None:
         self._store = store
         self.limits = limits or QueryLimits()
         self._engines = dict(engines if engines is not None else default_engines())
         self._plugins = plugins
         self._loaded: dict[str, PluginRegistry] = {}
+        self._load_lock = threading.Lock()
+        # Held by a worker thread from connect to close, so a cancelled call whose thread still unwinds keeps its slot.
+        self._slots = threading.BoundedSemaphore(max_concurrent_calls)
         self._password_source = password_source
 
     def inspect_schema(self, connection_id: str, schema: str | None = None, table: str | None = None,
@@ -95,6 +102,23 @@ class McpDatabaseService:
         engine, plugin = self._engine_for(profile)
         token = token or CancelToken()
         password = self._password_source(profile.mcpId)
+        self._acquire_slot(token)
+        try:
+            return self._run_on_connection(tool, profile, engine, plugin, password, token, operation)
+        finally:
+            self._slots.release()
+
+    def _acquire_slot(self, token: CancelToken) -> None:
+        """Wait for a free database slot, at most one watchdog period: a burst of parallel calls queues instead of opening a
+        session each. A call cancelled while it waits gives up at once."""
+        deadline = time.monotonic() + self.limits.watchdog_seconds
+        while not self._slots.acquire(timeout=SLOT_POLL_SECONDS):
+            token.raise_if_cancelled()
+            if time.monotonic() >= deadline:
+                raise McpToolError("Too many database calls are running at once. Wait for them to finish and try again.")
+
+    def _run_on_connection(self, tool: str, profile: ConnectionProfile, engine: McpEngine, plugin: ConnectorPlugin, password: str,
+                           token: CancelToken, operation: Callable[[McpEngine, ConnectorPlugin, Any], dict[str, Any]]) -> dict[str, Any]:
         watchdog = threading.Timer(self.limits.watchdog_seconds, token.request, args=("timeout",))
         watchdog.daemon = True
         connection: Any = None
@@ -120,9 +144,13 @@ class McpDatabaseService:
         engine = next((e for e in self._engines.values() if profile.type.lower() in e.connection_types), None)
         if engine is None:
             raise UnsupportedEngineError(profile.type)
-        registry = self._plugins or self._loaded.get(engine.engine_id)
+        registry = self._plugins
         if registry is None:
-            registry = self._loaded[engine.engine_id] = load_plugins(only={engine.plugin_file})
+            # Worker threads arrive together; loading runs the connector module, so it must happen once.
+            with self._load_lock:
+                registry = self._loaded.get(engine.engine_id)
+                if registry is None:
+                    registry = self._loaded[engine.engine_id] = load_plugins(only={engine.plugin_file})
         plugin = registry.for_type(profile.type)
         if plugin is None:
             raise UnsupportedEngineError(profile.type)
