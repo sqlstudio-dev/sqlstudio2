@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useState } from 'react';
-import { Cpu, Play } from 'lucide-react';
+import { Gauge, RefreshCw } from 'lucide-react';
 import { sqlApi } from '../../api/sqlApi';
 import mysqlLogo from '../../assets/watermarks/mysql.png';
 
@@ -54,28 +54,50 @@ export function ServerMonitor({ session, dashboard, name, history }: { session: 
   }), [session, dashboard, attempt, archive, key]);
   const current = frames.at(-1);
   const uptime = current ? number(current, 'Uptime') : null;
-  const rows = (labels: string[]) => labels.map(k =>
-    <Fragment key={k}><dt>{k}</dt><dd>{current?.values.get(k) ?? current?.restrictions.get(k) ?? 'Unavailable'}</dd></Fragment>);
-  const details = (labels: string[]) => <dl className="administration-details">{rows(labels)}</dl>;
+  const value = (label: string) => current?.values.get(label) ?? current?.restrictions.get(label) ?? 'Unavailable';
+  const card = (title: string, labels: string[]) => <section className="admin-card">
+    <h2>{title}</h2><dl className="administration-details">{labels.map(label => {
+      const reading = value(label);
+      const state = String(reading).toUpperCase();
+      const tone = ['ON', 'ACTIVE'].includes(state) ? 'on' : ['OFF', 'DISABLED'].includes(state) ? 'off'
+        : state === 'NOT INSTALLED' ? 'missing' : undefined;
+      return <Fragment key={label}><dt>{label}</dt><dd>{tone
+        ? <span className="admin-badge" data-tone={tone}>{reading}</span> : reading}</dd></Fragment>;
+    })}{title === 'General' && <>
+      <dt>Connection name</dt><dd>{name || value('Hostname')}</dd>
+      <dt>Running since</dt><dd>{current && uptime !== null ? new Date(current.time - uptime * 1000).toLocaleString() : 'Unavailable'}</dd>
+    </>}</dl>
+  </section>;
   return <>
-    <header className="admin-heading"><h1>{dashboard ? 'Dashboard' : <>Server Status <img className="server-status-logo" src={mysqlLogo} alt="" /></>}</h1>
-      <button disabled={busy} onClick={() => retry(n => n + 1)}>Refresh</button></header>
+    <header className="admin-heading">
+      <h1>{dashboard ? <><Gauge /> Dashboard</> : <><img className="server-status-logo" src={mysqlLogo} alt="" /> Server Status</>}</h1>
+      {!dashboard && current && <>
+        <span className="admin-badge" data-tone={error ? 'off' : 'on'}>{error ? 'Refresh failed' : 'Running'}</span>
+        <div className="admin-summary">
+          <div><small>Host:Port</small>{value('Hostname')}:{value('Port')}</div>
+          <div><small>Version</small>{value('Edition')} ({value('Server version')})</div>
+          <div><small>Uptime</small>{uptime === null ? value('Uptime') :
+            Math.floor(uptime / 86400) + 'd ' + Math.floor(uptime / 3600 % 24) + 'h ' + Math.floor(uptime / 60 % 60) + 'm ' + uptime % 60 + 's'}</div>
+        </div>
+      </>}
+      <button aria-label="Refresh" title="Refresh" disabled={busy} onClick={() => retry(n => n + 1)}><RefreshCw size={17} /></button>
+    </header>
     {error && <p role="alert">{error}</p>}
     {current ? <>
       <p className="sample-time">Sampled {new Date(current.time).toLocaleTimeString()} · Every 2 seconds</p>
-      {dashboard ? <PerformanceDashboard frames={frames} />
-        : <div className="admin-server"><section><dl className="administration-details">
-          <dt>Connection name</dt><dd>{name || current.values.get('Hostname') || 'Unavailable'}</dd>
-          {rows(['Hostname', 'Port', 'Socket', 'Server version', 'Edition', 'Compiled for', 'Architecture', 'Configuration files'])}
-          <dt>Running since</dt><dd>{uptime !== null ? new Date(current.time - uptime * 1000).toLocaleString() : 'Unavailable'}</dd>
-          <dt>Uptime</dt><dd>{uptime !== null ? uptime.toLocaleString() + ' seconds' : 'Unavailable'}</dd>
-        </dl><h2>Available Server Features</h2>{details(['Performance Schema', 'Thread pool', 'TLS protocols', 'Audit log', 'Firewall', 'Windows authentication',
-          'Password validation plugin', 'Semisynchronous source plugin', 'Memcached plugin', 'Binary logging', 'Event scheduler'])}
-        <h2>Server Directories</h2>{details(['Base directory', 'Data directory', 'Plugins directory', 'Temporary directory'])}</section>
-        <section className="server-telemetry"><div><Play size={22} /> Server status<strong>{error ? 'Refresh failed' : 'Running'}</strong></div>
-          <div><Cpu size={22} /> CPU<strong>Unavailable</strong></div>
+      {dashboard ? <PerformanceDashboard frames={frames} /> : <>
+        <div className="admin-server">
+          {card('General', ['Hostname', 'Server ID', 'Server UUID', 'Bind address', 'Socket', 'Port', 'Compiled for', 'Architecture', 'Configuration files'])}
+          {card('Status', ['Read-only', 'Super read-only', 'Offline mode', 'Doublewrite buffer', 'Binary logging', 'Event scheduler', 'Connected threads', 'Connection limit'])}
+          {card('Directories and Logs', ['Base directory', 'Data directory', 'Plugins directory', 'Temporary directory', 'Error log', 'General log', 'Slow query log'])}
+          {card('Server Features', ['Performance Schema', 'Thread pool', 'Audit log', 'Firewall', 'Windows authentication', 'Password validation plugin', 'Semisynchronous source plugin', 'Memcached plugin'])}
+          {card('TLS and Certificates', ['TLS protocols', 'SSL CA', 'SSL certificate', 'SSL cipher'])}
+        </div>
+        <section className="server-telemetry" aria-label="Server telemetry">
           {[connections, incoming, outgoing, percent('Key efficiency', 'Key reads', 'Key read requests', 'free'), selects, buffer, reads, writes].map(s =>
-            <Chart key={s.label} series={s} frames={frames} />)}</section></div>}
+            <Chart key={s.label} series={s} frames={frames} />)}
+        </section>
+      </>}
     </> : busy && <p role="status">Reading server status…</p>}
   </>;
 }

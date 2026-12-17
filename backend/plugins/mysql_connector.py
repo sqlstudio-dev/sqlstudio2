@@ -141,6 +141,19 @@ def literal(value: str) -> str:
 
 
 INSPECTION_PAGES = {
+    "statement-histogram": (
+        ("Bucket end (ps)", "Statements"),
+        "SELECT BUCKET_TIMER_HIGH, COUNT_BUCKET FROM performance_schema.events_statements_histogram_global "
+        "ORDER BY BUCKET_NUMBER LIMIT 501",
+        "Global statement times. Percentiles show the upper bound of the matching server bucket.",
+    ),
+    "thread-memory": (
+        ("Thread ID", "Current count", "Current bytes", "Total allocated bytes"),
+        "SELECT THREAD_ID, SUM(CURRENT_COUNT_USED), SUM(CURRENT_NUMBER_OF_BYTES_USED), "
+        "SUM(SUM_NUMBER_OF_BYTES_ALLOC) FROM performance_schema.memory_summary_by_thread_by_event_name "
+        "GROUP BY THREAD_ID ORDER BY SUM(CURRENT_NUMBER_OF_BYTES_USED) DESC LIMIT 201",
+        "Instrumented allocations by thread, ranked by current memory usage.",
+    ),
     "io-waits": (
         ("I/O event", "Operations", "Total wait (ms)", "Average wait (ms)"),
         "SELECT EVENT_NAME, COUNT_STAR, ROUND(SUM_TIMER_WAIT / 1e9, 2), ROUND(AVG_TIMER_WAIT / 1e9, 2) "
@@ -201,7 +214,8 @@ class MySqlAdministration:
         AdministrationPage("options-file", "Options File", "Instance", "table"),
         AdministrationPage("dashboard", "Dashboard", "Performance", "dashboard"),
         AdministrationPage("performance-reports", "Performance Reports", "Performance", "table",
-                           (("performance-reports", "Statement latency"), ("io-waits", "I/O waits"), ("table-io", "Table I/O"))),
+                           (("performance-reports", "Statement latency"), ("statement-histogram", "Statement Histogram"),
+                            ("thread-memory", "Memory"), ("io-waits", "I/O waits"), ("table-io", "Table I/O"))),
         AdministrationPage("performance-schema", "Performance Schema Setup", "Performance", "instrumentation"),
     )
 
@@ -254,6 +268,7 @@ class MySqlAdministration:
                                        "Grants and role assignments for the authenticated account.", len(rows) > 500)
         if page_id in INSPECTION_PAGES:
             columns, query, scope = INSPECTION_PAGES[page_id]
+            limit = 500 if page_id == "statement-histogram" else 200
             with connection.cursor() as cursor:
                 try:
                     if page_id in {"general-log", "slow-log"}:
@@ -261,18 +276,18 @@ class MySqlAdministration:
                         output, general, slow = cursor.fetchone()
                         if "TABLE" not in str(_text(output)).split(",") or not (general if page_id == "general-log" else slow):
                             scope += " MySQL is not currently writing new entries to this log table."
-                    if page_id in {"performance-reports", "io-waits", "table-io"}:
+                    if page_id in {"performance-reports", "io-waits", "table-io", "statement-histogram", "thread-memory"}:
                         cursor.execute("SELECT @@performance_schema")
                         if not cursor.fetchone()[0]:
                             return AdministrationTable(columns, [], "Performance Schema is disabled on this server.", False)
                     cursor.execute(query)
-                    rows = cursor.fetchmany(201)
+                    rows = cursor.fetchmany(limit + 1)
                 except pymysql.Error as error:
                     if error.args[0] not in {1054, 1109, 1146}:
                         raise
                     return AdministrationTable(columns, [], "This MySQL version does not expose this information through SQL.", False)
-            return AdministrationTable(columns, [[None if v is None else str(_text(v)) for v in row] for row in rows[:200]],
-                                       scope, len(rows) > 200)
+            return AdministrationTable(columns, [[None if v is None else str(_text(v)) for v in row] for row in rows[:limit]],
+                                       scope, len(rows) > limit)
         if page_id == "data-import":
             with connection.cursor() as cursor:
                 cursor.execute("SHOW DATABASES")
@@ -337,6 +352,13 @@ class MySqlAdministration:
             ("innodb_os_log_written", "Redo log bytes", "bytes"),
             ("key_reads", "Key reads", "reads"), ("key_read_requests", "Key read requests", "requests"),
         )
+        if page_id == "server-status":
+            variables += (
+                ("server_id", "Server ID", ""), ("server_uuid", "Server UUID", ""), ("bind_address", "Bind address", ""),
+                ("read_only", "Read-only", ""), ("super_read_only", "Super read-only", ""), ("offline_mode", "Offline mode", ""),
+                ("log_error", "Error log", ""), ("general_log", "General log", ""), ("slow_query_log", "Slow query log", ""),
+                ("ssl_ca", "SSL CA", ""), ("ssl_cert", "SSL certificate", ""), ("ssl_cipher", "SSL cipher", ""),
+            )
         if page_id == "dashboard":
             counters += (
                 ("com_create_table", "Create table", "statements"), ("com_alter_table", "Alter table", "statements"),
