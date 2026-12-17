@@ -72,13 +72,14 @@ class ConnectionCreateRequest(BaseModel):
 class McpExpectedEndpoint(BaseModel):
     """The endpoint the user saw when opening the sharing dialog; a grant is refused if it changed since."""
 
+    # Compared for equality only, so no length or count limits: imported profiles may exceed the create limits.
     model_config = ConfigDict(extra="forbid")
-    host: str = Field(max_length=255)
+    host: str
     port: int = Field(ge=0, le=65535)
-    username: str = Field(default="", max_length=128)
-    database: str = Field(default="", max_length=4096)
+    username: str = ""
+    database: str = ""
     tls: VerifiedTLSRequest | None = None
-    parameters: dict[str, str] = Field(default_factory=dict, max_length=32)
+    parameters: dict[str, str] = Field(default_factory=dict)
 
 
 class McpAccessRequest(BaseModel):

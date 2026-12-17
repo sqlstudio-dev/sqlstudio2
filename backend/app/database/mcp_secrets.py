@@ -31,7 +31,7 @@ import logging
 
 import keyring
 from keyring.backends import chainer, fail, null
-from keyring.errors import KeyringError
+from keyring.errors import KeyringError, PasswordDeleteError
 
 KEYCHAIN_SERVICE = "SQLStudio2"
 
@@ -71,8 +71,14 @@ def delete_password(mcp_id: str) -> None:
     if not mcp_id:
         return
     try:
-        if keyring.get_password(KEYCHAIN_SERVICE, mcp_id) is None:
-            return  # password-less grant: nothing to delete
         keyring.delete_password(KEYCHAIN_SERVICE, mcp_id)
+    except PasswordDeleteError as error:
+        # Missing entry (password-less grant) or a refused delete: only now read to tell them apart.
+        try:
+            missing = keyring.get_password(KEYCHAIN_SERVICE, mcp_id) is None
+        except Exception:  # noqa: BLE001 - a failing read is itself a failed cleanup
+            missing = False
+        if not missing:
+            logger.warning("Could not delete the keychain entry of an MCP grant (%s).", type(error).__name__)
     except Exception as error:  # noqa: BLE001 - backends raise arbitrary errors; the caller must not fail on cleanup
         logger.warning("Could not delete the keychain entry of an MCP grant (%s).", type(error).__name__)

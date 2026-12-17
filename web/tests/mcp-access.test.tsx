@@ -63,6 +63,7 @@ describe('AI agent access dialog', () => {
   });
 
   it('omits an empty password, revokes with only the access level and shows backend errors', async () => {
+    vi.spyOn(sqlApi, 'mcpClientConfig').mockResolvedValue({ mcpServers: {} });
     const setMcpAccess = renderDialog({ ...profile, mcpAccess: 'read', mcpLabel: 'Analytics', mcpId: 'a'.repeat(16) },
       vi.fn().mockRejectedValueOnce(new Error('No usable system keychain was found.')).mockResolvedValue(profile));
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
@@ -79,6 +80,7 @@ describe('AI agent access dialog', () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
     renderDialog({ ...profile, mcpAccess: 'read', mcpLabel: 'x', mcpId: 'a'.repeat(16) });
+    await waitFor(() => expect((screen.getByRole('button', { name: 'Copy client configuration' }) as HTMLButtonElement).disabled).toBe(false));
     fireEvent.click(screen.getByRole('button', { name: 'Copy client configuration' }));
     await waitFor(() => expect(writeText).toHaveBeenCalledWith(JSON.stringify(config, null, 2)));
   });
@@ -89,12 +91,51 @@ describe('AI agent access dialog', () => {
     const exec = vi.fn().mockReturnValue(true);
     Object.defineProperty(document, 'execCommand', { value: exec, configurable: true });
     renderDialog({ ...profile, mcpAccess: 'read', mcpLabel: 'x', mcpId: 'a'.repeat(16) });
+    await waitFor(() => expect((screen.getByRole('button', { name: 'Copy client configuration' }) as HTMLButtonElement).disabled).toBe(false));
     fireEvent.click(screen.getByRole('button', { name: 'Copy client configuration' }));
     await waitFor(() => expect(exec).toHaveBeenCalledWith('copy'));
     expect((await screen.findByRole('status')).textContent).toContain('copied');
     exec.mockReturnValue(false);
     fireEvent.click(screen.getByRole('button', { name: 'Copy client configuration' }));
     expect((await screen.findByRole('alert')).textContent).toContain('Clipboard access is unavailable');
+  });
+
+  it('copies synchronously from the configuration loaded when the dialog opened', async () => {
+    const load = vi.spyOn(sqlApi, 'mcpClientConfig').mockResolvedValue({ mcpServers: {} });
+    Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true });
+    const exec = vi.fn().mockReturnValue(true);
+    Object.defineProperty(document, 'execCommand', { value: exec, configurable: true });
+    renderDialog({ ...profile, mcpAccess: 'read', mcpLabel: 'x', mcpId: 'a'.repeat(16) });
+    await waitFor(() => expect((screen.getByRole('button', { name: 'Copy client configuration' }) as HTMLButtonElement).disabled).toBe(false));
+    load.mockClear();
+    fireEvent.click(screen.getByRole('button', { name: 'Copy client configuration' }));
+    expect(exec).toHaveBeenCalledWith('copy'); // no await between the click and the copy command
+    expect(load).not.toHaveBeenCalled();
+  });
+
+  it('does not load the configuration for an unshared connection', () => {
+    const load = vi.spyOn(sqlApi, 'mcpClientConfig').mockResolvedValue({ mcpServers: {} });
+    load.mockClear();
+    renderDialog(profile);
+    expect(load).not.toHaveBeenCalled();
+  });
+
+  it('shows the endpoint and keeps sending the endpoint it opened with after a 409 and a refresh', async () => {
+    const setMcpAccess = vi.fn().mockRejectedValue(new Error('The connection changed; reopen the dialog.'));
+    const value = (connection: ConnectionProfile) => ({
+      state: { ...initialConnectionsState, status: 'ready', connections: [connection] }, setMcpAccess }) as unknown as ConnectionsContextValue;
+    const tree = (connection: ConnectionProfile) => <ConnectionsContext.Provider value={value(connection)}>
+      <McpAccessDialog connectionId="c1" onClose={vi.fn()} /></ConnectionsContext.Provider>;
+    const { rerender } = render(tree(profile));
+    expect(screen.getByLabelText('Shared endpoint').textContent).toContain('db.internal:5432 as app (database main)');
+    fireEvent.click(screen.getByRole('radio', { name: 'Read only' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    expect((await screen.findByRole('alert')).textContent).toContain('reopen the dialog');
+    rerender(tree({ ...profile, host: 'primary.internal' })); // the refresh after the 409 delivers the changed profile
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(setMcpAccess).toHaveBeenCalledTimes(2));
+    expect(setMcpAccess).toHaveBeenLastCalledWith('c1', { access: 'read', label: '', expected });
+    expect(screen.getByLabelText('Shared endpoint').textContent).toContain('db.internal:5432');
   });
 
   it('refreshes the connection after a failed grant so the badge matches the backend', async () => {

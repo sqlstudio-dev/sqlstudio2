@@ -128,7 +128,9 @@ def create_connections_router(store: ConnectionStore, plugins: PluginRegistry) -
                     try:
                         mcp_secrets.store_password(mcp_id, request.password)
                     except mcp_secrets.KeychainUnavailableError as error:
-                        raise HTTPException(status_code=503, detail=f"{error} The connection was not shared.") from error
+                        outcome = ("The previous grant is unchanged." if previous.mcpAccess != "none"
+                                   else "The connection was not shared.")
+                        raise HTTPException(status_code=503, detail=f"{error} {outcome}") from error
             try:
                 profile = store.set_mcp_access(connection_id, request.access, request.label, mcp_id)
             except BaseException:

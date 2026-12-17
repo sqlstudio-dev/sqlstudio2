@@ -22,9 +22,10 @@
  * 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
-import { useRef, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { sqlApi } from '../../api/sqlApi';
 import { useConnections } from '../../hooks/useConnections';
+import { connectionEndpoint, isFileEngine } from '../../models/connectionFields';
 import type { McpAccess } from '../../models/sql';
 import { copyText } from '../../editor/clipboard';
 import { Modal } from '../ui/Modal';
@@ -43,7 +44,22 @@ export function McpAccessDialog({ connectionId, onClose }: McpAccessDialogProps)
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
-  if (!connection) return null;
+  // The endpoint the user saw when the dialog opened: kept for the dialog's lifetime (not read from live state),
+  // so a grant after the connection changed keeps failing with 409 until the dialog is reopened.
+  const [expected] = useState(() => connection ? {
+    host: connection.host, port: connection.port, username: connection.username, database: connection.database,
+    tls: connection.tls ?? null, parameters: connection.parameters ?? {} } : null);
+  // The client configuration holds no secrets; it is loaded ahead of the click so copying needs no await
+  // (WebKit's copy command requires the user gesture to still be active).
+  const [clientConfig, setClientConfig] = useState<string | null>(null);
+  useEffect(() => {
+    if (!shared) { setClientConfig(null); return; }
+    let current = true;
+    sqlApi.mcpClientConfig().then((config) => { if (current) setClientConfig(JSON.stringify(config, null, 2)); },
+      (cause: unknown) => { if (current) setError(cause instanceof Error ? cause.message : 'Could not load the client configuration.'); });
+    return () => { current = false; };
+  }, [shared]);
+  if (!connection || !expected) return null;
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
@@ -51,28 +67,28 @@ export function McpAccessDialog({ connectionId, onClose }: McpAccessDialogProps)
     setSaving(true); setError(null); setMessage(null);
     const password = passwordInput.current?.value ?? '';
     try {
-      const expected = { host: connection.host, port: connection.port, username: connection.username, database: connection.database,
-        tls: connection.tls ?? null, parameters: connection.parameters ?? {} };
       await setMcpAccess(connection.id, access === 'read'
         ? { access, label: label.trim(), expected, ...(password ? { password } : {}) } : { access });
       setMessage(access === 'read' ? 'Shared with AI agents.' : 'Sharing is off.');
     } catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not change sharing.'); }
     finally { if (passwordInput.current) passwordInput.current.value = ''; setSaving(false); }
   };
-  const copyConfiguration = async () => {
+  const copyConfiguration = () => {
+    if (clientConfig === null) return;
     setError(null); setMessage(null);
-    try {
-      const text = JSON.stringify(await sqlApi.mcpClientConfig(), null, 2);
-      if (await copyText(text)) setMessage('Client configuration copied to the clipboard.');
+    void copyText(clientConfig).then((copied) => {
+      if (copied) setMessage('Client configuration copied to the clipboard.');
       else setError('Clipboard access is unavailable.');
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'Could not load the client configuration.');
-    }
+    });
   };
 
   return <Modal title="AI agent access (MCP)" onClose={onClose}
     description="Let external AI agents use this connection through the local MCP server. The connection name, host and port are never shown to agents.">
     <form className="dialog-form" onSubmit={submit}>
+      <p className="form-note" aria-label="Shared endpoint">
+        {connection.name}: {connectionEndpoint({ type: connection.type, ...expected })}{expected.username ? ` as ${expected.username}` : ''}
+        {isFileEngine(connection.type) || !expected.database ? '' : ` (database ${expected.database})`}
+      </p>
       <fieldset className="mcp-access-options">
         <legend>Access</legend>
         <label className="connection-tls-toggle"><input type="radio" name="mcp-access" checked={access === 'none'} onChange={() => setAccess('none')} />Off</label>
@@ -90,7 +106,7 @@ export function McpAccessDialog({ connectionId, onClose }: McpAccessDialogProps)
           Every save creates a new grant, so enter the password again.</p>
       </>}
       {shared && <section className="mcp-client-config" aria-label="Client configuration">
-        <button type="button" className="secondary-button" onClick={() => void copyConfiguration()}>Copy client configuration</button>
+        <button type="button" className="secondary-button" disabled={clientConfig === null} onClick={copyConfiguration}>Copy client configuration</button>
         <p className="form-note">Paste it into the MCP servers section of Claude Desktop (claude_desktop_config.json) or Claude Code (.mcp.json, or add it with <code>claude mcp add-json</code>).</p>
       </section>}
       {message && <p className="form-note" role="status">{message}</p>}

@@ -260,6 +260,39 @@ class McpSharingTests(unittest.TestCase):
         with self.assertNoLogs(mcp_secrets.logger, "WARNING"):
             self.assertEqual(self.client.put(f"/api/connections/{self.connection_id}/mcp", json={"access": "none"}).status_code, 200)
 
+    def test_expected_endpoint_has_no_length_or_count_limits(self) -> None:
+        host = "h" * 300
+        parameters = {f"p{i}": "v" for i in range(40)}
+        self.store.update(ConnectionProfile.from_json({**self.store.get(self.connection_id).to_json(), "host": host, "parameters": parameters}))
+        expected = {**self.expected, "host": host, "parameters": parameters}
+        self.assertEqual(self.share(expected=expected).status_code, 200)
+
+    def test_failed_regrant_says_whether_the_previous_grant_is_kept(self) -> None:
+        with patch.object(self.keyring, "set_password", side_effect=KeyringError("locked")):
+            first = self.share(password="x")
+        self.assertEqual(first.status_code, 503)
+        self.assertIn("The connection was not shared.", first.json()["detail"])
+        self.share(password=PASSWORD)
+        with patch.object(self.keyring, "set_password", side_effect=KeyringError("locked")):
+            again = self.share(password="x")
+        self.assertEqual(again.status_code, 503)
+        self.assertIn("The previous grant is unchanged.", again.json()["detail"])
+        self.assertNotIn("was not shared", again.json()["detail"])
+
+    def test_successful_deletion_never_reads_the_secret(self) -> None:
+        self.share(password=PASSWORD)
+        with patch.object(self.keyring, "get_password", side_effect=AssertionError("secret read")):
+            self.assertEqual(self.client.put(f"/api/connections/{self.connection_id}/mcp", json={"access": "none"}).status_code, 200)
+        self.assertEqual(self.keyring.entries, {})
+
+    def test_refused_deletion_of_an_existing_entry_warns(self) -> None:
+        self.share(password=PASSWORD)
+        with patch.object(self.keyring, "delete_password", side_effect=PasswordDeleteError("denied")):
+            with self.assertLogs(mcp_secrets.logger, "WARNING") as logs:
+                mcp_secrets.delete_password(self.store.get(self.connection_id).mcpId)
+        self.assertIn("PasswordDeleteError", "\n".join(logs.output))
+        self.assertNotIn(PASSWORD, "\n".join(logs.output))
+
     def test_generated_labels_use_the_first_unused_number(self) -> None:
         ids = [self.connection_id] + [self.client.post("/api/connections", json={**self.payload, "name": f"c{i}"}).json()["id"] for i in (2, 3)]
         labels = []
