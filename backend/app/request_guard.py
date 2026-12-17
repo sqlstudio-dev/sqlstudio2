@@ -1,0 +1,236 @@
+# Copyright (c) 2026 dev4fun. All rights reserved.
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License, version 2.0,
+# as published by the Free Software Foundation.
+#
+# This program is designed to work with certain software (including
+# but not limited to OpenSSL) that is licensed under separate terms, as
+# designated in a particular file or component or in included license
+# documentation.  The authors of MySQL hereby grant you an additional
+# permission to link the program and your derivative works with the
+# separately licensed software that they have either included with
+# the program or referenced in the documentation.
+# This program is distributed in the hope that it will be useful,  but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See
+# the GNU General Public License, version 2.0, for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software Foundation, Inc.,
+
+"""Request guard for the loopback API: Host and Origin validation and request body limits.
+
+The API has no authentication and listens on the loopback interface. Two browser attacks still reach it: a web page
+on any origin can send simple cross-origin requests, and DNS rebinding makes a foreign host name resolve to 127.0.0.1.
+The guard is a pure ASGI middleware that runs before routing and before CORS, so it also rejects preflights.
+"""
+
+import ipaddress
+import os
+import re
+from collections.abc import Awaitable, Callable, Iterable, MutableMapping
+from typing import Any
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+from app.services.mysql_restore import MAX_UPLOAD
+
+Scope = MutableMapping[str, Any]
+Message = MutableMapping[str, Any]
+Receive = Callable[[], Awaitable[Message]]
+Send = Callable[[Message], Awaitable[None]]
+ASGIApp = Callable[[Scope, Receive, Send], Awaitable[None]]
+
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "[::1]"})
+
+#: Pages allowed to call the API: the Vite development server and the Windows host's virtual host.
+#: The macOS and Linux hosts load the bundle from file:// and are not listed (a file page sends "Origin: null").
+ALLOWED_ORIGINS = ("http://localhost:5173", "http://127.0.0.1:5173", "http://localhost:5174", "http://127.0.0.1:5174",
+                   "https://appassets.example")
+
+ALLOWED_HOSTS_ENVIRONMENT = "SQL_API_ALLOWED_HOSTS"
+
+MIB = 1024 * 1024
+#: Bodies up to this size are accepted everywhere. Statements are limited to 1,000,000 characters by the models,
+#: which can take about 4 MiB once encoded as JSON.
+DEFAULT_BODY_LIMIT = 4 * MIB
+
+#: Endpoints that legitimately receive more than DEFAULT_BODY_LIMIT: path pattern and limit in bytes.
+BODY_LIMITS = (
+    (r"/api/sessions/[^/]+/administration/restore", MAX_UPLOAD),  # a dump upload, limited again by the endpoint
+    (r"/api/connections/import", 24 * MIB),  # XML of up to 5,000,000 characters, up to 4 bytes each in UTF-8
+    (r"/api/models(/.*)?", 64 * MIB),  # model files are up to 50 MiB
+    (r"/api/migrations(/.*)?", 64 * MIB),  # schema snapshots with routine and view definitions
+)
+
+_DEFAULT_PORTS = {"http": 80, "https": 443, "ws": 80, "wss": 443}
+_HOST_NAME = re.compile(r"^(?:\[[0-9a-f:]+\]|[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)$")
+
+
+def hosts_from_environment() -> frozenset[str]:
+    """Extra host names from SQL_API_ALLOWED_HOSTS (comma separated, no ports); empty by default."""
+    return frozenset(item.strip().lower() for item in os.getenv(ALLOWED_HOSTS_ENVIRONMENT, "").split(",") if item.strip())
+
+
+def _parse_host(value: str, default_port: int) -> tuple[str, int] | None:
+    """Split a Host header into a lower-case host name (IPv6 in brackets) and port; None when malformed."""
+    value = value.strip().lower()
+    if value.startswith("["):
+        end = value.find("]")
+        if end < 0:
+            return None
+        name, rest = value[:end + 1], value[end + 1:]
+        try:
+            ipaddress.IPv6Address(name[1:-1])
+        except ValueError:
+            return None
+    else:
+        name, separator, rest = value.partition(":")
+        rest = separator + rest if separator else ""
+    if not _HOST_NAME.match(name):
+        return None
+    if not rest:
+        return name, default_port
+    if not rest.startswith(":") or not rest[1:].isascii() or not rest[1:].isdigit():
+        return None
+    port = int(rest[1:])
+    return (name, port) if 0 < port < 65536 else None
+
+
+class RequestGuard:
+    """Rejects foreign Host and Origin headers, cross-site fetches without Origin and oversized request bodies.
+
+    ``body_limits`` maps path patterns (matched with ``re.fullmatch``) to larger limits for endpoints that legitimately
+    receive more than ``default_body_limit`` bytes. Rejections are JSON ``{"detail": ...}`` with fixed messages
+    that never repeat what the client sent.
+    """
+
+    def __init__(self, app: ASGIApp, *, allowed_hosts: Iterable[str] = (), allowed_origins: Iterable[str] = ALLOWED_ORIGINS,
+                 default_body_limit: int = DEFAULT_BODY_LIMIT,
+                 body_limits: Iterable[tuple[str, int]] = ()) -> None:
+        self.app = app
+        self.allowed_hosts = LOOPBACK_HOSTS | {host.lower() for host in allowed_hosts}
+        self.allowed_origins = tuple(allowed_origins)
+        self.default_body_limit = default_body_limit
+        self.body_limits = tuple((re.compile(pattern), limit) for pattern, limit in body_limits)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            # WebSockets and lifespan: the API has none, but never let them bypass the checks.
+            if scope["type"] == "websocket":
+                await send({"type": "websocket.close", "code": 1008})
+                return
+            await self.app(scope, receive, send)
+            return
+        headers = self._headers(scope)
+        limit = self._body_limit(scope["path"])
+        rejection = self._check_host(scope, headers) or self._check_origin(headers) or self._check_content_length(headers, limit)
+        if rejection is not None:
+            await self._respond(send, *rejection, origin=headers.get("origin"))
+            return
+        await self._guard_body(scope, receive, send, limit, headers.get("origin"))
+
+    @staticmethod
+    def _headers(scope: Scope) -> dict[str, str]:
+        """Header values by lower-case name; a repeated header becomes an empty (invalid) value."""
+        result: dict[str, str] = {}
+        for raw_name, raw_value in scope["headers"]:
+            name = raw_name.decode("latin-1").lower()
+            result[name] = "" if name in result else raw_value.decode("latin-1")
+        return result
+
+    def _check_host(self, scope: Scope, headers: dict[str, str]) -> tuple[int, str] | None:
+        server = scope.get("server")
+        # The port the server listens on, taken from the connection and not from the request.
+        listening_port = server[1] if server else None
+        parsed = _parse_host(headers["host"], _DEFAULT_PORTS.get(scope.get("scheme", "http"), 80)) if headers.get("host") else None
+        if parsed is None:
+            return 400, "Invalid Host header."
+        name, port = parsed
+        if name not in self.allowed_hosts or port != listening_port:
+            return 400, "Host not allowed."
+        return None
+
+    def _check_origin(self, headers: dict[str, str]) -> tuple[int, str] | None:
+        origin = headers.get("origin")
+        if origin is None:
+            # Browsers always send Origin on cross-origin POSTs; a cross-site GET may carry only fetch metadata.
+            if headers.get("sec-fetch-site", "").strip().lower() == "cross-site":
+                return 403, "Cross-site requests are not allowed."
+            return None
+        if origin not in self.allowed_origins:
+            return 403, "Origin not allowed."
+        return None
+
+    def _body_limit(self, path: str) -> int:
+        for pattern, limit in self.body_limits:
+            if pattern.fullmatch(path):
+                return limit
+        return self.default_body_limit
+
+    @staticmethod
+    def _check_content_length(headers: dict[str, str], limit: int) -> tuple[int, str] | None:
+        value = headers.get("content-length")
+        if value is None:
+            return None
+        if not value.isascii() or not value.isdigit():
+            return 400, "Invalid Content-Length header."
+        if int(value) > limit:
+            return 413, "Request body is too large."
+        return None
+
+    async def _guard_body(self, scope: Scope, receive: Receive, send: Send, limit: int, origin: str | None) -> None:
+        """Run the app and stop the request with 413 once the body read from the stream passes the limit."""
+        received = 0
+        exceeded = False
+        started = False
+
+        async def counting_receive() -> Message:
+            nonlocal received, exceeded
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+                if received > limit:
+                    exceeded = True
+                    raise _BodyTooLarge
+            return message
+
+        async def guarded_send(message: Message) -> None:
+            nonlocal started
+            if exceeded and not started:
+                return  # The app's own reply to the broken body is replaced by the 413 below.
+            started = started or message["type"] == "http.response.start"
+            await send(message)
+
+        try:
+            await self.app(scope, counting_receive, guarded_send)
+        except Exception:
+            # The app may translate or wrap the read failure; the 413 below is the answer either way.
+            if not exceeded:
+                raise
+        if exceeded and not started:
+            await self._respond(send, 413, "Request body is too large.", origin=origin)
+
+    async def _respond(self, send: Send, status: int, detail: str, *, origin: str | None) -> None:
+        body = b'{"detail":"' + detail.encode("ascii") + b'"}'
+        headers = [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode("ascii")),
+                   (b"connection", b"close")]
+        if origin in self.allowed_origins:
+            # An allowed page can read the reason; the value comes from the allowlist, not from the request.
+            allowed = self.allowed_origins[self.allowed_origins.index(origin)]
+            headers += [(b"access-control-allow-origin", allowed.encode("ascii")), (b"vary", b"Origin")]
+        await send({"type": "http.response.start", "status": status, "headers": headers})
+        await send({"type": "http.response.body", "body": body})
+
+
+class _BodyTooLarge(Exception):
+    """Raised inside the app's receive call when the streamed body passes its limit."""
+
+
+def install_request_guard(app: FastAPI) -> None:
+    """Add CORS and the guard with the project's allowlists; the guard is added last, so it runs first."""
+    app.add_middleware(CORSMiddleware, allow_origins=list(ALLOWED_ORIGINS),
+                       allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"], allow_headers=["Content-Type"])
+    app.add_middleware(RequestGuard, allowed_hosts=hosts_from_environment(), body_limits=BODY_LIMITS)

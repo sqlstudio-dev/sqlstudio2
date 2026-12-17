@@ -319,7 +319,15 @@ npm --prefix web install
 npm --prefix web run dev
 ~~~
 
-Open http://127.0.0.1:5173. Backend CORS permits localhost and 127.0.0.1 on ports 5173 and 5174 (Vite's first fallback port); restart the backend after changing its CORS settings. The API defaults to http://127.0.0.1:8000; VITE_API_URL can override it at frontend build/start time. Build with npm --prefix web run build (includes TypeScript checking). Tailwind 4 uses the official Vite plugin; theme tokens live in web/src/console.css. No remote fonts or mock database results are loaded by the application.
+Open http://127.0.0.1:5173. The backend accepts only the origins listed under *API request guard* below (Vite on `localhost` or `127.0.0.1`, ports 5173 and 5174, its first fallback port); restart the backend after changing them. The API defaults to http://127.0.0.1:8000; VITE_API_URL can override it at frontend build/start time. Build with npm --prefix web run build (includes TypeScript checking). Tailwind 4 uses the official Vite plugin; theme tokens live in web/src/console.css. No remote fonts or mock database results are loaded by the application.
+
+### API request guard
+
+The API has no authentication yet, so `backend/app/request_guard.py` (a pure ASGI middleware that runs before routing and CORS, preflights included) closes the browser routes to it. Rejections are JSON `{"detail": ...}` with a fixed message that never repeats what the client sent.
+
+- **Host.** Only `127.0.0.1`, `localhost` and `[::1]`, with the port the server listens on, are served; anything else (DNS rebinding through a foreign host name, a wrong port, a missing or repeated `Host`) gets 400. To serve another host name, list it in `SQL_API_ALLOWED_HOSTS` (comma separated, names without ports; the port must still match). Default: none.
+- **Origin.** A request that carries an `Origin` must come from `http://localhost:5173`, `http://127.0.0.1:5173`, `http://localhost:5174`, `http://127.0.0.1:5174` (Vite) or `https://appassets.example` (the Windows host); otherwise 403. `Origin: null` is not allowed. A request without `Origin` is served (non-browser clients), unless it says `Sec-Fetch-Site: cross-site`. CORS uses the same list (`ALLOWED_ORIGINS`).
+- **Body size.** Bodies over 4 MiB get 413, by `Content-Length` and by bytes counted from a chunked or streamed body. Larger limits apply to dump uploads (256 MiB), connection import (24 MiB), models and migrations (64 MiB).
 
 ### Architecture and important files
 
