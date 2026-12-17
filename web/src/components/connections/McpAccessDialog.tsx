@@ -41,6 +41,11 @@ export function McpAccessDialog({ connectionId, onClose }: McpAccessDialogProps)
   const [label, setLabel] = useState(connection?.mcpLabel ?? '');
   // The password lives in the input only: it is read on submit and cleared, never kept in React state.
   const passwordInput = useRef<HTMLInputElement>(null);
+  // Only whether the field is non-empty is tracked (for the dirty check), never its value.
+  const [hasPassword, setHasPassword] = useState(false);
+  // What the backend holds as of the last successful save; Save stays disabled until the form differs from it.
+  const [saved, setSaved] = useState<{ access: McpAccess; label: string }>(
+    () => ({ access: connection?.mcpAccess === 'read' ? 'read' : 'none', label: connection?.mcpLabel ?? '' }));
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -61,17 +66,20 @@ export function McpAccessDialog({ connectionId, onClose }: McpAccessDialogProps)
   }, [shared]);
   if (!connection || !expected) return null;
 
+  const changed = access !== saved.access || (access === 'read' && (label.trim() !== saved.label || hasPassword));
+
   const submit = async (event: FormEvent) => {
     event.preventDefault();
-    if (saving) return;
+    if (saving || !changed) return;
     setSaving(true); setError(null); setMessage(null);
     const password = passwordInput.current?.value ?? '';
     try {
       await setMcpAccess(connection.id, access === 'read'
         ? { access, label: label.trim(), expected, ...(password ? { password } : {}) } : { access });
+      setSaved({ access, label: access === 'read' ? label.trim() : saved.label });
       setMessage(access === 'read' ? 'Shared with AI agents.' : 'Sharing is off.');
     } catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not change sharing.'); }
-    finally { if (passwordInput.current) passwordInput.current.value = ''; setSaving(false); }
+    finally { if (passwordInput.current) passwordInput.current.value = ''; setHasPassword(false); setSaving(false); }
   };
   const copyConfiguration = () => {
     if (clientConfig === null) return;
@@ -91,7 +99,7 @@ export function McpAccessDialog({ connectionId, onClose }: McpAccessDialogProps)
       </p>
       <fieldset className="mcp-access-options">
         <legend>Access</legend>
-        <label className="connection-tls-toggle"><input type="radio" name="mcp-access" checked={access === 'none'} onChange={() => setAccess('none')} />Off</label>
+        <label className="connection-tls-toggle"><input type="radio" name="mcp-access" checked={access === 'none'} onChange={() => { setAccess('none'); setHasPassword(false); }} />Off</label>
         <label className="connection-tls-toggle"><input type="radio" name="mcp-access" checked={access === 'read'} onChange={() => setAccess('read')} />Read only</label>
         <label className="connection-tls-toggle"><input type="radio" name="mcp-access" disabled />Read and write (coming later)</label>
       </fieldset>
@@ -100,7 +108,8 @@ export function McpAccessDialog({ connectionId, onClose }: McpAccessDialogProps)
           <input value={label} maxLength={120} placeholder={`${connection.type} connection`} onChange={(event) => setLabel(event.target.value)} />
         </label>
         <label>Password (optional)
-          <input ref={passwordInput} type="password" autoComplete="off" aria-describedby="mcp-password-note" />
+          <input ref={passwordInput} type="password" autoComplete="off" aria-describedby="mcp-password-note"
+            onInput={(event) => setHasPassword(event.currentTarget.value !== '')} />
         </label>
         <p className="form-note" id="mcp-password-note">Stored in the system keychain for agents. Leave empty if the connection has no password.
           Every save creates a new grant, so enter the password again.</p>
@@ -113,7 +122,7 @@ export function McpAccessDialog({ connectionId, onClose }: McpAccessDialogProps)
       {error && <p className="form-error" role="alert">{error}</p>}
       <div className="dialog-actions">
         <button type="button" className="secondary-button" onClick={onClose}>Close</button>
-        <button type="submit" className="run-button" disabled={saving}>{saving ? 'Saving…' : 'Save'}</button>
+        <button type="submit" className="run-button" disabled={saving || !changed}>{saving ? 'Saving…' : 'Save'}</button>
       </div>
     </form>
   </Modal>;

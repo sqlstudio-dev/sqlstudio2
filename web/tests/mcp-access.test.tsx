@@ -66,12 +66,56 @@ describe('AI agent access dialog', () => {
     vi.spyOn(sqlApi, 'mcpClientConfig').mockResolvedValue({ mcpServers: {} });
     const setMcpAccess = renderDialog({ ...profile, mcpAccess: 'read', mcpLabel: 'Analytics', mcpId: 'a'.repeat(16) },
       vi.fn().mockRejectedValueOnce(new Error('No usable system keychain was found.')).mockResolvedValue(profile));
+    fireEvent.change(screen.getByLabelText('Label shown to agents'), { target: { value: ' Reports ' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     expect((await screen.findByRole('alert')).textContent).toContain('No usable system keychain');
-    expect(setMcpAccess).toHaveBeenLastCalledWith('c1', { access: 'read', label: 'Analytics', expected });
+    expect(setMcpAccess).toHaveBeenLastCalledWith('c1', { access: 'read', label: 'Reports', expected });
     fireEvent.click(screen.getByRole('radio', { name: 'Off' }));
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     await waitFor(() => expect(setMcpAccess).toHaveBeenLastCalledWith('c1', { access: 'none' }));
+  });
+
+  it('keeps Save disabled until the form differs from the saved state', async () => {
+    const save = () => screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement;
+    const setMcpAccess = renderDialog({ ...profile, mcpAccess: 'read', mcpLabel: 'Analytics', mcpId: 'a'.repeat(16) }, vi.fn().mockResolvedValue(profile));
+    expect(save().disabled).toBe(true);
+    const label = screen.getByLabelText('Label shown to agents');
+    fireEvent.change(label, { target: { value: '  Analytics ' } }); // trimmed: still the saved label
+    expect(save().disabled).toBe(true);
+    fireEvent.change(label, { target: { value: 'Reports' } });
+    expect(save().disabled).toBe(false);
+    fireEvent.change(label, { target: { value: 'Analytics' } });
+    expect(save().disabled).toBe(true);
+    const password = screen.getByLabelText('Password (optional)') as HTMLInputElement;
+    fireEvent.input(password, { target: { value: 'pw' } });
+    expect(save().disabled).toBe(false);
+    fireEvent.input(password, { target: { value: '' } });
+    expect(save().disabled).toBe(true);
+    fireEvent.click(screen.getByRole('radio', { name: 'Off' }));
+    expect(save().disabled).toBe(false);
+    fireEvent.click(screen.getByRole('radio', { name: 'Read only' }));
+    expect(save().disabled).toBe(true);
+    expect(setMcpAccess).not.toHaveBeenCalled();
+  });
+
+  it('disables Save on open for an unshared connection and enables it once sharing is chosen', () => {
+    renderDialog(profile);
+    expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByRole('radio', { name: 'Read only' }));
+    expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it('treats the saved state as the new baseline so a second click cannot send a request', async () => {
+    const setMcpAccess = renderDialog(profile, vi.fn().mockResolvedValue({ ...profile, mcpAccess: 'read' }));
+    fireEvent.click(screen.getByRole('radio', { name: 'Read only' }));
+    fireEvent.change(screen.getByLabelText('Password (optional)'), { target: { value: 'pw' } });
+    fireEvent.input(screen.getByLabelText('Password (optional)'), { target: { value: 'pw' } });
+    const save = screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement;
+    fireEvent.click(save);
+    await waitFor(() => expect(save.disabled).toBe(true));
+    expect(screen.getByRole('status').textContent).toContain('Shared with AI agents');
+    fireEvent.click(save);
+    expect(setMcpAccess).toHaveBeenCalledTimes(1);
   });
 
   it('copies the client configuration when shared', async () => {
