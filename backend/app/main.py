@@ -24,7 +24,6 @@ import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.connections import create_connections_router
 from app.api.migrations import create_migrations_router
@@ -39,6 +38,7 @@ from app.migration.jobs import JobRunner
 from app.migration.projects import ProjectStore, default_projects_dir
 from app.modeling.model_library import ModelLibrary, default_models_dir, default_state_file
 from app.plugins.loader import load_plugins
+from app.request_guard import install_request_guard
 
 log = logging.getLogger("endless.startup")
 config = DatabaseConnectionConfig.from_environment()
@@ -79,9 +79,7 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="SQLStudio2 SQL API", version="2.0.0", lifespan=lifespan)
-app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173",
-                                                "http://localhost:5174", "http://127.0.0.1:5174", "https://appassets.example"],
-                   allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"], allow_headers=["Content-Type"])
+install_request_guard(app)
 app.include_router(create_connections_router(store, plugins))
 app.include_router(create_sql_router(session_manager, restore_jobs))
 app.include_router(create_models_router(ModelLibrary(default_state_file(), default_models_dir()), plugins))
