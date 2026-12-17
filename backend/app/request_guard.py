@@ -62,7 +62,9 @@ BODY_LIMITS = (
     (r"/api/sessions/[^/]+/administration/restore", MAX_UPLOAD),  # a dump upload, limited again by the endpoint
     (r"/api/connections/import", 24 * MIB),  # XML of up to 5,000,000 characters, up to 4 bytes each in UTF-8
     (r"/api/models(/.*)?", 64 * MIB),  # model files are up to 50 MiB
-    (r"/api/migrations(/.*)?", 64 * MIB),  # schema snapshots with routine and view definitions
+    # Snapshots carry up to 4,000,000 characters per view or routine definition and up to 20,000 tables and views per
+    # schema, so no fixed size covers them all; the limit equals the restore upload, the largest body the API takes.
+    (r"/api/migrations(/.*)?", 256 * MIB),
 )
 
 _DEFAULT_PORTS = {"http": 80, "https": 443, "ws": 80, "wss": 443}
@@ -126,7 +128,7 @@ class RequestGuard:
             return
         headers = self._headers(scope)
         limit = self._body_limit(scope["path"])
-        rejection = self._check_host(scope, headers) or self._check_origin(headers) or self._check_content_length(headers, limit)
+        rejection = self._check_host(scope, headers) or self._check_origin(scope, headers) or self._check_content_length(headers, limit)
         if rejection is not None:
             await self._respond(send, *rejection, origin=headers.get("origin"))
             return
@@ -153,16 +155,25 @@ class RequestGuard:
             return 400, "Host not allowed."
         return None
 
-    def _check_origin(self, headers: dict[str, str]) -> tuple[int, str] | None:
+    def _check_origin(self, scope: Scope, headers: dict[str, str]) -> tuple[int, str] | None:
         origin = headers.get("origin")
         if origin is None:
             # Browsers always send Origin on cross-origin POSTs; a cross-site GET may carry only fetch metadata.
             if headers.get("sec-fetch-site", "").strip().lower() == "cross-site":
                 return 403, "Cross-site requests are not allowed."
             return None
-        if origin not in self.allowed_origins:
+        if origin not in self.allowed_origins and origin not in self._own_origins(scope):
             return 403, "Origin not allowed."
         return None
+
+    @staticmethod
+    def _own_origins(scope: Scope) -> tuple[str, ...]:
+        """The API's own loopback origins (same-origin calls from its /docs page), built from the listening port."""
+        server = scope.get("server")
+        if not server:
+            return ()
+        port = server[1]
+        return tuple(f"http://{host}:{port}" for host in LOOPBACK_HOSTS)
 
     def _body_limit(self, path: str) -> int:
         for pattern, limit in self.body_limits:

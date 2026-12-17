@@ -149,6 +149,14 @@ class HostAndOriginTests(unittest.TestCase):
                     self.assert_rejected(response, 403, origin or "\0", "evil")
                     self.assertNotIn("access-control-allow-origin", response.headers)
 
+    def test_own_loopback_origins_pass_for_the_listening_port_only(self) -> None:
+        for origin in ("http://127.0.0.1:8000", "http://localhost:8000", "http://[::1]:8000"):
+            with self.subTest(origin=origin):
+                self.assertEqual(self.client.post("/api/echo", content=b"x", headers={"Origin": origin}).status_code, 200)
+        for origin in ("http://127.0.0.1:8001", "http://localhost:9000", "https://127.0.0.1:8000", "http://evil.example:8000"):
+            with self.subTest(origin=origin):
+                self.assert_rejected(self.client.post("/api/echo", content=b"x", headers={"Origin": origin}), 403, "evil")
+
     def test_preflight_of_an_allowed_origin_is_answered_by_cors(self) -> None:
         headers = {"Origin": HOST_ORIGIN, "Access-Control-Request-Method": "POST", "Access-Control-Request-Headers": "content-type"}
         response = self.client.options("/api/echo", headers=headers)
@@ -250,7 +258,7 @@ class BodyLimitTests(unittest.TestCase):
         self.assertEqual(limit("/api/sessions/abc/administration/restore"), MAX_UPLOAD)
         self.assertEqual(limit("/api/connections/import"), 24 * MIB)
         self.assertEqual(limit("/api/models/save"), 64 * MIB)
-        self.assertEqual(limit("/api/migrations/projects/p1/save"), 64 * MIB)
+        self.assertEqual(limit("/api/migrations/projects/p1/save"), 256 * MIB)
         for path in ("/api/sessions/abc/execute", "/api/connections", "/api/health", "/api/sessions/abc/administration/restore/j/cancel",
                      "/api/modelsx"):
             self.assertEqual(limit(path), DEFAULT_BODY_LIMIT, path)

@@ -327,7 +327,7 @@ The API has no authentication yet, so `backend/app/request_guard.py` (a pure ASG
 
 - **Host.** Only `127.0.0.1`, `localhost` and `[::1]`, with the port the server listens on, are served; anything else (DNS rebinding through a foreign host name, a wrong port, a missing or repeated `Host`) gets 400. To serve another host name, list it in `SQL_API_ALLOWED_HOSTS` (comma separated, names without ports; the port must still match). Default: none.
 - **Origin.** A request that carries an `Origin` must come from `http://localhost:5173`, `http://127.0.0.1:5173`, `http://localhost:5174`, `http://127.0.0.1:5174` (Vite) or `https://appassets.example` (the Windows host); otherwise 403. `Origin: null` is not allowed. A request without `Origin` is served (non-browser clients), unless it says `Sec-Fetch-Site: cross-site`. CORS uses the same list (`ALLOWED_ORIGINS`).
-- **Body size.** Bodies over 4 MiB get 413, by `Content-Length` and by bytes counted from a chunked or streamed body. Larger limits apply to dump uploads (256 MiB), connection import (24 MiB), models and migrations (64 MiB).
+- **Body size.** Bodies over 4 MiB get 413, by `Content-Length` and by bytes counted from a chunked or streamed body. Larger limits apply to dump uploads (256 MiB), connection import (24 MiB), models (64 MiB) and migrations (256 MiB, as the dump upload).
 
 ### Architecture and important files
 
