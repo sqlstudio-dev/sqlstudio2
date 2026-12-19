@@ -22,6 +22,7 @@
  * 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
+import './host/installRandomUuid';
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import App from './App';
