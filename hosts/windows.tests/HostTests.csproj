@@ -50,10 +50,11 @@ along with this program; if not, write to the Free Software Foundation, Inc.,
   <!-- Desktop tests (DesktopTests.cs) run the real host: build it first, and find it in its own output folder. -->
   <PropertyGroup>
     <UseWPF>true</UseWPF>
-    <HostOutput>$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)/../windows/bin/$(Configuration)/net10.0-windows/'))</HostOutput>
+    <HostOutput>$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)/../windows/bin/desktop-tests/$(Configuration)/net10.0-windows/'))</HostOutput>
   </PropertyGroup>
   <ItemGroup>
-    <ProjectReference Include="../windows/WindowsHost.csproj" ReferenceOutputAssembly="false" Private="false" />
+    <Compile Remove="MainForm.PageTests.cs" />
+    <ProjectReference Include="../windows/WindowsHost.csproj" AdditionalProperties="DesktopTestHost=true" ReferenceOutputAssembly="false" Private="false" />
     <AssemblyMetadata Include="HostOutput" Value="$(HostOutput)" />
     <!-- UseWPF (for UI Automation) leaves these out of the implicit usings. -->
     <Using Include="System.IO" />

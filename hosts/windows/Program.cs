@@ -181,6 +181,8 @@ internal sealed partial class MainForm : Form
         if (!_splash.IsDisposed) _splash.BackColor = surface;
     }
 
+    partial void StartPageTests(Exception? startupError);
+
     private async void LoadWebPageAsync(object? sender, EventArgs e)
     {
         ShowSplash();
@@ -278,10 +280,15 @@ internal sealed partial class MainForm : Form
                     CoreWebView2HostResourceAccessKind.DenyCors);
                 _showApp = () => _webView.CoreWebView2.Navigate($"https://{PackagedHost}/index.html");
             }
-            if (await backendStarted) await ShowAppAsync();
+            if (await backendStarted)
+            {
+                await ShowAppAsync();
+                StartPageTests(null);
+            }
         }
         catch (Exception ex)
         {
+            StartPageTests(ex);
             HideSplash();
             MessageBox.Show(this, $"WebView2 could not start:\n\n{ex.Message}",
                 "Unable to display the React app", MessageBoxButtons.OK, MessageBoxIcon.Error);

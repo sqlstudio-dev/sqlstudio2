@@ -137,8 +137,8 @@ dotnet run --project hosts/windows/WindowsHost.csproj
 The project copies `web/dist` into the app output directory. WebView2 NuGet references provide the host SDK; the Evergreen WebView2 Runtime must be installed on the machine running the app.
 
 Host tests: window geometry on changing displays, `workspace.json`, the assistant pipes, the owned backend, and the
-desktop app end to end (the real host from a read-only install, driven through WebView2's DevTools port and UI
-Automation; see [doc/packaging.md](doc/packaging.md#regression-tests)). They need `backend/.venv`
+desktop app end to end (a test build of the host in a read-only install, driven through WebView2 and UI
+Automation). See [doc/packaging.md](doc/packaging.md#regression-tests). They need `backend/.venv`
 (`pwsh ./build.ps1 -Target Backend`), `web/dist` and an interactive desktop with the WebView2 runtime; set
 `ENDLESS_SKIP_DESKTOP_TESTS=1` to leave out the desktop app tests.
 

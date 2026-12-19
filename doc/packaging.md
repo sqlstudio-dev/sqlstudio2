@@ -152,7 +152,9 @@ app, the assistant's test provider). Nothing touches the real profile or needs a
   killed host.
 - **Windows desktop app** (`hosts/windows.tests`, `DesktopTests.cs`): the real `WindowsHost.exe`, copied with
   `backend/` into a read-only `Program Files\SQLStudio2 test` folder. It runs with its own `APPDATA` and
-  `LOCALAPPDATA`. The page is checked through WebView2's DevTools port and the native window through UI Automation.
+  `LOCALAPPDATA`. The test build accepts page checks over redirected standard input and output and runs them
+  through WebView2's in-process DevTools API. This requires no debugging port. The normal host build excludes
+  the test handler. UI Automation checks the native window.
 
 | Scenario | Covered by |
 | --- | --- |
