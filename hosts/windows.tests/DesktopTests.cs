@@ -450,20 +450,20 @@ internal static partial class DesktopTests
     private sealed class App : IDisposable
     {
         private readonly Profile _user;
-        private readonly int _devTools;
+        private readonly string _portFile;
 
-        private App(Process process, Profile user, int devTools)
+        private App(Process process, Profile user)
         {
             Process = process;
             _user = user;
-            _devTools = devTools;
+            _portFile = Path.Combine(user.LocalAppData, "SQLStudio2", "WebView2", "EBWebView", "DevToolsActivePort");
         }
 
         internal Process Process { get; }
 
         internal static async Task<App> Launch(string install, Profile user, bool waitForWindow = true)
         {
-            var devTools = DevToolsPort(user.SavedPort() ?? 8000);
+            // Let WebView2 bind its own port before we probe it, avoiding races with other listeners.
             var info = new ProcessStartInfo(Path.Combine(install, "WindowsHost.exe")) { UseShellExecute = false, WorkingDirectory = Path.GetTempPath() };
             foreach (var variable in new[] { "ENDLESS_CONTROL_WEB_URL", "ENDLESS_BACKEND_DIR", "ENDLESS_DATA_DIR", "ENDLESS_CONNECTIONS_FILE",
                                              "ENDLESS_MODELING_FILE", "ENDLESS_MIGRATIONS_DIR", "WEBVIEW2_USER_DATA_FOLDER", "ENDLESS_BACKEND_READY_TIMEOUT" })
@@ -472,56 +472,48 @@ internal static partial class DesktopTests
             info.Environment["LOCALAPPDATA"] = user.LocalAppData;
             info.Environment["ENDLESS_ASSISTANT_PYTHON"] = BackendTests.Python;
             info.Environment["ENDLESS_ASSISTANT_TEST_PROVIDER"] = "1";
-            info.Environment["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = $"--remote-debugging-port={devTools}";
+            info.Environment["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = "--remote-debugging-port=0";
             Directory.CreateDirectory(user.AppData);
             Directory.CreateDirectory(user.LocalAppData);
-            var app = new App(Process.Start(info)!, user, devTools);
+            var app = new App(Process.Start(info)!, user);
             if (waitForWindow) await BackendTests.WaitUntil(() => { app.Process.Refresh(); return app.Process.MainWindowHandle != 0 || app.Process.HasExited; }, LaunchTimeout);
             return app;
-        }
-
-        /// <summary>
-        /// A free port for WebView2's DevTools that the backend cannot take first. The backend walks up from its saved port
-        /// past busy ones while WebView2 starts. Windows hands out ports in sequence, so a port picked right after a held
-        /// saved port is often the next one up: the backend would bind it, and the page could never be found.
-        /// </summary>
-        private static int DevToolsPort(int backendStart)
-        {
-            const int BackendRange = 64;
-            for (var attempt = 0; attempt < 100; attempt++)
-            {
-                var port = BackendTests.FreePorts(1);
-                if (port < backendStart || port > backendStart + BackendRange) return port;
-            }
-            throw new InvalidOperationException($"No free port outside {backendStart}–{backendStart + BackendRange} for DevTools.");
         }
 
         /// <summary>The packaged page, once the host gave it its backend configuration.</summary>
         internal async Task<Page?> WaitForPage(Action<bool, string> check, string scenario)
         {
-            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(2) };
+            using var http = new HttpClient(new HttpClientHandler { UseProxy = false }) { Timeout = TimeSpan.FromSeconds(5) };
             var watch = Stopwatch.StartNew();
             // What the last attempt saw, for the failure message.
             string seen = "nothing: the DevTools port never answered";
+            string stage = "waiting for DevToolsActivePort";
             while (watch.Elapsed < LaunchTimeout && !Process.HasExited)
             {
                 try
                 {
-                    var listing = await http.GetStringAsync($"http://127.0.0.1:{_devTools}/json/list");
-                    seen = "pages " + listing.ReplaceLineEndings(" ");
+                    stage = "reading DevToolsActivePort";
+                    // The file may be incomplete or still contain the last launch's port during startup.
+                    if (!int.TryParse(File.ReadLines(_portFile).FirstOrDefault(), out var port) || port is < 1 or > 65535)
+                        throw new InvalidDataException("Waiting for WebView2 to publish its DevTools port.");
+                    stage = $"listing DevTools targets on port {port}";
+                    var listing = await http.GetStringAsync($"http://127.0.0.1:{port}/json/list");
                     var pages = JsonNode.Parse(listing)!.AsArray();
+                    seen = $"{pages.Count} targets, no packaged page";
                     var target = pages.FirstOrDefault(page => page?["type"]?.GetValue<string>() == "page" &&
                                                              page["url"]!.GetValue<string>().StartsWith(PackagedPage, StringComparison.Ordinal));
                     if (target is not null)
                     {
+                        stage = "checking packaged page readiness";
+                        seen = "packaged page found, waiting for desktop configuration and document load";
                         var page = new Page(target["webSocketDebuggerUrl"]!.GetValue<string>());
                         if (await page.Text("String(typeof window.__ENDLESS_DESKTOP__ === 'object' && document.readyState === 'complete')") == "true")
                             return page;
                     }
                 }
-                catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or WebSocketException or JsonException)
+                catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or WebSocketException or JsonException or IOException or InvalidDataException)
                 {
-                    seen = $"{ex.GetType().Name}: {ex.Message}";
+                    seen = $"{stage}: {ex.GetType().Name}: {ex.Message}";
                 }
                 await Task.Delay(250);
             }
@@ -575,6 +567,7 @@ internal static partial class DesktopTests
         internal async Task<string> Text(string expression, TimeSpan? timeout = null)
         {
             using var socket = new ClientWebSocket();
+            socket.Options.Proxy = null;
             using var cancel = new CancellationTokenSource(timeout ?? TimeSpan.FromSeconds(60));
             await socket.ConnectAsync(new Uri(socketUrl), cancel.Token);
             var request = JsonSerializer.Serialize(new { id = 1, method = "Runtime.evaluate",
