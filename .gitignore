@@ -27,6 +27,8 @@ hosts/windows/bin/
 hosts/windows/obj/
 hosts/windows.tests/bin/
 hosts/windows.tests/obj/
+hosts/windows.installer/bin/
+hosts/windows.installer/obj/
 hosts/macos/.build/
 
 backend/.venv/

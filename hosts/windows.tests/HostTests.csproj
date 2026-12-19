@@ -42,5 +42,22 @@ along with this program; if not, write to the Free Software Foundation, Inc.,
     <Content Include="../../backend/assistant_windows_job.py" Link="backend/assistant_windows_job.py" CopyToOutputDirectory="PreserveNewest" />
     <Compile Include="../windows/WindowGeometry.cs" Link="WindowGeometry.cs" />
     <Compile Include="../windows/WorkspaceStore.cs" Link="WorkspaceStore.cs" />
+    <Compile Include="../windows/BackendProcess.cs" Link="BackendProcess.cs" />
+    <Compile Include="../windows/SingleInstance.cs" Link="SingleInstance.cs" />
+    <Compile Include="../windows/UserFolders.cs" Link="UserFolders.cs" />
+    <Compile Include="../windows/WebViewProfile.cs" Link="WebViewProfile.cs" />
+  </ItemGroup>
+  <!-- Desktop tests (DesktopTests.cs) run the real host: build it first, and find it in its own output folder. -->
+  <PropertyGroup>
+    <UseWPF>true</UseWPF>
+    <HostOutput>$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)/../windows/bin/desktop-tests/$(Configuration)/net10.0-windows/'))</HostOutput>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="MainForm.PageTests.cs" />
+    <ProjectReference Include="../windows/WindowsHost.csproj" AdditionalProperties="DesktopTestHost=true" ReferenceOutputAssembly="false" Private="false" />
+    <AssemblyMetadata Include="HostOutput" Value="$(HostOutput)" />
+    <!-- UseWPF (for UI Automation) leaves these out of the implicit usings. -->
+    <Using Include="System.IO" />
+    <Using Include="System.Net.Http" />
   </ItemGroup>
 </Project>
