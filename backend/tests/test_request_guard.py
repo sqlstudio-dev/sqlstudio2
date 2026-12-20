@@ -8,8 +8,8 @@ from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
 from app.desktop_credential import require_credential
-from app.request_guard import (ALLOWED_ORIGINS, BODY_LIMITS, DEFAULT_BODY_LIMIT, MIB, RequestGuard, hosts_from_environment,
-                               install_request_guard)
+from app.request_guard import (ALLOWED_ORIGINS, BODY_LIMITS, DEFAULT_BODY_LIMIT, MIB, RequestGuard,
+                               body_limit_from_environment, hosts_from_environment, install_request_guard)
 from app.services.mysql_restore import MAX_UPLOAD
 
 API = "http://127.0.0.1:8000"
@@ -238,20 +238,64 @@ class HostAndOriginTests(unittest.TestCase):
         self.assertEqual((response.status_code, response.json()["detail"]), (400, "Host not allowed."))
 
 
+class BodyLimitConfigurationTests(unittest.TestCase):
+    def test_default_for_missing_or_blank_setting(self) -> None:
+        self.assertEqual(DEFAULT_BODY_LIMIT, 16 * MIB)
+        with patch.dict("os.environ", {}, clear=True):
+            self.assertEqual(body_limit_from_environment(), DEFAULT_BODY_LIMIT)
+        with patch.dict("os.environ", {"SQL_API_MAX_BODY_MB": "  "}):
+            self.assertEqual(body_limit_from_environment(), DEFAULT_BODY_LIMIT)
+
+    def test_whole_mib_values(self) -> None:
+        for value, expected in (("1", 1), (" 32 ", 32), ("1024", 1024)):
+            with self.subTest(value=value), patch.dict("os.environ", {"SQL_API_MAX_BODY_MB": value}):
+                self.assertEqual(body_limit_from_environment(), expected * MIB)
+
+    def test_invalid_setting_stops_installation(self) -> None:
+        for value in ("0", "1025", "-1", "abc", "1.5", "１２", "9" * 4500):
+            with self.subTest(value=value), patch.dict("os.environ", {"SQL_API_MAX_BODY_MB": value}):
+                with self.assertRaisesRegex(ValueError, "SQL_API_MAX_BODY_MB.*1 to 1024"):
+                    install_request_guard(FastAPI())
+
+    def test_installed_guard_uses_configured_limit(self) -> None:
+        with patch.dict("os.environ", {"SQL_API_MAX_BODY_MB": "1"}):
+            app = build_app()
+        headers = [("Host", "127.0.0.1:8000"), ("Content-Length", str(MIB + 1))]
+        status, *_ = asyncio.run(call_asgi(app, headers))
+        self.assertEqual(status, 413)
+
+    def test_higher_default_raises_path_limit_and_preserves_streaming(self) -> None:
+        app = FastAPI()
+        app.add_middleware(RequestGuard, default_body_limit=5, body_limits=[("/upload", 3)])
+
+        @app.post("/upload")
+        async def upload(request: Request) -> list[int]:
+            return [len(chunk) async for chunk in request.stream() if chunk]
+
+        headers = [("Host", "127.0.0.1:8000")]
+        chunks = [b"abc", b"de"]
+        status, _, body = asyncio.run(call_asgi(app, headers, chunks, path="/upload"))
+        self.assertEqual((status, json.loads(body)), (200, [3, 2]))
+        status, *_ = asyncio.run(call_asgi(app, headers, chunks + [b"!"], path="/upload"))
+        self.assertEqual(status, 413)
+
+
 class BodyLimitTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.app = build_app()
+        self.limit = 128
+        self.app = build_app(guard=False)
+        self.app.add_middleware(RequestGuard, default_body_limit=self.limit, body_limits=BODY_LIMITS)
         self.client = TestClient(self.app, base_url=API)
         self.addCleanup(self.client.close)
 
     def test_body_up_to_the_limit_is_accepted(self) -> None:
-        response = self.client.post("/api/echo", content=b"x" * DEFAULT_BODY_LIMIT)
-        self.assertEqual((response.status_code, response.json()), (200, {"size": DEFAULT_BODY_LIMIT}))
+        response = self.client.post("/api/echo", content=b"x" * self.limit)
+        self.assertEqual((response.status_code, response.json()), (200, {"size": self.limit}))
 
     def test_content_length_over_the_limit_is_rejected_without_reading(self) -> None:
-        status, _, body = asyncio.run(call_asgi(self.app, [("Host", "127.0.0.1:8000"), ("Content-Length", str(DEFAULT_BODY_LIMIT + 1))]))
+        status, _, body = asyncio.run(call_asgi(self.app, [("Host", "127.0.0.1:8000"), ("Content-Length", str(self.limit + 1))]))
         self.assertEqual((status, json.loads(body)), (413, {"detail": "Request body is too large."}))
-        response = self.client.post("/api/echo", content=b"x" * (DEFAULT_BODY_LIMIT + 1))
+        response = self.client.post("/api/echo", content=b"x" * (self.limit + 1))
         self.assertEqual((response.status_code, response.json()), (413, {"detail": "Request body is too large."}))
 
     def test_invalid_content_length_is_rejected(self) -> None:
@@ -275,7 +319,7 @@ class BodyLimitTests(unittest.TestCase):
 
         headers = [("Host", "127.0.0.1:8000"), ("Transfer-Encoding", "chunked"), ("Origin", DEV_ORIGIN)]
         path = "/api/sessions/test/cancel"
-        chunks = [b"x" * DEFAULT_BODY_LIMIT, b"!"]
+        chunks = [b"x" * self.limit, b"!"]
         status, response_headers, body = asyncio.run(call_asgi(self.app, headers, chunks, path=path))
         self.assertEqual((status, json.loads(body)), (413, {"detail": "Request body is too large."}))
         self.assertEqual(response_headers["access-control-allow-origin"], DEV_ORIGIN)
@@ -285,7 +329,7 @@ class BodyLimitTests(unittest.TestCase):
         self.assertEqual(cancelled, ["test"])
 
     def test_chunked_body_over_the_limit_is_rejected(self) -> None:
-        chunk = b"x" * (MIB // 2)
+        chunk = b"x" * (self.limit // 8)
         headers = [("Host", "127.0.0.1:8000"), ("Transfer-Encoding", "chunked")]
         for path in ("/api/stream", "/api/echo"):  # a streaming handler and one that buffers the body
             with self.subTest(path=path):
@@ -293,9 +337,9 @@ class BodyLimitTests(unittest.TestCase):
                 self.assertEqual((status, json.loads(body)), (413, {"detail": "Request body is too large."}))
 
     def test_chunked_body_within_the_limit_is_accepted(self) -> None:
-        chunk = b"x" * (MIB // 2)
+        chunk = b"x" * (self.limit // 8)
         status, _, body = asyncio.run(call_asgi(self.app, [("Host", "127.0.0.1:8000")], [chunk] * 8))
-        self.assertEqual((status, json.loads(body)), (200, {"size": 4 * MIB}))
+        self.assertEqual((status, json.loads(body)), (200, {"size": self.limit}))
 
     def test_buffered_body_replays_once_then_forwards_disconnect(self) -> None:
         @self.app.post("/api/read")
@@ -316,9 +360,9 @@ class BodyLimitTests(unittest.TestCase):
             return [len(chunk) async for chunk in request.stream() if chunk]
 
         headers = [("Host", "127.0.0.1:8000"), ("Transfer-Encoding", "chunked")]
-        chunks = [b"x" * DEFAULT_BODY_LIMIT, b"y"]
+        chunks = [b"x" * self.limit, b"y"]
         status, _, body = asyncio.run(call_asgi(self.app, headers, chunks, path=path))
-        self.assertEqual((status, json.loads(body)), (200, [DEFAULT_BODY_LIMIT, 1]))
+        self.assertEqual((status, json.loads(body)), (200, [self.limit, 1]))
 
     def test_a_larger_limit_applies_to_its_path_only(self) -> None:
         app = FastAPI()
@@ -357,7 +401,7 @@ class BodyLimitTests(unittest.TestCase):
             self.assertEqual(limit(path), DEFAULT_BODY_LIMIT, path)
 
     def test_the_413_of_an_allowed_page_is_readable_by_that_page(self) -> None:
-        response = self.client.post("/api/echo", content=b"x" * (DEFAULT_BODY_LIMIT + 1), headers={"Origin": DEV_ORIGIN})
+        response = self.client.post("/api/echo", content=b"x" * (self.limit + 1), headers={"Origin": DEV_ORIGIN})
         self.assertEqual(response.status_code, 413)
         self.assertEqual(response.headers["access-control-allow-origin"], DEV_ORIGIN)
 

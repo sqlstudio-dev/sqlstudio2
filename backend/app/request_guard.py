@@ -51,13 +51,13 @@ ALLOWED_ORIGINS = ("http://localhost:5173", "http://127.0.0.1:5173", "http://loc
                    "https://appassets.example", "sqlstudio://app")
 
 ALLOWED_HOSTS_ENVIRONMENT = "SQL_API_ALLOWED_HOSTS"
+MAX_BODY_MB_ENVIRONMENT = "SQL_API_MAX_BODY_MB"
 
 MIB = 1024 * 1024
-#: Bodies up to this size are accepted everywhere. Statements are limited to 1,000,000 characters by the models,
-#: which can take about 4 MiB once encoded as JSON.
-DEFAULT_BODY_LIMIT = 4 * MIB
+#: Allow generous room for ordinary requests while bounding memory use per request.
+DEFAULT_BODY_LIMIT = 16 * MIB
 
-#: Endpoints that legitimately receive more than DEFAULT_BODY_LIMIT: path pattern and limit in bytes.
+#: Streaming endpoints and their minimum guard limits in bytes.
 BODY_LIMITS = (
     (r"/api/sessions/[^/]+/administration/restore", MAX_UPLOAD),  # a dump upload, limited again by the endpoint
     (r"/api/connections/import", 24 * MIB),  # XML of up to 5,000,000 characters, up to 4 bytes each in UTF-8
@@ -74,6 +74,17 @@ _HOST_NAME = re.compile(r"^(?:\[[0-9a-f:]+\]|[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)$"
 def hosts_from_environment() -> frozenset[str]:
     """Extra host names from SQL_API_ALLOWED_HOSTS (comma separated, no ports); empty by default."""
     return frozenset(item.strip().lower() for item in os.getenv(ALLOWED_HOSTS_ENVIRONMENT, "").split(",") if item.strip())
+
+
+def body_limit_from_environment() -> int:
+    """Return the default request body limit in bytes, validating the setting at startup."""
+    value = os.getenv(MAX_BODY_MB_ENVIRONMENT, "").strip()
+    if not value:
+        return DEFAULT_BODY_LIMIT
+    match = re.fullmatch(r"0*([0-9]{1,4})", value)
+    if match and 1 <= (mib := int(match[1])) <= 1024:
+        return mib * MIB
+    raise ValueError(f"{MAX_BODY_MB_ENVIRONMENT} must be a whole number from 1 to 1024 MiB.")
 
 
 def _parse_host(value: str, default_port: int) -> tuple[str, int] | None:
@@ -127,14 +138,15 @@ class RequestGuard:
             await self.app(scope, receive, send)
             return
         headers = self._headers(scope)
-        limit = self._body_limit(scope["path"])
+        path_limit = self._path_body_limit(scope["path"])
+        limit = self.default_body_limit if path_limit is None else max(path_limit, self.default_body_limit)
         rejection = self._check_host_and_origin(scope, headers) or self._check_content_length(headers, limit)
         if rejection is not None:
             await self._respond(send, *rejection, origin=headers.get("origin"))
             return
         # A handler that ignores its body never calls receive(). Check unknown lengths before it can act.
         unknown_length = "content-length" not in headers or "transfer-encoding" in headers
-        if unknown_length and limit <= self.default_body_limit:
+        if unknown_length and path_limit is None:
             await self._dispatch_buffered(scope, receive, send, limit, headers.get("origin"))
             return
         await self._guard_body(scope, receive, send, limit, headers.get("origin"))
@@ -175,11 +187,11 @@ class RequestGuard:
             return None
         return 403, "Origin not allowed."
 
-    def _body_limit(self, path: str) -> int:
+    def _path_body_limit(self, path: str) -> int | None:
         for pattern, limit in self.body_limits:
             if pattern.fullmatch(path):
                 return limit
-        return self.default_body_limit
+        return None
 
     @staticmethod
     def _check_content_length(headers: dict[str, str], limit: int) -> tuple[int, str] | None:
@@ -273,4 +285,5 @@ def install_request_guard(app: FastAPI) -> None:
     """Add CORS and the guard with the project's allowlists; the guard is added last, so it runs first."""
     app.add_middleware(CORSMiddleware, allow_origins=list(ALLOWED_ORIGINS),
                        allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"], allow_headers=["Content-Type", CREDENTIAL_HEADER])
-    app.add_middleware(RequestGuard, allowed_hosts=hosts_from_environment(), body_limits=BODY_LIMITS)
+    app.add_middleware(RequestGuard, allowed_hosts=hosts_from_environment(),
+                       default_body_limit=body_limit_from_environment(), body_limits=BODY_LIMITS)
