@@ -48,6 +48,21 @@ function renderDialog(connection: ConnectionProfile, setMcpAccess = vi.fn()) {
 }
 
 describe('AI agent access dialog', () => {
+  it('shows an existing write grant and lets the user revoke it', async () => {
+    vi.spyOn(sqlApi, 'mcpClientConfig').mockResolvedValue({ mcpServers: {} });
+    const setMcpAccess = renderDialog({ ...profile, mcpAccess: 'write', mcpId: 'a'.repeat(16) }, vi.fn().mockResolvedValue(profile));
+    const write = screen.getByRole<HTMLInputElement>('radio', { name: 'Read and write (set outside this dialog)', checked: true });
+    expect(write.disabled).toBe(true);
+    const save = screen.getByRole<HTMLButtonElement>('button', { name: 'Save' });
+    expect(save.disabled).toBe(true);
+    fireEvent.click(screen.getByRole('radio', { name: 'Off' }));
+    expect(save.disabled).toBe(false);
+    fireEvent.click(save);
+    expect((await screen.findByRole('status')).textContent).toBe('Sharing is off.');
+    expect(setMcpAccess).toHaveBeenCalledWith('c1', { access: 'none' });
+    expect(save.disabled).toBe(true);
+  });
+
   it('shares read-only with a trimmed label and the password, then clears the password field', async () => {
     const setMcpAccess = renderDialog(profile, vi.fn().mockResolvedValue({ ...profile, mcpAccess: 'read' }));
     expect(screen.queryByRole('button', { name: 'Copy client configuration' })).toBeNull();

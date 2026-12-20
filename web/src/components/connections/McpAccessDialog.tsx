@@ -32,12 +32,13 @@ import { Modal } from '../ui/Modal';
 
 interface McpAccessDialogProps { connectionId: string; onClose: () => void }
 
-/** Shares one saved connection with external AI agents (the stdio MCP server). Only read access exists so far. */
+/** Shares one saved connection with external AI agents. Only read access can be granted here. */
 export function McpAccessDialog({ connectionId, onClose }: McpAccessDialogProps) {
   const { state, setMcpAccess } = useConnections();
   const connection = state.connections.find((item) => item.id === connectionId);
-  const shared = (connection?.mcpAccess ?? 'none') !== 'none';
-  const [access, setAccess] = useState<McpAccess>(connection?.mcpAccess === 'read' ? 'read' : 'none');
+  const storedAccess = connection?.mcpAccess ?? 'none';
+  const shared = storedAccess !== 'none';
+  const [access, setAccess] = useState<McpAccess>(storedAccess);
   const [label, setLabel] = useState(connection?.mcpLabel ?? '');
   // The password lives in the input only: it is read on submit and cleared, never kept in React state.
   const passwordInput = useRef<HTMLInputElement>(null);
@@ -45,7 +46,7 @@ export function McpAccessDialog({ connectionId, onClose }: McpAccessDialogProps)
   const [hasPassword, setHasPassword] = useState(false);
   // What the backend holds as of the last successful save; Save stays disabled until the form differs from it.
   const [saved, setSaved] = useState<{ access: McpAccess; label: string }>(
-    () => ({ access: connection?.mcpAccess === 'read' ? 'read' : 'none', label: connection?.mcpLabel ?? '' }));
+    () => ({ access: storedAccess, label: connection?.mcpLabel ?? '' }));
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -101,7 +102,10 @@ export function McpAccessDialog({ connectionId, onClose }: McpAccessDialogProps)
         <legend>Access</legend>
         <label className="connection-tls-toggle"><input type="radio" name="mcp-access" checked={access === 'none'} onChange={() => { setAccess('none'); setHasPassword(false); }} />Off</label>
         <label className="connection-tls-toggle"><input type="radio" name="mcp-access" checked={access === 'read'} onChange={() => setAccess('read')} />Read only</label>
-        <label className="connection-tls-toggle"><input type="radio" name="mcp-access" disabled />Read and write (coming later)</label>
+        <label className="connection-tls-toggle">
+          <input type="radio" name="mcp-access" checked={access === 'write'} disabled />
+          Read and write ({saved.access === 'write' ? 'set outside this dialog' : 'coming later'})
+        </label>
       </fieldset>
       {access === 'read' && <>
         <label>Label shown to agents
