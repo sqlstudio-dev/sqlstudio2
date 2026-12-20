@@ -319,15 +319,17 @@ npm --prefix web install
 npm --prefix web run dev
 ~~~
 
-Open http://127.0.0.1:5173. The backend accepts only the origins listed under *API request guard* below (Vite on `localhost` or `127.0.0.1`, ports 5173 and 5174, its first fallback port); restart the backend after changing them. The API defaults to http://127.0.0.1:8000; VITE_API_URL can override it at frontend build/start time. Build with npm --prefix web run build (includes TypeScript checking). Tailwind 4 uses the official Vite plugin; theme tokens live in web/src/console.css. No remote fonts or mock database results are loaded by the application.
+Open http://127.0.0.1:5173. The backend allows Vite on `localhost` or `127.0.0.1` at ports 5173 and 5174 (its first fallback port). Restart the backend after changing the allowlist under *API request guard* below. The API defaults to http://127.0.0.1:8000. VITE_API_URL can override it at frontend build/start time. Build with npm --prefix web run build (includes TypeScript checking). Tailwind 4 uses the official Vite plugin; theme tokens live in web/src/console.css. No remote fonts or mock database results are loaded by the application.
 
 ### API request guard
 
 The API has no authentication yet, so `backend/app/request_guard.py` (a pure ASGI middleware that runs before routing and CORS, preflights included) closes the browser routes to it. Rejections are JSON `{"detail": ...}` with a fixed message that never repeats what the client sent.
 
 - **Host.** Only `127.0.0.1`, `localhost` and `[::1]`, with the port the server listens on, are served; anything else (DNS rebinding through a foreign host name, a wrong port, a missing or repeated `Host`) gets 400. To serve another host name, list it in `SQL_API_ALLOWED_HOSTS` (comma separated, names without ports; the port must still match). Default: none.
-- **Origin.** A request that carries an `Origin` must come from `http://localhost:5173`, `http://127.0.0.1:5173`, `http://localhost:5174`, `http://127.0.0.1:5174` (Vite) or `https://appassets.example` (the Windows host); otherwise 403. `Origin: null` is not allowed. A request without `Origin` is served (non-browser clients), unless it says `Sec-Fetch-Site: cross-site`. CORS uses the same list (`ALLOWED_ORIGINS`).
-- **Body size.** Bodies over 4 MiB get 413, by `Content-Length` and by bytes counted from a chunked or streamed body. Larger limits apply to dump uploads (256 MiB), connection import (24 MiB), models (64 MiB) and migrations (256 MiB, as the dump upload).
+- **Cross-origin requests.** The guard and CORS share the `ALLOWED_ORIGINS` list of `http://localhost:5173`, `http://127.0.0.1:5173`, `http://localhost:5174`, `http://127.0.0.1:5174` (Vite) and `https://appassets.example` (the Windows host).
+- **Same-origin requests.** The guard also accepts the API's own loopback origin, for example from its `/docs` page. The `Origin` must exactly match the request scheme, the validated `Host` name (`127.0.0.1`, `localhost` or `[::1]`) and the listening port, omitting port 80 for HTTP and 443 for HTTPS. For `http://127.0.0.1:8000`, both `http://localhost:8000` and `http://[::1]:8000` get 403. Adding a name to `SQL_API_ALLOWED_HOSTS` does not extend this exception or the CORS allowlist.
+- **Other origins.** All other `Origin` values, including `null`, get 403. Requests without `Origin` are allowed unless they carry `Sec-Fetch-Site: cross-site`.
+- **Body size.** The guard rejects an oversized `Content-Length` with 413. For the default 4 MiB limit, it checks unknown-length bodies before calling the handler, even if the handler ignores the body. Larger limits apply to dump uploads (256 MiB), connection import (24 MiB), models (64 MiB) and migrations (256 MiB). On these paths the guard counts bytes as the application reads the stream and returns 413 if the limit is exceeded.
 
 ### Architecture and important files
 

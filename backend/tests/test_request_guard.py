@@ -103,6 +103,10 @@ class HostAndOriginTests(unittest.TestCase):
             with self.subTest(host=host):
                 self.assertEqual(self.client.get("/api/health", headers={"Host": host}).status_code, 400)
 
+    def test_excessive_port_digits_are_rejected(self) -> None:
+        response = self.client.get("/api/health", headers={"Host": "localhost:" + "9" * 4500})
+        self.assertEqual((response.status_code, response.json()), (400, {"detail": "Invalid Host header."}))
+
     def test_missing_and_repeated_host_are_rejected(self) -> None:
         app = build_app()
         status, _, body = asyncio.run(call_asgi(app, [], method="GET", path="/api/health"))
@@ -122,6 +126,9 @@ class HostAndOriginTests(unittest.TestCase):
         self.addCleanup(client.close)
         self.assertEqual(client.get("/api/health", headers={"Host": "studio.internal:8000"}).status_code, 200)
         self.assertEqual(client.get("/api/health", headers={"Host": "studio.internal:81"}).status_code, 400)
+        for origin in ("http://studio.internal:8000", API):
+            headers = {"Host": "studio.internal:8000", "Origin": origin}
+            self.assert_rejected(client.get("/api/health", headers=headers), 403, origin)
         with patch.dict("os.environ", {"SQL_API_ALLOWED_HOSTS": " Studio.Internal, ,other "}):
             self.assertEqual(hosts_from_environment(), {"studio.internal", "other"})
         with patch.dict("os.environ", {}, clear=True):
@@ -149,13 +156,31 @@ class HostAndOriginTests(unittest.TestCase):
                     self.assert_rejected(response, 403, origin or "\0", "evil")
                     self.assertNotIn("access-control-allow-origin", response.headers)
 
-    def test_own_loopback_origins_pass_for_the_listening_port_only(self) -> None:
-        for origin in ("http://127.0.0.1:8000", "http://localhost:8000", "http://[::1]:8000"):
+    def test_own_origin_matches_the_validated_loopback_host(self) -> None:
+        for host in ("127.0.0.1:8000", "LOCALHOST:8000", "[::1]:8000"):
+            with self.subTest(host=host):
+                headers = {"Host": host, "Origin": f"http://{host.lower()}"}
+                response = self.client.post("/api/echo", content=b"x", headers=headers)
+                self.assertEqual(response.status_code, 200)
+                self.assertNotIn("access-control-allow-origin", response.headers)
+
+    def test_different_name_scheme_or_port_is_not_the_own_origin(self) -> None:
+        for origin in ("http://[::1]:8000", "http://localhost:8000", "http://127.0.0.1:8001", "https://127.0.0.1:8000"):
             with self.subTest(origin=origin):
-                self.assertEqual(self.client.post("/api/echo", content=b"x", headers={"Origin": origin}).status_code, 200)
-        for origin in ("http://127.0.0.1:8001", "http://localhost:9000", "https://127.0.0.1:8000", "http://evil.example:8000"):
-            with self.subTest(origin=origin):
-                self.assert_rejected(self.client.post("/api/echo", content=b"x", headers={"Origin": origin}), 403, "evil")
+                headers = {"Origin": origin, "Sec-Fetch-Site": "cross-site"}
+                self.assert_rejected(self.client.post("/api/echo", content=b"x", headers=headers), 403, origin)
+
+    def test_own_origin_omits_only_the_scheme_default_port(self) -> None:
+        for scheme, port in (("http", 80), ("https", 443), ("https", 8000)):
+            with self.subTest(scheme=scheme, port=port):
+                bare = f"{scheme}://localhost"
+                explicit = f"{bare}:{port}"
+                allowed, denied = (explicit, bare) if port == 8000 else (bare, explicit)
+                with TestClient(build_app(), base_url=explicit) as client:
+                    headers = {"Host": f"localhost:{port}", "Origin": allowed}
+                    self.assertEqual(client.get("/api/health", headers=headers).status_code, 200)
+                    headers["Origin"] = denied
+                    self.assert_rejected(client.get("/api/health", headers=headers), 403, denied)
 
     def test_preflight_of_an_allowed_origin_is_answered_by_cors(self) -> None:
         headers = {"Origin": HOST_ORIGIN, "Access-Control-Request-Method": "POST", "Access-Control-Request-Headers": "content-type"}
@@ -214,6 +239,29 @@ class BodyLimitTests(unittest.TestCase):
                 self.assertEqual(status, 400)
                 self.assertNotIn(value.strip() or "\0", body.decode())
 
+    def test_excessive_content_length_digits_are_rejected(self) -> None:
+        headers = [("Host", "127.0.0.1:8000"), ("Content-Length", "9" * 4500)]
+        status, _, body = asyncio.run(call_asgi(self.app, headers))
+        self.assertEqual((status, json.loads(body)), (400, {"detail": "Invalid Content-Length header."}))
+
+    def test_chunked_limit_is_checked_before_a_handler_that_ignores_the_body(self) -> None:
+        cancelled: list[str] = []
+
+        @self.app.post("/api/sessions/{session_id}/cancel")
+        async def cancel(session_id: str) -> None:
+            cancelled.append(session_id)
+
+        headers = [("Host", "127.0.0.1:8000"), ("Transfer-Encoding", "chunked"), ("Origin", DEV_ORIGIN)]
+        path = "/api/sessions/test/cancel"
+        chunks = [b"x" * DEFAULT_BODY_LIMIT, b"!"]
+        status, response_headers, body = asyncio.run(call_asgi(self.app, headers, chunks, path=path))
+        self.assertEqual((status, json.loads(body)), (413, {"detail": "Request body is too large."}))
+        self.assertEqual(response_headers["access-control-allow-origin"], DEV_ORIGIN)
+        self.assertEqual(cancelled, [])
+        status, *_ = asyncio.run(call_asgi(self.app, headers, chunks[:1], path=path))
+        self.assertEqual(status, 200)
+        self.assertEqual(cancelled, ["test"])
+
     def test_chunked_body_over_the_limit_is_rejected(self) -> None:
         chunk = b"x" * (MIB // 2)
         headers = [("Host", "127.0.0.1:8000"), ("Transfer-Encoding", "chunked")]
@@ -226,6 +274,29 @@ class BodyLimitTests(unittest.TestCase):
         chunk = b"x" * (MIB // 2)
         status, _, body = asyncio.run(call_asgi(self.app, [("Host", "127.0.0.1:8000")], [chunk] * 8))
         self.assertEqual((status, json.loads(body)), (200, {"size": 4 * MIB}))
+
+    def test_buffered_body_replays_once_then_forwards_disconnect(self) -> None:
+        @self.app.post("/api/read")
+        async def read(request: Request) -> dict[str, str]:
+            data = await request.body()
+            following = await request.receive()
+            return {"body": data.decode(), "following": following["type"]}
+
+        headers = [("Host", "127.0.0.1:8000"), ("Transfer-Encoding", "chunked")]
+        status, _, body = asyncio.run(call_asgi(self.app, headers, [b"first", b"", b"second"], path="/api/read"))
+        self.assertEqual((status, json.loads(body)), (200, {"body": "firstsecond", "following": "http.disconnect"}))
+
+    def test_restore_upload_stays_streamed(self) -> None:
+        path = "/api/sessions/test/administration/restore"
+
+        @self.app.post(path)
+        async def restore(request: Request) -> list[int]:
+            return [len(chunk) async for chunk in request.stream() if chunk]
+
+        headers = [("Host", "127.0.0.1:8000"), ("Transfer-Encoding", "chunked")]
+        chunks = [b"x" * DEFAULT_BODY_LIMIT, b"y"]
+        status, _, body = asyncio.run(call_asgi(self.app, headers, chunks, path=path))
+        self.assertEqual((status, json.loads(body)), (200, [DEFAULT_BODY_LIMIT, 1]))
 
     def test_a_larger_limit_applies_to_its_path_only(self) -> None:
         app = FastAPI()

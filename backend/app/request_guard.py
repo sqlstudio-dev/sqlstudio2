@@ -30,6 +30,7 @@ import ipaddress
 import os
 import re
 from collections.abc import Awaitable, Callable, Iterable, MutableMapping
+from io import BytesIO
 from typing import Any
 
 from fastapi import FastAPI
@@ -95,7 +96,7 @@ def _parse_host(value: str, default_port: int) -> tuple[str, int] | None:
         return None
     if not rest:
         return name, default_port
-    if not rest.startswith(":") or not rest[1:].isascii() or not rest[1:].isdigit():
+    if not re.fullmatch(r":[0-9]{1,5}", rest):
         return None
     port = int(rest[1:])
     return (name, port) if 0 < port < 65536 else None
@@ -128,9 +129,14 @@ class RequestGuard:
             return
         headers = self._headers(scope)
         limit = self._body_limit(scope["path"])
-        rejection = self._check_host(scope, headers) or self._check_origin(scope, headers) or self._check_content_length(headers, limit)
+        rejection = self._check_host_and_origin(scope, headers) or self._check_content_length(headers, limit)
         if rejection is not None:
             await self._respond(send, *rejection, origin=headers.get("origin"))
+            return
+        # A handler that ignores its body never calls receive(). Check unknown lengths before it can act.
+        unknown_length = "content-length" not in headers or "transfer-encoding" in headers
+        if unknown_length and limit <= self.default_body_limit:
+            await self._dispatch_buffered(scope, receive, send, limit, headers.get("origin"))
             return
         await self._guard_body(scope, receive, send, limit, headers.get("origin"))
 
@@ -143,37 +149,32 @@ class RequestGuard:
             result[name] = "" if name in result else raw_value.decode("latin-1")
         return result
 
-    def _check_host(self, scope: Scope, headers: dict[str, str]) -> tuple[int, str] | None:
+    def _check_host_and_origin(self, scope: Scope, headers: dict[str, str]) -> tuple[int, str] | None:
         server = scope.get("server")
         # The port the server listens on, taken from the connection and not from the request.
         listening_port = server[1] if server else None
-        parsed = _parse_host(headers["host"], _DEFAULT_PORTS.get(scope.get("scheme", "http"), 80)) if headers.get("host") else None
+        scheme = scope.get("scheme", "http")
+        default_port = _DEFAULT_PORTS.get(scheme, 80)
+        parsed = _parse_host(headers.get("host", ""), default_port)
         if parsed is None:
             return 400, "Invalid Host header."
         name, port = parsed
         if name not in self.allowed_hosts or port != listening_port:
             return 400, "Host not allowed."
-        return None
 
-    def _check_origin(self, scope: Scope, headers: dict[str, str]) -> tuple[int, str] | None:
         origin = headers.get("origin")
         if origin is None:
             # Browsers always send Origin on cross-origin POSTs; a cross-site GET may carry only fetch metadata.
             if headers.get("sec-fetch-site", "").strip().lower() == "cross-site":
                 return 403, "Cross-site requests are not allowed."
             return None
-        if origin not in self.allowed_origins and origin not in self._own_origins(scope):
-            return 403, "Origin not allowed."
-        return None
-
-    @staticmethod
-    def _own_origins(scope: Scope) -> tuple[str, ...]:
-        """The API's own loopback origins (same-origin calls from its /docs page), built from the listening port."""
-        server = scope.get("server")
-        if not server:
-            return ()
-        port = server[1]
-        return tuple(f"http://{host}:{port}" for host in LOOPBACK_HOSTS)
+        if origin in self.allowed_origins:
+            return None
+        # The API's /docs page shares only this loopback origin, even when other names resolve locally.
+        suffix = "" if listening_port == default_port else f":{listening_port}"
+        if name in LOOPBACK_HOSTS and origin == f"{scheme}://{name}{suffix}":
+            return None
+        return 403, "Origin not allowed."
 
     def _body_limit(self, path: str) -> int:
         for pattern, limit in self.body_limits:
@@ -188,9 +189,38 @@ class RequestGuard:
             return None
         if not value.isascii() or not value.isdigit():
             return 400, "Invalid Content-Length header."
-        if int(value) > limit:
+        try:
+            length = int(value)
+        except ValueError:  # Python limits the number of digits in an integer conversion.
+            return 400, "Invalid Content-Length header."
+        if length > limit:
             return 413, "Request body is too large."
         return None
+
+    async def _dispatch_buffered(self, scope: Scope, receive: Receive, send: Send, limit: int, origin: str | None) -> None:
+        """Validate a small body before dispatch and replay it once, forwarding subsequent disconnects."""
+        with BytesIO() as buffer:
+            while True:
+                message = await receive()
+                if message["type"] == "http.disconnect":
+                    return
+                chunk = message.get("body", b"")
+                if buffer.tell() + len(chunk) > limit:
+                    await self._respond(send, 413, "Request body is too large.", origin=origin)
+                    return
+                buffer.write(chunk)
+                if not message.get("more_body", False):
+                    break
+            body: bytes | None = buffer.getvalue()
+
+        async def replay() -> Message:
+            nonlocal body
+            if body is None:
+                return await receive()
+            data, body = body, None
+            return {"type": "http.request", "body": data, "more_body": False}
+
+        await self.app(scope, replay, send)
 
     async def _guard_body(self, scope: Scope, receive: Receive, send: Send, limit: int, origin: str | None) -> None:
         """Run the app and stop the request with 413 once the body read from the stream passes the limit."""
