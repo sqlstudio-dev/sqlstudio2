@@ -1,6 +1,4 @@
 # Used by the browser launcher and the VS Code desktop compound. Both start Uvicorn in backend/.
-$script:warnedMissingLsof = $false
-
 function Get-BackendCredential {
     # Mirror app.user_data.user_data_dir, including the XDG absolute-path rule.
     $directory = if ($env:ENDLESS_DATA_DIR) {
@@ -18,72 +16,77 @@ function Get-BackendCredential {
     $path = Join-Path $directory 'api-credential.json'
     $record = Get-Content -LiteralPath $path -Raw -ErrorAction Stop | ConvertFrom-Json -NoEnumerate -ErrorAction Stop
     if ($record -is [array] -or $record.credential -isnot [string] -or
-        $record.credential -cnotmatch '^[A-Za-z0-9_-]{32,256}\z' -or
-        ($record.pid -isnot [long] -and $record.pid -isnot [int]) -or $record.pid -le 0) {
+        $record.credential -cnotmatch '^[A-Za-z0-9_-]{32,256}\z') {
         throw 'Invalid API credential file.'
     }
-    return $record
+    return $record.credential
 }
 
-function Test-BackendListener([int] $Port, [long] $BackendPid) {
-    if ($IsWindows) {
-        $owners = @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction Stop |
-            Select-Object -ExpandProperty OwningProcess)
-    } else {
-        if (-not (Get-Command lsof -CommandType Application -ErrorAction SilentlyContinue)) {
-            if (-not $script:warnedMissingLsof) {
-                Write-Warning 'Install lsof to verify the backend listener. The API credential will not be sent.'
-                $script:warnedMissingLsof = $true
-            }
-            return $false
-        }
-        $owners = @(lsof -nP "-iTCP:$Port" -sTCP:LISTEN -t)
-        if ($LASTEXITCODE -ne 0) { return $false }
-    }
-    # Different addresses on the same port may belong to different processes.
-    return $owners.Count -gt 0 -and @($owners -ne $BackendPid).Count -eq 0
+function ConvertTo-Base64Url([byte[]] $Bytes) {
+    return [Convert]::ToBase64String($Bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
 }
 
-function Test-HealthBody([string] $Body, [string] $Name, [string] $Value) {
+function Get-HealthField([string] $Body, [string] $Name) {
     try {
         $document = [System.Text.Json.JsonDocument]::Parse($Body, [System.Text.Json.JsonDocumentOptions]::new())
     }
-    catch [System.Text.Json.JsonException] { return $false }
+    catch [System.Text.Json.JsonException] { return $null }
     try {
-        if ($document.RootElement.ValueKind -ne 'Object') { return $false }
+        if ($document.RootElement.ValueKind -ne 'Object') { return $null }
         $fields = @($document.RootElement.EnumerateObject())
-        return $fields.Count -eq 1 -and $fields[0].Name.Equals($Name) -and
-            $fields[0].Value.ValueKind -eq 'String' -and $fields[0].Value.GetString().Equals($Value)
+        if ($fields.Count -eq 1 -and $fields[0].Name.Equals($Name) -and $fields[0].Value.ValueKind -eq 'String') {
+            return $fields[0].Value.GetString()
+        }
     } finally {
         $document.Dispose()
     }
+}
+
+function Get-BackendResponse([string] $Uri) {
+    try {
+        Invoke-WebRequest -Uri $Uri -NoProxy -MaximumRedirection 0 -TimeoutSec 2 -SkipHttpErrorCheck `
+            -Verbose:$false -Debug:$false -ErrorAction SilentlyContinue
+    }
+    catch { return $null }
+}
+
+function Test-BackendProof([string] $Proof, [int] $Port, [string] $Nonce) {
+    try { $credential = Get-BackendCredential }
+    catch { return $false }
+
+    $ascii = [Text.Encoding]::ASCII
+    $hmac = [System.Security.Cryptography.HMACSHA256]::new($ascii.GetBytes($credential))
+    try {
+        $message = $ascii.GetBytes("sqlstudio2-identity-v1`n$Port`n$Nonce")
+        $expected = ConvertTo-Base64Url $hmac.ComputeHash($message)
+    } finally {
+        $hmac.Dispose()
+    }
+    # Each client-side check uses a fresh nonce, so comparison timing cannot help guess a future proof.
+    return [string]::Equals($expected, $Proof, [StringComparison]::Ordinal)
 }
 
 function Test-BackendHealth([string] $Url) {
     $endpoint = [uri] $Url
     if (-not $endpoint.IsLoopback) { return $false }
     $port = $endpoint.Port
-    $headers = @{}
-    while ($true) {
-        try {
-            $response = Invoke-WebRequest -Uri "$Url/api/health" -Headers $headers -NoProxy -MaximumRedirection 0 `
-                -TimeoutSec 2 -SkipHttpErrorCheck -ErrorAction SilentlyContinue
+    $bytes = [byte[]]::new(32)
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $rng.GetBytes($bytes) }
+    finally { $rng.Dispose() }
+    $nonce = ConvertTo-Base64Url $bytes
+    $response = Get-BackendResponse "$Url/api/identity?nonce=$nonce"
+    if ($null -eq $response) { return $false }
+    if ($response.StatusCode -eq 200) {
+        $proof = Get-HealthField $response.Content 'proof'
+        if ($proof -cmatch '^[A-Za-z0-9_-]{43}\z') {
+            return Test-BackendProof $proof $port $nonce
         }
-        catch { return $false }
+    } elseif ($response.StatusCode -eq 404) {
+        # An explicitly unprotected backend has no identity endpoint or credential file.
+        $response = Get-BackendResponse "$Url/api/health"
         if ($null -eq $response) { return $false }
-        if ($response.StatusCode -eq 200 -and (Test-HealthBody $response.Content 'status' 'ok')) { return $true }
-        if ($response.StatusCode -ne 401 -or
-            -not (Test-HealthBody $response.Content 'detail' 'Missing or invalid SQLStudio2 API credential.')) {
-            throw "Port $port is serving an unexpected application. Stop that server before starting this backend."
-        }
-        if ($headers.Count -gt 0) { return $false }  # A stale credential was refused.
-
-        # A matching refusal alone cannot identify the listener. Check ownership before retrying.
-        try {
-            $record = Get-BackendCredential
-            if (-not (Test-BackendListener $port $record.pid)) { return $false }
-        }
-        catch { return $false }
-        $headers = @{ 'X-Endless-Credential' = $record.credential }
+        if ($response.StatusCode -eq 200 -and 'ok'.Equals((Get-HealthField $response.Content 'status'))) { return $true }
     }
+    throw "Port $port is serving an unexpected application. Stop that server before starting this backend."
 }

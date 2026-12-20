@@ -1,3 +1,4 @@
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
@@ -23,7 +24,7 @@ export async function readApiCredential(directory = userDataDir()) {
   }
 }
 
-function injectionDisabledReason({ host, allowedHosts = [] }, apiUrl) {
+function injectionDisabledReason({ host, allowedHosts = [] }, url) {
   if (![undefined, false, '127.0.0.1', 'localhost', '::1'].includes(host)) {
     return 'Vite is listening outside loopback';
   }
@@ -31,30 +32,60 @@ function injectionDisabledReason({ host, allowedHosts = [] }, apiUrl) {
       allowedHosts.some(name => !['127.0.0.1', 'localhost', '::1', '[::1]'].includes(name))) {
     return 'Vite has additional allowed hosts';
   }
-  const url = URL.parse(apiUrl);
-  if (!url || !['http:', 'https:'].includes(url.protocol) || !['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)) {
+  if (!url || url.username || url.password || !['http:', 'https:'].includes(url.protocol) ||
+      !['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)) {
     return 'VITE_API_URL must point to a loopback backend';
   }
 }
 
+async function identityFailure(url, credential) {
+  const nonce = randomBytes(32).toString('base64url');
+  const endpoint = new URL('/api/identity', url);
+  endpoint.searchParams.set('nonce', nonce);
+  let proof;
+  try {
+    const response = await fetch(endpoint, { redirect: 'error', signal: AbortSignal.timeout(2000) });
+    if (response.status !== 200) {
+      await response.body?.cancel();
+      return 'the backend identity endpoint is unavailable';
+    }
+    proof = (await response.json())?.proof;
+  } catch (error) {
+    if (error.name === 'TimeoutError') return 'the backend identity check timed out';
+    return 'the backend identity check failed';
+  }
+  if (typeof proof !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(proof)) return 'the backend returned an invalid proof';
+  const port = url.port || (url.protocol === 'https:' ? '443' : '80');
+  const expected = createHmac('sha256', credential)
+    .update(`sqlstudio2-identity-v1\n${port}\n${nonce}`).digest('base64url');
+  if (!timingSafeEqual(Buffer.from(proof), Buffer.from(expected))) return 'the backend identity proof did not match';
+}
+
 /** @returns {import('vite').Plugin} */
 export function devCredential() {
-  let warned = false;
+  const warned = new Set();
   return {
     name: 'sqlstudio2-api-credential',
     apply: 'serve',
     async transformIndexHtml(_html, { server }) {
-      const apiUrl = server.config.env.VITE_API_URL || 'http://127.0.0.1:8000';
-      const reason = injectionDisabledReason(server.config.server, apiUrl);
-      if (reason) {
-        if (!warned) {
-          server.config.logger.warn(`API credential injection disabled because ${reason}.`);
-          warned = true;
-        }
-        return;
+      function warnOnce(reason) {
+        if (warned.has(reason)) return;
+        server.config.logger.warn(`API credential injection disabled because ${reason}.`);
+        warned.add(reason);
       }
-      const credential = await readApiCredential();
-      if (!credential) return;
+      const apiUrl = server.config.env.VITE_API_URL || 'http://127.0.0.1:8000';
+      const url = URL.parse(apiUrl);
+      const reason = injectionDisabledReason(server.config.server, url);
+      if (reason) return warnOnce(reason);
+      let credential;
+      try {
+        credential = await readApiCredential();
+      } catch {
+        return warnOnce('the credential file could not be read');
+      }
+      if (!credential) return warnOnce('the credential file is missing or invalid');
+      const failure = await identityFailure(url, credential);
+      if (failure) return warnOnce(failure);
       const config = JSON.stringify({ apiUrl, credential }).replaceAll('<', '\\u003c');
       return [{
         tag: 'script',

@@ -1,4 +1,7 @@
+import base64
+import hmac
 import json
+import logging
 import os
 import runpy
 import stat
@@ -11,6 +14,8 @@ from fastapi.testclient import TestClient
 
 from app.desktop_credential import (CREDENTIAL, HEADER, credential_file, desktop_launch, require_credential,
                                     standalone_credential)
+
+NONCE = "0123456789abcdefghij-_"
 
 
 class ApiCredentialTests(unittest.TestCase):
@@ -54,6 +59,42 @@ class ApiCredentialTests(unittest.TestCase):
                              {"type": "apiKey", "in": "header", "name": HEADER})
         self.assertFalse(self.path.exists())
 
+    def test_public_identity_proof_binds_the_launch_port_and_nonce(self) -> None:
+        with self.client() as client:
+            credential = json.loads(self.path.read_text(encoding="utf-8"))["credential"]
+            proofs = set()
+            for port, nonce in ((8000, NONCE), (8100, NONCE), (8000, "x" * 128)):
+                response = client.get(f"http://127.0.0.1:{port}/api/identity", params={"nonce": nonce})
+                self.assertEqual(response.status_code, 200)
+                self.assertNotIn(credential, response.text)
+                self.assertEqual(response.headers["cache-control"], "no-store")
+                message = f"sqlstudio2-identity-v1\n{port}\n{nonce}".encode()
+                digest = hmac.new(credential.encode(), message, "sha256").digest()
+                expected = base64.urlsafe_b64encode(digest).decode().rstrip("=")
+                self.assertEqual(response.json(), {"proof": expected})
+                proofs.add(response.json()["proof"])
+            self.assertEqual(len(proofs), 3)
+
+    def test_identity_rejects_bad_nonces_and_still_checks_origin_and_method(self) -> None:
+        with self.client() as client:
+            for nonce in (None, "", "x" * 21, "x" * 129, NONCE + "+", NONCE + "\n", "é" * 22, [NONCE, NONCE]):
+                with self.subTest(nonce=nonce):
+                    response = client.get("/api/identity", params={} if nonce is None else {"nonce": nonce})
+                    self.assertEqual(response.status_code, 400)
+                    self.assertEqual(response.json(), {"detail": "Invalid identity nonce."})
+            path = f"/api/identity?nonce={NONCE}"
+            self.assertEqual(client.get(path, headers={"Origin": "https://example.org"}).status_code, 403)
+            self.assertEqual(client.get(path, headers={"Host": "localhost:8100"}).status_code, 400)
+            self.assertEqual(client.post(path).status_code, 401)
+
+    def test_access_log_omits_identity_queries(self) -> None:
+        access_log = logging.getLogger("uvicorn.access")
+        with self.client(), self.assertLogs(access_log, level="INFO") as logs:
+            for path in (f"/api/identity?nonce={NONCE}", f"/api/%69dentity?nonce={NONCE}", "/api/health"):
+                access_log.info('%s - "%s %s HTTP/%s" %d', "localhost", "GET", path, "1.1", 200)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("/api/health", logs.output[0])
+
     def test_desktop_uses_only_the_host_credential_and_ignores_the_environment(self) -> None:
         os.environ["SQL_API_NO_CREDENTIAL"] = "ignored-by-desktop"
         credential = "h" * 43
@@ -62,6 +103,9 @@ class ApiCredentialTests(unittest.TestCase):
             require_credential(client.app, credential)
         with client:
             self.assertFalse(self.path.exists())
+            identity = client.get("/api/identity", params={"nonce": NONCE})
+            self.assertEqual(identity.status_code, 200)
+            self.assertEqual(identity.json(), {"proof": "I-0VRghqb6l95aaWXe8vmR4NwRs2XrtXYS4Ca0bzcy8"})
             self.assertEqual(client.get("/api/health").status_code, 401)
             self.assertEqual(client.get("/api/health", headers={HEADER: credential}).status_code, 200)
             for path in ("/docs", "/docs/oauth2-redirect", "/openapi.json"):
@@ -95,6 +139,7 @@ class ApiCredentialTests(unittest.TestCase):
         with self.assertLogs("app.desktop_credential", level="WARNING") as logs, self.client() as client:
             self.assertFalse(self.path.exists())
             self.assertEqual(client.get("/api/health").status_code, 200)
+            self.assertEqual(client.get("/api/identity", params={"nonce": NONCE}).status_code, 404)
         self.assertIn("SQL_API_NO_CREDENTIAL=1", logs.output[0])
 
     def test_only_explicit_one_disables_authentication(self) -> None:

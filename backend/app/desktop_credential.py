@@ -23,7 +23,7 @@
 """The per-launch credential of the local API.
 
 A desktop host makes a fresh random credential for each launch. It hands it to its backend over the private stdin
-pipe and to its own page, injected before the page's scripts run. Every API request must carry it in
+pipe and to its own page, injected before the page's scripts run. Protected API requests must carry it in
 ``X-Endless-Credential``. Other web content cannot read the credential, so any request it makes to the loopback port
 is refused before it reaches the API, simple "no-preflight" requests included. The credential is never written to a
 URL, a log or ``config.json``. A standalone backend generates its own credential and publishes it in the
@@ -35,6 +35,7 @@ runs outside this guard.
 
 from __future__ import annotations
 
+import base64
 import hmac
 import json
 import logging
@@ -49,10 +50,13 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 from fastapi import FastAPI
 from starlette.applications import Starlette
+from starlette.datastructures import QueryParams
 from starlette.middleware import Middleware
+from starlette.responses import JSONResponse
 
 log = logging.getLogger(__name__)
 HEADER = "X-Endless-Credential"
@@ -62,6 +66,8 @@ CREDENTIAL = re.compile(r"[A-Za-z0-9_-]{32,256}")
 _HEADER_KEY = HEADER.lower().encode("ascii")
 _REFUSED = json.dumps({"detail": "Missing or invalid SQLStudio2 API credential."}).encode()
 _PUBLIC_PATHS = frozenset({"/docs", "/docs/oauth2-redirect", "/openapi.json"})
+_IDENTITY_PATH = "/api/identity"
+_NONCE = re.compile(r"[A-Za-z0-9_-]{22,128}")
 _desktop_launch = ContextVar("desktop_launch", default=False)
 
 
@@ -142,6 +148,12 @@ def declare_credential_header(app: FastAPI) -> None:
     app.openapi = openapi
 
 
+def exclude_identity_query(record: logging.LogRecord) -> bool:
+    """Keep challenges out of Uvicorn's access log, including rejected and opt-out requests."""
+    request, separator, _ = record.getMessage().partition("?")
+    return not separator or not unquote(request).endswith(_IDENTITY_PATH)
+
+
 def _validated(credential: str) -> bytes:
     if not CREDENTIAL.fullmatch(credential):
         raise ValueError("The desktop credential must be 32 to 256 URL-safe characters.")
@@ -149,7 +161,7 @@ def _validated(credential: str) -> bytes:
 
 
 class CredentialGuard:
-    """ASGI middleware: refuses HTTP and WebSocket requests without the launch's credential."""
+    """Prove the listener's identity and require its launch credential on protected requests."""
 
     def __init__(self, app: Any, credential: str) -> None:
         self.app = app
@@ -162,8 +174,22 @@ class CredentialGuard:
                 supplied = value
         return hmac.compare_digest(supplied, self._credential)
 
+    def _identity(self, scope: dict[str, Any]) -> JSONResponse:
+        nonces = QueryParams(scope["query_string"]).getlist("nonce")
+        if len(nonces) != 1 or not _NONCE.fullmatch(nonces[0]):
+            return JSONResponse({"detail": "Invalid identity nonce."}, status_code=400)
+        # Bind the proof to the socket, so forwarding a challenge to another port cannot work.
+        port = scope["server"][1]
+        message = f"sqlstudio2-identity-v1\n{port}\n{nonces[0]}".encode("ascii")
+        digest = hmac.digest(self._credential, message, "sha256")
+        proof = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+        return JSONResponse({"proof": proof}, headers={"Cache-Control": "no-store"})
+
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         kind = scope["type"]
+        if kind == "http" and scope.get("method") == "GET" and scope.get("path") == _IDENTITY_PATH:
+            await self._identity(scope)(scope, receive, send)
+            return
         if (kind == "http" and scope.get("method") != "OPTIONS"
                 and scope.get("path") not in _PUBLIC_PATHS and not self._allowed(scope)):
             await send({"type": "http.response.start", "status": 401,
