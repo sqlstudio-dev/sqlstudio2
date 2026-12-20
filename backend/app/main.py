@@ -24,8 +24,10 @@ import logging
 import os
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from app.api.connections import create_connections_router
 from app.api.migrations import create_migrations_router
@@ -122,6 +124,13 @@ migration_executions = ExecutionStore(migration_projects.directory / "executions
 for interrupted in migration_executions.recover():
     log.warning("Migration execution %s was interrupted by a restart", interrupted)
 app.include_router(create_migrations_router(migration_projects, session_manager, migration_jobs, plugins, migration_executions))
+
+
+@app.exception_handler(RequestValidationError)
+async def request_validation_error(_: Request, exc: RequestValidationError) -> JSONResponse:
+    # A missing field can put the entire request body, including passwords, in input.
+    detail = [{key: error[key] for key in ("loc", "msg", "type")} for error in exc.errors()]
+    return JSONResponse(status_code=422, content={"detail": detail})
 
 
 @app.get("/api/health")
