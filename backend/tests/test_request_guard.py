@@ -7,6 +7,7 @@ from unittest.mock import patch
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
+from app.desktop_credential import require_credential
 from app.request_guard import (ALLOWED_ORIGINS, BODY_LIMITS, DEFAULT_BODY_LIMIT, MIB, RequestGuard, hosts_from_environment,
                                install_request_guard)
 from app.services.mysql_restore import MAX_UPLOAD
@@ -141,9 +142,9 @@ class HostAndOriginTests(unittest.TestCase):
                 self.assertEqual(response.status_code, 200)
                 self.assertEqual(response.headers["access-control-allow-origin"], origin)
 
-    def test_the_allowlist_is_the_dev_servers_and_the_windows_host(self) -> None:
+    def test_the_allowlist_is_the_dev_servers_and_desktop_hosts(self) -> None:
         self.assertEqual(set(ALLOWED_ORIGINS), {"http://localhost:5173", "http://127.0.0.1:5173", "http://localhost:5174",
-                                                "http://127.0.0.1:5174", "https://appassets.example"})
+                                                "http://127.0.0.1:5174", "https://appassets.example", "sqlstudio://app"})
 
     def test_foreign_origin_is_rejected_for_every_method(self) -> None:
         origins = ("https://evil.example", "null", "http://localhost:5175", "http://localhost", "https://localhost:5173",
@@ -187,6 +188,27 @@ class HostAndOriginTests(unittest.TestCase):
         response = self.client.options("/api/echo", headers=headers)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.headers["access-control-allow-origin"], HOST_ORIGIN)
+
+    def test_desktop_preflight_and_credential_checks(self) -> None:
+        credential = "a" * 32
+        origin = "sqlstudio://app"
+        with TestClient(require_credential(build_app(), credential), base_url=API) as client:
+            response = client.options("/api/echo", headers={
+                "Origin": origin,
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "content-type, x-endless-credential",
+            })
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.headers["access-control-allow-origin"], origin)
+            self.assertIn("x-endless-credential", response.headers["access-control-allow-headers"].lower())
+
+            refusal = client.post("/api/echo", headers={"Origin": origin})
+            self.assertEqual(refusal.status_code, 401)
+            self.assertEqual(refusal.headers["access-control-allow-origin"], origin)
+            headers = {"Origin": origin, "X-Endless-Credential": credential}
+            self.assertEqual(client.post("/api/echo", headers=headers).status_code, 200)
+            headers["Origin"] = "sqlstudio://other"
+            self.assert_rejected(client.post("/api/echo", headers=headers), 403)
 
     def test_preflight_with_foreign_host_is_rejected_even_for_an_allowed_origin(self) -> None:
         headers = {"Host": "evil.example:8000", "Origin": DEV_ORIGIN, "Access-Control-Request-Method": "POST"}

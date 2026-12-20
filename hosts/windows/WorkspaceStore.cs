@@ -31,23 +31,25 @@ namespace EndlessControl.Windows;
 /// <summary>
 /// workspace.json: the host's own state, such as the main window's place. A missing or damaged file reads as empty;
 /// writing replaces one section and keeps the others, through a temporary file so a crash never leaves half a file.
+/// Until the file exists, the one of earlier builds (<paramref name="previousPath"/>) is read instead; it is never written.
 /// </summary>
-internal sealed class WorkspaceStore(string path)
+internal sealed class WorkspaceStore(string path, string? previousPath = null)
 {
     private const long MaxFileSize = 1024 * 1024;
 
     internal string FilePath { get; } = path;
 
-    internal static WorkspaceStore ForCurrentUser() => new(Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "EndlessControl", "workspace.json"));
+    internal static WorkspaceStore ForCurrentUser() => new(Path.Combine(UserFolders.Roaming, "workspace.json"),
+                                                           Path.Combine(UserFolders.PreviousRoaming, "workspace.json"));
 
     internal JsonObject Load()
     {
         try
         {
             var file = new FileInfo(FilePath);
+            if (!file.Exists && previousPath is not null) file = new FileInfo(previousPath);
             if (!file.Exists || file.Length > MaxFileSize) return [];
-            return JsonNode.Parse(File.ReadAllText(FilePath)) as JsonObject ?? [];
+            return JsonNode.Parse(File.ReadAllText(file.FullName)) as JsonObject ?? [];
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
         {

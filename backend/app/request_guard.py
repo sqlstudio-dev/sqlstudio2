@@ -21,9 +21,8 @@
 
 """Request guard for the loopback API: Host and Origin validation and request body limits.
 
-The API has no authentication and listens on the loopback interface. Two browser attacks still reach it: a web page
-on any origin can send simple cross-origin requests, and DNS rebinding makes a foreign host name resolve to 127.0.0.1.
-The guard is a pure ASGI middleware that runs before routing and before CORS, so it also rejects preflights.
+The guard checks browser origins and protects against DNS rebinding before CORS and routing.
+On desktop, CORS answers allowed preflights before the launch credential is checked.
 """
 
 import ipaddress
@@ -36,6 +35,7 @@ from typing import Any
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.desktop_credential import HEADER as CREDENTIAL_HEADER
 from app.services.mysql_restore import MAX_UPLOAD
 
 Scope = MutableMapping[str, Any]
@@ -46,10 +46,9 @@ ASGIApp = Callable[[Scope, Receive, Send], Awaitable[None]]
 
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "[::1]"})
 
-#: Pages allowed to call the API: the Vite development server and the Windows host's virtual host.
-#: The macOS and Linux hosts load the bundle from file:// and are not listed (a file page sends "Origin: null").
+#: Vite, the Windows virtual host and the macOS and Linux app scheme.
 ALLOWED_ORIGINS = ("http://localhost:5173", "http://127.0.0.1:5173", "http://localhost:5174", "http://127.0.0.1:5174",
-                   "https://appassets.example")
+                   "https://appassets.example", "sqlstudio://app")
 
 ALLOWED_HOSTS_ENVIRONMENT = "SQL_API_ALLOWED_HOSTS"
 
@@ -273,5 +272,5 @@ class _BodyTooLarge(Exception):
 def install_request_guard(app: FastAPI) -> None:
     """Add CORS and the guard with the project's allowlists; the guard is added last, so it runs first."""
     app.add_middleware(CORSMiddleware, allow_origins=list(ALLOWED_ORIGINS),
-                       allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"], allow_headers=["Content-Type"])
+                       allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"], allow_headers=["Content-Type", CREDENTIAL_HEADER])
     app.add_middleware(RequestGuard, allowed_hosts=hosts_from_environment(), body_limits=BODY_LIMITS)
