@@ -33,13 +33,22 @@
  * at the end; existing target objects are never touched. Projects created by the run are deleted at the end.
  */
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createActor, waitFor } from 'xstate';
 import { migrationsApi } from '../src/api/migrationsApi';
 import { sqlApi } from '../src/api/sqlApi';
 import { migrationMachine, type MigrationActor } from '../src/migration/migrationMachine';
 import { approvalProblems, includedObjects, readProject } from '../src/migration/project';
 import type { MigrationProjectDocument } from '../src/models/migration';
+
+// Vitest does not load the Vite HTML. Supply its configuration before apiRuntime is imported.
+vi.hoisted(async () => {
+  if (process.env.MIGRATION_LIVE_API !== '1') return;
+  const { readApiCredential } = await import('../devCredential.js');
+  const credential = await readApiCredential();
+  const apiUrl = import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000';
+  if (credential) vi.stubGlobal('__ENDLESS_DESKTOP__', { apiUrl, credential });
+});
 
 const live = process.env.MIGRATION_LIVE_API === '1';
 const password = process.env.MIGRATION_LIVE_PASSWORD ?? '';

@@ -34,6 +34,7 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'backend-health.ps1')
 $workspacePath = Split-Path -Parent $PSScriptRoot
 $viteUrl = 'http://127.0.0.1:5173'
 $apiUrl = 'http://127.0.0.1:8000'
@@ -50,8 +51,6 @@ function Test-Vite {
     $page = Invoke-WebRequest -Uri $viteUrl -TimeoutSec 2
     return $page.Content -match '/@vite/client' -and $page.Content -match 'SQL Notebook \| SQLStudio2'
 }
-
-function Test-Backend { (Invoke-RestMethod -Uri "$apiUrl/api/health" -TimeoutSec 2).status -eq 'ok' }
 
 function Test-WebView {
     $pages = Invoke-RestMethod -Uri "http://127.0.0.1:$webViewPort/json/list" -TimeoutSec 2
@@ -87,7 +86,7 @@ try {
         $ready = $false
         try {
             $ready = switch ($Action) {
-                'WaitServers' { (Test-Vite) -and (Test-Backend) }
+                'WaitServers' { (Test-Vite) -and (Test-BackendHealth $apiUrl) }
                 'WaitWebView' { Test-WebView }
             }
         }

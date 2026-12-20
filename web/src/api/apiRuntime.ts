@@ -23,9 +23,9 @@
  */
 
 /**
- * The one place that knows where the backend is. A desktop host that owns the backend defines
+ * The one place that knows where the backend is. A desktop host or the Vite development server defines
  * `window.__ENDLESS_DESKTOP__` before any page script runs, with the backend's actual URL and this launch's credential.
- * Otherwise (a browser on the Vite server, or a host whose backend runs separately) `VITE_API_URL` or the default
+ * Without that configuration, `VITE_API_URL` or the default
  * `http://127.0.0.1:8000` is used, without a credential. SQL, modeling and migrations all go through `apiFetch`.
  */
 
@@ -46,7 +46,7 @@ interface DesktopConfig { apiUrl: string; credential: string }
 function isDesktopConfig(value: unknown): value is DesktopConfig {
   if (typeof value !== 'object' || value === null) return false;
   const { apiUrl, credential } = value as Record<string, unknown>;
-  return typeof apiUrl === 'string' && /^http:\/\/127\.0\.0\.1:\d{1,5}\/?$/.test(apiUrl) &&
+  return typeof apiUrl === 'string' && /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):\d{1,5}\/?$/.test(apiUrl) &&
     typeof credential === 'string' && /^[A-Za-z0-9_-]{32,256}$/.test(credential);
 }
 
