@@ -1,0 +1,28 @@
+{
+  "$comment": "The private CPython runtime bundled into release packages (python-build-standalone 'install_only_stripped'). Update the version, release and every digest together, then regenerate the locks with: pwsh ./build.ps1 -Target Lock (on each platform).",
+  "python": "3.14.10",
+  "release": "20261201",
+  "baseUrl": "https://github.com/astral-sh/python-build-standalone/releases/download",
+  "targets": {
+    "windows-x64": {
+      "file": "cpython-3.14.10+20261201-x86_64-pc-windows-msvc-install_only_stripped.tar.gz",
+      "sha256": "9da2532eff1a9e6615487c342e62dfc023ade01e7c1d55e87ad68b2a034599d3",
+      "python": "python.exe"
+    },
+    "macos-arm64": {
+      "file": "cpython-3.14.10+20261201-aarch64-apple-darwin-install_only_stripped.tar.gz",
+      "sha256": "3106ec6408d5b9ebbb759ca09a1206e5191223d571af57de5fb34fe8c30fa703",
+      "python": "bin/python3"
+    },
+    "macos-x64": {
+      "file": "cpython-3.14.10+20261201-x86_64-apple-darwin-install_only_stripped.tar.gz",
+      "sha256": "644e71fbc22f61118444e0efaa3a20ef1d427c4ebe345916acded7f02f44d8ad",
+      "python": "bin/python3"
+    },
+    "linux-x64": {
+      "file": "cpython-3.14.10+20261201-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz",
+      "sha256": "5fb0ad8fb10728de5e0edc7d70b816263cbeed6760cea9d0bcd9846fd2039589",
+      "python": "bin/python3"
+    }
+  }
+}

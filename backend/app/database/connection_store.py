@@ -37,6 +37,7 @@ from typing import Any
 from uuid import uuid4
 
 from app.plugins.tls import VerifiedTLS
+from app.user_data import user_data_dir
 from app.plugins.base import ConnectorPlugin
 
 STORE_VERSION = 1
@@ -120,7 +121,7 @@ def _is_readable_entry(entry: Any) -> bool:
 
 def default_connections_file() -> Path:
     override = os.getenv("ENDLESS_CONNECTIONS_FILE")
-    return Path(override) if override else Path(__file__).resolve().parents[2] / "connection.json"
+    return Path(override) if override else user_data_dir() / "connection.json"
 
 
 class ConnectionStore:

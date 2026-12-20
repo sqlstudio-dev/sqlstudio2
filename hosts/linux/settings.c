@@ -36,6 +36,7 @@ static struct {
     GtkWindow *window;
     JSCContext *json;
     gchar *path;
+    gchar *previous_path; /* earlier builds' workspace.json: read until path exists, never written */
     guint save_timer;
     gboolean restored;
 } state;
@@ -46,7 +47,8 @@ static JSCValue *load_workspace(void) {
     gchar *content = NULL;
     gsize length = 0;
     JSCValue *value = NULL;
-    if (g_file_get_contents(state.path, &content, &length, NULL) && length <= MAX_FILE_SIZE) {
+    const gchar *source = g_file_test(state.path, G_FILE_TEST_EXISTS) ? state.path : state.previous_path;
+    if (g_file_get_contents(source, &content, &length, NULL) && length <= MAX_FILE_SIZE) {
         value = jsc_value_new_from_json(state.json, content);
         if (jsc_context_get_exception(state.json)) {
             jsc_context_clear_exception(state.json);
@@ -145,13 +147,15 @@ static void destroyed(GtkWidget *widget, gpointer data) {
     state.restored = FALSE;
     g_clear_object(&state.json);
     g_clear_pointer(&state.path, g_free);
+    g_clear_pointer(&state.previous_path, g_free);
     state.window = NULL;
 }
 
 void settings_start(GtkWindow *window) {
     state.window = window;
     state.json = jsc_context_new();
-    state.path = g_build_filename(g_get_user_config_dir(), "endless-control", "workspace.json", NULL);
+    state.path = g_build_filename(g_get_user_config_dir(), "sqlstudio2", "workspace.json", NULL);
+    state.previous_path = g_build_filename(g_get_user_config_dir(), "endless-control", "workspace.json", NULL);
 
     JSCValue *workspace = load_workspace();
     JSCValue *saved = jsc_value_object_get_property(workspace, "mainWindow");

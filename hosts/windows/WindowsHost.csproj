@@ -36,6 +36,14 @@ along with this program; if not, write to the Free Software Foundation, Inc.,
     <FileVersion>$(NumericVersion).0</FileVersion>
   </PropertyGroup>
 
+  <PropertyGroup Condition="'$(DesktopTestHost)' == 'true'">
+    <OutputPath>bin/desktop-tests/$(Configuration)/</OutputPath>
+    <IntermediateOutputPath>obj/desktop-tests/$(Configuration)/</IntermediateOutputPath>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(DesktopTestHost)' == 'true'">
+    <Compile Include="../windows.tests/MainForm.PageTests.cs" />
+  </ItemGroup>
+
   <ItemGroup>
     <EmbeddedResource Include="../resources/SqlStudio.ico" LogicalName="SqlStudio.ico" />
     <Content Include="../../backend/assistant_helper.py" Link="backend/assistant_helper.py" CopyToOutputDirectory="PreserveNewest" />
@@ -50,4 +58,10 @@ along with this program; if not, write to the Free Software Foundation, Inc.,
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
   </ItemGroup>
+  <!-- WebView2 also adds its WPF control, which references a different WindowsBase. -->
+  <Target Name="RemoveUnusedWebView2Wpf" BeforeTargets="ResolveAssemblyReferences">
+    <ItemGroup>
+      <Reference Remove="@(Reference)" Condition="'%(Reference.Filename)' == 'Microsoft.Web.WebView2.Wpf'" />
+    </ItemGroup>
+  </Target>
 </Project>

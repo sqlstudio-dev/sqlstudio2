@@ -36,13 +36,18 @@ internal static class Program
         Console.Error.WriteLine("FAIL: " + message);
     }
 
-    private static int Main()
+    private static int Main(string[] args)
     {
+        if (args is [BackendTests.HoldBackendMode, var config]) return BackendTests.HoldBackend(config).GetAwaiter().GetResult();
         GeometryTests();
         WorkspaceTests();
+        WebViewProfileTests();
         AssistantTests().GetAwaiter().GetResult();
+        BundledRuntimeTests();
+        BackendTests.Run(Check).GetAwaiter().GetResult();
+        DesktopTests.Run(Check).GetAwaiter().GetResult();
         if (_failures > 0) return 1;
-        Console.WriteLine("PASS: window geometry, workspace.json and isolated assistant pipes.");
+        Console.WriteLine("PASS: window geometry, workspace.json, the WebView2 profile of earlier builds, isolated assistant pipes, the bundled runtime, the owned backend and the desktop app.");
         return 0;
     }
 
@@ -76,6 +81,36 @@ internal static class Program
             Check(cancelled["events"]![0]!["status"]!.GetValue<string>() == "cancelled", "Cancellation completes a pending turn.");
         }
         finally { Environment.SetEnvironmentVariable("ENDLESS_ASSISTANT_TEST_PROVIDER", previous); }
+    }
+
+    // The assistant helper runs on the runtime installed beside the app, wherever the app is and whatever the cwd.
+    private static void BundledRuntimeTests()
+    {
+        var previous = Environment.GetEnvironmentVariable("ENDLESS_ASSISTANT_PYTHON");
+        var folder = Path.Combine(Path.GetTempPath(), "endless host runtime " + Guid.NewGuid().ToString("N"));
+        try
+        {
+            Environment.SetEnvironmentVariable("ENDLESS_ASSISTANT_PYTHON", null);
+            Check(AssistantPipe.PythonExecutable(folder) == "python.exe", "Without a bundled runtime the host falls back to python.exe.");
+            var bundled = Path.Combine(folder, "runtime", "python.exe");
+            Directory.CreateDirectory(Path.GetDirectoryName(bundled)!);
+            File.WriteAllBytes(bundled, []);
+            Check(AssistantPipe.PythonExecutable(folder) == bundled, "The bundled runtime is used when it is installed.");
+            Check(BackendLaunch.Resolve("config.json", folder) is null, "A development build without an installed backend owns none.");
+            Directory.CreateDirectory(Path.Combine(folder, "backend", "app"));
+            File.WriteAllText(Path.Combine(folder, "backend", "desktop_backend.py"), "");
+            File.WriteAllText(Path.Combine(folder, "backend", "app", "main.py"), "");
+            var launch = BackendLaunch.Resolve("config.json", folder);
+            Check(launch?.Python == bundled && launch.Script == Path.Combine(folder, "backend", "desktop_backend.py"),
+                "The installed backend is started on the bundled runtime.");
+            Environment.SetEnvironmentVariable("ENDLESS_ASSISTANT_PYTHON", @"C:\dev\python.exe");
+            Check(AssistantPipe.PythonExecutable(folder) == @"C:\dev\python.exe", "ENDLESS_ASSISTANT_PYTHON overrides the bundled runtime.");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("ENDLESS_ASSISTANT_PYTHON", previous);
+            if (Directory.Exists(folder)) Directory.Delete(folder, recursive: true);
+        }
     }
 
     // The main window's remembered geometry, on displays that come and go.
@@ -119,6 +154,66 @@ internal static class Program
             Check(store.Load().Count == 0, "A workspace that is not an object reads as empty.");
             Check(store.Save("mainWindow", geometry.ToJson("DISPLAY1")) && WindowGeometry.Parse(store.Load()["mainWindow"]) == geometry,
                 "A damaged workspace is replaced on the next save.");
+
+            // Earlier builds kept workspace.json in EndlessControl: read until the new file exists, never written.
+            var previous = Path.Combine(folder, "EndlessControl", "workspace.json");
+            Directory.CreateDirectory(Path.GetDirectoryName(previous)!);
+            File.WriteAllText(previous, "{\"mainWindow\":" + geometry.ToJson("DISPLAY1").ToJsonString() + "}");
+            var moved = new WorkspaceStore(Path.Combine(folder, "SQLStudio2", "workspace.json"), previous);
+            Check(WindowGeometry.Parse(moved.Load()["mainWindow"]) == geometry, "The window place of earlier builds is kept.");
+            Check(moved.Save("other", new JsonObject { ["kept"] = true }) && moved.Load()["mainWindow"] is not null && File.Exists(moved.FilePath),
+                "The first save writes the new file with the earlier sections.");
+            File.WriteAllText(previous, "{}");
+            Check(moved.Load()["mainWindow"] is not null, "Once the new file exists, the earlier one is not read.");
+        }
+        finally
+        {
+            if (Directory.Exists(folder)) Directory.Delete(folder, recursive: true);
+        }
+    }
+
+    private static void WebViewProfileTests()
+    {
+        var folder = Path.Combine(Path.GetTempPath(), "endless-control-host-tests-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var previous = Path.Combine(folder, "EndlessControl", "WebView2");
+            var current = Path.Combine(folder, "SQLStudio2", "WebView2");
+            Check(WebViewProfile.Prepare(current, previous) == current && !Directory.Exists(current),
+                "Without an earlier profile, the new folder is used and left for WebView2 to create.");
+
+            // An earlier profile: page storage comes along, caches do not, and the original stays as it was.
+            var storage = Path.Combine("EBWebView", "Default", "Local Storage", "leveldb", "000003.log");
+            var cache = Path.Combine("EBWebView", "Default", "Cache", "Cache_Data", "data_0");
+            foreach (var (path, text) in new[] { (storage, "editor tabs"), (cache, "cached"), ("Local State", "{}") })
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(previous, path))!);
+                File.WriteAllText(Path.Combine(previous, path), text);
+            }
+            Check(WebViewProfile.Prepare(current, previous) == current, "The copied profile is used.");
+            Check(File.Exists(Path.Combine(current, storage)) && File.ReadAllText(Path.Combine(current, storage)) == "editor tabs",
+                "Page storage of earlier builds is copied.");
+            Check(File.Exists(Path.Combine(current, "Local State")), "Profile files outside the storage folders are copied.");
+            Check(!Directory.Exists(Path.Combine(current, "EBWebView", "Default", "Cache")), "Caches are not copied.");
+            Check(File.Exists(Path.Combine(previous, storage)) && File.Exists(Path.Combine(previous, cache)), "The earlier profile is unchanged.");
+            Check(!Directory.Exists(current + ".migrating"), "No staging folder is left.");
+
+            // Once the new profile exists it is used as it is, so storage written since is never replaced.
+            File.WriteAllText(Path.Combine(current, storage), "newer tabs");
+            Check(WebViewProfile.Prepare(current, previous) == current && File.ReadAllText(Path.Combine(current, storage)) == "newer tabs",
+                "The new profile is never copied over again.");
+
+            // A copy that fails (an earlier build still holds a file) uses the earlier profile in place and leaves nothing.
+            Directory.Delete(current, recursive: true);
+            Directory.CreateDirectory(current + ".migrating");
+            File.WriteAllText(Path.Combine(current + ".migrating", "partial"), "from a crash");
+            using (new FileStream(Path.Combine(previous, storage), FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                Check(WebViewProfile.Prepare(current, previous) == previous, "A failed copy uses the earlier profile in place.");
+            }
+            Check(!Directory.Exists(current) && !Directory.Exists(current + ".migrating"), "A failed copy leaves no new or staging folder.");
+            Check(WebViewProfile.Prepare(current, previous) == current && File.Exists(Path.Combine(current, storage)),
+                "The copy is tried again on the next start.");
         }
         finally
         {

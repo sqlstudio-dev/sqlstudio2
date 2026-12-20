@@ -24,13 +24,13 @@
 
 
 import { ApiError } from './apiError';
+import { apiFetch } from './apiRuntime';
 import type { ModelDocument, ModelEngineeringResult, ModelingHomeData, ModelSummary, NewModelRequest, OpenedModel } from '../models/modeling';
 import type { CapabilitiesResponse, PlanResponse, TableDraft } from '../models/tableDesigner';
 
-const apiBase = (import.meta.env.VITE_API_URL ?? 'http://127.0.0.1:8000').replace(/\/$/, '');
 
 async function request<T>(path: string, method: string, body?: unknown, signal?: AbortSignal): Promise<T> {
-  const response = await fetch(`${apiBase}/api/models${path}`, {
+  const response = await apiFetch(`/api/models${path}`, {
     method, signal, headers: { 'Content-Type': 'application/json' }, ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
   const data = await response.json().catch(() => null);

@@ -19,8 +19,7 @@ internal sealed class AssistantPipe : IDisposable
         {
             if (child is null)
             {
-                var python = Environment.GetEnvironmentVariable("ENDLESS_ASSISTANT_PYTHON");
-                var info = new ProcessStartInfo(python ?? "python.exe")
+                var info = new ProcessStartInfo(PythonExecutable())
                 {
                     UseShellExecute = false, CreateNoWindow = true,
                     RedirectStandardInput = true, RedirectStandardOutput = true,
@@ -38,6 +37,18 @@ internal sealed class AssistantPipe : IDisposable
         }
         catch { Stop(); throw; }
         finally { pending = false; }
+    }
+
+    /// <summary>
+    /// ENDLESS_ASSISTANT_PYTHON when set (development), else the private runtime installed beside the app
+    /// (runtime/python.exe), else python.exe from PATH for a development build without one.
+    /// </summary>
+    internal static string PythonExecutable(string? baseDirectory = null)
+    {
+        var configured = Environment.GetEnvironmentVariable("ENDLESS_ASSISTANT_PYTHON");
+        if (!string.IsNullOrWhiteSpace(configured)) return configured;
+        var bundled = Path.Combine(baseDirectory ?? AppContext.BaseDirectory, "runtime", "python.exe");
+        return File.Exists(bundled) ? bundled : "python.exe";
     }
 
     private void Stop()

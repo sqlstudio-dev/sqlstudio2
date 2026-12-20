@@ -34,6 +34,7 @@ $devUrl = "http://127.0.0.1:$devPort"
 $server = $null
 $previousUrl = $env:ENDLESS_CONTROL_WEB_URL
 $previousAssistantPython = $env:ENDLESS_ASSISTANT_PYTHON
+$previousBackendDir = $env:ENDLESS_BACKEND_DIR
 
 function Test-DevServer {
     try {
@@ -82,8 +83,11 @@ try {
             Assert-BackendPython $assistantPython
             $env:ENDLESS_ASSISTANT_PYTHON = $assistantPython
         }
+        # The host starts and owns the repository's backend (on the venv interpreter), picks its port, waits until it is
+        # ready and gives the page its address and credential. Nothing else may start a backend for this launch.
+        $env:ENDLESS_BACKEND_DIR = Join-Path $workspacePath 'backend'
         $nativeProcess = Start-Process -FilePath $NativeExecutable -WorkingDirectory $workspacePath -PassThru
-        Write-Host "Native app started (PID $($nativeProcess.Id)), using $devUrl with hot reload." -ForegroundColor Green
+        Write-Host "Native app started (PID $($nativeProcess.Id)), using $devUrl with hot reload and its own backend." -ForegroundColor Green
     }
     Write-Host 'The React server remains running after this script exits.'
 }
@@ -95,4 +99,5 @@ catch {
 finally {
     $env:ENDLESS_CONTROL_WEB_URL = $previousUrl
     $env:ENDLESS_ASSISTANT_PYTHON = $previousAssistantPython
+    $env:ENDLESS_BACKEND_DIR = $previousBackendDir
 }
