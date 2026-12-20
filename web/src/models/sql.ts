@@ -50,7 +50,14 @@ export interface ConnectionProfile {
   tls?: { caFile: string } | null;
   id: string; name: string; type: string; host: string; port: number; username: string; database: string;
   default: boolean; lastConnected: number | null; options: Record<string, string | number | boolean>;
+  /** Sharing with external AI agents over MCP; absent in profiles from older backends, which means 'none'. */
+  mcpAccess?: McpAccess; mcpLabel?: string; mcpId?: string;
 }
+export type McpAccess = 'none' | 'read' | 'write';
+/** The endpoint the dialog showed; the backend refuses a grant (409) if the connection changed since. */
+export interface McpExpectedEndpoint { host: string; port: number; username: string; database: string; tls: { caFile: string } | null; parameters: Record<string, string> }
+export interface McpAccessInput { access: McpAccess; label?: string; password?: string; expected?: McpExpectedEndpoint }
+export interface McpClientConfig { mcpServers: Record<string, { command: string; args: string[]; env: Record<string, string> }> }
 export interface ConnectionInput {
   parameters?: Record<string, string>;
   name: string; type: string; host: string; port: number; username: string; database: string;
