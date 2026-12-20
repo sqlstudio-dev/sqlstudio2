@@ -129,6 +129,8 @@ class SqliteEngine(McpEngine):
         connection.setlimit(sqlite3.SQLITE_LIMIT_ATTACHED, 0)
         connection.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, MAX_VALUE_BYTES)
         connection.execute("PRAGMA query_only = ON")
+        # Force a header read even on SQLite versions that can run SELECT 1 without opening the schema.
+        connection.execute("PRAGMA schema_version").fetchone()
         # From here on every statement is checked, including the ones of ``inspect_schema``.
         connection.set_authorizer(authorize)
         connection.set_progress_handler(lambda: int(time.monotonic() > deadline), PROGRESS_STEPS)
