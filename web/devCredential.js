@@ -1,11 +1,11 @@
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { isAbsolute, join } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 
 // Mirror backend/app/user_data.py:user_data_dir(), including XDG's absolute-path rule.
 function userDataDir() {
   const { ENDLESS_DATA_DIR, APPDATA, XDG_DATA_HOME } = process.env;
-  if (ENDLESS_DATA_DIR) return ENDLESS_DATA_DIR;
+  if (ENDLESS_DATA_DIR) return resolve(import.meta.dirname, '../backend', ENDLESS_DATA_DIR);
   if (process.platform === 'win32') return join(APPDATA || join(homedir(), 'AppData', 'Roaming'), 'SQLStudio2');
   if (process.platform === 'darwin') return join(homedir(), 'Library', 'Application Support', 'SQLStudio2');
   const base = XDG_DATA_HOME && isAbsolute(XDG_DATA_HOME) ? XDG_DATA_HOME : join(homedir(), '.local', 'share');
@@ -25,10 +25,19 @@ export async function readApiCredential(directory = userDataDir()) {
 
 /** @returns {import('vite').Plugin} */
 export function devCredential() {
+  let warned = false;
   return {
     name: 'sqlstudio2-api-credential',
     apply: 'serve',
     async transformIndexHtml(_html, { server }) {
+      const host = server.config.server.host;
+      if (![undefined, false, '127.0.0.1', 'localhost', '::1'].includes(host)) {
+        if (!warned) {
+          server.config.logger.warn('API credential injection disabled because Vite is listening outside loopback.');
+          warned = true;
+        }
+        return;
+      }
       const credential = await readApiCredential();
       if (!credential) return;
       const apiUrl = server.config.env.VITE_API_URL || 'http://127.0.0.1:8000';

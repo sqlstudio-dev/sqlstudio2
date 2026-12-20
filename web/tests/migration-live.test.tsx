@@ -42,7 +42,7 @@ import { approvalProblems, includedObjects, readProject } from '../src/migration
 import type { MigrationProjectDocument } from '../src/models/migration';
 
 // Vitest does not load the Vite HTML. Supply its configuration before apiRuntime is imported.
-vi.hoisted(async () => {
+await vi.hoisted(async () => {
   if (process.env.MIGRATION_LIVE_API !== '1') return;
   const { readApiCredential } = await import('../devCredential.js');
   const credential = await readApiCredential();

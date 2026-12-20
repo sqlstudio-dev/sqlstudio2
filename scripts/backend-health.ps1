@@ -21,12 +21,15 @@ function Get-BackendHeaders {
 }
 
 function Test-BackendHealth([string] $Url) {
+    try { $headers = Get-BackendHeaders }
+    catch { $headers = @{} }
     try {
-        $headers = Get-BackendHeaders
-        $response = Invoke-WebRequest -Uri "$Url/api/health" -Headers $headers -NoProxy -MaximumRedirection 0 -TimeoutSec 2
+        $response = Invoke-WebRequest -Uri "$Url/api/health" -Headers $headers -NoProxy -MaximumRedirection 0 `
+            -TimeoutSec 2 -SkipHttpErrorCheck -ErrorAction SilentlyContinue
     }
     catch { return $false }
-    if ($response.Content -notmatch '"status"\s*:\s*"ok"') {
+    if ($null -eq $response -or $response.StatusCode -eq 401) { return $false }
+    if ($response.StatusCode -ne 200 -or $response.Content -cnotmatch '^\s*\{\s*"status"\s*:\s*"ok"\s*\}\s*$') {
         throw 'Port 8000 is serving an unexpected application. Stop that server before starting this backend.'
     }
     return $true

@@ -41,8 +41,10 @@ import logging
 import os
 import re
 import secrets
+import sys
 import tempfile
-from collections.abc import Iterator
+import time
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
@@ -86,6 +88,18 @@ def standalone_credential() -> str | None:
     return secrets.token_urlsafe(32)
 
 
+def _update_file(operation: Callable[[], object]) -> None:
+    # Windows readers can briefly deny sharing for replacement or deletion.
+    retries = 3 if sys.platform == "win32" else 0
+    for _ in range(retries):
+        try:
+            operation()
+            return
+        except PermissionError:
+            time.sleep(0.05)
+    operation()
+
+
 @contextmanager
 def credential_file(directory: Path, credential: str | None) -> Iterator[None]:
     """Publish the standalone credential for the lifetime of the server, under the data directory lock."""
@@ -99,15 +113,15 @@ def credential_file(directory: Path, credential: str | None) -> Iterator[None]:
     try:
         with temporary:
             json.dump(record, temporary)
-        Path(temporary.name).replace(path)
+        _update_file(lambda: Path(temporary.name).replace(path))
     finally:
-        Path(temporary.name).unlink(missing_ok=True)
+        _update_file(lambda: Path(temporary.name).unlink(missing_ok=True))
     try:
         yield
     finally:
         try:
             if json.loads(path.read_text(encoding="utf-8")) == record:
-                path.unlink()
+                _update_file(path.unlink)
         except FileNotFoundError:
             pass
         except (OSError, ValueError):

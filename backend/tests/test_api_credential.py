@@ -5,7 +5,7 @@ import stat
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import DEFAULT, patch
 
 from fastapi.testclient import TestClient
 
@@ -70,6 +70,16 @@ class ApiCredentialTests(unittest.TestCase):
             with credential_file(self.directory, "a" * 32):
                 self.path.write_text(json.dumps(replacement), encoding="utf-8")
             self.assertEqual(json.loads(self.path.read_text(encoding="utf-8")), replacement)
+
+    def test_windows_retries_temporary_sharing_violations(self) -> None:
+        self.enterContext(patch("app.desktop_credential.sys.platform", "win32"))
+        sleep = self.enterContext(patch("app.desktop_credential.time.sleep"))
+        self.enterContext(patch("os.replace", wraps=os.replace, side_effect=[PermissionError, DEFAULT]))
+        with credential_file(self.directory, "a" * 32):
+            self.assertTrue(self.path.exists())
+            self.enterContext(patch("os.unlink", wraps=os.unlink, side_effect=[PermissionError, DEFAULT]))
+        self.assertFalse(self.path.exists())
+        self.assertEqual(sleep.call_count, 2)
 
     def test_failed_publication_leaves_no_temporary_credential(self) -> None:
         with patch.object(Path, "replace", side_effect=PermissionError), self.assertRaises(PermissionError):

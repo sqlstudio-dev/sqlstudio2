@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { runInNewContext } from 'node:vm';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { devCredential } from '../devCredential.js';
@@ -17,7 +17,34 @@ afterEach(async () => {
 });
 
 const write = (value: string) => writeFile(join(directory, 'api-credential.json'), value);
-const context = (apiUrl?: string) => ({ server: { config: { env: { VITE_API_URL: apiUrl } } } });
+const context = (apiUrl?: string, host?: string | boolean) => ({
+  server: { config: { env: { VITE_API_URL: apiUrl }, server: { host }, logger: { warn: vi.fn() } } },
+});
+
+it('resolves a relative data directory from the backend working directory', async () => {
+  const folder = await mkdtemp(join(import.meta.dirname, '../../backend/api-credential-'));
+  try {
+    vi.stubEnv('ENDLESS_DATA_DIR', basename(folder));
+    await writeFile(join(folder, 'api-credential.json'), JSON.stringify({ credential: 'd'.repeat(43) }));
+    expect(await devCredential().transformIndexHtml('', context())).toHaveLength(1);
+  } finally {
+    await rm(folder, { recursive: true, force: true });
+  }
+});
+
+it.each(['127.0.0.1', 'localhost', '::1', false])('injects on loopback host %s', async (host) => {
+  await write(JSON.stringify({ credential: 'e'.repeat(43) }));
+  expect(await devCredential().transformIndexHtml('', context(undefined, host))).toHaveLength(1);
+});
+
+it.each(['0.0.0.0', '::', 'devbox', true])('skips injection and warns once for host %s', async (host) => {
+  await write(JSON.stringify({ credential: 'f'.repeat(43) }));
+  const plugin = devCredential();
+  const ctx = context(undefined, host);
+  expect(await plugin.transformIndexHtml('', ctx)).toBeUndefined();
+  expect(await plugin.transformIndexHtml('', ctx)).toBeUndefined();
+  expect(ctx.server.config.logger.warn).toHaveBeenCalledTimes(1);
+});
 
 it('only injects a valid standalone credential in development and rereads it on reload', async () => {
   const plugin = devCredential();
