@@ -23,6 +23,20 @@ export async function readApiCredential(directory = userDataDir()) {
   }
 }
 
+function injectionDisabledReason({ host, allowedHosts = [] }, apiUrl) {
+  if (![undefined, false, '127.0.0.1', 'localhost', '::1'].includes(host)) {
+    return 'Vite is listening outside loopback';
+  }
+  if (process.env.__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS !== undefined || allowedHosts === true ||
+      allowedHosts.some(name => !['127.0.0.1', 'localhost', '::1', '[::1]'].includes(name))) {
+    return 'Vite has additional allowed hosts';
+  }
+  const url = URL.parse(apiUrl);
+  if (!url || !['http:', 'https:'].includes(url.protocol) || !['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)) {
+    return 'VITE_API_URL must point to a loopback backend';
+  }
+}
+
 /** @returns {import('vite').Plugin} */
 export function devCredential() {
   let warned = false;
@@ -30,17 +44,17 @@ export function devCredential() {
     name: 'sqlstudio2-api-credential',
     apply: 'serve',
     async transformIndexHtml(_html, { server }) {
-      const host = server.config.server.host;
-      if (![undefined, false, '127.0.0.1', 'localhost', '::1'].includes(host)) {
+      const apiUrl = server.config.env.VITE_API_URL || 'http://127.0.0.1:8000';
+      const reason = injectionDisabledReason(server.config.server, apiUrl);
+      if (reason) {
         if (!warned) {
-          server.config.logger.warn('API credential injection disabled because Vite is listening outside loopback.');
+          server.config.logger.warn(`API credential injection disabled because ${reason}.`);
           warned = true;
         }
         return;
       }
       const credential = await readApiCredential();
       if (!credential) return;
-      const apiUrl = server.config.env.VITE_API_URL || 'http://127.0.0.1:8000';
       const config = JSON.stringify({ apiUrl, credential }).replaceAll('<', '\\u003c');
       return [{
         tag: 'script',

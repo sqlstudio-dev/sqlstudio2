@@ -19,6 +19,9 @@ class ApiCredentialTests(unittest.TestCase):
         self.path = self.directory / "api-credential.json"
         self.enterContext(patch.dict(os.environ, {
             "ENDLESS_DATA_DIR": str(self.directory),
+            "ENDLESS_CONNECTIONS_FILE": str(self.directory / "connection.json"),
+            "ENDLESS_MIGRATIONS_DIR": str(self.directory / "migrations"),
+            "ENDLESS_MODELING_FILE": str(self.directory / "modeling.json"),
             "ENDLESS_MODELS_DIR": str(self.directory / "models"),
         }, clear=True))
         self.enterContext(patch("app.database.connection_import.discover_connections_xml", return_value=None))
