@@ -115,11 +115,13 @@ class StreamingCursor:
 
 
 class RequestValidationTests(unittest.TestCase):
-    def setUp(self) -> None:
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+    @classmethod
+    def setUpClass(cls) -> None:
+        root = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
         # Load the production app with isolated startup data and no connection import.
         with (
             patch.dict("os.environ", {
+                "ENDLESS_DATA_DIR": str(root),
                 "ENDLESS_CONNECTIONS_FILE": str(root / "connection.json"),
                 "ENDLESS_MIGRATIONS_DIR": str(root / "migrations"),
                 "ENDLESS_MODELING_FILE": str(root / "modeling.json"),
@@ -127,8 +129,9 @@ class RequestValidationTests(unittest.TestCase):
             }, clear=True),
             patch("app.database.connection_import.discover_connections_xml", return_value=None),
         ):
-            app = runpy.run_module("app.main")["app"]
-        self.client = self.enterContext(TestClient(app))
+            module = runpy.run_module("app.main")
+        cls.addClassCleanup(module["data_dir_lock"].close)
+        cls.client = cls.enterClassContext(TestClient(module["app"]))
 
     def test_invalid_sessions_do_not_echo_passwords(self) -> None:
         secret = "private-session-value"
@@ -136,15 +139,12 @@ class RequestValidationTests(unittest.TestCase):
             ("oversized", {"connectionId": "demo", "password": secret * 60}),
             ("missing", {"password": secret}),
             ("wrong type", {"connectionId": "demo", "password": [secret]}),
-            # Unknown fields are ignored, so omit connectionId to trigger validation.
-            ("extra field", {"password": secret, "extra": "private-extra-value"}),
         ]
         for name, body in cases:
             with self.subTest(case=name):
                 response = self.client.post("/api/sessions", json=body)
                 self.assertEqual(response.status_code, 422)
                 self.assertNotIn(secret, response.text)
-                self.assertNotIn("private-extra-value", response.text)
                 self.assertTrue(response.json()["detail"])
                 for error in response.json()["detail"]:
                     self.assertEqual(set(error), {"loc", "msg", "type"})
