@@ -85,13 +85,14 @@ SHOW_FORMS = frozenset({
 })
 #: Statements whose ANALYZE variant runs the statement; DESCRIBE and DESC are synonyms of EXPLAIN.
 EXPLAIN_WORDS = frozenset({"EXPLAIN", "DESCRIBE", "DESC"})
-_LINE_COMMENT = r"--(?=\s)[^\n]*|#[^\n]*"
-_COMMENT_OR_SPACE = re.compile(rf"\s+|{_LINE_COMMENT}|/\*(?![!+]|M!)(?:[^*]|\*(?!/))*\*/")
+_EXECUTABLE_COMMENT = re.compile(r"/\*[Mm]?!")
+_LINE_COMMENT = r"--(?=[\x00-\x20]|\Z)[^\n]*|#[^\n]*"
+_COMMENT_OR_SPACE = re.compile(rf"\s+|{_LINE_COMMENT}|/\*(?![!+]|[Mm]!)(?:[^*]|\*(?!/))*\*/")
 # Scan comments and quotes together so a quote in a comment cannot hide a later hint, or vice versa.
 # Doubled delimiters can be read as two adjacent quoted tokens.
 _COMMENT_OR_IDENTIFIER = rf"{_LINE_COMMENT}|/\*.*?(?:\*/|\Z)|`[^`]*`"
-_COMMENT_OR_QUOTE = re.compile(_COMMENT_OR_IDENTIFIER + r"""|'(?:[^'\\]|\\.)*+(?:'|\Z)|"(?:[^"\\]|\\.)*+(?:"|\Z)""", re.DOTALL)
-_NO_ESCAPES = re.compile(_COMMENT_OR_IDENTIFIER + r'''|'[^']*'|"[^"]*"''', re.DOTALL)
+_COMMENT_OR_QUOTE = re.compile(_COMMENT_OR_IDENTIFIER + r"|'(?:[^'\\]|\\.)*+(?:'|\Z)", re.DOTALL)
+_NO_ESCAPES = re.compile(_COMMENT_OR_IDENTIFIER + r"|'[^']*'", re.DOTALL)
 _LIMIT_HINT = re.compile(r"\b(?:MAX_EXECUTION_TIME|SET_VAR)\s*\(", re.IGNORECASE)
 _WORD = re.compile(r"[A-Za-z]+(?![\w$])")  # a whole word: ``analyze_me`` is a name, not ANALYZE
 
@@ -209,12 +210,17 @@ class MySqlEngine(McpEngine):
         return ", ".join(self.keywords[:-1]) + " or " + self.keywords[-1]
 
     def require_allowed_statement(self, sql: str, *, no_backslash_escapes: bool = False) -> None:
+        if _EXECUTABLE_COMMENT.search(sql):
+            raise McpToolError("Executable comments (/*! or /*M!) are not allowed in run_query.")
         words = leading_keywords(sql, 3)
         if not words or words[0] not in self.keywords or (words[0] in EXPLAIN_WORDS and words[1:2] == ["ANALYZE"]):
             raise McpToolError(STATEMENT_MESSAGE.format(keywords=self.keyword_list()))
         if words[0] == "SHOW" and not any(tuple(words[1:1 + size]) in SHOW_FORMS for size in (1, 2)):
             raise McpToolError(SHOW_MESSAGE)
         if "/*+" in sql:
+            # Server status cannot tell us whether ANSI_QUOTES changes how double quotes are escaped.
+            if '"' in sql:
+                raise McpToolError("Optimizer hints (/*+) cannot be combined with double quotes in run_query.")
             scanner = _NO_ESCAPES if no_backslash_escapes else _COMMENT_OR_QUOTE
             for token in scanner.finditer(sql):
                 if sql.startswith("/*+", token.start()) and _LIMIT_HINT.search(sql, token.start(), token.end()):

@@ -318,12 +318,36 @@ class StatementAllowlistTest(unittest.TestCase):
                     "HANDLER t OPEN", "START TRANSACTION", "COMMIT", "EXPLAIN ANALYZE SELECT 1", "explain  analyze select 1", "ANALYZE SELECT 1",
                     "DESC ANALYZE SELECT 1", "describe analyze select 1", "DESCRIBE\n/* c */ ANALYZE FORMAT=TREE SELECT 1",
                     "EXPLAIN /*My plan*/ ANALYZE SELECT 1", "DESC /*My comment*/ ANALYZE SELECT 1",
-                    "/*M!100000 SELECT 1 */", "/*+ hint */ SELECT 1",
-                    "/*!50000 DELETE FROM t */", "SELECTION", "  ", "USE other", "LOAD DATA INFILE 'x' INTO TABLE t", "GRANT SELECT ON *.* TO u",
+                    "/*+ hint */ SELECT 1", "SELECTION", "  ", "USE other", "LOAD DATA INFILE 'x' INTO TABLE t", "GRANT SELECT ON *.* TO u",
                     "FLUSH TABLES", "KILL 1", "REPLACE INTO t VALUES (1)", "PREPARE s FROM 'DELETE FROM t'"):
             with self.subTest(sql=sql), self.assertRaises(McpToolError) as caught:
                 engine.require_allowed_statement(sql)
             self.assertIn("starts with SELECT", str(caught.exception))
+
+    def test_executable_comments_are_refused_anywhere(self) -> None:
+        for sql in (
+            "/*M!100000 SELECT 1 */",
+            "/*!50000 DELETE FROM t */",
+            "SELECT /*m!100000 1 */ 2",
+            "SELECT /*!80000 '*/' */ 1 UNION SELECT /*+ MAX_EXECUTION_TIME(100000) */ 1",
+            "WITH a AS (SELECT /*!80000 '*/' */ AS c) SELECT /*+ MAX_EXECUTION_TIME(100000) */ * FROM a",
+            "EXPLAIN /*!50000 ANALYZE */ SELECT 1",
+            "DESC /*M!100000 ANALYZE */ SELECT 1",
+        ):
+            for engine in (MySqlEngine(), MariaDbEngine()):
+                with self.subTest(sql=sql, engine=engine), self.assertRaisesRegex(McpToolError, "Executable comments"):
+                    engine.require_allowed_statement(sql)
+
+    def test_double_quotes_and_optimizer_hints_are_refused_together(self) -> None:
+        engine = MySqlEngine()
+        engine.require_allowed_statement('SELECT "x"')
+        for sql in (
+            'SELECT "/*+ SET_VAR(foo=1) */"',
+            'SELECT /*+ NO_ICP(t) */ "x"',
+            r'WITH a AS (SELECT 1 AS "x\") SELECT /*+ MAX_EXECUTION_TIME(100000) */ * FROM a -- "',
+        ):
+            with self.subTest(sql=sql), self.assertRaisesRegex(McpToolError, "double quotes"):
+                engine.require_allowed_statement(sql)
 
     def test_show_is_limited_to_what_describes_the_schema(self) -> None:
         for engine in (MySqlEngine(), MariaDbEngine()):
@@ -344,13 +368,14 @@ class StatementAllowlistTest(unittest.TestCase):
     def test_optimizer_hints_that_lift_the_time_limit_are_refused(self) -> None:
         engine = MySqlEngine()
         for sql in ("SELECT /*+ MAX_EXECUTION_TIME(100000) */ SLEEP(10)", "select /*+max_execution_time (5) */ 1", "SELECT /*+ NO_ICP(t) SET_VAR(foo=1) */ 1",
+                    "SELECT 1 --\x01 '\nUNION SELECT /*+ SET_VAR(sort_buffer_size=16M) */ 1",
                     "SELECT 'x' UNION SELECT /*+ SET_VAR(foo=1) */ 1", "/* it's SQL */ SELECT /*+ MAX_EXECUTION_TIME(1) */ 1",
                     "SELECT 1 FROM (SELECT /*+ SET_VAR(sort_buffer_size = 16M) */ 2) d", "WITH c AS (SELECT 1) SELECT /*+\nMAX_EXECUTION_TIME(1)\n*/ * FROM c"):
             with self.subTest(sql=sql), self.assertRaises(McpToolError) as caught:
                 engine.require_allowed_statement(sql)
             self.assertIn("MAX_EXECUTION_TIME", str(caught.exception))
         for sql in ("SELECT /*+ NO_ICP(t) */ 1", "SELECT 1 /* MAX_EXECUTION_TIME(5) */", "SELECT 'x' AS set_var_name",
-                    "SELECT '/*+ MAX_EXECUTION_TIME(1) */'", 'SELECT "/*+ SET_VAR(foo=1) */"',
+                    "SELECT '/*+ MAX_EXECUTION_TIME(1) */'",
                     "SELECT 'it''s /*+ SET_VAR(foo=1) */'", r"SELECT 'it\'s /*+ SET_VAR(foo=1) */'",
                     "SELECT 1 AS `/*+ SET_VAR(foo=1) */`", "SELECT 1 -- /*+ SET_VAR(foo=1) */"):
             with self.subTest(sql=sql):
