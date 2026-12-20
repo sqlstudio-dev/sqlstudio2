@@ -21,6 +21,7 @@
 # 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
 
 import logging
+import os
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -32,6 +33,7 @@ from app.api.connections import create_connections_router
 from app.api.migrations import create_migrations_router
 from app.api.models import create_models_router
 from app.api.sql import create_sql_router
+from app.desktop_credential import HEADER as CREDENTIAL_HEADER
 from app.database.config import DatabaseConnectionConfig
 from app.database.connection_import import discover_connections_xml, parse_connections_xml
 from app.database.connection_store import ConnectionStore, default_connections_file
@@ -41,9 +43,35 @@ from app.migration.jobs import JobRunner
 from app.migration.projects import ProjectStore, default_projects_dir
 from app.modeling.model_library import ModelLibrary, default_models_dir, default_state_file
 from app.plugins.loader import load_plugins
+from app.user_data import (LEGACY_ITEMS, MIGRATION_MARKER, PREVIOUS_FOLDER_MARKER, claim_data_dir, legacy_data_dir,
+                           migrate_legacy_state, previous_user_data_dir, user_data_dir)
 
 log = logging.getLogger("endless.startup")
-config = DatabaseConnectionConfig.from_environment()
+
+
+def migrate_earlier_state() -> None:
+    """Copies state earlier versions kept elsewhere into the per-user folder, except items moved by an override: first
+    from the per-user folder of earlier builds (EndlessControl) unless ENDLESS_DATA_DIR names the folder, then from
+    backend/. Neither replaces a file the per-user folder already has."""
+    overrides = {"connection.json": "ENDLESS_CONNECTIONS_FILE", "modeling.json": "ENDLESS_MODELING_FILE",
+                 "model-recovery": "ENDLESS_MODELING_FILE", "migration-projects": "ENDLESS_MIGRATIONS_DIR"}
+    names = [name for name in LEGACY_ITEMS if not os.getenv(overrides[name])]
+    destination = user_data_dir()
+    reports = []
+    if not os.getenv("ENDLESS_DATA_DIR"):
+        # The earlier folder's own marker comes along, so state it already took from backend/ is not copied again.
+        reports.append(migrate_legacy_state(previous_user_data_dir(), destination, [*names, MIGRATION_MARKER], PREVIOUS_FOLDER_MARKER))
+    reports.append(migrate_legacy_state(legacy_data_dir(), destination, names))
+    failed = sum(len(report.failed) for report in reports)
+    if failed:
+        log.error("Could not copy %d file(s) of earlier state into %s; retrying on the next start", failed, destination)
+
+
+# Before anything reads or writes per-user state: a second backend would mark this one's running migration executions
+# as interrupted (ExecutionStore.recover) and overwrite its saved files. Raises DataDirInUse.
+data_dir_lock = claim_data_dir(user_data_dir())
+migrate_earlier_state()
+config =DatabaseConnectionConfig.from_environment()
 plugins = load_plugins()
 store = ConnectionStore(default_connections_file())
 
@@ -81,9 +109,12 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="SQLStudio2 SQL API", version="2.0.0", lifespan=lifespan)
+# The development servers, and the packaged page's origin in each desktop host: WebView2's virtual host on Windows and
+# the app's own URL scheme in WKWebView and WebKitGTK.
 app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173",
-                                                "http://localhost:5174", "http://127.0.0.1:5174", "https://appassets.example"],
-                   allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"], allow_headers=["Content-Type"])
+                                                "http://localhost:5174", "http://127.0.0.1:5174", "https://appassets.example",
+                                                "sqlstudio://app"],
+                   allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"], allow_headers=["Content-Type", CREDENTIAL_HEADER])
 app.include_router(create_connections_router(store, plugins))
 app.include_router(create_sql_router(session_manager, restore_jobs))
 app.include_router(create_models_router(ModelLibrary(default_state_file(), default_models_dir()), plugins))

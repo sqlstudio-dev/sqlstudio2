@@ -73,7 +73,7 @@ pwsh ./scripts/build.ps1 -InstallDependencies
 
 The script works from any current directory when invoked by its path. It runs `npm ci` automatically if `web/node_modules` is absent, checks required build tools, and stops on a failed command. `All` means React plus the native host for the current OS, not cross-compiling three operating systems. Use separate Windows/macOS/Linux machines or CI runners to build all three hosts. Native prerequisites are listed below.
 
-With `-Start`, builds finish first, then `scripts/start-dev.ps1` starts Vite at `http://127.0.0.1:5173`, waits for a successful response, and opens the native host. An existing notebook development server is reused. A different app occupying the port or a startup failure stops the launch. The host receives `ENDLESS_CONTROL_WEB_URL` and loads the development server with hot reload instead of its static bundle. All three native hosts support this environment variable; without it they load the built files as before. `-Target Native -Start` skips rebuilding React and opens the native app against Vite; `-Target React -Start` starts only Vite. The SQL API and database must be started separately.
+With `-Start`, builds finish first, then `scripts/start-dev.ps1` starts Vite at `http://127.0.0.1:5173`, waits for a successful response, and opens the native host. An existing notebook development server is reused. A different app occupying the port or a startup failure stops the launch. The host receives `ENDLESS_CONTROL_WEB_URL` and loads the development server with hot reload instead of its static bundle. All three native hosts support this environment variable; without it they load the built files as before. The native host starts and owns the repository's backend (`ENDLESS_BACKEND_DIR`, on the `backend/.venv` interpreter), on the port saved in `config.json` or the next free one, and gives the page its address and credential; see [doc/packaging.md](doc/packaging.md#backend-start-up). `-Target Native -Start` skips rebuilding React and opens the native app against Vite. `-Target React -Start` starts the backend on port 8000 and Vite, for a browser. The database must be started separately.
 
 The React server runs in the background and remains available after closing the native window. New server logs are written to `build/logs/vite.log` and `build/logs/vite-error.log`; the script prints its PID, which you can stop with `Stop-Process -Id <PID>`. Windows build and development startup were verified; macOS/Linux require verification on their respective operating systems.
 
@@ -136,7 +136,11 @@ dotnet run --project hosts/windows/WindowsHost.csproj
 
 The project copies `web/dist` into the app output directory. WebView2 NuGet references provide the host SDK; the Evergreen WebView2 Runtime must be installed on the machine running the app.
 
-Host unit tests (window geometry on changing displays and `workspace.json` handling):
+Host tests: window geometry on changing displays, `workspace.json`, the assistant pipes, the owned backend, and the
+desktop app end to end (a test build of the host in a read-only install, driven through WebView2 and UI
+Automation). See [doc/packaging.md](doc/packaging.md#regression-tests). They need `backend/.venv`
+(`pwsh ./build.ps1 -Target Backend`), `web/dist` and an interactive desktop with the WebView2 runtime; set
+`ENDLESS_SKIP_DESKTOP_TESTS=1` to leave out the desktop app tests.
 
 ```powershell
 dotnet run --project hosts/windows.tests/HostTests.csproj
@@ -168,9 +172,10 @@ All three hosts behave the same way:
 
 - **Trusted page only.** The web view shows the packaged app, or the development server named by `ENDLESS_CONTROL_WEB_URL`, which must be an HTTP(S) URL on this computer (`localhost`, `127.0.0.1` or `::1`). Navigation to any other page is blocked; `https` links and links that would open a new window go to the system browser.
 - **Remembered window.** The main window's place, size and maximized/full-screen state are saved to the `mainWindow` section of `workspace.json` and restored on the next launch. A window saved on a display that is no longer connected moves onto a remaining one. Linux keeps only size and state, because GTK 4 does not let applications position windows.
-  - Windows: `%APPDATA%\EndlessControl\workspace.json`
-  - macOS: `~/Library/Application Support/EndlessControl/workspace.json`
-  - Linux: `$XDG_CONFIG_HOME/endless-control/workspace.json` (usually `~/.config`)
+  - Windows: `%APPDATA%\SQLStudio2\workspace.json`
+  - macOS: `~/Library/Application Support/SQLStudio2/workspace.json`
+  - Linux: `$XDG_CONFIG_HOME/sqlstudio2/workspace.json` (usually `~/.config`)
+  - Earlier builds used `EndlessControl` (`endless-control` on Linux); that file is read until the new one exists.
 - **Dark chrome.** The title bar and the web view background match the app's dark theme, so the window does not flash white while it loads.
 
 ## Development
@@ -202,7 +207,7 @@ From the repository root, run `pwsh ./build.ps1 -Target Test` for the web and ba
 
 Open the repository root in VS Code, install the recommended extensions (C#, Python, Python Debugger), and start **SQLStudio2: debug desktop (native + web + backend)** from Run and Debug (F5). It creates `backend/.venv` if needed, builds the Windows host in Debug, then starts and attaches to:
 
-- the FastAPI backend under debugpy (port 8000),
+- the FastAPI backend under debugpy (port 8000; the debugged host owns no backend of its own, so the page uses port 8000 without a credential),
 - the Vite dev server (port 5173),
 - the native host (C#), loading Vite through `ENDLESS_CONTROL_WEB_URL`,
 - the page inside WebView2 (TypeScript breakpoints, through remote debugging port 9222).
@@ -269,7 +274,7 @@ The MySQL CLI equivalent is `mysql --ssl-mode=VERIFY_IDENTITY --ssl-ca=company-c
 | DuckDB | `read_only`, `threads` | `read_only`, plus `threads` and `memory_limit` in the `config` dictionary | [DuckDB Python API](https://duckdb.org/docs/stable/clients/python/dbapi) |
 | Microsoft Access | `timeout`, `readonly` | pyodbc connection options include `timeout`, `readonly` and `autocommit`. The Access ODBC driver handles the file path (`DBQ`) and optional database password (`PWD`). | [pyodbc](https://github.com/mkleehammer/pyodbc/wiki/The-pyodbc-Module) |
 
-- **connection.json** (default `backend/connection.json`, override with `ENDLESS_CONNECTIONS_FILE`; gitignored) stores `{ "version": 1, "connections": [...] }` with id, name, type, host, port, username, database, default flag, lastConnected, and non-secret options such as serverVersion/useSSL. **Passwords are never written**; they are requested when a tile is opened and held in memory only for that session's reconnects.
+- **connection.json** (in the per-user data folder, see [doc/packaging.md](doc/packaging.md#per-user-state); override with `ENDLESS_CONNECTIONS_FILE`) stores `{ "version": 1, "connections": [...] }` with id, name, type, host, port, username, database, default flag, lastConnected, and non-secret options such as serverVersion/useSSL. **Passwords are never written**; they are requested when a tile is opened and held in memory only for that session's reconnects.
 - **First start**: when connection.json does not exist the backend imports SqlStudio's `connections.xml` from `%APPDATA%\MySQL\SqlStudio` (Windows), `~/Library/Application Support/MySQL/SqlStudio` (macOS) or `~/.config/MySQL/SqlStudio` (Linux), or the path in `SQLSTUDIO_CONNECTIONS_XML`. If nothing is found it seeds one "Local development" entry from the DB_* environment variables below. Imports keep the GRT connection id, so re-importing the same file never duplicates entries; `password` parameters are dropped and unknown drivers are skipped.
 - API: `GET /api/plugins`, `GET/POST /api/connections`, `DELETE /api/connections/{id}`, `POST /api/connections/import` (`{ "xml": "..." }`), and `POST /api/sessions` now takes `{ "connectionId", "password" }`. Connection failures return 503 with the driver's message (for example *Access denied*), unknown ids 404, unsupported engines 400.
 
@@ -289,7 +294,7 @@ $env:DB_DATABASE = 'sakila'
 ./scripts/build.ps1 -Target React -Start
 ~~~
 
-For API-only startup, run `backend/.venv/Scripts/python -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000` from the repository root. Python packages: FastAPI, Uvicorn (standard extras), PyMySQL (RSA authentication extras), psycopg (binary), and pymssql (its wheels bundle FreeTDS, so no ODBC driver is needed). MySQL and MariaDB share the PyMySQL plugin; PostgreSQL and QuestDB share the psycopg transport but generate engine-specific time-series SQL. The backend is a separate process; native hosts do not launch it automatically.
+For API-only startup, run `backend/.venv/Scripts/python -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000` from the repository root. Python packages: FastAPI, Uvicorn (standard extras), PyMySQL (RSA authentication extras), psycopg (binary), and pymssql (its wheels bundle FreeTDS, so no ODBC driver is needed). MySQL and MariaDB share the PyMySQL plugin; PostgreSQL and QuestDB share the psycopg transport but generate engine-specific time-series SQL. Run this way, nothing else owns the backend: a desktop host started without `ENDLESS_BACKEND_DIR` from a development build expects it on port 8000. Installed apps start their own (doc/packaging.md).
 
 Environment overrides are DB_TYPE, DB_HOST, DB_PORT, DB_USERNAME, DB_DATABASE, DB_RESULT_LIMIT (default 1000 rows per result set), and DB_TIMESERIES_LIMIT (default 100000 rows per time-series fetch); they only shape the seed connection and the row limits — day-to-day connections come from connection.json. DB_PASSWORD is used by the opt-in live test only.
 
@@ -319,7 +324,7 @@ npm --prefix web install
 npm --prefix web run dev
 ~~~
 
-Open http://127.0.0.1:5173. Backend CORS permits localhost and 127.0.0.1 on ports 5173 and 5174 (Vite's first fallback port); restart the backend after changing its CORS settings. The API defaults to http://127.0.0.1:8000; VITE_API_URL can override it at frontend build/start time. Build with npm --prefix web run build (includes TypeScript checking). Tailwind 4 uses the official Vite plugin; theme tokens live in web/src/console.css. No remote fonts or mock database results are loaded by the application.
+Open http://127.0.0.1:5173. Backend CORS permits localhost and 127.0.0.1 on ports 5173 and 5174 (Vite's first fallback port); restart the backend after changing its CORS settings. In a browser the API defaults to http://127.0.0.1:8000; VITE_API_URL can override it at frontend build/start time. A desktop host that owns the backend gives the page the backend's actual address and its launch credential instead (`web/src/api/apiRuntime.ts`). Build with npm --prefix web run build (includes TypeScript checking). Tailwind 4 uses the official Vite plugin; theme tokens live in web/src/console.css. No remote fonts or mock database results are loaded by the application.
 
 ### Architecture and important files
 
@@ -352,7 +357,7 @@ Settings are kept in the browser profile under `endless.editor.settings`. The fi
 
 A SQL Editor tab holds query documents (`Query 1`, `Query 2`, …) that share the tab's own database session. The editor is
 **CodeMirror 6**; Monaco was evaluated first and rejected because it relies on web workers (which WebKit may refuse for pages
-loaded from `file://`, as the macOS and Linux hosts do), is several MB larger, and cannot run in the jsdom test environment. The
+loaded from `file://`, as the macOS and Linux hosts did before they served the app as `sqlstudio://app`), is several MB larger, and cannot run in the jsdom test environment. The
 reasoning is recorded in doc/sql_editor_task/implementation-plan.md.
 
 - **Dependencies** (pinned in web/package.json): `@codemirror/state`, `view`, `commands`, `language`, `lang-sql` (MySQL dialect
@@ -485,7 +490,7 @@ connection, and switching between it and Connections keeps each workspace's tabs
 - A save based on an older revision than the file's is refused, so another window's save is never overwritten; Save As keeps both.
 - Unsaved changes are autosaved as recovery copies and offered when the model opens again.
 - The models folder defaults to `Documents/Endless Models`; `ENDLESS_MODELS_DIR` overrides it.
-- Recents are kept in `backend/modeling.json` (`ENDLESS_MODELING_FILE`) and recovery copies in `backend/model-recovery/`.
+- Recents are kept in `modeling.json` (`ENDLESS_MODELING_FILE`) and recovery copies in `model-recovery/` beside it, in the per-user data folder.
 - The desktop hosts have no native file dialog bridge yet, so paths are typed or chosen from the models folder.
 
 **Model tabs**
