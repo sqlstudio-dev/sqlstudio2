@@ -9,12 +9,12 @@ import { devCredential } from '../devCredential.js';
 
 const launchCredential = 'e'.repeat(43);
 const fetchIdentity = vi.fn<typeof fetch>();
-function listener(credential: string, listeningPort?: number) {
+function listener(credential: string, address = '127.0.0.1', listeningPort?: number) {
   return async (input: Parameters<typeof fetch>[0]) => {
     const url = new URL(String(input));
     const nonce = url.searchParams.get('nonce');
     const proof = createHmac('sha256', credential)
-      .update(`sqlstudio2-identity-v1\n${listeningPort ?? url.port}\n${nonce}`).digest('base64url');
+      .update(`sqlstudio2-identity-v1\n${address}\n${listeningPort ?? url.port}\n${nonce}`).digest('base64url');
     return Response.json({ proof });
   };
 }
@@ -53,8 +53,9 @@ it.each(['127.0.0.1', 'localhost', '::1', false])('injects on loopback host %s',
   expect(await devCredential().transformIndexHtml('', context(undefined, host))).toHaveLength(1);
 });
 
-it.each(['127.0.0.1', 'localhost', '[::1]'])('accepts a loopback API and allowlist for %s', async (name) => {
+it.each([['127.0.0.1', '127.0.0.1'], ['[::1]', '::1']])('accepts a loopback API and allowlist for %s', async (name, address) => {
   await write(JSON.stringify({ credential: launchCredential }));
+  fetchIdentity.mockImplementation(listener(launchCredential, address));
   const ctx = context(`http://${name}:8100`, undefined, [name]);
   expect(await devCredential().transformIndexHtml('', ctx)).toHaveLength(1);
 });
@@ -74,8 +75,17 @@ it.each(['0.0.0.0', '::', 'devbox', true])('skips injection and warns once for h
 
 it.each([
   'https://example.org', 'http://localhost.example.org', 'http://127.0.0.1@example.org', 'http://[::]:8000', 'invalid',
+  'http://user@127.0.0.1:8000', 'http://:password@[::1]:8000',
 ])('skips injection and warns once for API URL %s', async (apiUrl) => {
   await expectDisabled(context(apiUrl));
+});
+
+it('warns once that a localhost API cannot be verified', async () => {
+  const ctx = context('http://localhost:8100');
+  await expectDisabled(ctx);
+  expect(ctx.server.config.logger.warn).toHaveBeenCalledWith(
+    expect.stringContaining('use 127.0.0.1 or [::1]; localhost cannot be verified'),
+  );
 });
 
 it('skips injection when Vite allows all hosts or any additional host', async () => {
@@ -116,11 +126,11 @@ it('only injects a valid standalone credential in development and rereads it on 
 it('sends only a fresh challenge to the configured port with a timeout and no redirects', async () => {
   await write(JSON.stringify({ credential: launchCredential }));
   const plugin = devCredential();
-  const ctx = context('http://localhost:8100/');
+  const ctx = context('http://127.0.0.1:8100/');
   expect(await plugin.transformIndexHtml('', ctx)).toHaveLength(1);
   expect(await plugin.transformIndexHtml('', ctx)).toHaveLength(1);
   const challenges = fetchIdentity.mock.calls.map(([url, options]) => {
-    expect(String(url)).toMatch(/^http:\/\/localhost:8100\/api\/identity\?nonce=[A-Za-z0-9_-]{22,128}$/);
+    expect(String(url)).toMatch(/^http:\/\/127\.0\.0\.1:8100\/api\/identity\?nonce=[A-Za-z0-9_-]{22,128}$/);
     expect(String(url)).not.toContain(launchCredential);
     expect(options).toEqual({ redirect: 'error', signal: expect.any(AbortSignal) });
     return String(url);
@@ -129,7 +139,8 @@ it('sends only a fresh challenge to the configured port with a timeout and no re
 });
 
 it.each([
-  ['proof for another port', listener(launchCredential, 8100)],
+  ['proof for another address on the same port', listener(launchCredential, '::1')],
+  ['proof for another port', listener(launchCredential, '127.0.0.1', 8100)],
   ['proof from another launch', listener('x'.repeat(43))],
   ['invalid proof', async () => Response.json({ proof: 'short' })],
   ['opt-out', async () => new Response(null, { status: 404 })],
@@ -153,7 +164,7 @@ it('escapes inline script data and preserves a host-provided configuration', asy
   const credential = 'c'.repeat(43);
   fetchIdentity.mockImplementation(listener(credential));
   await write(JSON.stringify({ credential }));
-  const apiUrl = 'http://localhost:8100/</script><script>"';
+  const apiUrl = 'http://127.0.0.1:8100/</script><script>"';
   const [tag] = await devCredential().transformIndexHtml('', context(apiUrl));
   expect(tag.children).not.toContain('<');
   const window = { get top() { return this; } };

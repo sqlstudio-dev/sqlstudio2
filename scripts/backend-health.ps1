@@ -50,25 +50,33 @@ function Get-BackendResponse([string] $Uri) {
     catch { return $null }
 }
 
-function Test-BackendProof([string] $Proof, [int] $Port, [string] $Nonce) {
+function Test-BackendProof([string] $Proof, [string] $Address, [int] $Port, [string] $Nonce) {
     try { $credential = Get-BackendCredential }
     catch { return $false }
 
     $ascii = [Text.Encoding]::ASCII
     $hmac = [System.Security.Cryptography.HMACSHA256]::new($ascii.GetBytes($credential))
     try {
-        $message = $ascii.GetBytes("sqlstudio2-identity-v1`n$Port`n$Nonce")
+        $message = $ascii.GetBytes("sqlstudio2-identity-v1`n$Address`n$Port`n$Nonce")
         $expected = ConvertTo-Base64Url $hmac.ComputeHash($message)
     } finally {
         $hmac.Dispose()
     }
     # Each client-side check uses a fresh nonce, so comparison timing cannot help guess a future proof.
-    return [string]::Equals($expected, $Proof, [StringComparison]::Ordinal)
+    if (-not [string]::Equals($expected, $Proof, [StringComparison]::Ordinal)) {
+        throw "Port $Port is used by another SQLStudio2 backend or the credential file is stale."
+    }
+    return $true
 }
 
+$script:warnedBackendLocalhost = $false
 function Test-BackendHealth([string] $Url) {
     $endpoint = [uri] $Url
-    if (-not $endpoint.IsLoopback) { return $false }
+    if ($endpoint.Host -eq 'localhost' -and -not $script:warnedBackendLocalhost) {
+        Write-Warning 'For backend verification, use 127.0.0.1 or [::1]; localhost cannot be verified.'
+        $script:warnedBackendLocalhost = $true
+    }
+    if ($endpoint.Host -notin '127.0.0.1', '[::1]') { return $false }
     $port = $endpoint.Port
     $bytes = [byte[]]::new(32)
     $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
@@ -80,7 +88,7 @@ function Test-BackendHealth([string] $Url) {
     if ($response.StatusCode -eq 200) {
         $proof = Get-HealthField $response.Content 'proof'
         if ($proof -cmatch '^[A-Za-z0-9_-]{43}\z') {
-            return Test-BackendProof $proof $port $nonce
+            return Test-BackendProof $proof $endpoint.DnsSafeHost $port $nonce
         }
     } elseif ($response.StatusCode -eq 404) {
         # An explicitly unprotected backend has no identity endpoint or credential file.

@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import base64
 import hmac
+import ipaddress
 import json
 import logging
 import os
@@ -149,9 +150,10 @@ def declare_credential_header(app: FastAPI) -> None:
 
 
 def exclude_identity_query(record: logging.LogRecord) -> bool:
-    """Keep challenges out of Uvicorn's access log, including rejected and opt-out requests."""
+    """Omit GET requests with a query on the exact identity path from Uvicorn's access log."""
     request, separator, _ = record.getMessage().partition("?")
-    return not separator or not unquote(request).endswith(_IDENTITY_PATH)
+    _, _, path = request.partition('"GET ')
+    return not separator or unquote(path) != _IDENTITY_PATH
 
 
 def _validated(credential: str) -> bytes:
@@ -178,9 +180,17 @@ class CredentialGuard:
         nonces = QueryParams(scope["query_string"]).getlist("nonce")
         if len(nonces) != 1 or not _NONCE.fullmatch(nonces[0]):
             return JSONResponse({"detail": "Invalid identity nonce."}, status_code=400)
-        # Bind the proof to the socket, so forwarding a challenge to another port cannot work.
-        port = scope["server"][1]
-        message = f"sqlstudio2-identity-v1\n{port}\n{nonces[0]}".encode("ascii")
+        # A relay can forward the Host header. Bind the proof to the accepted socket instead.
+        server = scope.get("server")
+        if not server or server[1] is None:
+            return JSONResponse({"detail": "Missing listening address."}, status_code=400)
+        try:
+            address = ipaddress.ip_address(server[0])
+        except ValueError:
+            return JSONResponse({"detail": "Invalid listening address."}, status_code=400)
+        if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+            address = address.ipv4_mapped
+        message = f"sqlstudio2-identity-v1\n{address}\n{server[1]}\n{nonces[0]}".encode("ascii")
         digest = hmac.digest(self._credential, message, "sha256")
         proof = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
         return JSONResponse({"proof": proof}, headers={"Cache-Control": "no-store"})

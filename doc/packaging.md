@@ -126,10 +126,12 @@ The backend logs to `logs/backend.log` in the per-user data folder.
   top frame. `web/src/api/apiRuntime.ts` is the one place the page learns the backend's address. SQL, modeling and
   migrations all call `apiFetch`. In development, Vite can supply the [standalone credential](../README.md#api-credential)
   and `VITE_API_URL` (default `http://127.0.0.1:8000`) when a host has not configured the page.
+  Vite injects the credential only for a verified API at `127.0.0.1` or `[::1]`. It skips `localhost`.
   After **Try again**, the page is shown again with the new address.
 - **Credential.** Each launch gets a fresh random credential (32 bytes). The host passes it to the backend on the
   private stdin pipe and to its own page through the script above. The public `GET /api/identity` endpoint proves
-  possession of the credential with a port-bound challenge response. Protected API requests must carry the credential in
+  possession of the credential with a challenge response bound to the listening address and port.
+  Protected API requests must carry the credential in
   `X-Endless-Credential` (`app/desktop_credential.py`). Anything else gets `401` before it reaches the API, including
   a simple cross-site `POST` from a web page in a browser. It is never written to a URL, a log or `config.json`.
   CORS preflights pass to the CORS middleware, which adds its headers to refusals as well.
