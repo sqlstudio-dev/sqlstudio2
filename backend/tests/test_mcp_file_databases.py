@@ -37,7 +37,7 @@ import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import redirect_stderr
+from contextlib import closing, redirect_stderr
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -465,9 +465,10 @@ class SqliteTest(CommonBehaviour, FileDatabaseCase):
         self.assertEqual(message, f"A value is larger than the limit of {sqlite_engine.MAX_VALUE_BYTES // (1024 * 1024)} MB.")
 
     def test_special_characters_in_the_path_are_taken_literally(self) -> None:
-        folder = self.root / "we ird?#%dir"
+        question_mark = "" if os.name == "nt" else "?"
+        folder = self.root / f"we ird{question_mark}#%dir"
         folder.mkdir()
-        odd = folder / "a b?c#d%e=f&g.db"
+        odd = folder / f"a b{question_mark}c#d%e=f&g.db"
         connection = sqlite3.connect(odd)
         connection.execute("CREATE TABLE z(a)")
         connection.execute("INSERT INTO z VALUES (42)")
@@ -665,6 +666,17 @@ class DuckDbTest(CommonBehaviour, FileDatabaseCase):
             self.assertNotRegex(message, r"PID|\d{3,}")
         self.assertEqual(service.run_query(MCP_ID, "SELECT count(*) FROM customers")["rows"], [[3]])
 
+    def test_windows_sharing_violations_get_the_lock_message(self) -> None:
+        engine = duckdb_engine.DuckDbEngine()
+        for detail in ("The process cannot access the file because it is being used by another process.",
+                       "File is already open in \npython.exe (PID 1234)"):
+            with self.subTest(detail=detail):
+                error = duckdb.IOException(f'IO Error: Cannot open file "{self.db}": {detail}')
+                message = str(engine.translate_error(error, None, QueryLimits()))
+                self.assertTrue(message.startswith("The database file is in use by another program"))
+                self.assert_no_trace_of_the_files(message)
+                self.assertNotRegex(message, r"PID|1234|python\.exe")
+
     def test_readers_in_other_programs_do_not_block_us(self) -> None:
         with self.holder("ro"):
             self.assertEqual(self.service().run_query(MCP_ID, "SELECT count(*) FROM customers")["rows"], [[3]])
@@ -735,12 +747,10 @@ class FileDatabasesOverStdioTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as name:
             root = Path(name).resolve()
             sqlite_path, duckdb_path = root / "a.sqlite", root / "b.duckdb"
-            connection = sqlite3.connect(sqlite_path)
-            connection.executescript("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t(v) VALUES ('x'), ('y');")
-            connection.close()
-            connection = duckdb.connect(str(duckdb_path))
-            connection.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v VARCHAR); INSERT INTO t VALUES (1, 'x'), (2, 'y')")
-            connection.close()
+            with closing(sqlite3.connect(sqlite_path)) as connection:
+                connection.executescript("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t(v) VALUES ('x'), ('y');")
+            with closing(duckdb.connect(str(duckdb_path))) as connection:
+                connection.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v VARCHAR); INSERT INTO t VALUES (1, 'x'), (2, 'y')")
             entries = [{"id": f"id-{kind}", "name": kind, "type": kind, "host": "", "port": 0, "username": "", "database": str(path),
                         "mcpAccess": "read", "mcpId": mcp_id} for kind, path, mcp_id in
                        (("sqlite", sqlite_path, "aaaaaaaaaaaaaaaa"), ("duckdb", duckdb_path, "bbbbbbbbbbbbbbbb"))]
@@ -772,8 +782,10 @@ class FileDatabasesOverStdioTest(unittest.TestCase):
                 self.assertTrue(refused.is_error)
                 for leaked in (name, root.name, "sqlite", ".duckdb"):
                     self.assertNotIn(leaked, refused.content[0].text.replace("sqlite", "") if leaked == "sqlite" else refused.content[0].text)
-            self.assertEqual(sqlite3.connect(sqlite_path).execute("SELECT count(*) FROM t").fetchone(), (2,))
-            self.assertEqual(duckdb.connect(str(duckdb_path), read_only=True).execute("SELECT count(*) FROM t").fetchone(), (2,))
+            with closing(sqlite3.connect(sqlite_path)) as connection:
+                self.assertEqual(connection.execute("SELECT count(*) FROM t").fetchone(), (2,))
+            with closing(duckdb.connect(str(duckdb_path), read_only=True)) as connection:
+                self.assertEqual(connection.execute("SELECT count(*) FROM t").fetchone(), (2,))
 
 
 if __name__ == "__main__":

@@ -283,7 +283,7 @@ class DuckDbEngine(McpEngine):
     @staticmethod
     def _file_error(message: str) -> McpToolError:
         lowered = message.lower()
-        if "lock" in lowered:
+        if "lock" in lowered or "used by another process" in lowered or "file is already open in" in lowered:
             return McpToolError("The database file is in use by another program (DuckDB lets one program write or several read, "
                                 "never both). Close it there, or share a copy of the file, and try again.")
         if "does not exist" in lowered:
