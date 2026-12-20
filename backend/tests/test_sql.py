@@ -20,6 +20,7 @@
 # along with this program; if not, write to the Free Software Foundation, Inc.,
 # 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
 
+import runpy
 import tempfile
 import unittest
 from collections import namedtuple
@@ -111,6 +112,52 @@ class StreamingCursor:
     def close(self):
         if self.unread:
             raise RuntimeError("Unread result found")
+
+
+class RequestValidationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        # Load the production app with isolated startup data and no connection import.
+        with (
+            patch.dict("os.environ", {
+                "ENDLESS_CONNECTIONS_FILE": str(root / "connection.json"),
+                "ENDLESS_MIGRATIONS_DIR": str(root / "migrations"),
+                "ENDLESS_MODELING_FILE": str(root / "modeling.json"),
+                "ENDLESS_MODELS_DIR": str(root / "models"),
+            }, clear=True),
+            patch("app.database.connection_import.discover_connections_xml", return_value=None),
+        ):
+            app = runpy.run_module("app.main")["app"]
+        self.client = self.enterContext(TestClient(app))
+
+    def test_invalid_sessions_do_not_echo_passwords(self) -> None:
+        secret = "private-session-value"
+        cases = [
+            ("oversized", {"connectionId": "demo", "password": secret * 60}),
+            ("missing", {"password": secret}),
+            ("wrong type", {"connectionId": "demo", "password": [secret]}),
+            # Unknown fields are ignored, so omit connectionId to trigger validation.
+            ("extra field", {"password": secret, "extra": "private-extra-value"}),
+        ]
+        for name, body in cases:
+            with self.subTest(case=name):
+                response = self.client.post("/api/sessions", json=body)
+                self.assertEqual(response.status_code, 422)
+                self.assertNotIn(secret, response.text)
+                self.assertNotIn("private-extra-value", response.text)
+                self.assertTrue(response.json()["detail"])
+                for error in response.json()["detail"]:
+                    self.assertEqual(set(error), {"loc", "msg", "type"})
+
+    def test_metadata_validation_preserves_field_details(self) -> None:
+        response = self.client.post("/api/sessions/demo/metadata", json={"limit": 0})
+        self.assertEqual(response.status_code, 422)
+        errors = response.json()["detail"]
+        self.assertEqual(len(errors), 2)
+        for error in errors:
+            self.assertEqual(set(error), {"loc", "msg", "type"})
+            self.assertTrue(error["msg"])
+        self.assertCountEqual([error["loc"] for error in errors], [["body", "kind"], ["body", "limit"]])
 
 
 class SqlTests(unittest.TestCase):
