@@ -37,11 +37,11 @@ WATCHDOG_GRACE_SECONDS = 5.0
 #: ``inspect_schema`` returns at most this many tables and views, or columns of one table.
 SCHEMA_OBJECTS = 500
 TABLE_COLUMNS = 1000
-#: Rows per fetch never exceed this; the first fetch asks for ``FIRST_FETCH`` rows, later ones are sized from what was seen.
-FETCH_BATCH = 256
-FIRST_FETCH = 4
-#: One fetch is sized so that its rows, as received from the database, take about this much memory (one oversized row can exceed it).
-FETCH_BYTES = BYTE_BUDGET
+#: Even after tiny rows, only this many unexpectedly large rows can arrive in one fetch.
+FETCH_BATCH = 32
+FIRST_FETCH = 1
+#: Target per fetch based on the largest estimated input row so far. Drivers deliver whole cells.
+FETCH_BYTES = 64 * 1024
 #: At most this many database calls run at the same time in one server process.
 MAX_CONCURRENT_CALLS = 4
 

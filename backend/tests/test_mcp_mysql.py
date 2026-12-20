@@ -31,7 +31,7 @@ from typing import Any
 from unittest.mock import patch
 
 import pymysql
-from pymysql.constants import CLIENT
+from pymysql.constants import CLIENT, SERVER_STATUS
 
 from app.database.connection_store import ConnectionStore
 from app.mcp_db.engine import McpEngine
@@ -96,6 +96,13 @@ class GrantParsingTest(unittest.TestCase):
         self.assertEqual(unsafe("GRANT SELECT ON *.* TO `ro`@`%` IDENTIFIED BY PASSWORD '*D821809F681A40A6E379B50D0463EFAE20BDD122'"),
                          ["SELECT ON *.*"])
         self.assertEqual(unsafe("GRANT SELECT ON `app`.* TO `ro`@`%`", "GRANT SELECT ON `mysql`.`user` TO `ro`@`%`"), ["SELECT ON the mysql schema"])
+
+    def test_schema_wildcards_apply_only_to_database_grants(self) -> None:
+        for schema in ("s_s", "sy%"):
+            with self.subTest(schema=schema):
+                self.assertEqual(unsafe(f"GRANT SELECT ON `{schema}`.* TO `ro`"), ["SELECT ON the sys schema"])
+                self.assertEqual(unsafe(f"GRANT SELECT ON `{schema}`.`t` TO `ro`"), [])
+                self.assertEqual(unsafe(f"GRANT SELECT (`a`) ON `{schema}`.`t` TO `ro`"), [])
 
     def test_a_target_this_module_cannot_read_is_an_error_when_a_read_privilege_depends_on_it(self) -> None:
         for line in ("GRANT SELECT ON `app` TO `u`@`%`", "GRANT SELECT ON app.t TO `u`@`%`", "GRANT SELECT ON *.`t`.x TO `u`@`%`", "GRANT SELECT ON  TO `u`"):
@@ -169,6 +176,7 @@ class ScriptedConnection:
         self.responses = responses or {}
         self.statements: list[tuple[str, Any]] = []
         self.client_flag = flags
+        self.server_status = 0
         self.drained = 0
         self.closed = False
         self.rolled_back = 0
@@ -295,6 +303,7 @@ class StatementAllowlistTest(unittest.TestCase):
     def test_leading_keywords(self) -> None:
         self.assertEqual(leading_keywords("  /* a */ -- b\n# c\n (( select 1 ))"), ["SELECT"])
         self.assertEqual(leading_keywords("explain\n  format=json select 1")[:1], ["EXPLAIN"])
+        self.assertEqual(leading_keywords("/*My plan*/ EXPLAIN /*More*/ ANALYZE SELECT 1"), ["EXPLAIN", "ANALYZE"])
         for hidden in ("/*!50000 DELETE FROM t */ SELECT 1", "/*M!100000 DROP TABLE t */", "/*+ hint */ select 1", "", "   ", "(", "1 + 1"):
             self.assertEqual(leading_keywords(hidden), [], hidden)
 
@@ -308,6 +317,8 @@ class StatementAllowlistTest(unittest.TestCase):
         for sql in ("insert into t values (1)", "UPDATE t SET a = 1", "DELETE FROM t", "CALL p()", "SET @a = 1", "DO SLEEP(1)", "LOCK TABLES t READ",
                     "HANDLER t OPEN", "START TRANSACTION", "COMMIT", "EXPLAIN ANALYZE SELECT 1", "explain  analyze select 1", "ANALYZE SELECT 1",
                     "DESC ANALYZE SELECT 1", "describe analyze select 1", "DESCRIBE\n/* c */ ANALYZE FORMAT=TREE SELECT 1",
+                    "EXPLAIN /*My plan*/ ANALYZE SELECT 1", "DESC /*My comment*/ ANALYZE SELECT 1",
+                    "/*M!100000 SELECT 1 */", "/*+ hint */ SELECT 1",
                     "/*!50000 DELETE FROM t */", "SELECTION", "  ", "USE other", "LOAD DATA INFILE 'x' INTO TABLE t", "GRANT SELECT ON *.* TO u",
                     "FLUSH TABLES", "KILL 1", "REPLACE INTO t VALUES (1)", "PREPARE s FROM 'DELETE FROM t'"):
             with self.subTest(sql=sql), self.assertRaises(McpToolError) as caught:
@@ -333,12 +344,17 @@ class StatementAllowlistTest(unittest.TestCase):
     def test_optimizer_hints_that_lift_the_time_limit_are_refused(self) -> None:
         engine = MySqlEngine()
         for sql in ("SELECT /*+ MAX_EXECUTION_TIME(100000) */ SLEEP(10)", "select /*+max_execution_time (5) */ 1", "SELECT /*+ NO_ICP(t) SET_VAR(foo=1) */ 1",
+                    "SELECT 'x' UNION SELECT /*+ SET_VAR(foo=1) */ 1", "/* it's SQL */ SELECT /*+ MAX_EXECUTION_TIME(1) */ 1",
                     "SELECT 1 FROM (SELECT /*+ SET_VAR(sort_buffer_size = 16M) */ 2) d", "WITH c AS (SELECT 1) SELECT /*+\nMAX_EXECUTION_TIME(1)\n*/ * FROM c"):
             with self.subTest(sql=sql), self.assertRaises(McpToolError) as caught:
                 engine.require_allowed_statement(sql)
             self.assertIn("MAX_EXECUTION_TIME", str(caught.exception))
-        for sql in ("SELECT /*+ NO_ICP(t) */ 1", "SELECT 1 /* MAX_EXECUTION_TIME(5) */", "SELECT 'x' AS set_var_name"):
-            engine.require_allowed_statement(sql)
+        for sql in ("SELECT /*+ NO_ICP(t) */ 1", "SELECT 1 /* MAX_EXECUTION_TIME(5) */", "SELECT 'x' AS set_var_name",
+                    "SELECT '/*+ MAX_EXECUTION_TIME(1) */'", 'SELECT "/*+ SET_VAR(foo=1) */"',
+                    "SELECT 'it''s /*+ SET_VAR(foo=1) */'", r"SELECT 'it\'s /*+ SET_VAR(foo=1) */'",
+                    "SELECT 1 AS `/*+ SET_VAR(foo=1) */`", "SELECT 1 -- /*+ SET_VAR(foo=1) */"):
+            with self.subTest(sql=sql):
+                engine.require_allowed_statement(sql)
 
     def test_mariadb_has_no_table_statement(self) -> None:
         MySqlEngine().require_allowed_statement("TABLE t")
@@ -425,6 +441,13 @@ class RunQueryTest(unittest.TestCase):
         with redirect_stderr(io.StringIO()), self.assertRaisesRegex(McpToolError, "can modify data"):
             MySqlEngine().run_query(self.PLUGIN, writer, "SELECT n FROM t", 5)
         self.assertNotIn("START TRANSACTION READ ONLY", writer.sql())
+
+    def test_no_backslash_escapes_keeps_a_real_hint_after_a_literal_visible(self) -> None:
+        connection = self.connection([])
+        connection.server_status = SERVER_STATUS.SERVER_STATUS_NO_BACKSLASH_ESCAPES
+        with self.assertRaisesRegex(McpToolError, "MAX_EXECUTION_TIME"):
+            MySqlEngine().run_query(self.PLUGIN, connection, r"SELECT '\' UNION SELECT /*+ MAX_EXECUTION_TIME(1) */ 1", 5)
+        self.assertEqual(connection.statements, [])
 
     def test_a_cut_result_is_never_drained_not_even_when_the_cursor_is_released(self) -> None:
         engine = MySqlEngine()

@@ -99,13 +99,17 @@ class McpDatabaseService:
     def _execute(self, tool: str, connection_id: str, token: CancelToken | None, operation: Callable[[McpEngine, ConnectorPlugin, Any], dict[str, Any]],
                  validate: Callable[[], None]) -> dict[str, Any]:
         # The grant is checked before anything else, so every refusal of an unusable id looks the same.
-        profile = find_shared_profile(self._store, connection_id)
+        find_shared_profile(self._store, connection_id)
         validate()
-        engine, plugin = self._engine_for(profile)
         token = token or CancelToken()
-        password = self._password_source(profile.mcpId)
         self._acquire_slot(token)
         try:
+            token.raise_if_cancelled()
+            # Sharing, connection settings and credentials can all change while a call is queued.
+            profile = find_shared_profile(self._store, connection_id)
+            engine, plugin = self._engine_for(profile)
+            password = self._password_source(profile.mcpId)
+            token.raise_if_cancelled()
             return self._run_on_connection(tool, profile, engine, plugin, password, token, operation)
         finally:
             self._slots.release()

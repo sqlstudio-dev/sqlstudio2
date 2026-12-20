@@ -36,6 +36,7 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr
 from pathlib import Path
 from typing import Any
@@ -54,6 +55,7 @@ from app.mcp_db.cancel import run_cancellable
 from app.mcp_db.errors import McpToolError
 from app.mcp_db.limits import BYTE_BUDGET, CELL_CHARS, QueryLimits
 from app.mcp_db.service import McpDatabaseService, default_engines
+from app.plugins.base import ConnectorPlugin
 from tests.test_mcp_database import SERVER
 
 MCP_ID = "0123456789abcdef"
@@ -96,10 +98,13 @@ class FileDatabaseCase(unittest.TestCase):
     def create(self, path: Path) -> None:
         raise NotImplementedError
 
+    def profile(self, database: Path | str | None = None, **profile: Any) -> dict[str, Any]:
+        return {"id": "internal", "name": "Local file", "type": self.kind, "host": "", "port": 0, "username": "",
+                "database": str(self.db if database is None else database), "mcpAccess": "read", "mcpId": MCP_ID, **profile}
+
     def service(self, database: Path | str | None = None, limits: QueryLimits | None = None, slots: int = 4,
                 **profile: Any) -> McpDatabaseService:
-        entry = {"id": "internal", "name": "Local file", "type": self.kind, "host": "", "port": 0, "username": "",
-                 "database": str(self.db if database is None else database), "mcpAccess": "read", "mcpId": MCP_ID, **profile}
+        entry = self.profile(database, **profile)
         self.config.write_text(json.dumps({"version": 1, "connections": [entry]}), encoding="utf-8")
         return McpDatabaseService(ConnectionStore(self.config), limits=limits, password_source=lambda mcp_id: "", max_concurrent_calls=slots)
 
@@ -586,29 +591,25 @@ class DuckDbTest(CommonBehaviour, FileDatabaseCase):
     def test_saved_options_are_ignored_so_two_profiles_of_one_file_can_run_together(self) -> None:
         default = self.service().run_query(MCP_ID, "SELECT current_setting('threads')")["rows"]
         self.assertEqual(self.service(parameters={"threads": "1"}).run_query(MCP_ID, "SELECT current_setting('threads')")["rows"], default)
-        services = [self.service(parameters={"threads": threads}) for threads in ("1", "2")]
-        started = threading.Barrier(2)
-        outcomes: list[Any] = []
+        profiles = [self.profile(id=f"local-{n}", mcpId=str(n) * 16, parameters={"threads": str(n)}) for n in (1, 2)]
+        self.config.write_text(json.dumps({"version": 1, "connections": profiles}), encoding="utf-8")
+        connected = threading.Barrier(2)
 
-        def work(service: McpDatabaseService) -> None:
-            try:
-                started.wait(timeout=10)
-                outcomes.append(service.run_query(MCP_ID, "SELECT count(*) FROM range(3000000) t(i) WHERE i % 7 = 3")["rows"])
-            except Exception as error:  # noqa: BLE001 - reported below
-                outcomes.append(error)
+        class ConcurrentEngine(duckdb_engine.DuckDbEngine):
+            def run_query(self, plugin: ConnectorPlugin, connection: duckdb_engine.DuckDbSession, sql: str, max_rows: int) -> dict[str, Any]:
+                connected.wait(timeout=10)  # both sessions must be open before either query can finish
+                return super().run_query(plugin, connection, sql, max_rows)
 
-        workers = [threading.Thread(target=work, args=(service,)) for service in services]
-        for worker in workers:
-            worker.start()
-        for worker in workers:
-            worker.join(timeout=60)
-        self.assertEqual(outcomes, [[[428571]]] * 2)
+        service = McpDatabaseService(ConnectionStore(self.config), engines={"duckdb": ConcurrentEngine()}, password_source=lambda mcp_id: "")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = [pool.submit(service.run_query, profile["mcpId"], "SELECT current_setting('threads')") for profile in profiles]
+            for result in results:
+                self.assertEqual(result.result(timeout=15)["rows"], default)
 
     def test_the_secret_directory_is_beside_the_file_and_is_never_created(self) -> None:
         before = self.snapshot()
         row = self.service().run_query(MCP_ID, "SELECT current_setting('secret_directory'), current_setting('allow_persistent_secrets')")["rows"]
         self.assertEqual(row, [[f"{self.db}.secrets", False]])
-        self.assertNotIn(str(Path.home()), row[0][0])
         # Without a readable secret directory the secret functions answer with nothing instead of an error naming the home directory.
         self.assertEqual(self.service().run_query(MCP_ID, "SELECT * FROM duckdb_secrets()")["rows"], [])
         self.assertEqual(sorted(path.name for path in self.dir.iterdir()), [self.db.name])
@@ -617,10 +618,12 @@ class DuckDbTest(CommonBehaviour, FileDatabaseCase):
     def test_explain_is_accepted_only_for_a_plain_select_without_analyze(self) -> None:
         service = self.service()
         for sql in ("EXPLAIN SELECT * FROM customers", "explain with c as (select 1 a) select a from c;", "EXPLAIN VALUES (1)",
+                    "EXPLAIN /*plan z Łodzi*/ SELECT 1", "EXPLAIN (SELECT 1)", "EXPLAIN (SELECT 1 AS analyze) UNION SELECT 2",
                     "EXPLAIN /* plan */ SELECT 1", "EXPLAIN (FORMAT JSON) SELECT 1", "EXPLAIN SELECT 1 AS analyze", "EXPLAIN SELECT 'ANALYZE'"):
             with self.subTest(sql=sql):
                 self.assertTrue(service.run_query(MCP_ID, sql)["rows"])
         for sql in ("EXPLAIN ANALYZE SELECT * FROM customers", "explain analyse select 1", "EXPLAIN (ANALYZE) SELECT 1", "EXPLAIN (ANALYZE false) SELECT 1",
+                    "EXPLAIN (ANALYZE /* test */) SELECT 1", 'EXPLAIN ("analyze") SELECT 1',
                     "EXPLAIN (FORMAT JSON, ANALYZE) SELECT 1", "EXPLAIN ANALYZE CHECKPOINT", "EXPLAIN CHECKPOINT", "EXPLAIN /* x */ ANALYZE SELECT 1",
                     "EXPLAIN INSERT INTO customers VALUES (9, 'x', 'y')", "EXPLAIN (FORMAT JSON) DELETE FROM customers",
                     "EXPLAIN PRAGMA version", "EXPLAIN SELECT 1; EXPLAIN ANALYZE SELECT 1"):

@@ -93,7 +93,7 @@ class McpPostgresLiveTest(unittest.TestCase):
             *(f"CREATE TABLE {SCHEMA}.events_{month} PARTITION OF {SCHEMA}.events "
               f"FOR VALUES FROM ('2026-{month:02d}-01') TO ('2026-{month + 1:02d}-01')" for month in (1, 2, 3)),
             f"INSERT INTO {SCHEMA}.events VALUES (1, '2026-01-15'), (2, '2026-02-15'), (3, '2026-03-15')",
-            f"CREATE TABLE {SCHEMA}.colgrant (a integer, b integer, c integer)",
+            f"CREATE TABLE {SCHEMA}.colgrant (a integer, b integer, c integer, PRIMARY KEY (b, a) INCLUDE (c))",
             f"INSERT INTO {SCHEMA}.colgrant VALUES (1, 2, 3)",
             f"CREATE TABLE {SCHEMA}.blobs AS SELECT g AS id, repeat('b', 1000000) AS body FROM generate_series(1, 120) g",
             f"CREATE SEQUENCE {SCHEMA}.ticket",
@@ -292,12 +292,15 @@ class McpPostgresLiveTest(unittest.TestCase):
     def test_a_role_with_a_column_grant_sees_only_those_columns(self) -> None:
         if not self.role_ready:
             self.skipTest("The login cannot create roles")
-        columns = self.service.inspect_schema(RO_MCP_ID, SCHEMA, "colgrant")["columns"]
-        self.assertEqual([column["name"] for column in columns], ["b"])
+        restricted = self.service.inspect_schema(RO_MCP_ID, SCHEMA, "colgrant")
+        self.assertEqual([column["name"] for column in restricted["columns"]], ["b"])
+        self.assertEqual(restricted["primary_key"], [])
         self.assertEqual(self.query(f"SELECT b FROM {SCHEMA}.colgrant", connection=RO_MCP_ID)["rows"], [[2]])
         with self.assertRaises(McpToolError):
             self.query(f"SELECT a FROM {SCHEMA}.colgrant", connection=RO_MCP_ID)
-        self.assertEqual([column["name"] for column in self.service.inspect_schema(MCP_ID, SCHEMA, "colgrant")["columns"]], ["a", "b", "c"])
+        owner = self.service.inspect_schema(MCP_ID, SCHEMA, "colgrant")
+        self.assertEqual([column["name"] for column in owner["columns"]], ["a", "b", "c"])
+        self.assertEqual(owner["primary_key"], ["b", "a"])
 
     # -- limits --------------------------------------------------------------------------------------------------------
 

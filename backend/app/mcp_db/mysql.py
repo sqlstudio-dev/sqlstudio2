@@ -47,7 +47,7 @@ from app.plugins.base import ConnectorPlugin
 
 try:
     import pymysql
-    from pymysql.constants import CLIENT
+    from pymysql.constants import CLIENT, SERVER_STATUS
 except ImportError:  # pragma: no cover - the driver is optional; the service reports it as not installed
     pymysql = None  # type: ignore[assignment]
     CLIENT = None  # type: ignore[assignment]
@@ -85,9 +85,14 @@ SHOW_FORMS = frozenset({
 })
 #: Statements whose ANALYZE variant runs the statement; DESCRIBE and DESC are synonyms of EXPLAIN.
 EXPLAIN_WORDS = frozenset({"EXPLAIN", "DESCRIBE", "DESC"})
-#: Optimizer hints that raise the server-side time limit or set session variables for one statement.
-_LIMIT_HINT = re.compile(r"/\*\+(?:[^*]|\*(?!/))*?\b(?:MAX_EXECUTION_TIME|SET_VAR)\s*\(", re.IGNORECASE)
-_COMMENT_OR_SPACE = re.compile(r"\s+|--(?=\s)[^\n]*|#[^\n]*|/\*(?![!+M])(?:[^*]|\*(?!/))*\*/")
+_LINE_COMMENT = r"--(?=\s)[^\n]*|#[^\n]*"
+_COMMENT_OR_SPACE = re.compile(rf"\s+|{_LINE_COMMENT}|/\*(?![!+]|M!)(?:[^*]|\*(?!/))*\*/")
+# Scan comments and quotes together so a quote in a comment cannot hide a later hint, or vice versa.
+# Doubled delimiters can be read as two adjacent quoted tokens.
+_COMMENT_OR_IDENTIFIER = rf"{_LINE_COMMENT}|/\*.*?(?:\*/|\Z)|`[^`]*`"
+_COMMENT_OR_QUOTE = re.compile(_COMMENT_OR_IDENTIFIER + r"""|'(?:[^'\\]|\\.)*+(?:'|\Z)|"(?:[^"\\]|\\.)*+(?:"|\Z)""", re.DOTALL)
+_NO_ESCAPES = re.compile(_COMMENT_OR_IDENTIFIER + r'''|'[^']*'|"[^"]*"''', re.DOTALL)
+_LIMIT_HINT = re.compile(r"\b(?:MAX_EXECUTION_TIME|SET_VAR)\s*\(", re.IGNORECASE)
 _WORD = re.compile(r"[A-Za-z]+(?![\w$])")  # a whole word: ``analyze_me`` is a name, not ANALYZE
 
 
@@ -178,7 +183,8 @@ class MySqlEngine(McpEngine):
 
     def run_query(self, plugin: ConnectorPlugin, connection: Any, sql: str, max_rows: int) -> dict[str, Any]:
         if self._require_read_statement:
-            self.require_allowed_statement(sql)
+            status = getattr(connection, "server_status", 0)
+            self.require_allowed_statement(sql, no_backslash_escapes=bool(status & SERVER_STATUS.SERVER_STATUS_NO_BACKSLASH_ESCAPES))
         if self._require_read_only_account:
             self.require_read_only_account(connection)
         cursor = connection.cursor()
@@ -202,14 +208,17 @@ class MySqlEngine(McpEngine):
     def keyword_list(self) -> str:
         return ", ".join(self.keywords[:-1]) + " or " + self.keywords[-1]
 
-    def require_allowed_statement(self, sql: str) -> None:
+    def require_allowed_statement(self, sql: str, *, no_backslash_escapes: bool = False) -> None:
         words = leading_keywords(sql, 3)
         if not words or words[0] not in self.keywords or (words[0] in EXPLAIN_WORDS and words[1:2] == ["ANALYZE"]):
             raise McpToolError(STATEMENT_MESSAGE.format(keywords=self.keyword_list()))
         if words[0] == "SHOW" and not any(tuple(words[1:1 + size]) in SHOW_FORMS for size in (1, 2)):
             raise McpToolError(SHOW_MESSAGE)
-        if _LIMIT_HINT.search(sql):
-            raise McpToolError(HINT_MESSAGE)
+        if "/*+" in sql:
+            scanner = _NO_ESCAPES if no_backslash_escapes else _COMMENT_OR_QUOTE
+            for token in scanner.finditer(sql):
+                if sql.startswith("/*+", token.start()) and _LIMIT_HINT.search(sql, token.start(), token.end()):
+                    raise McpToolError(HINT_MESSAGE)
 
     # -- the account ------------------------------------------------------------------------------------------------
 

@@ -76,9 +76,12 @@ class Target:
     table: str | None = None
 
     def reaches_protected(self) -> str | None:
-        """``"*.*"`` for every database, else the first protected schema the name (a pattern with ``%`` and ``_``) can match."""
+        """Only database-level grants interpret % and _ as wildcards in the schema name."""
         if self.schema is None:
             return "*.*"
+        if self.table is not None:
+            name = self.schema.lower()
+            return f"the {name} schema" if name in PROTECTED_SCHEMAS else None
         pattern = _schema_pattern(self.schema)
         return next((f"the {name} schema" for name in PROTECTED_SCHEMAS if pattern.fullmatch(name)), None)
 

@@ -80,13 +80,14 @@ LIMIT %s
 """
 
 PRIMARY_KEY_SQL = """
-SELECT a.attname
+SELECT array_agg(a.attname::text ORDER BY k.position)
 FROM pg_index i
 JOIN pg_class c ON c.oid = i.indrelid
 JOIN pg_namespace n ON n.oid = c.relnamespace
-JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey)
+JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, position) ON k.position <= i.indnkeyatts
+JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
 WHERE i.indisprimary AND n.nspname = %s AND c.relname = %s
-ORDER BY array_position(i.indkey::int2[], a.attnum)
+HAVING bool_and(has_column_privilege(c.oid, a.attnum, 'SELECT'))
 """
 
 
@@ -148,10 +149,11 @@ class PostgresEngine(McpEngine):
         if not rows:
             raise McpToolError("Table or view not found, or not readable by this connection.")
         cursor.execute(PRIMARY_KEY_SQL, (schema, table))
+        key = cursor.fetchone()
         return {"schema": schema, "table": table, "kind": RELATION_KINDS[rows[0][4]],
                 "columns": [{"name": name, "type": type_name, "nullable": nullable, "default": default}
                             for name, type_name, nullable, default, _ in rows[:TABLE_COLUMNS]],
-                "primary_key": [name for (name,) in cursor.fetchall()], "truncated": len(rows) > TABLE_COLUMNS}
+                "primary_key": key[0] if key else [], "truncated": len(rows) > TABLE_COLUMNS}
 
     def translate_error(self, error: BaseException, cancel_reason: str | None, limits: QueryLimits) -> McpToolError:
         if cancel_reason == "client":

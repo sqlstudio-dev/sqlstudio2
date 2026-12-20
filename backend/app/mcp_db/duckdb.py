@@ -67,6 +67,8 @@ STATEMENT_MESSAGE = ("run_query takes exactly one SELECT statement, or EXPLAIN o
                      "(VALUES, WITH ... SELECT, DESCRIBE and SUMMARIZE are fine).")
 #: Keywords that make EXPLAIN run the statement it explains.
 EXECUTING_KEYWORDS = frozenset({"ANALYZE", "ANALYSE"})
+#: After EXPLAIN (, these start a parenthesized query instead of an option list.
+QUERY_STARTS = frozenset({"(", "SELECT", "WITH", "VALUES", "FROM", "TABLE"})
 
 TABLES_SQL = """
 SELECT schema_name, name, kind FROM (
@@ -185,14 +187,20 @@ class DuckDbEngine(McpEngine):
         ``EXPLAIN ANALYZE`` executes whatever follows it, so the parser's ``EXPLAIN`` type says nothing about the statement. The
         options and the explained statement are told apart with DuckDB's own tokenizer, and the statement is parsed again alone.
         """
-        tokens = [(offset, kind) for offset, kind in duckdb.tokenize(sql) if kind != duckdb.token_type.comment]
-        ends = [offset for offset, _ in tokens[1:]] + [len(sql)]
-        words = [sql[start:end].strip().upper() for (start, _), end in zip(tokens, ends)]
+        # Offsets are UTF-8 bytes. Even a discarded comment marks the end of the preceding token.
+        encoded = sql.encode("utf-8")
+        tokens = duckdb.tokenize(sql)
+        ends = [offset for offset, _ in tokens[1:]] + [len(encoded)]
+        words, starts = [], []
+        for (start, kind), end in zip(tokens, ends):
+            if kind != duckdb.token_type.comment:
+                words.append(encoded[start:end].decode("utf-8").strip().upper())
+                starts.append(start)
         position = 1  # words[0] is EXPLAIN
-        if words[position:position + 1] == ["("]:  # an option list: it may contain ANALYZE, with or without a value
+        if len(words) > 2 and words[1] == "(" and words[2] not in QUERY_STARTS:
             depth = 0
             for position, word in enumerate(words[position:], start=position):
-                if word in EXECUTING_KEYWORDS:
+                if word.strip('"') in EXECUTING_KEYWORDS:
                     raise McpToolError(STATEMENT_MESSAGE)
                 depth += (word == "(") - (word == ")")
                 if depth == 0:
@@ -204,7 +212,7 @@ class DuckDbEngine(McpEngine):
             position += 1
         if position >= len(words) or words[position] in EXECUTING_KEYWORDS:
             raise McpToolError(STATEMENT_MESSAGE)
-        explained = duckdb.extract_statements(sql[tokens[position][0]:])
+        explained = duckdb.extract_statements(encoded[starts[position]:].decode("utf-8"))
         if len(explained) != 1 or explained[0].type.name != "SELECT":
             raise McpToolError(STATEMENT_MESSAGE)
 

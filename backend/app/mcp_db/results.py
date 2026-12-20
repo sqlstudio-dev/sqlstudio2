@@ -63,28 +63,29 @@ def to_cell(value: Any) -> tuple[Any, bool]:
 def next_fetch_size(wanted: int, remaining_bytes: int, row_bytes: int, received_bytes: int) -> int:
     """Rows to ask for next: at most ``wanted`` (one past the row limit), the budget's remaining room plus the one row that
     proves a cut, and what fits ``FETCH_BYTES`` at the largest row seen so far, never fewer than one and never more than a batch."""
+    if not received_bytes:
+        return FIRST_FETCH
     by_budget = remaining_bytes // max(row_bytes, 1) + 1
-    by_memory = FETCH_BYTES // max(received_bytes, 1)
+    by_memory = FETCH_BYTES // received_bytes
     return max(1, min(FETCH_BATCH, wanted, by_budget, by_memory))
 
 
 def collect_rows(fetchmany: Callable[[int], Sequence[Sequence[Any]]], max_rows: int) -> dict[str, Any]:
     """Read rows until ``max_rows`` or the byte budget is reached, asking the source for one row more than allowed.
 
-    Never reads more than needed: the source stays unread past the stop, so a huge result costs nothing extra. Batches
-    start small and are sized from the rows seen so far, so memory stays near the budget plus one row, whatever the
-    cells weigh. One single huge cell is still delivered whole by the database driver.
+    Start with one row and keep both size estimates across batches. A sudden increase in row size can
+    exceed the byte target, but each fetch requests at most FETCH_BATCH whole rows.
     """
     rows: list[list[Any]] = []
     used = 0
     reason: str | None = None
     cells_cut = 0
-    size = FIRST_FETCH
+    row_bytes = received_bytes = 0
     while reason is None:
-        batch = fetchmany(min(size, max_rows + 1 - len(rows)))
+        size = next_fetch_size(max_rows + 1 - len(rows), BYTE_BUDGET - used, row_bytes, received_bytes)
+        batch = fetchmany(size)
         if not batch:
             break
-        row_bytes = received_bytes = 1
         for raw in batch:
             if len(rows) >= max_rows:
                 reason = "rows"
@@ -100,7 +101,7 @@ def collect_rows(fetchmany: Callable[[int], Sequence[Sequence[Any]]], max_rows: 
             received_bytes = max(received_bytes, sum(received for _, _, received in converted))
             cells_cut += sum(cut for _, cut, _ in converted)
             rows.append(row)
-        size = next_fetch_size(max_rows + 1 - len(rows), BYTE_BUDGET - used, row_bytes, received_bytes)
+        del raw, batch  # release full-size values before the driver materializes the next batch
     result: dict[str, Any] = {"rows": rows, "row_count": len(rows), "truncated": reason is not None}
     if reason is not None:
         result["truncated_reason"] = reason
