@@ -26,14 +26,12 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.api.connections import create_connections_router
 from app.api.migrations import create_migrations_router
 from app.api.models import create_models_router
 from app.api.sql import create_sql_router
-from app.desktop_credential import HEADER as CREDENTIAL_HEADER
 from app.database.config import DatabaseConnectionConfig
 from app.database.connection_import import discover_connections_xml, parse_connections_xml
 from app.database.connection_store import ConnectionStore, default_connections_file
@@ -43,6 +41,7 @@ from app.migration.jobs import JobRunner
 from app.migration.projects import ProjectStore, default_projects_dir
 from app.modeling.model_library import ModelLibrary, default_models_dir, default_state_file
 from app.plugins.loader import load_plugins
+from app.request_guard import install_request_guard
 from app.user_data import (LEGACY_ITEMS, MIGRATION_MARKER, PREVIOUS_FOLDER_MARKER, claim_data_dir, legacy_data_dir,
                            migrate_legacy_state, previous_user_data_dir, user_data_dir)
 
@@ -109,12 +108,7 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="SQLStudio2 SQL API", version="2.0.0", lifespan=lifespan)
-# The development servers, and the packaged page's origin in each desktop host: WebView2's virtual host on Windows and
-# the app's own URL scheme in WKWebView and WebKitGTK.
-app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173",
-                                                "http://localhost:5174", "http://127.0.0.1:5174", "https://appassets.example",
-                                                "sqlstudio://app"],
-                   allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"], allow_headers=["Content-Type", CREDENTIAL_HEADER])
+install_request_guard(app)
 app.include_router(create_connections_router(store, plugins))
 app.include_router(create_sql_router(session_manager, restore_jobs))
 app.include_router(create_models_router(ModelLibrary(default_state_file(), default_models_dir()), plugins))

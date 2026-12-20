@@ -131,7 +131,7 @@ class RequestValidationTests(unittest.TestCase):
         ):
             module = runpy.run_module("app.main")
         cls.addClassCleanup(module["data_dir_lock"].close)
-        cls.client = cls.enterClassContext(TestClient(module["app"]))
+        cls.client = cls.enterClassContext(TestClient(module["app"], base_url="http://127.0.0.1:8000"))
 
     def test_invalid_sessions_do_not_echo_passwords(self) -> None:
         secret = "private-session-value"
