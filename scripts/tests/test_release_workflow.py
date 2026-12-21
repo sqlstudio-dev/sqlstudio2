@@ -171,6 +171,55 @@ class LockWorkflowTests(unittest.TestCase):
         ])
 
 
+class DebianProfileTests(unittest.TestCase):
+    debian = version.ROOT / "hosts/linux/debian"
+
+    def test_profile_is_scoped_to_the_installed_host(self) -> None:
+        conffile = (self.debian / "DEBIAN/conffiles").read_text(encoding="utf-8").strip()
+        self.assertEqual(conffile, "/etc/apparmor.d/sqlstudio2")
+        profile = (self.debian / conffile.lstrip("/")).read_text(encoding="utf-8")
+        self.assertIn("profile sqlstudio2 /opt/sqlstudio2/endless-control flags=(unconfined)", profile)
+        self.assertIn("userns,", profile)
+        self.assertIn("include if exists <local/sqlstudio2>", profile)
+
+    @unittest.skipUnless(os.name == "posix", "Debian maintainer scripts require sh")
+    def test_optional_apparmor_load_and_unload(self) -> None:
+        root = Path(self.enterContext(TemporaryDirectory()))
+        parser = root / "apparmor_parser"
+        # Record the operation and simulate a parser that rejects the profile.
+        parser.write_text(dedent("""\
+            #!/bin/sh
+            echo "$@"
+            if [ "$1" = -R ]; then
+                read -r line
+                echo "$line"
+            fi
+            exit 1
+            """), encoding="utf-8")
+        parser.chmod(0o755)
+
+        def run(script: str, action: str) -> str:
+            body = (self.debian / "DEBIAN" / script).read_text(encoding="utf-8")
+            body = body.replace("/sys/kernel/security/apparmor", "./apparmor").replace("/etc/", "./etc/")
+            return subprocess.run(
+                ["/bin/sh", "-s", action], input=body, cwd=root, env={"PATH": str(root)},
+                check=True, capture_output=True, encoding="utf-8", timeout=5,
+            ).stdout.strip()
+
+        shutil.copytree(self.debian / "etc", root / "etc")
+        self.assertEqual(run("postinst", "configure"), "")
+        (root / "apparmor").mkdir()
+        self.assertEqual(run("postinst", "configure"), "-r -T -W ./etc/apparmor.d/sqlstudio2")
+        self.assertEqual(run("postrm", "upgrade"), "")
+        self.assertEqual(run("postrm", "remove"), "-R\nprofile sqlstudio2 { }")
+        parser.rename(root / "disabled")
+        self.assertEqual(run("postinst", "configure"), "")
+        self.assertEqual(run("postrm", "remove"), "")
+        (root / "disabled").rename(parser)
+        (root / "etc/apparmor.d/sqlstudio2").unlink()
+        self.assertEqual(run("postrm", "purge"), "-R\nprofile sqlstudio2 { }")
+
+
 class WorkflowPolicyTests(unittest.TestCase):
     def setUp(self) -> None:
         self.workflow = WORKFLOW.read_text(encoding="utf-8")

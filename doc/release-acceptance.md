@@ -110,7 +110,10 @@ For a local run after installation, close SQLStudio2 and leave port 8000 free fo
 | macOS | `/Applications/SQLStudio2.app/Contents/Resources/runtime/bin/python3 scripts/release_acceptance_macos.py /Applications/SQLStudio2.app` |
 | Linux | `/opt/sqlstudio2/runtime/bin/python3 scripts/release_acceptance_linux.py` |
 
-Linux CI uses Xvfb and a D-Bus session. On macOS the first launch uses `open` with a temporary copy of the
+The Windows script temporarily sets the current user's WebView2 `AdditionalBrowserArguments` policy for
+`WindowsHost.exe` to open DevTools on port 9339 through the Start menu shortcut. It restores the policy on exit.
+Linux CI uses Xvfb and a D-Bus session with the packaged AppArmor profile and WebKitGTK sandbox enabled.
+On macOS the first launch uses `open` with a temporary copy of the
 packaged page to run the DuckDB query using the page's private credential. The second launch uses the original
 bundle. The script checks the saved fallback port, normal quit and forced termination. Check the visible UI,
 focus, and behavior on clean target desktops manually.

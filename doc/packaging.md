@@ -66,8 +66,12 @@ The hosts look for the assistant interpreter in this order: `ENDLESS_ASSISTANT_P
 then `python.exe` or `python3` from `PATH` for development builds. The Linux host finds `web/dist` beside its
 executable through `/proc/self/exe`. The macOS host prefers the bundle's resources over the working directory.
 
-The Linux package adds `/usr/bin/sqlstudio2`, a desktop entry `com.endlesscontrol.desktop.desktop` and the icon. The
-Windows MSI installs per machine and adds a Start menu shortcut. That shortcut has the same application user model
+The Linux package adds `/usr/bin/sqlstudio2`, a desktop entry `com.endlesscontrol.desktop.desktop` and the icon.
+On Ubuntu 24.04, the AppArmor profile in `/etc/apparmor.d/sqlstudio2` lets `/opt/sqlstudio2/endless-control`
+create user namespaces for WebKitGTK's bubblewrap sandbox. The installer loads the profile when AppArmor
+and its parser are available. Removal unloads it and purge deletes the configuration file.
+
+The Windows MSI installs per machine and adds a Start menu shortcut. That shortcut has the same application user model
 id as the running host.
 
 ## Backend start-up

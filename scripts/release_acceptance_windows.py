@@ -25,8 +25,8 @@
 Launches the app through its Start menu shortcut, from outside the repository, with port 8000 held by another socket.
 It checks the port it saved and runs a DuckDB query through the page's API runtime. It then restarts the app to check
 that page storage and database state persist, closes it normally and after a forced kill, and confirms the backend
-exits each time. The page is read through WebView2's DevTools port (the variable is inherited through the shortcut
-launch); processes are read through PowerShell. The test connection and storage marker are removed at the end.
+exits each time. A temporary per-user WebView2 policy enables the DevTools port for the shortcut launch.
+Processes are read through PowerShell. The test connection and storage marker are removed at the end.
 
 Run with a Python that has ``websockets`` (backend/.venv has it), with SQLStudio2 installed and not running::
 
@@ -43,6 +43,9 @@ import sys
 import tempfile
 import time
 import urllib.request
+import winreg
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import websockets
@@ -54,7 +57,48 @@ INSTALL = Path(r"C:\Program Files\SQLStudio2")
 STATE = Path(os.environ["APPDATA"]) / "SQLStudio2"
 PREVIOUS = Path(os.environ["APPDATA"]) / "EndlessControl"
 DEVTOOLS = 9339
+POLICY = r"Software\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments"
+HOST = "WindowsHost.exe"
 results: list[tuple[str, bool, str]] = []
+
+
+@contextmanager
+def debug_port_policy() -> Iterator[None]:
+    """Explorer can launch the shortcut without inheriting the test's environment."""
+    user = winreg.HKEY_CURRENT_USER
+    created: list[str] = []
+    try:
+        path = ""
+        for part in POLICY.split("\\"):
+            path = f"{path}\\{part}" if path else part
+            try:
+                with winreg.OpenKey(user, path):
+                    pass
+            except FileNotFoundError:
+                with winreg.CreateKey(user, path):
+                    created.append(path)
+
+        with winreg.OpenKey(user, POLICY, 0, winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE) as key:
+            try:
+                previous = winreg.QueryValueEx(key, HOST)
+            except FileNotFoundError:
+                previous = None
+            winreg.SetValueEx(key, HOST, 0, winreg.REG_SZ, f"--remote-debugging-port={DEVTOOLS}")
+            try:
+                yield
+            finally:
+                if previous is None:
+                    winreg.DeleteValue(key, HOST)
+                else:
+                    value, kind = previous
+                    winreg.SetValueEx(key, HOST, 0, kind, value)
+    finally:
+        for path in reversed(created):
+            with winreg.OpenKey(user, path) as key:
+                subkeys, values, _ = winreg.QueryInfoKey(key)
+            if subkeys or values:
+                break
+            winreg.DeleteKey(user, path)
 
 
 def record(name: str, ok: bool, detail: str = "") -> None:
@@ -67,7 +111,7 @@ def powershell(command: str) -> str:
 
 
 def host_ids() -> list[int]:
-    out = powershell(f"Get-Process WindowsHost -ErrorAction SilentlyContinue | Where-Object Path -eq '{INSTALL / 'WindowsHost.exe'}' | "
+    out = powershell(f"Get-Process WindowsHost -ErrorAction SilentlyContinue | Where-Object Path -eq '{INSTALL / HOST}' | "
                      "Select-Object -ExpandProperty Id")
     return [int(x) for x in out.split()]
 
@@ -145,7 +189,6 @@ def close(page_hosts: list[int], how: str, port: int) -> None:
 
 
 def main() -> None:
-    os.environ["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = f"--remote-debugging-port={DEVTOOLS}"
     os.chdir(tempfile.gettempdir())
     scratch = Path(tempfile.mkdtemp(prefix="sqlstudio2 acceptance "))
     print(f"OS: {powershell('(Get-CimInstance Win32_OperatingSystem).Caption + \" \" + (Get-CimInstance Win32_OperatingSystem).Version')}, "
@@ -224,5 +267,5 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    with failure_diagnostics(STATE / "config.json", STATE, host_ids, backend_ids):
+    with failure_diagnostics(STATE / "config.json", STATE, host_ids, backend_ids), debug_port_policy():
         main()

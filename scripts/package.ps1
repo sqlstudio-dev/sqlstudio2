@@ -249,9 +249,12 @@ function Build-Linux([string] $Work, [string] $Release) {
     New-Item -ItemType Directory -Force -Path $icons | Out-Null
     Copy-Item -LiteralPath (Join-Path $root 'web/public/com.endlesscontrol.desktop.png') -Destination $icons
 
+    $debian = Join-Path $root 'hosts/linux/debian'
+    Copy-Tree (Join-Path $debian 'etc') (Join-Path $packageRoot 'etc')
     $installedSize = [long][Math]::Ceiling(((Get-ChildItem -LiteralPath $packageRoot -Recurse -File | Measure-Object Length -Sum).Sum) / 1KB)
     $control = Join-Path $packageRoot 'DEBIAN'
-    New-Item -ItemType Directory -Force -Path $control | Out-Null
+    Copy-Tree (Join-Path $debian 'DEBIAN') $control
+    Invoke-Tool 'chmod' @('0755', (Join-Path $control 'postinst'), (Join-Path $control 'postrm'))
     Set-Content -LiteralPath (Join-Path $control 'control') -Encoding utf8NoBOM -Value @"
 Package: sqlstudio2
 Version: $DebianVersion
