@@ -217,6 +217,83 @@ class WindowsPolicyTests(WindowsScriptCase):
         self.assertNotIn(self.flag, stdout.getvalue())
 
 
+class MechanismSelectionTests(WindowsScriptCase):
+    def apply(self, mechanisms: str | None) -> list[str]:
+        with patch.dict(os.environ, {"ACCEPTANCE_DEVTOOLS_MECHANISMS": mechanisms} if mechanisms is not None else {}):
+            with redirect_stdout(io.StringIO()), self.debug_port_policy():
+                return list(self.module["APPLIED"])
+
+    def test_default_and_blank_apply_every_mechanism(self) -> None:
+        everything = ["user environment variable", "HKCU policy WindowsHost.exe", "HKCU policy AppUserModelID",
+                      "HKLM policy WindowsHost.exe", "HKLM policy AppUserModelID"]
+        self.assertEqual(self.apply(None), everything)
+        self.module["APPLIED"].clear()
+        self.assertEqual(self.apply(" , "), everything)
+
+    def test_selection_applies_only_the_named_mechanisms_in_a_fixed_order(self) -> None:
+        self.assertEqual(self.apply("hklm-aumid, ENV"), ["user environment variable", "HKLM policy AppUserModelID"])
+        self.assertEqual(self.roots[self.user], {"Software": {}, "Environment": {}})
+        self.assertEqual(self.roots[self.machine], {"Software": {}})
+
+    def test_single_mechanism_touches_nothing_else(self) -> None:
+        with self.debug_port_policy(["hkcu-aumid"]):
+            self.assertEqual(self.roots[self.user][self.policy], {self.aumid: (self.flag, 1)})
+            self.assertEqual(self.roots[self.user]["Environment"], {})
+            self.assertNotIn(self.policy, self.roots[self.machine])
+            self.assertNotIn(self.variable, os.environ)
+            self.assertEqual(self.broadcasts, [])
+
+    def test_unknown_mechanism_is_refused(self) -> None:
+        with patch.dict(os.environ, {"ACCEPTANCE_DEVTOOLS_MECHANISMS": "env,hkcu"}):
+            with self.assertRaisesRegex(SystemExit, "unknown hkcu"), self.debug_port_policy():
+                self.fail("must not apply")
+
+
+class ProbeTests(WindowsScriptCase):
+    def probe(self, answers: dict[str, bool], machine_writable: bool = True) -> list[str]:
+        """Runs probe_devtools with the app faked: DevTools answers only while the named mechanism's flag is set."""
+        function = self.module["probe_devtools"]
+        self.writable[self.machine] = machine_writable
+        events: list[str] = []
+
+        def answered(timeout: float) -> bool:
+            applied = self.module["APPLIED"]
+            events.append(f"launched with {applied}")
+            return any(answers.get(name, False) for name in ("env", "hkcu-exe", "hkcu-aumid", "hklm-exe", "hklm-aumid")
+                       if self.module["mechanism_label"](name) in applied)
+
+        fakes = dict(host_ids=lambda: [], devtools_answers=answered, stop_app=lambda: events.append("stopped") or True,
+                     report_debug_flag=lambda final=False: True)
+        with patch.dict(function.__globals__, **fakes), patch.object(os, "startfile", create=True), \
+                patch.object(os, "chdir"), redirect_stdout(io.StringIO()) as stdout:
+            function()
+        self.output = stdout.getvalue()
+        return events
+
+    def test_reports_each_mechanism_alone_and_restores_the_machine(self) -> None:
+        events = self.probe({"hkcu-aumid": True})
+        self.assertEqual(self.output.splitlines(), [
+            "probe env: devtools no", "probe hkcu-exe: devtools no", "probe hkcu-aumid: devtools yes",
+            "probe hklm-exe: devtools no", "probe hklm-aumid: devtools no"])
+        self.assertEqual(events[0], "launched with ['user environment variable']")
+        self.assertEqual(events.count("stopped"), 5)
+        self.assertEqual(self.roots[self.user], {"Software": {}, "Environment": {}})
+        self.assertEqual(self.roots[self.machine], {"Software": {}})
+        self.assertNotIn(self.variable, os.environ)
+
+    def test_unwritable_machine_hive_is_reported_as_not_applied_instead_of_no(self) -> None:
+        self.probe({}, machine_writable=False)
+        self.assertIn("probe hklm-exe: not applied", self.output)
+        self.assertIn("probe hklm-aumid: not applied", self.output)
+        self.assertIn("probe env: devtools no", self.output)
+
+    def test_refuses_to_start_while_the_app_runs(self) -> None:
+        function = self.module["probe_devtools"]
+        with patch.dict(function.__globals__, host_ids=lambda: [5]), patch.object(os, "chdir"):
+            with self.assertRaisesRegex(SystemExit, "already running"):
+                function()
+
+
 class WebViewDebugFlagTests(WindowsScriptCase):
     host = {"Id": 10, "Parent": 1, "Name": "WindowsHost.exe", "Host": True, "Flag": False}
 
@@ -224,9 +301,10 @@ class WebViewDebugFlagTests(WindowsScriptCase):
     def process(pid: int, parent: int, flag: bool, name: str = "msedgewebview2.exe") -> dict[str, object]:
         return {"Id": pid, "Parent": parent, "Name": name, "Host": False, "Flag": flag}
 
-    def lookup(self, output: str) -> tuple[int, int] | None:
+    def lookup(self, output: str, stderr: str = "", code: int = 0) -> tuple[int, int] | None:
         function = self.module["webview_debug_flag"]
-        with patch.dict(function.__globals__, powershell=lambda command: output):
+        run = Mock(stdout=output, stderr=stderr, returncode=code)
+        with patch.dict(function.__globals__, powershell_run=lambda command: run):
             return function()
 
     def test_counts_only_processes_descended_from_the_installed_host(self) -> None:
@@ -238,9 +316,29 @@ class WebViewDebugFlagTests(WindowsScriptCase):
         self.assertEqual(self.lookup(json.dumps(self.host)), (0, 0))
         self.assertEqual(self.lookup("[]"), (0, 0))
 
+    def test_array_with_a_single_entry_and_nulls(self) -> None:
+        self.assertEqual(self.lookup(json.dumps([self.host])), (0, 0))
+        self.assertEqual(self.lookup(json.dumps([None, self.host, self.process(20, 10, True), None])), (1, 1))
+
+    def test_process_without_a_parent_or_flag_text_is_tolerated(self) -> None:
+        orphan = {**self.process(20, 0, False), "Parent": None}
+        self.assertEqual(self.lookup(json.dumps([self.host, orphan, self.process(21, 10, False)])), (1, 0))
+
+    def test_output_with_a_byte_order_mark_or_surrounding_text_is_parsed(self) -> None:
+        entries = json.dumps([self.host, self.process(20, 10, True)])
+        self.assertEqual(self.lookup("\ufeff" + entries + "\r\n"), (1, 1))
+        self.assertEqual(self.lookup("WARNING: slow\r\n" + entries), (1, 1))
+
     def test_failed_lookup_is_distinct_from_no_processes(self) -> None:
         self.assertIsNone(self.lookup(""))
         self.assertIsNone(self.lookup("not json"))
+        self.assertIsNone(self.lookup('[{"Id": "x"}]'))
+
+    def test_failed_lookup_keeps_why(self) -> None:
+        self.assertIsNone(self.lookup("", stderr="Get-CimInstance : Access denied", code=1))
+        reason = "".join(self.module["LOOKUP_FAILURE"])
+        self.assertIn("exit 1", reason)
+        self.assertIn("Access denied", reason)
 
     def test_parent_cycles_terminate(self) -> None:
         self.assertEqual(self.lookup(json.dumps([self.process(20, 21, True), self.process(21, 20, True)])), (0, 0))
@@ -248,14 +346,15 @@ class WebViewDebugFlagTests(WindowsScriptCase):
     def test_query_matches_the_flag_as_a_whole_argument_only(self) -> None:
         function = self.module["webview_debug_flag"]
         commands: list[str] = []
-        with patch.dict(function.__globals__, powershell=lambda command: commands.append(command) or "[]"):
+        with patch.dict(function.__globals__, powershell_run=lambda command: commands.append(command) or Mock(stdout="[]")):
             function()
         self.assertIn("(^|\\s)\\x22?\\-\\-remote\\-debugging\\-port=9339\\x22?(\\s|$)", commands[0])
 
     def report(self, output: str, final: bool) -> tuple[bool, str]:
         function = self.module["report_debug_flag"]
         stdout = io.StringIO()
-        with redirect_stdout(stdout), patch.dict(function.__globals__, powershell=lambda command: output):
+        run = Mock(stdout=output, stderr="", returncode=0)
+        with redirect_stdout(stdout), patch.dict(function.__globals__, powershell_run=lambda command: run):
             return function(final=final), stdout.getvalue()
 
     def test_reports_counts_once_processes_exist(self) -> None:
@@ -275,7 +374,7 @@ class WebViewDebugFlagTests(WindowsScriptCase):
         self.assertEqual(self.report("", final=False), (False, ""))
         done, text = self.report("", final=True)
         self.assertTrue(done)
-        self.assertIn("process lookup failed", text)
+        self.assertIn("process lookup failed (exit 0, stdout 0 chars", text)
 
 
 class FailureDiagnosticsTests(unittest.TestCase):
