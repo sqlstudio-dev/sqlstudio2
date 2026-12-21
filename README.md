@@ -189,13 +189,17 @@ All three hosts behave the same way:
 
 CI runs on pushes and pull requests targeting `develop`, `main`, and `support/*`. It typechecks, tests, and builds the web app with Node 24, runs the Python 3.12 backend suite and builds the native hosts on Linux, Windows, and macOS, and runs the Windows host tests. **CI result** aggregates these checks. The Linux Python 3.14 run is advisory, and live database tests are opt-in. See the [CI workflow](.github/workflows/ci.yml).
 
-Release creates test builds on pushes to `develop`, `release/*`, and `hotfix/*` and on manual runs. Download the preview archives and `SHA256SUMS` from the `release-<version>` artifact within 14 days. See the [Release workflow](.github/workflows/release.yml).
+The [Release workflow](.github/workflows/release.yml) packages and installs a Windows x64 MSI, macOS arm64 DMG and Ubuntu amd64 deb on fresh runners. Pushes to `develop`, `release/*` and `hotfix/*` run these checks. For a dry run, select **Actions → Release → Run workflow** on any branch. Manual runs use the same [signing settings](doc/packaging.md#signing) and never create or update a release.
+
+Download all three installers and `SHA256SUMS` from `release-<version>` after the checks pass. The `installer-<runner>` artifacts include individual hashes and build details. See `acceptance-<runner>` for logs. Test artifacts are kept for 14 days.
+
+To repeat the checks locally, run `pwsh ./build.ps1 -Target Package` (add `-AcceptWixEula` on Windows after reviewing the [WiX terms](doc/packaging.md#commands)). Install the result from `build/release/`, close the app and run the [acceptance script for your OS](doc/release-acceptance.md#automated-installer-checks).
 
 CI checks that `VERSION` matches the release or hotfix branch name on pull requests into `main` and during release test builds.
 
 Set the version with `python scripts/version.py set X.Y.Z`. The tool supports SemVer prereleases such as `1.1.0-rc.1`. Each major, minor, and patch component must be at most 65534 to fit in Windows assembly metadata.
 
-Tag official releases `vX.Y.Z` on `main` or on the applicable `support/*` branch for an older release. Only a pushed tag matching `VERSION` creates a production build and a draft GitHub release. Protect version tags against updates and deletion. Rerun a failed tag workflow to refresh the draft assets, and publish the draft once the workflow succeeds. All builds currently package preview archives. The bundled Python runtime, installers, and signing are tracked in #7 and #8.
+Tag official releases `vX.Y.Z` on `main` or on the applicable `support/*` branch for an older release. Only a pushed tag matching `VERSION` creates a production build and a draft GitHub release. Protect version tags against updates and deletion. Rerun a failed tag workflow to refresh the assets while the release is still a draft. Publish it manually after all three installer checks pass and you have reviewed the draft. The workflow refuses to replace assets on a published release.
 
 Cleanup removes caches from closed pull requests and artifacts from superseded CI pull request builds. Manual runs default to dry-run mode. See the [Cleanup workflow](.github/workflows/cleanup.yml).
 

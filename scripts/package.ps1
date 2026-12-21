@@ -176,12 +176,16 @@ function Test-ApplicationLayout([string] $Python, [string] $Application, [string
     Remove-Folder $scratch
 }
 
-function Build-Windows([string] $Work, [string] $Release) {
+function Stage-Windows([string] $Work) {
     $application = Join-Path $Work 'SQLStudio2'
     Invoke-Tool 'dotnet' @('publish', (Join-Path $root 'hosts/windows/WindowsHost.csproj'), '--configuration', 'Release',
         '--runtime', 'win-x64', '--self-contained', 'true', '--output', $application, '--nologo')
     $python = New-ApplicationLayout 'windows-x64' $application
     Test-ApplicationLayout $python $application $Work
+}
+
+function New-WindowsInstaller([string] $Work, [string] $Release) {
+    $application = Join-Path $Work 'SQLStudio2'
     $msiOutput = Join-Path $Work 'msi'
     Invoke-Tool 'dotnet' @('build', (Join-Path $root 'hosts/windows.installer/Installer.wixproj'), '--configuration', 'Release',
         "-p:StageDir=$application", "-p:ProductVersion=$NumericVersion", '-p:AcceptEula=wix7', '--output', $msiOutput, '--nologo')
@@ -190,10 +194,10 @@ function Build-Windows([string] $Work, [string] $Release) {
     return $artifact
 }
 
-function Build-MacOS([string] $Target, [string] $Work, [string] $Release) {
+function Stage-MacOS([string] $Target, [string] $Work) {
     Invoke-Tool 'swift' @('build', '--package-path', (Join-Path $root 'hosts/macos'), '--configuration', 'release')
     $binPath = (& swift build --package-path (Join-Path $root 'hosts/macos') --configuration release --show-bin-path).Trim()
-    $bundle = Join-Path $Work 'SQLStudio2.app'
+    $bundle = Join-Path $Work 'dmg/SQLStudio2.app'
     $contents = Join-Path $bundle 'Contents'
     $resources = Join-Path $contents 'Resources'
     New-Item -ItemType Directory -Force -Path (Join-Path $contents 'MacOS'), $resources | Out-Null
@@ -217,12 +221,6 @@ function Build-MacOS([string] $Target, [string] $Work, [string] $Release) {
 
     $python = New-ApplicationLayout $Target $resources
     Test-ApplicationLayout $python $resources $Work
-    # Ad-hoc signature: required to run on Apple silicon. Distribution outside this machine needs a Developer ID
-    # signature and notarization (doc/packaging.md).
-    Invoke-Tool 'codesign' @('--force', '--deep', '--sign', '-', $bundle)
-    $artifact = Join-Path $Release "SQLStudio2-$Version-$Target.dmg"
-    Invoke-Tool 'hdiutil' @('create', '-volname', 'SQLStudio2', '-srcfolder', $bundle, '-ov', '-format', 'UDZO', $artifact)
-    return $artifact
 }
 
 # A .deb for the documented baseline (Ubuntu 24.04 / Debian 13, x86-64): /opt/sqlstudio2 plus launcher integration.
@@ -251,9 +249,12 @@ function Build-Linux([string] $Work, [string] $Release) {
     New-Item -ItemType Directory -Force -Path $icons | Out-Null
     Copy-Item -LiteralPath (Join-Path $root 'web/public/com.endlesscontrol.desktop.png') -Destination $icons
 
+    $debian = Join-Path $root 'hosts/linux/debian'
+    Copy-Tree (Join-Path $debian 'etc') (Join-Path $packageRoot 'etc')
     $installedSize = [long][Math]::Ceiling(((Get-ChildItem -LiteralPath $packageRoot -Recurse -File | Measure-Object Length -Sum).Sum) / 1KB)
     $control = Join-Path $packageRoot 'DEBIAN'
-    New-Item -ItemType Directory -Force -Path $control | Out-Null
+    Copy-Tree (Join-Path $debian 'DEBIAN') $control
+    Invoke-Tool 'chmod' @('0755', (Join-Path $control 'postinst'), (Join-Path $control 'postrm'))
     Set-Content -LiteralPath (Join-Path $control 'control') -Encoding utf8NoBOM -Value @"
 Package: sqlstudio2
 Version: $DebianVersion
@@ -288,13 +289,31 @@ try {
     }
     $work = Join-Path $root "build/package/$target"
     $release = Join-Path $root 'build/release'
-    foreach ($folder in 'SQLStudio2', 'SQLStudio2.app', 'deb', 'msi', 'AppIcon.iconset') { Remove-Folder (Join-Path $work $folder) }
+    # Only signed CI builds split staging and assembly across runners. The protected job
+    # supplies a signed host or app and signs/notarizes the installer before hashing it.
+    $phase = $env:SQLSTUDIO_PACKAGE_PHASE
+    if ($phase -and ($IsLinux -or $phase -notin 'stage', 'sign')) { throw 'Invalid package phase.' }
     New-Item -ItemType Directory -Force -Path $work, $release | Out-Null
-    $artifact = switch -Wildcard ($target) {
-        'windows-*' { Build-Windows $work $release }
-        'macos-*' { Build-MacOS $target $work $release }
-        'linux-*' { Build-Linux $work $release }
+    if ($phase -ne 'sign') {
+        foreach ($folder in 'SQLStudio2', 'dmg', 'deb', 'msi', 'AppIcon.iconset') { Remove-Folder (Join-Path $work $folder) }
+        if ($IsWindows) { Stage-Windows $work }
+        if ($IsMacOS) { Stage-MacOS $target $work }
+        if ($phase -eq 'stage') { return }
     }
+    if ($IsWindows) {
+        $exe = Join-Path $work 'SQLStudio2/WindowsHost.exe'
+        if ($phase -eq 'sign') {
+            . (Join-Path $PSScriptRoot 'sign-windows.ps1')
+            Set-ReleaseSignature $exe
+        }
+        $artifact = New-WindowsInstaller $work $release
+        if ($phase -eq 'sign') { Set-ReleaseSignature $artifact }
+    }
+    elseif ($IsMacOS) {
+        $artifact = Join-Path $release "SQLStudio2-$Version-$target.dmg"
+        Invoke-Tool 'bash' @((Join-Path $PSScriptRoot 'package-macos.sh'), (Join-Path $work 'dmg'), $artifact)
+    }
+    else { $artifact = Build-Linux $work $release }
     $hash = (Get-FileHash -LiteralPath $artifact -Algorithm SHA256).Hash.ToLowerInvariant()
     Set-Content -LiteralPath "$artifact.sha256" -Value "$hash  $(Split-Path -Leaf $artifact)" -Encoding utf8NoBOM
     Write-Host "Release artifact: $artifact" -ForegroundColor Green

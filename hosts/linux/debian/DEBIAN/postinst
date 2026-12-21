@@ -1,0 +1,9 @@
+#!/bin/sh
+set -e
+
+profile=/etc/apparmor.d/sqlstudio2
+if [ "$1" = configure ] && [ -r "$profile" ] && [ -d /sys/kernel/security/apparmor ] &&
+    command -v apparmor_parser >/dev/null 2>&1; then
+    apparmor_parser -r -T -W "$profile" ||
+        echo "Warning: could not load the SQLStudio2 AppArmor profile" >&2
+fi

@@ -1,0 +1,12 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+    remove|purge)
+        if [ -d /sys/kernel/security/apparmor ] && command -v apparmor_parser >/dev/null 2>&1; then
+            # dpkg may already have purged the conffile. Unload by profile name.
+            echo 'profile sqlstudio2 { }' | apparmor_parser -R ||
+                echo "Warning: SQLStudio2 AppArmor profile absent or could not be unloaded" >&2
+        fi
+        ;;
+esac

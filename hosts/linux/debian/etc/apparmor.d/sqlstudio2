@@ -1,0 +1,8 @@
+abi <abi/4.0>,
+include <tunables/global>
+
+profile sqlstudio2 /opt/sqlstudio2/endless-control flags=(unconfined) {
+  # WebKitGTK starts sandboxed processes through bubblewrap.
+  userns,
+  include if exists <local/sqlstudio2>
+}

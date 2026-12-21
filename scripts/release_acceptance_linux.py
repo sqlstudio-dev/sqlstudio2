@@ -56,14 +56,18 @@ import time
 import urllib.request
 from collections.abc import Callable
 from pathlib import Path
+from typing import BinaryIO
 
 import websockets
+
+from release_acceptance import CALL, PAGE_STATE, can_bind, failure_diagnostics, inspector_error, page_state, wait
 
 DESKTOP_ENTRY = Path("/usr/share/applications/com.endlesscontrol.desktop.desktop")
 INSTALL = Path("/opt/sqlstudio2")
 HOST = INSTALL / "endless-control"
 CONFIG_HOME = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
 CONFIG = CONFIG_HOME / "sqlstudio2" / "config.json"
+DATA = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "sqlstudio2"
 INSPECTOR = "127.0.0.1:9339"
 ORIGIN = "sqlstudio://app"
 results: list[tuple[str, bool, str]] = []
@@ -95,27 +99,6 @@ def backend_ids() -> list[int]:
                   if any(argument.endswith("desktop_backend.py") and argument.startswith(str(INSTALL)) for argument in line))
 
 
-def can_bind(port: int) -> bool:
-    """Whether a server could listen on ``port``. SO_REUSEADDR, as servers set it: on Linux, the backend's closed
-    connections stay in TIME_WAIT for a minute and would otherwise block the bind."""
-    try:
-        with socket.socket() as sock:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            sock.bind(("127.0.0.1", port))
-        return True
-    except OSError:
-        return False
-
-
-def wait(condition: Callable[[], bool], seconds: float) -> bool:
-    deadline = time.monotonic() + seconds
-    while time.monotonic() < deadline:
-        if condition():
-            return True
-        time.sleep(0.25)
-    return condition()
-
-
 class Page:
     """The app's page through WebKit's remote inspector protocol: commands go to the page target inside the WebPage
     connection, and a promise is awaited with Runtime.awaitPromise."""
@@ -143,7 +126,7 @@ class Page:
                         reply = json.loads(message["params"]["message"])
                         if reply.get("id") == inner["id"]:
                             if "error" in reply:
-                                raise RuntimeError(json.dumps(reply["error"])[:500])
+                                raise RuntimeError("WebKit inspector command failed")
                             return reply["result"]
             return await calls(send)
 
@@ -155,9 +138,9 @@ class Page:
                 reply = await send("Runtime.awaitPromise", {"promiseObjectId": value["objectId"], "returnByValue": True})
                 value = reply["result"]
             elif not reply.get("wasThrown") and "objectId" in value:
-                raise RuntimeError(f"not a value: {value.get('description')}")
+                raise RuntimeError("WebKit returned an object instead of a value")
             if reply.get("wasThrown"):
-                raise RuntimeError(str(value.get("description"))[:500])
+                raise RuntimeError("WebKit page evaluation failed")
             return str(value.get("value"))
         return asyncio.run(self._session(calls))
 
@@ -171,22 +154,37 @@ class Page:
         path.write_bytes(base64.b64decode(data_url.split(",", 1)[1]))
 
 
-def launch(environment: dict[str, str]) -> Page:
+def launch(environment: dict[str, str], stderr: BinaryIO) -> Page:
     """Opens the desktop entry, as an application launcher does; returns the page once its desktop runtime is set."""
-    subprocess.Popen(["gio", "launch", str(DESKTOP_ENTRY)], env=environment, cwd=tempfile.gettempdir(),
-                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    launcher = subprocess.Popen(["gio", "launch", str(DESKTOP_ENTRY)], env=environment, cwd=tempfile.gettempdir(),
+                                stdout=subprocess.DEVNULL, stderr=stderr, start_new_session=True)
+    print(f"gio launch PID {launcher.pid}, waiting for WebKit inspector on {INSPECTOR}", flush=True)
+    previous = ""
     deadline = time.monotonic() + 120
     while time.monotonic() < deadline:
+        if launcher.returncode is None and launcher.poll() is not None:
+            stderr.write(f"gio launch exit={launcher.returncode}\n".encode())
+        stage = f"gio launch exit={launcher.returncode}, inspector /"
         try:
-            listing = urllib.request.urlopen(f"http://{INSPECTOR}/", timeout=2).read().decode()
-            for url, path in re.findall(r'class="targeturl">([^<]*)</div>.*?ws=[^/]*(/socket/\d+/\d+/WebPage)', listing):
+            with urllib.request.urlopen(f"http://{INSPECTOR}/", timeout=2) as response:
+                listing = response.read().decode()
+                stage += f" HTTP {response.status}"
+            targets = re.findall(r'class="targeturl">([^<]*)</div>.*?ws=[^/]*(/socket/\d+/\d+/WebPage)', listing)
+            stage += f", {listing.count('targeturl')} target markers, {len(targets)} parsed"
+            for url, path in targets:
                 if url.startswith(ORIGIN + "/"):
                     page = Page(path)
-                    ready = "String(typeof window.__ENDLESS_DESKTOP__ === 'object' && document.readyState === 'complete')"
-                    if page.evaluate(ready) == "true":
+                    stage += ", sqlstudio page, WebSocket evaluation"
+                    state = page_state(page.evaluate(PAGE_STATE))
+                    stage += f": {state}"
+                    if state == "complete":
+                        print(stage, flush=True)
                         return page
-        except (OSError, RuntimeError, TimeoutError, websockets.WebSocketException):
-            pass
+        except (OSError, RuntimeError, TimeoutError, websockets.WebSocketException) as error:
+            stage += f": {inspector_error(error)}"
+        if stage != previous:
+            print(stage, flush=True)
+            previous = stage
         time.sleep(0.5)
     raise SystemExit("the installed app's page did not load")
 
@@ -265,11 +263,6 @@ class X11:
             x.XCloseDisplay(display)
 
 
-CALL = """const d = window.__ENDLESS_DESKTOP__;
-const call = async (method, path, body) => { const r = await fetch(d.apiUrl + path, { method, headers: { 'Content-Type': 'application/json',
-  'X-Endless-Credential': d.credential }, body: body === undefined ? undefined : JSON.stringify(body) }); return r.status === 204 ? null : r.json(); };"""
-
-
 def close(how: str, port: int, kill: bool = False) -> None:
     hosts, backends = host_ids(), backend_ids()
     if not kill:
@@ -294,7 +287,7 @@ def os_name() -> str:
     return f"{name}{wsl}, kernel {platform.release()}, arch {platform.machine()}"
 
 
-def main() -> None:
+def main(stderr: BinaryIO) -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--snapshot", type=Path, help="save a PNG of the page after the first query")
     arguments = parser.parse_args()
@@ -316,7 +309,7 @@ def main() -> None:
     record("default port 8000 is occupied by another program during the run", not can_bind(8000))
 
     # 1. First launch through the desktop entry, with 8000 occupied.
-    page = launch(environment)
+    page = launch(environment, stderr)
     desktop = json.loads(page.evaluate("JSON.stringify({ origin: location.origin, href: location.href, apiUrl: window.__ENDLESS_DESKTOP__.apiUrl })"))
     port = int(desktop["apiUrl"].rsplit(":", 1)[1])
     # WebKit reports an opaque origin ("null") for a custom scheme; the page address shows where it came from.
@@ -349,8 +342,9 @@ def main() -> None:
 
     # A second launch reuses the running app: no second host stays and no second backend starts.
     hosts, backends = host_ids(), backend_ids()
-    subprocess.run(["gio", "launch", str(DESKTOP_ENTRY)], env=environment, cwd=tempfile.gettempdir(),
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+    second = subprocess.run(["gio", "launch", str(DESKTOP_ENTRY)], env=environment, cwd=tempfile.gettempdir(),
+                            stdout=subprocess.DEVNULL, stderr=stderr, timeout=60)
+    print(f"Second gio launch exit={second.returncode}")
     time.sleep(5)
     record("a second launch reuses the running app", host_ids() == hosts and backend_ids() == backends and
            page.evaluate("window.__ENDLESS_DESKTOP__.apiUrl") == desktop["apiUrl"], f"hosts {host_ids()}, backends {backend_ids()}")
@@ -358,7 +352,7 @@ def main() -> None:
     close("close", port)
 
     # 2. Restart: editor and database state persist; then kill the host.
-    page = launch(environment)
+    page = launch(environment, stderr)
     again = int(page.evaluate("window.__ENDLESS_DESKTOP__.apiUrl").rsplit(":", 1)[1])
     record("restart reuses the saved port", again == port, f"port {again}")
     marker = page.evaluate("localStorage.getItem('sqlstudio2.acceptance')")
@@ -375,7 +369,7 @@ def main() -> None:
     close("forced termination", again, kill=True)
 
     # 3. Clean up: remove the test connection and marker.
-    page = launch(environment)
+    page = launch(environment, stderr)
     page.evaluate(f"(async () => {{ {CALL} await call('DELETE', '/api/connections/' + {json.dumps(query['id'])}); "
                   "localStorage.removeItem('sqlstudio2.acceptance'); return 'ok'; })()")
     close("close after clean-up", again)
@@ -388,4 +382,8 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    with (
+        tempfile.TemporaryFile(mode="a+b", buffering=0) as stderr,
+        failure_diagnostics(CONFIG, DATA, host_ids, backend_ids, stderr),
+    ):
+        main(stderr)

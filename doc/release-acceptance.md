@@ -9,7 +9,7 @@ automated tests are described in [packaging.md](packaging.md).
 | --- | --- | --- | --- | --- |
 | Windows 11 Pro 10.0.26300, x64 | `SQLStudio2-2.0.0-windows-x64.msi` (sha256 `b702d634…61fa69`) | passed | developer machine, **not a clean install** | passed, 2026-12-15 |
 | Windows 10/11, x64, clean | same | — | not yet | **awaiting verification** |
-| macOS 13+, arm64 and x64 | `SQLStudio2-2.0.0-macos-<arch>.dmg` | not run: lock files and build need a Mac | not yet | **awaiting verification** |
+| macOS 13+, arm64 and x64 | `SQLStudio2-2.0.0-macos-<arch>.dmg` | awaiting runner results (arm64 only in CI) | not yet | **awaiting verification** |
 | Ubuntu 24.04.4 under WSL 2 (WSLg), x64 | `sqlstudio2_2.0.0_amd64.deb` (sha256 `4a6d0f85…67c37a`) | passed | WSL on the developer machine, **not a clean install or a desktop session** | passed, 2026-12-15 |
 | Ubuntu 24.04 / Debian 13 desktop, x64, clean | same | — | not yet | **awaiting verification** |
 
@@ -98,6 +98,52 @@ Found and fixed during this run:
 The run also showed that WebKitGTK keeps page storage in `~/.local/share/endless-control`, named after the executable.
 That name did not change, so page storage of earlier builds is kept on Linux.
 
+## Automated installer checks
+
+Release CI verifies each installer digest and installs the final package on a fresh runner. It runs the
+scripts below with the installed Python and uploads the install and acceptance logs as `acceptance-<runner>`.
+For a local run after installation, close SQLStudio2 and leave port 8000 free for the script to occupy.
+
+| Platform | Command from the repository root |
+| --- | --- |
+| Windows (PowerShell) | `& "$env:ProgramFiles/SQLStudio2/runtime/python.exe" scripts/release_acceptance_windows.py` |
+| macOS | `/Applications/SQLStudio2.app/Contents/Resources/runtime/bin/python3 scripts/release_acceptance_macos.py /Applications/SQLStudio2.app` |
+| Linux | `/opt/sqlstudio2/runtime/bin/python3 scripts/release_acceptance_linux.py` |
+
+The Windows script needs an **elevated** PowerShell. To open DevTools on port 9339 through the Start menu shortcut it
+temporarily sets one machine policy, `HKLM\Software\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments`,
+value `WindowsHost.exe` = `--remote-debugging-port=9339`, and restores the previous value (or removes the value and any
+key it created) on exit, also after a failure. Only the machine policy works: on `windows-2025` the shortcut launch
+ignored the per-user policy and the user environment variable. Without administrator rights the script stops before
+launching and says to run it elevated. For every launch it logs, for the `msedgewebview2.exe` processes started by the
+installed `WindowsHost.exe`, how many there are and whether they got the `--remote-debugging-port=9339` argument
+(counts only; it says so when the process lookup failed or no process exists).
+
+Before a local run, record the existing `WindowsHost.exe` value of that key (`reg query
+"HKLM\Software\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments" /v WindowsHost.exe`, or `reg export` it
+to a file). Do not run the script on a machine where it already exists unless you know how to restore it. If the value
+changes during the run, the script leaves it as found and says so.
+
+If the script is killed hard, delete the value from an elevated PowerShell only if it is a `REG_SZ` equal to exactly
+`--remote-debugging-port=9339`. Never delete keys: they may belong to your organization's policy.
+
+```powershell
+$flag = '--remote-debugging-port=9339'
+$path = 'HKLM:\Software\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
+$name = 'WindowsHost.exe'
+$current = (Get-ItemProperty -Path $path -Name $name -ErrorAction SilentlyContinue).$name
+$kind = if ($null -ne $current) { (Get-Item $path).GetValueKind($name) }
+if ($null -eq $current) { "${name}: absent" }
+elseif ($kind -eq 'String' -and $current -ceq $flag) { Remove-ItemProperty -Path $path -Name $name; "${name}: removed" }
+else { "${name}: left alone, it holds another value" }
+```
+
+Linux CI uses Xvfb and a D-Bus session with the packaged AppArmor profile and WebKitGTK sandbox enabled.
+On macOS the first launch uses `open` with a temporary copy of the
+packaged page to run the DuckDB query using the page's private credential. The second launch uses the original
+bundle. The script checks the saved fallback port, normal quit and forced termination. Check the visible UI,
+focus, and behavior on clean target desktops manually.
+
 ## Procedure
 
 Run on a clean machine or VM, as a user without administrator rights except for installing. Record the OS, the
@@ -105,8 +151,8 @@ architecture, the artifact and its SHA-256, and each result in the tables above.
 
 1. **Verify and install the artifact.** Compare the SHA-256 with the `.sha256` file.
    - Windows: open the MSI.
-   - macOS: open the .dmg and drag `SQLStudio2.app` to Applications. It is signed ad hoc only, so allow it in System
-     Settings › Privacy & Security.
+   - macOS: open the .dmg and drag `SQLStudio2.app` to Applications. For a trusted ad hoc build, macOS may
+     require approval in System Settings › Privacy & Security.
    - Linux: `sudo apt install ./sqlstudio2_<version>_amd64.deb`.
 2. **Hold the default port.** `python -c "import socket,time; s=socket.socket(); s.bind(('127.0.0.1',8000)); s.listen(); time.sleep(3600)"`.
 3. **Launch through the OS launcher,** not from a terminal in the repository: the Start menu, Finder or Launchpad, or
@@ -141,5 +187,4 @@ second launch. It needs an X11 or XWayland display (`DISPLAY`), and on Wayland i
   The Linux host builds and runs its unit tests in CI.
 - **Manual, done:** Windows 11 x64 on a developer machine; Ubuntu 24.04 x64 under WSL 2 (above).
 - **Awaiting verification:** a clean Windows install; macOS, both architectures; a clean Ubuntu 24.04 / Debian 13
-  desktop. The macOS host's code has not been compiled in this branch, and its lock file has not been generated
-  (`pwsh ./build.ps1 -Target Lock` on a Mac).
+  desktop. The Release workflow covers Apple silicon only.
