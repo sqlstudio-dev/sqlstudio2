@@ -318,10 +318,11 @@ jobs:
           shopt -s nullglob
           files=(installers/*/*.msi installers/*/*.dmg installers/*/*.deb)
           deb_version=${VERSION%%+*}
+          tilde='~' # Bash 5.2 expands a literal ~ in the replacement to the home directory.
           expected=(
             "installers/installer-windows-2025/SQLStudio2-$VERSION-windows-x64.msi"
             "installers/installer-macos-15/SQLStudio2-$VERSION-macos-arm64.dmg"
-            "installers/installer-ubuntu-24.04/sqlstudio2_${deb_version//-/~}_amd64.deb"
+            "installers/installer-ubuntu-24.04/sqlstudio2_${deb_version//-/$tilde}_amd64.deb"
           )
           if [[ ${#files[@]} -ne 3 || "${files[*]}" != "${expected[*]}" ]]; then
             printf 'Expected one MSI, DMG and deb for %s. Found %s\n' "$VERSION" "${files[*]}" >&2
