@@ -21,6 +21,7 @@
 # 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
 
 import io
+import json
 import os
 import runpy
 import sys
@@ -33,10 +34,11 @@ from unittest.mock import Mock, patch
 from scripts import release_acceptance as acceptance
 
 
-class WindowsPolicyTests(unittest.TestCase):
+class WindowsScriptCase(unittest.TestCase):
     policy = r"Software\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments"
     flag = "--remote-debugging-port=9339"
     variable = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"
+    aumid = "com.endlesscontrol.desktop"
 
     def setUp(self) -> None:
         user, machine = 1, 2
@@ -81,22 +83,31 @@ class WindowsPolicyTests(unittest.TestCase):
                                              len(self.roots[key[0]][key[1]]), 0)
         registry.DeleteKey = lambda root, path: self.roots[root].pop(path)
         ctypes = Mock()
-        ctypes.windll.user32.SendMessageTimeoutW = lambda *args: self.broadcasts.append(args)
+        self.send = ctypes.windll.user32.SendMessageTimeoutW
+        self.send.side_effect = lambda *args: self.broadcasts.append(args) or self.broadcast_result
+        self.broadcast_result = 1
+        self.ctypes = ctypes
         modules = {"winreg": registry, "ctypes": ctypes, "websockets": Mock(), "release_acceptance": acceptance}
         script = Path(acceptance.__file__).with_name("release_acceptance_windows.py")
         with patch.dict(sys.modules, modules):
             self.module = runpy.run_path(str(script))
         self.debug_port_policy = self.module["debug_port_policy"]
 
+
+class WindowsPolicyTests(WindowsScriptCase):
     def test_applies_all_mechanisms_and_removes_new_keys_after_failure(self) -> None:
         with self.assertRaises(SystemExit), self.debug_port_policy():
             self.assertEqual(self.roots[self.user]["Environment"], {self.variable: (self.flag, 1)})
             self.assertEqual(os.environ[self.variable], self.flag)
-            self.assertEqual(self.roots[self.user][self.policy], {"WindowsHost.exe": (self.flag, 1)})
-            self.assertEqual(self.roots[self.machine][self.policy], {"WindowsHost.exe": (self.flag, 1)})
+            self.assertEqual(self.roots[self.user][self.policy], {"WindowsHost.exe": (self.flag, 1), self.aumid: (self.flag, 1)})
+            self.assertEqual(self.roots[self.machine][self.policy], {"WindowsHost.exe": (self.flag, 1), self.aumid: (self.flag, 1)})
             self.assertEqual(len(self.broadcasts), 1)
             self.assertEqual(self.broadcasts[0][3], "Environment")
-            self.assertEqual(self.module["APPLIED"], ["user environment variable", "HKCU policy", "HKLM policy"])
+            for root in (self.user, self.machine):
+                self.assertEqual(self.roots[root][self.policy][self.aumid], (self.flag, 1))
+            self.assertEqual(self.module["APPLIED"], [
+                "user environment variable", "HKCU policy WindowsHost.exe", "HKCU policy AppUserModelID",
+                "HKLM policy WindowsHost.exe", "HKLM policy AppUserModelID"])
             raise SystemExit("launch failed")
         self.assertEqual(self.roots[self.user], {"Software": {}, "Environment": {}})
         self.assertEqual(self.roots[self.machine], {"Software": {}})
@@ -108,14 +119,15 @@ class WindowsPolicyTests(unittest.TestCase):
         self.roots[self.user]["Environment"][self.variable] = ("--user-env", 2)
         os.environ[self.variable] = "--process-env"
         for root in (self.user, self.machine):
-            self.roots[root][self.policy] = {"WindowsHost.exe": prior}
+            self.roots[root][self.policy] = {"WindowsHost.exe": prior, self.aumid: ("--aumid", 2)}
         with self.debug_port_policy():
             for root in (self.user, self.machine):
                 self.assertEqual(self.roots[root][self.policy]["WindowsHost.exe"], (self.flag, 1))
+                self.assertEqual(self.roots[root][self.policy][self.aumid], (self.flag, 1))
         self.assertEqual(self.roots[self.user]["Environment"], {self.variable: ("--user-env", 2)})
         self.assertEqual(os.environ[self.variable], "--process-env")
         for root in (self.user, self.machine):
-            self.assertEqual(self.roots[root][self.policy], {"WindowsHost.exe": prior})
+            self.assertEqual(self.roots[root][self.policy], {"WindowsHost.exe": prior, self.aumid: ("--aumid", 2)})
         self.assertEqual(len(self.broadcasts), 2)
 
     def test_keeps_other_policy_added_during_run(self) -> None:
@@ -128,9 +140,11 @@ class WindowsPolicyTests(unittest.TestCase):
         self.writable[self.machine] = False
         stdout = io.StringIO()
         with redirect_stdout(stdout), self.debug_port_policy():
-            self.assertEqual(self.module["APPLIED"], ["user environment variable", "HKCU policy"])
-            self.assertEqual(self.roots[self.user][self.policy], {"WindowsHost.exe": (self.flag, 1)})
-        self.assertIn("HKLM policy not applied: PermissionError", stdout.getvalue())
+            self.assertEqual(self.module["APPLIED"], [
+                "user environment variable", "HKCU policy WindowsHost.exe", "HKCU policy AppUserModelID"])
+            self.assertEqual(self.roots[self.user][self.policy],
+                             {"WindowsHost.exe": (self.flag, 1), self.aumid: (self.flag, 1)})
+        self.assertIn("HKLM policy WindowsHost.exe not applied: PermissionError", stdout.getvalue())
         self.assertEqual(self.roots[self.user], {"Software": {}, "Environment": {}})
         self.assertEqual(self.roots[self.machine], {"Software": {}})
 
@@ -157,11 +171,111 @@ class WindowsPolicyTests(unittest.TestCase):
             return create_key(root, path)
 
         self.registry.CreateKey = refuse_user
-        with self.assertRaises(PermissionError), self.debug_port_policy():
+        with self.assertRaises(OSError), self.debug_port_policy():
             self.fail("the policy must not be applied")
         self.assertEqual(self.roots[self.user], {"Software": {}, "Environment": {}})
         self.assertNotIn(self.variable, os.environ)
         self.assertEqual(len(self.broadcasts), 2)
+
+    def test_failed_rollback_of_machine_keys_is_not_reported_as_a_denied_write(self) -> None:
+        set_value = self.registry.SetValueEx
+
+        def refuse_machine(key: tuple[int, str], name: str, reserved: int, kind: int, value: str) -> None:
+            if key[0] == self.machine:
+                raise PermissionError("set")
+            set_value(key, name, reserved, kind, value)
+
+        def refuse_delete(root: int, path: str) -> None:
+            raise PermissionError("delete")
+
+        self.registry.SetValueEx = refuse_machine
+        self.registry.DeleteKey = lambda root, path: refuse_delete(root, path) if root == self.machine else \
+            self.roots[root].pop(path)
+        stdout = io.StringIO()
+        with redirect_stdout(stdout), self.assertRaisesRegex(PermissionError, "delete"), self.debug_port_policy():
+            self.fail("the policy must not be applied")
+        self.assertNotIn("not applied", stdout.getvalue())
+        self.assertEqual(self.roots[self.user], {"Software": {}, "Environment": {}})
+        self.assertNotIn(self.variable, os.environ)
+
+    def test_broadcast_declares_pointer_sized_types_and_a_result_buffer(self) -> None:
+        self.module["broadcast_environment_change"]()
+        self.assertEqual(self.send.restype, self.ctypes.c_ssize_t)
+        self.assertEqual(self.send.argtypes, [
+            self.ctypes.wintypes.HWND, self.ctypes.wintypes.UINT, self.ctypes.wintypes.WPARAM,
+            self.ctypes.wintypes.LPCWSTR, self.ctypes.wintypes.UINT, self.ctypes.wintypes.UINT,
+            self.ctypes.POINTER(self.ctypes.c_size_t)])
+        self.assertEqual(self.broadcasts[0][4:6], (2, 5000))
+        self.assertEqual(self.broadcasts[0][6], self.ctypes.byref.return_value)
+
+    def test_failed_broadcast_is_reported_at_setup_and_restore_without_values(self) -> None:
+        self.broadcast_result = 0
+        stdout = io.StringIO()
+        with redirect_stdout(stdout), self.debug_port_policy():
+            pass
+        self.assertEqual(stdout.getvalue().count("environment change broadcast failed\n"), 2)
+        self.assertNotIn(self.flag, stdout.getvalue())
+
+
+class WebViewDebugFlagTests(WindowsScriptCase):
+    host = {"Id": 10, "Parent": 1, "Name": "WindowsHost.exe", "Host": True, "Flag": False}
+
+    @staticmethod
+    def process(pid: int, parent: int, flag: bool, name: str = "msedgewebview2.exe") -> dict[str, object]:
+        return {"Id": pid, "Parent": parent, "Name": name, "Host": False, "Flag": flag}
+
+    def lookup(self, output: str) -> tuple[int, int] | None:
+        function = self.module["webview_debug_flag"]
+        with patch.dict(function.__globals__, powershell=lambda command: output):
+            return function()
+
+    def test_counts_only_processes_descended_from_the_installed_host(self) -> None:
+        entries = [self.host, self.process(20, 10, True), self.process(21, 20, False),
+                   self.process(30, 99, True), self.process(31, 10, True, "other.exe")]
+        self.assertEqual(self.lookup(json.dumps(entries)), (2, 1))
+
+    def test_single_entry_json_object_and_no_processes(self) -> None:
+        self.assertEqual(self.lookup(json.dumps(self.host)), (0, 0))
+        self.assertEqual(self.lookup("[]"), (0, 0))
+
+    def test_failed_lookup_is_distinct_from_no_processes(self) -> None:
+        self.assertIsNone(self.lookup(""))
+        self.assertIsNone(self.lookup("not json"))
+
+    def test_parent_cycles_terminate(self) -> None:
+        self.assertEqual(self.lookup(json.dumps([self.process(20, 21, True), self.process(21, 20, True)])), (0, 0))
+
+    def test_query_matches_the_flag_as_a_whole_argument_only(self) -> None:
+        function = self.module["webview_debug_flag"]
+        commands: list[str] = []
+        with patch.dict(function.__globals__, powershell=lambda command: commands.append(command) or "[]"):
+            function()
+        self.assertIn("(^|\\s)\\x22?\\-\\-remote\\-debugging\\-port=9339\\x22?(\\s|$)", commands[0])
+
+    def report(self, output: str, final: bool) -> tuple[bool, str]:
+        function = self.module["report_debug_flag"]
+        stdout = io.StringIO()
+        with redirect_stdout(stdout), patch.dict(function.__globals__, powershell=lambda command: output):
+            return function(final=final), stdout.getvalue()
+
+    def test_reports_counts_once_processes_exist(self) -> None:
+        self.module["APPLIED"].append("HKCU policy WindowsHost.exe")
+        done, text = self.report(json.dumps([self.host, self.process(20, 10, True)]), final=False)
+        self.assertTrue(done)
+        self.assertIn("HKCU policy WindowsHost.exe", text)
+        self.assertIn("processes: 1, debug flag present: True", text)
+
+    def test_waits_while_there_are_no_processes_and_reports_them_when_final(self) -> None:
+        self.assertEqual(self.report("[]", final=False), (False, ""))
+        done, text = self.report("[]", final=True)
+        self.assertTrue(done)
+        self.assertIn("no msedgewebview2.exe process under the installed host", text)
+
+    def test_reports_a_failed_lookup_only_when_final(self) -> None:
+        self.assertEqual(self.report("", final=False), (False, ""))
+        done, text = self.report("", final=True)
+        self.assertTrue(done)
+        self.assertIn("process lookup failed", text)
 
 
 class FailureDiagnosticsTests(unittest.TestCase):

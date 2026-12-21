@@ -48,6 +48,7 @@ import urllib.request
 import winreg
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
+from ctypes import wintypes
 from pathlib import Path
 
 import websockets
@@ -61,36 +62,55 @@ PREVIOUS = Path(os.environ["APPDATA"]) / "EndlessControl"
 DEVTOOLS = 9339
 POLICY = r"Software\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments"
 HOST = "WindowsHost.exe"
+APP_USER_MODEL_ID = "com.endlesscontrol.desktop"
 ENVIRONMENT_VARIABLE = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"
 HWND_BROADCAST = 0xFFFF
 WM_SETTINGCHANGE = 0x001A
 SMTO_ABORTIFHUNG = 0x0002
 APPLIED: list[str] = []
-reported = False
 results: list[tuple[str, bool, str]] = []
+
+
+class RegistryWriteError(OSError):
+    """Creating a key or setting a value failed; whatever was created has been rolled back."""
+
+
+def create_missing_keys(root: int, path: str, created: list[str]) -> None:
+    built = ""
+    for part in path.split("\\"):
+        built = f"{built}\\{part}" if built else part
+        try:
+            with winreg.OpenKey(root, built):
+                pass
+        except FileNotFoundError:
+            with winreg.CreateKey(root, built):
+                created.append(built)
 
 
 @contextmanager
 def registry_value(root: int, path: str, name: str, value: str) -> Iterator[None]:
-    """Sets a string value, creating missing keys, and restores the previous value or removes what it created."""
+    """Sets a string value, creating missing keys, and restores the previous value or removes what it created.
+
+    Failing to create or set raises RegistryWriteError after the rollback. A failure of the rollback itself, or of the
+    restore on exit, propagates as it is: it leaves the machine changed and must not be mistaken for a denied write.
+    """
     created: list[str] = []
     try:
-        built = ""
-        for part in path.split("\\"):
-            built = f"{built}\\{part}" if built else part
-            try:
-                with winreg.OpenKey(root, built):
-                    pass
-            except FileNotFoundError:
-                with winreg.CreateKey(root, built):
-                    created.append(built)
+        try:
+            create_missing_keys(root, path, created)
+            key_handle = winreg.OpenKey(root, path, 0, winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE)
+        except OSError as error:
+            raise RegistryWriteError(type(error).__name__) from error
 
-        with winreg.OpenKey(root, path, 0, winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE) as key:
+        with key_handle as key:
             try:
                 previous = winreg.QueryValueEx(key, name)
             except FileNotFoundError:
                 previous = None
-            winreg.SetValueEx(key, name, 0, winreg.REG_SZ, value)
+            try:
+                winreg.SetValueEx(key, name, 0, winreg.REG_SZ, value)
+            except OSError as error:
+                raise RegistryWriteError(type(error).__name__) from error
             try:
                 yield
             finally:
@@ -110,9 +130,13 @@ def registry_value(root: int, path: str, name: str, value: str) -> Iterator[None
 
 def broadcast_environment_change() -> None:
     """Tells Explorer, which launches the shortcut, to reread the user's environment variables."""
-    result = ctypes.c_ulong()
-    ctypes.windll.user32.SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, "Environment", SMTO_ABORTIFHUNG, 5000,
-                                             ctypes.byref(result))
+    send = ctypes.windll.user32.SendMessageTimeoutW
+    # LRESULT, WPARAM and the result are pointer-sized; the default int conversion would truncate them on 64-bit Windows.
+    send.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPCWSTR, wintypes.UINT, wintypes.UINT,
+                     ctypes.POINTER(ctypes.c_size_t)]
+    send.restype = ctypes.c_ssize_t
+    if not send(HWND_BROADCAST, WM_SETTINGCHANGE, 0, "Environment", SMTO_ABORTIFHUNG, 5000, ctypes.byref(ctypes.c_size_t())):
+        print("environment change broadcast failed", flush=True)
 
 
 @contextmanager
@@ -136,21 +160,27 @@ def user_environment_variable(value: str) -> Iterator[None]:
 
 @contextmanager
 def debug_port_policy() -> Iterator[None]:
-    """Explorer can launch the shortcut without inheriting the test's environment, so three mechanisms are applied at once.
+    """Explorer can launch the shortcut without inheriting the test's environment, so several mechanisms are applied at once.
 
-    Each one is undone on exit, also after a failure. A hard kill leaves them behind: see doc/release-acceptance.md.
+    The policy is set for the executable name and, as a hypothesis to test, for the app's AppUserModelID, per user and per
+    machine. Each one is undone on exit, also after a failure. A hard kill leaves them behind: see
+    doc/release-acceptance.md.
     """
     argument = f"--remote-debugging-port={DEVTOOLS}"
     with ExitStack() as stack:
         stack.enter_context(user_environment_variable(argument))
         APPLIED.append("user environment variable")
-        stack.enter_context(registry_value(winreg.HKEY_CURRENT_USER, POLICY, HOST, argument))
-        APPLIED.append("HKCU policy")
-        try:
-            stack.enter_context(registry_value(winreg.HKEY_LOCAL_MACHINE, POLICY, HOST, argument))
-            APPLIED.append("HKLM policy")
-        except OSError as error:
-            print(f"HKLM policy not applied: {type(error).__name__}", flush=True)
+        for root, scope in ((winreg.HKEY_CURRENT_USER, "HKCU"), (winreg.HKEY_LOCAL_MACHINE, "HKLM")):
+            for name, label in ((HOST, "WindowsHost.exe"), (APP_USER_MODEL_ID, "AppUserModelID")):
+                try:
+                    stack.enter_context(registry_value(root, POLICY, name, argument))
+                except RegistryWriteError as error:
+                    # Only a denied write to the machine hive is expected from a non-elevated shell.
+                    if root != winreg.HKEY_LOCAL_MACHINE:
+                        raise
+                    print(f"{scope} policy {label} not applied: {error}", flush=True)
+                else:
+                    APPLIED.append(f"{scope} policy {label}")
         yield
 
 
@@ -175,25 +205,56 @@ def backend_ids() -> list[int]:
     return [int(x) for x in out.split()]
 
 
-def webview_debug_flag() -> tuple[int, int]:
-    """Counts msedgewebview2.exe processes and those started with the DevTools port flag; never returns command lines."""
-    out = powershell("$p = @(Get-CimInstance Win32_Process -Filter \"Name='msedgewebview2.exe'\"); "
-                     f"\"$($p.Count) $(@($p | Where-Object CommandLine -like '*--remote-debugging-port={DEVTOOLS}*').Count)\"")
+def webview_debug_flag() -> tuple[int, int] | None:
+    """Counts the msedgewebview2.exe processes descended from the installed host and those with the DevTools argument.
+
+    The argument must be a whole command-line token. Returns None if the process lookup failed. Never returns command lines.
+    """
+    token = re.escape(f"--remote-debugging-port={DEVTOOLS}")
+    out = powershell("$ErrorActionPreference = 'Stop'; "
+                     "ConvertTo-Json -Compress -InputObject @(Get-CimInstance Win32_Process | ForEach-Object { "
+                     "[pscustomobject]@{Id = $_.ProcessId; Parent = $_.ParentProcessId; Name = $_.Name; "
+                     f"Host = ($_.ExecutablePath -eq '{INSTALL / HOST}'); "
+                     f"Flag = ($_.CommandLine -match '(^|\\s)\\x22?{token}\\x22?(\\s|$)') }})")
     try:
-        total, flagged = (int(x) for x in out.split())
-    except ValueError:
-        return 0, 0
-    return total, flagged
+        entries = json.loads(out)
+        if isinstance(entries, dict):
+            entries = [entries]
+        processes = {int(e["Id"]): e for e in entries}
+    except (ValueError, KeyError, TypeError):
+        return None
+
+    def under_host(entry: dict) -> bool:
+        seen: set[int] = set()
+        while entry["Parent"] in processes and entry["Parent"] not in seen:
+            seen.add(entry["Parent"])
+            entry = processes[entry["Parent"]]
+            if entry["Host"]:
+                return True
+        return False
+
+    webviews = [e for e in processes.values() if str(e["Name"]).lower() == "msedgewebview2.exe" and under_host(e)]
+    return len(webviews), sum(bool(e["Flag"]) for e in webviews)
 
 
-def report_debug_flag() -> None:
-    """Logs once, as soon as WebView2 runs, which mechanisms were applied and whether any process got the flag."""
-    global reported
-    total, flagged = webview_debug_flag()
+def report_debug_flag(final: bool = False) -> bool:
+    """Logs which mechanisms were applied and whether the installed host's WebView2 processes got the flag.
+
+    Reports as soon as such processes exist; with ``final`` it also reports a failed lookup or no processes. Returns
+    whether it logged.
+    """
+    applied = f"DevTools flag mechanisms applied: {', '.join(APPLIED) or 'none'}; "
+    counts = webview_debug_flag()
+    if counts is None:
+        if final:
+            print(applied + "process lookup failed", flush=True)
+        return final
+    total, flagged = counts
     if total:
-        reported = True
-        print(f"DevTools flag mechanisms applied: {', '.join(APPLIED) or 'none'}; "
-              f"msedgewebview2.exe processes: {total}, debug flag present: {bool(flagged)}", flush=True)
+        print(applied + f"installed host's msedgewebview2.exe processes: {total}, debug flag present: {bool(flagged)}", flush=True)
+    elif final:
+        print(applied + "no msedgewebview2.exe process under the installed host", flush=True)
+    return bool(total) or final
 
 
 def can_bind(port: int) -> bool:
@@ -210,6 +271,7 @@ def launch() -> str:
     os.startfile(str(SHORTCUT))
     print(f"Start menu shortcut opened, waiting for WebView2 DevTools on {DEVTOOLS}", flush=True)
     previous = ""
+    reported = False
     deadline = time.monotonic() + 120
     while time.monotonic() < deadline:
         stage = "DevTools /json/list"
@@ -225,7 +287,7 @@ def launch() -> str:
                 if state == "complete":
                     print(stage, flush=True)
                     if not reported:
-                        report_debug_flag()
+                        report_debug_flag(final=True)
                     return page["webSocketDebuggerUrl"]
             else:
                 stage += ", no appassets page"
@@ -235,10 +297,10 @@ def launch() -> str:
             print(stage, flush=True)
             previous = stage
         if not reported:
-            report_debug_flag()
+            reported = report_debug_flag()
         time.sleep(0.5)
     if not reported:
-        print(f"DevTools flag mechanisms applied: {', '.join(APPLIED) or 'none'}; no msedgewebview2.exe process", flush=True)
+        report_debug_flag(final=True)
     raise SystemExit("the installed app's page did not load")
 
 
