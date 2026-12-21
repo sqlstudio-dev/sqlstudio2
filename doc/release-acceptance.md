@@ -111,40 +111,30 @@ For a local run after installation, close SQLStudio2 and leave port 8000 free fo
 | Linux | `/opt/sqlstudio2/runtime/bin/python3 scripts/release_acceptance_linux.py` |
 
 The Windows script needs an **elevated** PowerShell. To open DevTools on port 9339 through the Start menu shortcut it
-temporarily applies several mechanisms and undoes each on exit, also after a failure: the user environment variable
-`WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` in `HKCU\Environment` (followed by a `WM_SETTINGCHANGE` broadcast so Explorer
-rereads it; a failed broadcast is logged), and the WebView2 `AdditionalBrowserArguments` policy under both `HKCU` and
-`HKLM`, set for `WindowsHost.exe` and, to test whether WebView2 matches it, for the app's AppUserModelID
-`com.endlesscontrol.desktop`. If `HKLM` is not writable the script logs that and continues; any other registry failure,
-including one while undoing a change, stops the run. For every launch it logs which mechanisms were applied and, for the
-`msedgewebview2.exe` processes started by the installed `WindowsHost.exe`, how many there are and whether they got the
-`--remote-debugging-port=9339` argument (counts only; it says so when the process lookup failed or no process exists).
+temporarily sets one machine policy, `HKLM\Software\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments`,
+value `WindowsHost.exe` = `--remote-debugging-port=9339`, and restores the previous value (or removes the value and any
+key it created) on exit, also after a failure. Only the machine policy works: on `windows-2025` the shortcut launch
+ignored the per-user policy and the user environment variable. Without administrator rights the script stops before
+launching and says to run it elevated. For every launch it logs, for the `msedgewebview2.exe` processes started by the
+installed `WindowsHost.exe`, how many there are and whether they got the `--remote-debugging-port=9339` argument
+(counts only; it says so when the process lookup failed or no process exists).
 
 If the script is killed hard, remove what it left behind from an elevated PowerShell. Query first and note the prior
-values: a value may be removed only if it equals the test's argument, and a key only if it is empty afterwards (these
-keys may belong to your organization's policy).
+value: the value may be removed only if it equals the test's argument, and the key only if it is empty afterwards (the
+key may belong to your organization's policy).
 
 ```powershell
 $flag = '--remote-debugging-port=9339'
-$policy = 'Software\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
-# Value of this test's flag only; anything else is not ours and stays.
-foreach ($target in @(@('HKCU:\Environment', 'WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS'),
-                      @("HKCU:\$policy", 'WindowsHost.exe'), @("HKCU:\$policy", 'com.endlesscontrol.desktop'),
-                      @("HKLM:\$policy", 'WindowsHost.exe'), @("HKLM:\$policy", 'com.endlesscontrol.desktop'))) {
-    $path, $name = $target
-    $current = (Get-ItemProperty -Path $path -Name $name -ErrorAction SilentlyContinue).$name
-    if ($null -eq $current) { "${path} ${name}: absent"; continue }
-    if ($current -eq $flag) { Remove-ItemProperty -Path $path -Name $name; "${path} ${name}: removed" }
-    else { "${path} ${name}: left alone, it holds another value" }
-}
-# Keys the script may have created: remove only if no value and no subkey is left (Remove-Item without -Recurse
+$path = 'HKLM:\Software\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
+$name = 'WindowsHost.exe'
+$current = (Get-ItemProperty -Path $path -Name $name -ErrorAction SilentlyContinue).$name
+if ($null -eq $current) { "${name}: absent" }
+elseif ($current -eq $flag) { Remove-ItemProperty -Path $path -Name $name; "${name}: removed" }
+else { "${name}: left alone, it holds another value" }
+# The key the script may have created: remove only if no value and no subkey is left (Remove-Item without -Recurse
 # asks before deleting a key that has subkeys).
-foreach ($path in @("HKCU:\$policy", "HKLM:\$policy")) {
-    if ((Test-Path $path) -and -not (Get-Item $path).ValueCount -and -not (Get-ChildItem $path)) { Remove-Item $path }
-}
+if ((Test-Path $path) -and -not (Get-Item $path).ValueCount -and -not (Get-ChildItem $path)) { Remove-Item $path }
 ```
-
-Sign out and in (or restart Explorer) afterwards so processes started from it drop the variable.
 
 Linux CI uses Xvfb and a D-Bus session with the packaged AppArmor profile and WebKitGTK sandbox enabled.
 On macOS the first launch uses `open` with a temporary copy of the

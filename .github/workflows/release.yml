@@ -267,15 +267,6 @@ jobs:
           $process = Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /qn /norestart /L*v install.log" -Wait -PassThru
           if ($process.ExitCode -ne 0) { throw "msiexec exited $($process.ExitCode)" }
           if ($env:SIGNED -eq 'true') { Assert-ReleaseSignature "$env:ProgramFiles/SQLStudio2/WindowsHost.exe" }
-      # TEMPORARY (issue #9): remove with --probe-devtools once the mechanism that opens the DevTools port is known.
-      - name: Probe which mechanism enables WebView2 DevTools (temporary)
-        if: runner.os == 'Windows'
-        continue-on-error: true
-        shell: pwsh
-        run: |
-          & "$env:ProgramFiles/SQLStudio2/runtime/python.exe" -u scripts/release_acceptance_windows.py --probe-devtools 2>&1 |
-            Tee-Object -FilePath probe.log
-          exit $LASTEXITCODE
       - name: Test the Start menu shortcut
         if: runner.os == 'Windows'
         shell: pwsh

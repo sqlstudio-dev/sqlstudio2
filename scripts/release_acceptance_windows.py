@@ -25,13 +25,9 @@
 Launches the app through its Start menu shortcut, from outside the repository, with port 8000 held by another socket.
 It checks the port it saved and runs a DuckDB query through the page's API runtime. It then restarts the app to check
 that page storage and database state persist, closes it normally and after a forced kill, and confirms the backend
-exits each time. A temporary user environment variable and WebView2 policies (per user and, if writable, per machine) enable the
-DevTools port for the shortcut launch; run it from an elevated shell.
+exits each time. A temporary machine-wide WebView2 policy (HKLM, value WindowsHost.exe) enables the DevTools port for the
+shortcut launch, so the script must run from an elevated shell; without administrator rights it stops before launching.
 Processes are read through PowerShell. The test connection and storage marker are removed at the end.
-
-The optional environment variable ACCEPTANCE_DEVTOOLS_MECHANISMS (comma list of env, hkcu-exe, hkcu-aumid, hklm-exe,
-hklm-aumid; default all) selects which of those mechanisms are applied. ``--probe-devtools`` is a TEMPORARY option that
-launches the shortcut once per single mechanism and reports which one opens the DevTools port; it runs no acceptance checks.
 
 Run with a Python that has ``websockets`` (backend/.venv has it), with SQLStudio2 installed and not running::
 
@@ -39,7 +35,6 @@ Run with a Python that has ``websockets`` (backend/.venv has it), with SQLStudio
 """
 
 import asyncio
-import ctypes
 import json
 import os
 import re
@@ -50,9 +45,8 @@ import tempfile
 import time
 import urllib.request
 import winreg
-from collections.abc import Collection, Iterator
-from contextlib import ExitStack, contextmanager
-from ctypes import wintypes
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import websockets
@@ -66,21 +60,6 @@ PREVIOUS = Path(os.environ["APPDATA"]) / "EndlessControl"
 DEVTOOLS = 9339
 POLICY = r"Software\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments"
 HOST = "WindowsHost.exe"
-APP_USER_MODEL_ID = "com.endlesscontrol.desktop"
-ENVIRONMENT_VARIABLE = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"
-HWND_BROADCAST = 0xFFFF
-WM_SETTINGCHANGE = 0x001A
-SMTO_ABORTIFHUNG = 0x0002
-MECHANISMS_VARIABLE = "ACCEPTANCE_DEVTOOLS_MECHANISMS"
-# Mechanism name -> (hive, scope label, policy value name, policy label); "env" is the user environment variable.
-POLICY_MECHANISMS = {
-    "hkcu-exe": (winreg.HKEY_CURRENT_USER, "HKCU", HOST, "WindowsHost.exe"),
-    "hkcu-aumid": (winreg.HKEY_CURRENT_USER, "HKCU", APP_USER_MODEL_ID, "AppUserModelID"),
-    "hklm-exe": (winreg.HKEY_LOCAL_MACHINE, "HKLM", HOST, "WindowsHost.exe"),
-    "hklm-aumid": (winreg.HKEY_LOCAL_MACHINE, "HKLM", APP_USER_MODEL_ID, "AppUserModelID"),
-}
-MECHANISMS = ("env", *POLICY_MECHANISMS)
-APPLIED: list[str] = []
 LOOKUP_FAILURE: list[str] = []
 results: list[tuple[str, bool, str]] = []
 
@@ -142,80 +121,20 @@ def registry_value(root: int, path: str, name: str, value: str) -> Iterator[None
             winreg.DeleteKey(root, built)
 
 
-def broadcast_environment_change() -> None:
-    """Tells Explorer, which launches the shortcut, to reread the user's environment variables."""
-    send = ctypes.windll.user32.SendMessageTimeoutW
-    # LRESULT, WPARAM and the result are pointer-sized; the default int conversion would truncate them on 64-bit Windows.
-    send.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPCWSTR, wintypes.UINT, wintypes.UINT,
-                     ctypes.POINTER(ctypes.c_size_t)]
-    send.restype = ctypes.c_ssize_t
-    if not send(HWND_BROADCAST, WM_SETTINGCHANGE, 0, "Environment", SMTO_ABORTIFHUNG, 5000, ctypes.byref(ctypes.c_size_t())):
-        print("environment change broadcast failed", flush=True)
-
-
 @contextmanager
-def user_environment_variable(value: str) -> Iterator[None]:
-    """The variable in HKCU\\Environment, for processes Explorer starts, and in this process."""
-    previous = os.environ.get(ENVIRONMENT_VARIABLE)
-    os.environ[ENVIRONMENT_VARIABLE] = value
-    try:
-        try:
-            with registry_value(winreg.HKEY_CURRENT_USER, "Environment", ENVIRONMENT_VARIABLE, value):
-                broadcast_environment_change()
-                yield
-        finally:
-            broadcast_environment_change()
-    finally:
-        if previous is None:
-            os.environ.pop(ENVIRONMENT_VARIABLE, None)
-        else:
-            os.environ[ENVIRONMENT_VARIABLE] = previous
+def debug_port_policy() -> Iterator[None]:
+    """Opens the DevTools port for the Start menu launch with the machine-wide WebView2 policy for WindowsHost.exe.
 
-
-def mechanism_label(mechanism: str) -> str:
-    if mechanism == "env":
-        return "user environment variable"
-    _, scope, _, label = POLICY_MECHANISMS[mechanism]
-    return f"{scope} policy {label}"
-
-
-def selected_mechanisms() -> list[str]:
-    """The mechanisms named by ACCEPTANCE_DEVTOOLS_MECHANISMS, in the order they are applied; all if it is unset or blank."""
-    requested = [name.strip().lower() for name in os.environ.get(MECHANISMS_VARIABLE, "").split(",") if name.strip()]
-    unknown = [name for name in requested if name not in MECHANISMS]
-    if unknown:
-        raise SystemExit(f"{MECHANISMS_VARIABLE}: unknown {', '.join(unknown)}; choose from {', '.join(MECHANISMS)}")
-    return [name for name in MECHANISMS if name in requested] if requested else list(MECHANISMS)
-
-
-@contextmanager
-def debug_port_policy(mechanisms: Collection[str] | None = None) -> Iterator[None]:
-    """Explorer can launch the shortcut without inheriting the test's environment, so several mechanisms are applied at once.
-
-    The policy is set for the executable name and, as a hypothesis to test, for the app's AppUserModelID, per user and per
-    machine. ``mechanisms`` (default: ACCEPTANCE_DEVTOOLS_MECHANISMS, else all) narrows them. Each one is undone on exit,
-    also after a failure. A hard kill leaves them behind: see doc/release-acceptance.md.
+    Explorer starts the shortcut without the test's environment, and WebView2 ignored the per-user policy and the user
+    environment variable there on windows-2025; only HKLM applies. The value is restored on exit, also after a failure.
+    A hard kill leaves it behind: see doc/release-acceptance.md.
     """
-    chosen = selected_mechanisms() if mechanisms is None else [name for name in MECHANISMS if name in mechanisms]
-    argument = f"--remote-debugging-port={DEVTOOLS}"
-    with ExitStack() as stack:
-        for mechanism in chosen:
-            label = mechanism_label(mechanism)
-            if mechanism == "env":
-                stack.enter_context(user_environment_variable(argument))
-                APPLIED.append(label)
-                continue
-            root, scope, name, _ = POLICY_MECHANISMS[mechanism]
-            try:
-                stack.enter_context(registry_value(root, POLICY, name, argument))
-            except RegistryWriteError as error:
-                # Only a denied write to the machine hive is expected from a non-elevated shell.
-                if root != winreg.HKEY_LOCAL_MACHINE:
-                    raise
-                print(f"{label} not applied: {error}", flush=True)
-            else:
-                APPLIED.append(label)
-        yield
+    try:
+        with registry_value(winreg.HKEY_LOCAL_MACHINE, POLICY, HOST, f"--remote-debugging-port={DEVTOOLS}"):
+            print(f"DevTools flag applied: HKLM policy {HOST}", flush=True)
+            yield
+    except RegistryWriteError as error:
+        raise SystemExit(f"cannot set the HKLM WebView2 policy ({error}); run this script from an elevated shell") from error
 
 
 def record(name: str, ok: bool, detail: str = "") -> None:
@@ -294,22 +213,21 @@ def webview_debug_flag() -> tuple[int, int] | None:
 
 
 def report_debug_flag(final: bool = False) -> bool:
-    """Logs which mechanisms were applied and whether the installed host's WebView2 processes got the flag.
+    """Logs whether the installed host's WebView2 processes got the DevTools flag.
 
     Reports as soon as such processes exist; with ``final`` it also reports a failed lookup or no processes. Returns
     whether it logged.
     """
-    applied = f"DevTools flag mechanisms applied: {', '.join(APPLIED) or 'none'}; "
     counts = webview_debug_flag()
     if counts is None:
         if final:
-            print(applied + f"process lookup failed ({''.join(LOOKUP_FAILURE)})", flush=True)
+            print(f"process lookup failed ({''.join(LOOKUP_FAILURE)})", flush=True)
         return final
     total, flagged = counts
     if total:
-        print(applied + f"installed host's msedgewebview2.exe processes: {total}, debug flag present: {bool(flagged)}", flush=True)
+        print(f"installed host's msedgewebview2.exe processes: {total}, debug flag present: {bool(flagged)}", flush=True)
     elif final:
-        print(applied + "no msedgewebview2.exe process under the installed host", flush=True)
+        print("no msedgewebview2.exe process under the installed host", flush=True)
     return bool(total) or final
 
 
@@ -384,57 +302,6 @@ def close(page_hosts: list[int], how: str, port: int) -> None:
     released = wait(lambda: not any(pid in backend_ids() for pid in backends) and can_bind(port), 30)
     record(f"{how}: host exits, its backend exits and port {port} is released", exited and released,
            f"backends before {backends}, after {backend_ids()}")
-
-
-def devtools_answers(timeout: float) -> bool:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{DEVTOOLS}/json/version", timeout=2) as response:
-                if response.status == 200:
-                    return True
-        except (OSError, ValueError):
-            pass
-        time.sleep(1)
-    return False
-
-
-def stop_app() -> bool:
-    """TEMPORARY (probe): closes the app, kills what stays, and waits for the host, its backend and the DevTools port to go."""
-    for pid in host_ids():
-        powershell(f"(Get-Process -Id {pid}).CloseMainWindow() | Out-Null")
-    if not wait(lambda: not host_ids(), 15):
-        for pid in host_ids():
-            powershell(f"Stop-Process -Id {pid} -Force")
-    for pid in backend_ids():
-        powershell(f"Stop-Process -Id {pid} -Force -ErrorAction SilentlyContinue")
-    gone = wait(lambda: not host_ids() and not backend_ids() and can_bind(DEVTOOLS), 30)
-    time.sleep(3)
-    return gone
-
-
-def probe_devtools() -> None:
-    """TEMPORARY (issue #9): finds which single mechanism opens the DevTools port for the shortcut launch.
-
-    Applies each mechanism alone, opens the Start menu shortcut, waits up to 60 s for /json/version and prints
-    "probe <mechanism>: devtools yes|no". Each mechanism is undone and the app stopped before the next one. Remove it with
-    the workflow's probe step once the mechanism is known.
-    """
-    os.chdir(tempfile.gettempdir())
-    if host_ids():
-        raise SystemExit("SQLStudio2 is already running; close it first")
-    for mechanism in MECHANISMS:
-        APPLIED.clear()
-        with debug_port_policy([mechanism]):
-            if mechanism_label(mechanism) not in APPLIED:
-                print(f"probe {mechanism}: not applied", flush=True)
-                continue
-            os.startfile(str(SHORTCUT))
-            answered = devtools_answers(60)
-            print(f"probe {mechanism}: devtools {'yes' if answered else 'no'}", flush=True)
-            report_debug_flag(final=True)
-            if not stop_app():
-                raise SystemExit(f"probe {mechanism}: the app or the DevTools port did not go away")
 
 
 def main() -> None:
@@ -516,10 +383,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--probe-devtools"]:
-        probe_devtools()
-        sys.exit(0)
     if sys.argv[1:]:
-        raise SystemExit("usage: release_acceptance_windows.py [--probe-devtools]")
+        raise SystemExit("usage: release_acceptance_windows.py")
     with failure_diagnostics(STATE / "config.json", STATE, host_ids, backend_ids), debug_port_policy():
         main()
