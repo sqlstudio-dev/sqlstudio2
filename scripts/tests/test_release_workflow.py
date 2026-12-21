@@ -153,6 +153,24 @@ class PrepareWorkflowTests(unittest.TestCase):
         self.assertFalse((self.root / "outputs").exists())
 
 
+class LockWorkflowTests(unittest.TestCase):
+    def test_read_only_generation_on_each_release_platform(self) -> None:
+        workflow = WORKFLOW.with_name("locks.yml").read_text(encoding="utf-8")
+        self.assertIn("\npermissions:\n  contents: read\n", workflow)
+        self.assertEqual(workflow.count("permissions:"), 1)
+        self.assertNotIn(": write", workflow)
+        self.assertIn("persist-credentials: false", workflow)
+        self.assertIn("  workflow_dispatch:\n", workflow)
+        self.assertIn("  pull_request:\n    paths:", workflow)
+        for path in ("backend/requirements.txt", "backend/packaging/**", "scripts/package.ps1",
+                     "build.ps1", ".github/workflows/locks.yml"):
+            self.assertIn(path, workflow.split("permissions:")[0])
+        self.assertIn("fail-fast: false", workflow)
+        self.assertCountEqual(re.findall(r"- os: (\S+)\s+target: (\S+)", workflow), [
+            ("windows-2025", "windows-x64"), ("ubuntu-24.04", "linux-x64"), ("macos-15", "macos-arm64"),
+        ])
+
+
 class WorkflowPolicyTests(unittest.TestCase):
     def setUp(self) -> None:
         self.workflow = WORKFLOW.read_text(encoding="utf-8")

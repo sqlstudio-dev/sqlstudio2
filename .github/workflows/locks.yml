@@ -1,0 +1,63 @@
+name: Dependency locks
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - backend/requirements.txt
+      - 'backend/packaging/**'
+      - scripts/package.ps1
+      - build.ps1
+      - .github/workflows/locks.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: locks-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lock:
+    name: Generate ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025
+            target: windows-x64
+          - os: ubuntu-24.04
+            target: linux-x64
+          - os: macos-15
+            target: macos-arm64
+    env:
+      LOCK_FILE: backend/packaging/${{ matrix.target }}.lock.txt
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Generate dependency lock
+        shell: pwsh
+        run: |
+          if ($IsMacOS -and $env:RUNNER_ARCH -ne 'ARM64') { throw 'Expected Apple silicon.' }
+          ./build.ps1 -Target Lock
+          if ($LASTEXITCODE -ne 0) { throw "build.ps1 failed with exit code $LASTEXITCODE." }
+      - name: Summarize changes
+        shell: bash
+        run: |
+          # Include a newly generated lock even if it is not tracked yet.
+          git add --intent-to-add -- "$LOCK_FILE"
+          stat=$(git diff --stat HEAD -- "$LOCK_FILE")
+          if [[ -n "$stat" ]]; then
+            printf '%s differs from the committed lock.\n\n~~~\n%s\n~~~\n' "$LOCK_FILE" "$stat"
+          else
+            printf '%s matches the committed lock.\n' "$LOCK_FILE"
+          fi >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lock-${{ matrix.target }}
+          path: ${{ env.LOCK_FILE }}
+          if-no-files-found: error
+          overwrite: true

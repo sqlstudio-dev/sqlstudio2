@@ -42,6 +42,9 @@ smoke-tests the staged files with their own interpreter, and then builds the art
 - To change dependencies or the runtime, edit `backend/requirements.txt` or `python-runtime.json`. Then run
   `pwsh ./build.ps1 -Target Lock` on each platform and commit the lock files. Release builds target
   `windows-x64`, `linux-x64` and `macos-arm64`. Generate a separate lock on an Intel Mac to package `macos-x64`.
+- To regenerate all three release locks on GitHub, run **Actions → Dependency locks → Run workflow**.
+  It also runs on pull requests that change requirements or packaging. Download the `lock-<target>` artifacts,
+  extract the files into `backend/packaging/`, review the differences and commit the updated locks.
 - Backend sources are precompiled with `--invalidation-mode unchecked-hash`. The read-only install directory never
   needs `__pycache__` writes.
 
