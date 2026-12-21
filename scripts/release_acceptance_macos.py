@@ -38,8 +38,11 @@ import subprocess
 import tempfile
 import urllib.error
 import urllib.request
+from collections.abc import Iterator
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from uuid import uuid4
 
 if __package__:
     from .release_acceptance import CALL, can_bind, wait
@@ -47,6 +50,23 @@ else:
     from release_acceptance import CALL, can_bind, wait
 
 CONFIG = Path.home() / "Library/Application Support/SQLStudio2/config.json"
+
+
+@contextmanager
+def temporary_config(config: Path) -> Iterator[None]:
+    """Start with the default port and restore the original file, including its permissions."""
+    backup = config.with_name(f".{config.name}.{uuid4().hex}")
+    try:
+        config.rename(backup)
+    except FileNotFoundError:
+        backup = None
+    try:
+        yield
+    finally:
+        if backup is None:
+            config.unlink(missing_ok=True)
+        else:
+            backup.replace(config)
 
 
 def saved_port(config: object) -> int:
@@ -187,7 +207,11 @@ def main() -> None:
     print(f"macOS {platform.mac_ver()[0]} {platform.machine()}, {app}")
     if processes(app) != ([], []):
         raise SystemExit("Close SQLStudio2 before running acceptance")
-    with socket.socket() as occupant, tempfile.TemporaryDirectory(prefix="sqlstudio2 acceptance ") as temp:
+    with (
+        socket.socket() as occupant,
+        tempfile.TemporaryDirectory(prefix="sqlstudio2 acceptance ") as temp,
+        temporary_config(CONFIG),
+    ):
         occupant.bind(("127.0.0.1", 8000))
         occupant.listen()
         print("PASS holding port 8000")
@@ -202,6 +226,8 @@ def main() -> None:
                     os.kill(pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
+            if not wait(lambda: processes(app) == ([], []), 30):
+                raise RuntimeError("SQLStudio2 processes still running during cleanup")
 
 
 if __name__ == "__main__":

@@ -250,6 +250,11 @@ To enable distribution signing in the Release workflow, a maintainer must first 
 GitHub environment `release`. Require review of the exact revision before signing, including manual branch
 runs. Add these **environment secrets** before setting the **repository variable** `RELEASE_SIGNING` to `true`.
 
+Signing applies to test builds too. Allow deployments from branches `develop`, `release/*` and `hotfix/*`,
+tags `v*`, and any other branch used for a signed manual run. Before pushing the first release tag, run
+**Actions → Release → Run workflow** with signing enabled and confirm all installed applications pass,
+including the macOS backend and its native dependencies under hardened runtime.
+
 | Platform | Secrets in `release` |
 | --- | --- |
 | Windows | `WINDOWS_PFX_BASE64` (base64 code-signing PFX with private key), `WINDOWS_PFX_PASSWORD` |

@@ -28,15 +28,29 @@ bundle="$source_dir/SQLStudio2.app"
 
 if [[ ${SQLSTUDIO_PACKAGE_PHASE:-} == sign ]]; then
     : "${MACOS_P12_BASE64:?}" "${MACOS_P12_PASSWORD:?}" "${APPLE_ID:?}" "${APPLE_PASSWORD:?}" "${APPLE_TEAM_ID:?}"
+    # security prints one quoted path per line. Preserve spaces and search order.
+    previous=$(security list-keychains -d user | sed 's/^[[:space:]]*"//;s/"$//')
+    set_search_list() {
+        local path
+        while IFS= read -r path; do
+            [[ -n $path ]] || continue
+            set -- "$@" "$path"
+        done <<< "$previous"
+        security list-keychains -d user -s "$@"
+    }
     temp=$(mktemp -d)
     keychain="$temp/signing.keychain-db"
     cleanup() {
+        local result=$?
         security delete-keychain "$keychain" || true
+        set_search_list || result=1
         rm -rf "$temp"
+        exit "$result"
     }
     trap cleanup EXIT
     password=$(openssl rand -hex 32)
     security create-keychain -p "$password" "$keychain"
+    set_search_list "$keychain"
     security set-keychain-settings -lut 7200 "$keychain"
     security unlock-keychain -p "$password" "$keychain"
     printf '%s' "$MACOS_P12_BASE64" | base64 -D > "$temp/cert.p12"
@@ -66,10 +80,16 @@ hdiutil create -volname SQLStudio2 -srcfolder "$source_dir" -ov -format UDZO "$i
 
 if [[ ${SQLSTUDIO_PACKAGE_PHASE:-} == sign ]]; then
     "${sign[@]}" "$image"
-    xcrun notarytool submit "$image" --wait --timeout 30m --output-format json \
-        --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" > "$temp/result.json"
-    status=$(plutil -extract status raw -o - "$temp/result.json")
-    [[ $status == Accepted ]] || { echo "Notarization failed ($status)." >&2; exit 1; }
+    auth=(--apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID")
+    if ! xcrun notarytool submit "$image" --wait --timeout 30m --output-format json \
+        "${auth[@]}" > "$temp/result.json" ||
+        ! status=$(plutil -extract status raw -o - "$temp/result.json") || [[ $status != Accepted ]]; then
+        echo "Notarization failed." >&2
+        if id=$(plutil -extract id raw -o - "$temp/result.json"); then
+            xcrun notarytool log "$id" "${auth[@]}" >&2
+        fi
+        exit 1
+    fi
     xcrun stapler staple "$image"
     xcrun stapler validate "$image"
     spctl --assess --type open --context context:primary-signature "$image"

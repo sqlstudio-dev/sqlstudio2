@@ -116,6 +116,7 @@ jobs:
           else { Write-Host '::notice::Building without distribution signing.' }
           if ($IsWindows) { ./build.ps1 -Target Package -AcceptWixEula }
           else { ./build.ps1 -Target Package }
+          if ($LASTEXITCODE -ne 0) { throw "build.ps1 failed with exit code $LASTEXITCODE." }
           # Preserve symlinks and executable modes across the artifact round trip.
           if ($env:STAGE_ONLY -eq 'true') {
             $stage = if ($IsWindows) { 'windows-x64/SQLStudio2' } else { 'macos-arm64/dmg' }
@@ -176,11 +177,25 @@ jobs:
           path: stage
       - name: Restore staged application
         shell: pwsh
+        env:
+          IMAGE: ${{ matrix.os }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           New-Item -ItemType Directory -Path build/package, build/release -Force
           tar -xf stage/stage.tar -C build/package
           Move-Item stage/build-info.txt build/release/
+          @(
+            "Signing image $env:IMAGE $env:ImageVersion, $env:RUNNER_ARCH"
+            "PowerShell $($PSVersionTable.PSVersion)"
+            if ($IsWindows) {
+              ".NET $(dotnet --version)"
+              ([xml](Get-Content hosts/windows.installer/Installer.wixproj -Raw)).Project.Sdk
+            } else {
+              "macOS $(sw_vers -productVersion)"
+              xcodebuild -version
+              "notarytool $(xcrun notarytool --version)"
+            }
+          ) | Add-Content build/release/build-info.txt
       - name: Sign host and MSI
         if: runner.os == 'Windows'
         shell: pwsh
@@ -240,10 +255,18 @@ jobs:
       - name: Install MSI and test the Start menu shortcut
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          SIGNED: ${{ needs.prepare.outputs.signing }}
         run: |
+          function Assert-ReleaseSignature([string] $Path) {
+            $status = (Get-AuthenticodeSignature -LiteralPath $Path).Status
+            if ($status -ne 'Valid') { throw "Invalid Authenticode signature on $Path ($status)." }
+          }
           $msi = (Get-Item installer/*.msi).FullName
+          if ($env:SIGNED -eq 'true') { Assert-ReleaseSignature $msi }
           $process = Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /qn /norestart /L*v install.log" -Wait -PassThru
           if ($process.ExitCode -ne 0) { throw "msiexec exited $($process.ExitCode)" }
+          if ($env:SIGNED -eq 'true') { Assert-ReleaseSignature "$env:ProgramFiles/SQLStudio2/WindowsHost.exe" }
           & "$env:ProgramFiles/SQLStudio2/runtime/python.exe" -u scripts/release_acceptance_windows.py 2>&1 |
             Tee-Object -FilePath acceptance.log
           exit $LASTEXITCODE

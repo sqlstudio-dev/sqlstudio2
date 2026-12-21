@@ -32,6 +32,8 @@ $sdk = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits/10/bin'
 $signTool = Get-ChildItem "$sdk/*/x64/signtool.exe" -File |
     Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
 if (-not $signTool) { throw 'Windows SDK signtool.exe not found.' }
+"SignTool $($signTool.VersionInfo.FileVersion) ($($signTool.FullName))" |
+    Add-Content -LiteralPath (Join-Path $release 'build-info.txt')
 
 function Set-ReleaseSignature([string] $Path) {
     $file = [IO.Path]::GetTempFileName()

@@ -24,10 +24,29 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from scripts.release_acceptance_macos import app_processes, query_page, saved_port
+from scripts.release_acceptance_macos import app_processes, query_page, saved_port, temporary_config
 
 
 class MacAcceptanceTests(unittest.TestCase):
+    def test_config_restored_even_on_failure(self) -> None:
+        with TemporaryDirectory() as directory:
+            config = Path(directory) / "config.json"
+            original = b'{"backend":{"port":8012},"theme":"dark"}\n'
+            config.write_bytes(original)
+            with self.assertRaises(RuntimeError), temporary_config(config):
+                self.assertFalse(config.exists())
+                config.write_bytes(b'{"backend":{"port":8001}}')
+                raise RuntimeError("launch failed")
+            self.assertEqual(config.read_bytes(), original)
+            self.assertEqual(list(config.parent.iterdir()), [config])
+
+    def test_config_created_by_acceptance_is_removed(self) -> None:
+        with TemporaryDirectory() as directory:
+            config = Path(directory) / "config.json"
+            with temporary_config(config):
+                config.write_bytes(b"{}")
+            self.assertFalse(config.exists())
+
     def test_fallback_requires_a_valid_nondefault_port(self) -> None:
         self.assertEqual(saved_port({"backend": {"port": 8001}}), 8001)
         for port in (None, True, 0, 8000, 65536, "8001", 8001.5):

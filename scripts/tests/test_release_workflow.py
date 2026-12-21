@@ -167,6 +167,29 @@ class WorkflowPolicyTests(unittest.TestCase):
         for action in re.findall(r"uses: (.*)", self.workflow):
             self.assertRegex(action, r"^[^@]+@[0-9a-f]{40} # v[0-9.]+$")
 
+    def test_failed_build_cannot_archive_a_partial_stage(self) -> None:
+        step = step_script("Build installer or stage files for signing")
+        if not shutil.which("pwsh"):
+            self.assertIn("if ($LASTEXITCODE", step.split("./build.ps1")[-1].split("tar -cf")[0])
+            return
+
+        root = Path(self.enterContext(TemporaryDirectory()))
+        # A failed smoke test leaves a directory that tar can archive successfully.
+        for folder in ("release", "package/macos-arm64/dmg", "package/windows-x64/SQLStudio2"):
+            (root / "build" / folder).mkdir(parents=True)
+        (root / "build.ps1").write_text("Write-Output 'stub ran'\nexit 17\n", encoding="utf-8")
+        (root / "step.ps1").write_text(
+            "$ErrorActionPreference = 'Stop'\n" + step + "\nexit $LASTEXITCODE\n", encoding="utf-8"
+        )
+        result = subprocess.run(
+            ["pwsh", "-NoProfile", "-File", "step.ps1"],
+            cwd=root, env=os.environ | {"STAGE_ONLY": "true", "RUNNER_ARCH": "ARM64"},
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertIn("stub ran", result.stdout, result.stderr)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((root / "build/release/stage.tar").exists())
+
     def test_only_opted_in_nonfork_signing_job_can_use_environment_or_secrets(self) -> None:
         self.assertNotIn("pull_request", self.workflow)
         prepare = self.jobs["prepare"]
