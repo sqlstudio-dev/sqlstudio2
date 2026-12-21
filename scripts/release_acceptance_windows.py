@@ -25,7 +25,8 @@
 Launches the app through its Start menu shortcut, from outside the repository, with port 8000 held by another socket.
 It checks the port it saved and runs a DuckDB query through the page's API runtime. It then restarts the app to check
 that page storage and database state persist, closes it normally and after a forced kill, and confirms the backend
-exits each time. A temporary per-user WebView2 policy enables the DevTools port for the shortcut launch.
+exits each time. A temporary user environment variable and WebView2 policies (per user and, if writable, per machine) enable the
+DevTools port for the shortcut launch; run it from an elevated shell.
 Processes are read through PowerShell. The test connection and storage marker are removed at the end.
 
 Run with a Python that has ``websockets`` (backend/.venv has it), with SQLStudio2 installed and not running::
@@ -34,6 +35,7 @@ Run with a Python that has ``websockets`` (backend/.venv has it), with SQLStudio
 """
 
 import asyncio
+import ctypes
 import json
 import os
 import re
@@ -45,7 +47,7 @@ import time
 import urllib.request
 import winreg
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 import websockets
@@ -59,46 +61,97 @@ PREVIOUS = Path(os.environ["APPDATA"]) / "EndlessControl"
 DEVTOOLS = 9339
 POLICY = r"Software\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments"
 HOST = "WindowsHost.exe"
+ENVIRONMENT_VARIABLE = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"
+HWND_BROADCAST = 0xFFFF
+WM_SETTINGCHANGE = 0x001A
+SMTO_ABORTIFHUNG = 0x0002
+APPLIED: list[str] = []
+reported = False
 results: list[tuple[str, bool, str]] = []
 
 
 @contextmanager
-def debug_port_policy() -> Iterator[None]:
-    """Explorer can launch the shortcut without inheriting the test's environment."""
-    user = winreg.HKEY_CURRENT_USER
+def registry_value(root: int, path: str, name: str, value: str) -> Iterator[None]:
+    """Sets a string value, creating missing keys, and restores the previous value or removes what it created."""
     created: list[str] = []
     try:
-        path = ""
-        for part in POLICY.split("\\"):
-            path = f"{path}\\{part}" if path else part
+        built = ""
+        for part in path.split("\\"):
+            built = f"{built}\\{part}" if built else part
             try:
-                with winreg.OpenKey(user, path):
+                with winreg.OpenKey(root, built):
                     pass
             except FileNotFoundError:
-                with winreg.CreateKey(user, path):
-                    created.append(path)
+                with winreg.CreateKey(root, built):
+                    created.append(built)
 
-        with winreg.OpenKey(user, POLICY, 0, winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE) as key:
+        with winreg.OpenKey(root, path, 0, winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE) as key:
             try:
-                previous = winreg.QueryValueEx(key, HOST)
+                previous = winreg.QueryValueEx(key, name)
             except FileNotFoundError:
                 previous = None
-            winreg.SetValueEx(key, HOST, 0, winreg.REG_SZ, f"--remote-debugging-port={DEVTOOLS}")
+            winreg.SetValueEx(key, name, 0, winreg.REG_SZ, value)
             try:
                 yield
             finally:
                 if previous is None:
-                    winreg.DeleteValue(key, HOST)
+                    winreg.DeleteValue(key, name)
                 else:
-                    value, kind = previous
-                    winreg.SetValueEx(key, HOST, 0, kind, value)
+                    old, kind = previous
+                    winreg.SetValueEx(key, name, 0, kind, old)
     finally:
-        for path in reversed(created):
-            with winreg.OpenKey(user, path) as key:
+        for built in reversed(created):
+            with winreg.OpenKey(root, built) as key:
                 subkeys, values, _ = winreg.QueryInfoKey(key)
             if subkeys or values:
                 break
-            winreg.DeleteKey(user, path)
+            winreg.DeleteKey(root, built)
+
+
+def broadcast_environment_change() -> None:
+    """Tells Explorer, which launches the shortcut, to reread the user's environment variables."""
+    result = ctypes.c_ulong()
+    ctypes.windll.user32.SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, "Environment", SMTO_ABORTIFHUNG, 5000,
+                                             ctypes.byref(result))
+
+
+@contextmanager
+def user_environment_variable(value: str) -> Iterator[None]:
+    """The variable in HKCU\\Environment, for processes Explorer starts, and in this process."""
+    previous = os.environ.get(ENVIRONMENT_VARIABLE)
+    os.environ[ENVIRONMENT_VARIABLE] = value
+    try:
+        try:
+            with registry_value(winreg.HKEY_CURRENT_USER, "Environment", ENVIRONMENT_VARIABLE, value):
+                broadcast_environment_change()
+                yield
+        finally:
+            broadcast_environment_change()
+    finally:
+        if previous is None:
+            os.environ.pop(ENVIRONMENT_VARIABLE, None)
+        else:
+            os.environ[ENVIRONMENT_VARIABLE] = previous
+
+
+@contextmanager
+def debug_port_policy() -> Iterator[None]:
+    """Explorer can launch the shortcut without inheriting the test's environment, so three mechanisms are applied at once.
+
+    Each one is undone on exit, also after a failure. A hard kill leaves them behind: see doc/release-acceptance.md.
+    """
+    argument = f"--remote-debugging-port={DEVTOOLS}"
+    with ExitStack() as stack:
+        stack.enter_context(user_environment_variable(argument))
+        APPLIED.append("user environment variable")
+        stack.enter_context(registry_value(winreg.HKEY_CURRENT_USER, POLICY, HOST, argument))
+        APPLIED.append("HKCU policy")
+        try:
+            stack.enter_context(registry_value(winreg.HKEY_LOCAL_MACHINE, POLICY, HOST, argument))
+            APPLIED.append("HKLM policy")
+        except OSError as error:
+            print(f"HKLM policy not applied: {type(error).__name__}", flush=True)
+        yield
 
 
 def record(name: str, ok: bool, detail: str = "") -> None:
@@ -120,6 +173,27 @@ def backend_ids() -> list[int]:
     out = powershell("Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | Where-Object CommandLine -like "
                      f"'*{INSTALL}*desktop_backend.py*' | Select-Object -ExpandProperty ProcessId")
     return [int(x) for x in out.split()]
+
+
+def webview_debug_flag() -> tuple[int, int]:
+    """Counts msedgewebview2.exe processes and those started with the DevTools port flag; never returns command lines."""
+    out = powershell("$p = @(Get-CimInstance Win32_Process -Filter \"Name='msedgewebview2.exe'\"); "
+                     f"\"$($p.Count) $(@($p | Where-Object CommandLine -like '*--remote-debugging-port={DEVTOOLS}*').Count)\"")
+    try:
+        total, flagged = (int(x) for x in out.split())
+    except ValueError:
+        return 0, 0
+    return total, flagged
+
+
+def report_debug_flag() -> None:
+    """Logs once, as soon as WebView2 runs, which mechanisms were applied and whether any process got the flag."""
+    global reported
+    total, flagged = webview_debug_flag()
+    if total:
+        reported = True
+        print(f"DevTools flag mechanisms applied: {', '.join(APPLIED) or 'none'}; "
+              f"msedgewebview2.exe processes: {total}, debug flag present: {bool(flagged)}", flush=True)
 
 
 def can_bind(port: int) -> bool:
@@ -150,6 +224,8 @@ def launch() -> str:
                 stage += f": {state}"
                 if state == "complete":
                     print(stage, flush=True)
+                    if not reported:
+                        report_debug_flag()
                     return page["webSocketDebuggerUrl"]
             else:
                 stage += ", no appassets page"
@@ -158,7 +234,11 @@ def launch() -> str:
         if stage != previous:
             print(stage, flush=True)
             previous = stage
+        if not reported:
+            report_debug_flag()
         time.sleep(0.5)
+    if not reported:
+        print(f"DevTools flag mechanisms applied: {', '.join(APPLIED) or 'none'}; no msedgewebview2.exe process", flush=True)
     raise SystemExit("the installed app's page did not load")
 
 

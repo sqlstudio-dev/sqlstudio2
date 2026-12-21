@@ -110,8 +110,27 @@ For a local run after installation, close SQLStudio2 and leave port 8000 free fo
 | macOS | `/Applications/SQLStudio2.app/Contents/Resources/runtime/bin/python3 scripts/release_acceptance_macos.py /Applications/SQLStudio2.app` |
 | Linux | `/opt/sqlstudio2/runtime/bin/python3 scripts/release_acceptance_linux.py` |
 
-The Windows script temporarily sets the current user's WebView2 `AdditionalBrowserArguments` policy for
-`WindowsHost.exe` to open DevTools on port 9339 through the Start menu shortcut. It restores the policy on exit.
+The Windows script needs an **elevated** PowerShell. To open DevTools on port 9339 through the Start menu shortcut it
+temporarily applies three mechanisms and undoes each on exit, also after a failure: the user environment variable
+`WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` in `HKCU\Environment` (followed by a `WM_SETTINGCHANGE` broadcast so Explorer
+rereads it), and the WebView2 `AdditionalBrowserArguments` policy for `WindowsHost.exe` under both `HKCU` and `HKLM`.
+If `HKLM` is not writable the script logs that and continues. It logs which mechanisms were applied and only whether
+`msedgewebview2.exe` got the debug flag.
+
+If the script is killed hard, remove what it left behind from an elevated PowerShell (each command fails harmlessly if
+the item is already gone; delete a policy key only if nothing else uses it):
+
+```powershell
+reg delete HKCU\Environment /v WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS /f
+reg delete "HKCU\Software\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments" /v WindowsHost.exe /f
+reg delete "HKLM\Software\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments" /v WindowsHost.exe /f
+# Keys the script created, if empty (reg delete without /v removes the key and everything in it):
+reg delete "HKCU\Software\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments" /f
+reg delete "HKLM\Software\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments" /f
+```
+
+Sign out and in (or restart Explorer) afterwards so processes started from it drop the variable.
+
 Linux CI uses Xvfb and a D-Bus session with the packaged AppArmor profile and WebKitGTK sandbox enabled.
 On macOS the first launch uses `open` with a temporary copy of the
 packaged page to run the DuckDB query using the page's private credential. The second launch uses the original

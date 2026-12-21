@@ -35,58 +35,133 @@ from scripts import release_acceptance as acceptance
 
 class WindowsPolicyTests(unittest.TestCase):
     policy = r"Software\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments"
+    flag = "--remote-debugging-port=9339"
+    variable = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"
 
     def setUp(self) -> None:
-        self.keys: dict[str, dict[str, tuple[str, int]]] = {"Software": {}}
-        registry = Mock(HKEY_CURRENT_USER=1, KEY_QUERY_VALUE=1, KEY_SET_VALUE=2, REG_SZ=1)
+        user, machine = 1, 2
+        # Per root: key path -> values (value, kind).
+        self.roots: dict[int, dict[str, dict[str, tuple[str, int]]]] = {
+            user: {"Software": {}, "Environment": {}}, machine: {"Software": {}}}
+        self.user, self.machine = user, machine
+        self.writable = {user: True, machine: True}
+        self.broadcasts: list[tuple[object, ...]] = []
+        self.environ = self.enterContext(patch.dict(os.environ, APPDATA="fake"))
+        os.environ.pop(self.variable, None)
+        registry = Mock(HKEY_CURRENT_USER=user, HKEY_LOCAL_MACHINE=machine, KEY_QUERY_VALUE=1, KEY_SET_VALUE=2, REG_SZ=1)
 
-        def open_key(user: int, path: str, *args: int) -> nullcontext[str]:
-            self.assertEqual(user, registry.HKEY_CURRENT_USER)
-            if path not in self.keys:
+        def open_key(root: int, path: str, *args: int) -> nullcontext[tuple[int, str]]:
+            if path not in self.roots[root]:
                 raise FileNotFoundError
-            return nullcontext(path)
+            return nullcontext((root, path))
 
-        def create_key(user: int, path: str) -> nullcontext[str]:
-            self.keys[path] = {}
-            return open_key(user, path)
+        def create_key(root: int, path: str) -> nullcontext[tuple[int, str]]:
+            if not self.writable[root]:
+                raise PermissionError
+            self.roots[root][path] = {}
+            return open_key(root, path)
 
-        def query_value(path: str, name: str) -> tuple[str, int]:
-            if name not in self.keys[path]:
+        def query_value(key: tuple[int, str], name: str) -> tuple[str, int]:
+            if name not in self.roots[key[0]][key[1]]:
                 raise FileNotFoundError
-            return self.keys[path][name]
+            return self.roots[key[0]][key[1]][name]
 
-        def set_value(path: str, name: str, reserved: int, kind: int, value: str) -> None:
-            self.keys[path][name] = (value, kind)
+        def set_value(key: tuple[int, str], name: str, reserved: int, kind: int, value: str) -> None:
+            if not self.writable[key[0]]:
+                raise PermissionError
+            self.roots[key[0]][key[1]][name] = (value, kind)
 
+        self.registry = registry
         registry.OpenKey = open_key
         registry.CreateKey = create_key
         registry.QueryValueEx = query_value
         registry.SetValueEx = set_value
-        registry.DeleteValue = lambda path, name: self.keys[path].pop(name)
-        registry.QueryInfoKey = lambda path: (sum(k.startswith(path + "\\") for k in self.keys), len(self.keys[path]), 0)
-        registry.DeleteKey = lambda user, path: self.keys.pop(path)
-        modules = {"winreg": registry, "websockets": Mock(), "release_acceptance": acceptance}
+        registry.DeleteValue = lambda key, name: self.roots[key[0]][key[1]].pop(name)
+        registry.QueryInfoKey = lambda key: (sum(k.startswith(key[1] + "\\") for k in self.roots[key[0]]),
+                                             len(self.roots[key[0]][key[1]]), 0)
+        registry.DeleteKey = lambda root, path: self.roots[root].pop(path)
+        ctypes = Mock()
+        ctypes.windll.user32.SendMessageTimeoutW = lambda *args: self.broadcasts.append(args)
+        modules = {"winreg": registry, "ctypes": ctypes, "websockets": Mock(), "release_acceptance": acceptance}
         script = Path(acceptance.__file__).with_name("release_acceptance_windows.py")
-        with patch.dict(sys.modules, modules), patch.dict(os.environ, APPDATA="fake"):
-            self.debug_port_policy = runpy.run_path(str(script))["debug_port_policy"]
+        with patch.dict(sys.modules, modules):
+            self.module = runpy.run_path(str(script))
+        self.debug_port_policy = self.module["debug_port_policy"]
 
-    def test_only_host_gets_debugging_and_new_keys_are_removed_after_failure(self) -> None:
+    def test_applies_all_mechanisms_and_removes_new_keys_after_failure(self) -> None:
         with self.assertRaises(SystemExit), self.debug_port_policy():
-            self.assertEqual(self.keys[self.policy], {"WindowsHost.exe": ("--remote-debugging-port=9339", 1)})
+            self.assertEqual(self.roots[self.user]["Environment"], {self.variable: (self.flag, 1)})
+            self.assertEqual(os.environ[self.variable], self.flag)
+            self.assertEqual(self.roots[self.user][self.policy], {"WindowsHost.exe": (self.flag, 1)})
+            self.assertEqual(self.roots[self.machine][self.policy], {"WindowsHost.exe": (self.flag, 1)})
+            self.assertEqual(len(self.broadcasts), 1)
+            self.assertEqual(self.broadcasts[0][3], "Environment")
+            self.assertEqual(self.module["APPLIED"], ["user environment variable", "HKCU policy", "HKLM policy"])
             raise SystemExit("launch failed")
-        self.assertEqual(self.keys, {"Software": {}})
+        self.assertEqual(self.roots[self.user], {"Software": {}, "Environment": {}})
+        self.assertEqual(self.roots[self.machine], {"Software": {}})
+        self.assertNotIn(self.variable, os.environ)
+        self.assertEqual(len(self.broadcasts), 2)
 
-    def test_restores_prior_value_and_type(self) -> None:
+    def test_restores_prior_values_and_types(self) -> None:
         prior = ("--previous", 2)
-        self.keys[self.policy] = {"WindowsHost.exe": prior}
+        self.roots[self.user]["Environment"][self.variable] = ("--user-env", 2)
+        os.environ[self.variable] = "--process-env"
+        for root in (self.user, self.machine):
+            self.roots[root][self.policy] = {"WindowsHost.exe": prior}
         with self.debug_port_policy():
-            self.assertEqual(self.keys[self.policy]["WindowsHost.exe"], ("--remote-debugging-port=9339", 1))
-        self.assertEqual(self.keys[self.policy], {"WindowsHost.exe": prior})
+            for root in (self.user, self.machine):
+                self.assertEqual(self.roots[root][self.policy]["WindowsHost.exe"], (self.flag, 1))
+        self.assertEqual(self.roots[self.user]["Environment"], {self.variable: ("--user-env", 2)})
+        self.assertEqual(os.environ[self.variable], "--process-env")
+        for root in (self.user, self.machine):
+            self.assertEqual(self.roots[root][self.policy], {"WindowsHost.exe": prior})
+        self.assertEqual(len(self.broadcasts), 2)
 
     def test_keeps_other_policy_added_during_run(self) -> None:
         with self.debug_port_policy():
-            self.keys[self.policy]["other.exe"] = ("--other", 1)
-        self.assertEqual(self.keys[self.policy], {"other.exe": ("--other", 1)})
+            self.roots[self.user][self.policy]["other.exe"] = ("--other", 1)
+        self.assertEqual(self.roots[self.user][self.policy], {"other.exe": ("--other", 1)})
+        self.assertEqual(self.roots[self.machine], {"Software": {}})
+
+    def test_continues_when_machine_policy_is_not_writable(self) -> None:
+        self.writable[self.machine] = False
+        stdout = io.StringIO()
+        with redirect_stdout(stdout), self.debug_port_policy():
+            self.assertEqual(self.module["APPLIED"], ["user environment variable", "HKCU policy"])
+            self.assertEqual(self.roots[self.user][self.policy], {"WindowsHost.exe": (self.flag, 1)})
+        self.assertIn("HKLM policy not applied: PermissionError", stdout.getvalue())
+        self.assertEqual(self.roots[self.user], {"Software": {}, "Environment": {}})
+        self.assertEqual(self.roots[self.machine], {"Software": {}})
+
+    def test_partially_created_machine_keys_are_removed_when_the_value_cannot_be_set(self) -> None:
+        set_value = self.registry.SetValueEx
+
+        def refuse_machine(key: tuple[int, str], name: str, reserved: int, kind: int, value: str) -> None:
+            if key[0] == self.machine:
+                raise PermissionError
+            set_value(key, name, reserved, kind, value)
+
+        self.registry.SetValueEx = refuse_machine
+        with redirect_stdout(io.StringIO()), self.debug_port_policy():
+            pass
+        self.assertEqual(self.roots[self.machine], {"Software": {}})
+        self.assertEqual(self.roots[self.user], {"Software": {}, "Environment": {}})
+
+    def test_user_policy_failure_restores_the_environment_variable(self) -> None:
+        create_key = self.registry.CreateKey
+
+        def refuse_user(root: int, path: str) -> nullcontext[tuple[int, str]]:
+            if root == self.user:
+                raise PermissionError
+            return create_key(root, path)
+
+        self.registry.CreateKey = refuse_user
+        with self.assertRaises(PermissionError), self.debug_port_policy():
+            self.fail("the policy must not be applied")
+        self.assertEqual(self.roots[self.user], {"Software": {}, "Environment": {}})
+        self.assertNotIn(self.variable, os.environ)
+        self.assertEqual(len(self.broadcasts), 2)
 
 
 class FailureDiagnosticsTests(unittest.TestCase):
