@@ -47,7 +47,7 @@ from pathlib import Path
 
 import websockets
 
-from release_acceptance import CALL, wait
+from release_acceptance import CALL, PAGE_STATE, failure_diagnostics, inspector_error, page_state, wait
 
 SHORTCUT = Path(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\SQLStudio2.lnk")
 INSTALL = Path(r"C:\Program Files\SQLStudio2")
@@ -90,15 +90,30 @@ def can_bind(port: int) -> bool:
 def launch() -> str:
     """Opens the Start menu shortcut, as the Start menu does; returns the page's DevTools socket once configured."""
     os.startfile(str(SHORTCUT))
+    print(f"Start menu shortcut opened, waiting for WebView2 DevTools on {DEVTOOLS}", flush=True)
+    previous = ""
     deadline = time.monotonic() + 120
     while time.monotonic() < deadline:
+        stage = "DevTools /json/list"
         try:
-            pages = json.load(urllib.request.urlopen(f"http://127.0.0.1:{DEVTOOLS}/json/list", timeout=2))
+            with urllib.request.urlopen(f"http://127.0.0.1:{DEVTOOLS}/json/list", timeout=2) as response:
+                pages = json.load(response)
+                stage += f" HTTP {response.status}, {len(pages)} targets"
             page = next((p for p in pages if p.get("type") == "page" and p["url"].startswith("https://appassets.example/")), None)
-            if page and evaluate(page["webSocketDebuggerUrl"], "String(typeof window.__ENDLESS_DESKTOP__ === 'object' && document.readyState === 'complete')") == "true":
-                return page["webSocketDebuggerUrl"]
-        except OSError:
-            pass
+            if page:
+                stage += ", appassets page, WebSocket evaluation"
+                state = page_state(evaluate(page["webSocketDebuggerUrl"], PAGE_STATE))
+                stage += f": {state}"
+                if state == "complete":
+                    print(stage, flush=True)
+                    return page["webSocketDebuggerUrl"]
+            else:
+                stage += ", no appassets page"
+        except OSError as error:
+            stage += f": {inspector_error(error)}"
+        if stage != previous:
+            print(stage, flush=True)
+            previous = stage
         time.sleep(0.5)
     raise SystemExit("the installed app's page did not load")
 
@@ -112,7 +127,7 @@ def evaluate(socket_url: str, expression: str) -> str:
                 message = json.loads(await ws.recv())
                 if message.get("id") == 1:
                     if "exceptionDetails" in message["result"]:
-                        raise RuntimeError(json.dumps(message["result"]["exceptionDetails"])[:500])
+                        raise RuntimeError("WebView2 page evaluation failed")
                     return str(message["result"]["result"].get("value"))
     return asyncio.run(run())
 
@@ -209,4 +224,5 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    with failure_diagnostics(STATE / "config.json", STATE, host_ids, backend_ids):
+        main()

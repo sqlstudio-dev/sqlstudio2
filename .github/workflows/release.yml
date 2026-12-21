@@ -270,12 +270,32 @@ jobs:
           & "$env:ProgramFiles/SQLStudio2/runtime/python.exe" -u scripts/release_acceptance_windows.py 2>&1 |
             Tee-Object -FilePath acceptance.log
           exit $LASTEXITCODE
+      - name: Capture Windows desktop on failure
+        if: failure() && runner.os == 'Windows'
+        continue-on-error: true
+        shell: powershell
+        run: |
+          "Interactive desktop: $([Environment]::UserInteractive)" | Set-Content host.log
+          Get-CimInstance Win32_Process -Filter "Name='WindowsHost.exe' OR Name='msedgewebview2.exe'" -ErrorAction SilentlyContinue |
+            Select-Object Name, ProcessId, SessionId, @{Name='DebugPort9339'; Expression={$_.CommandLine -like '*--remote-debugging-port=9339*'}} |
+            Out-String | Add-Content host.log
+          Add-Type -AssemblyName System.Windows.Forms
+          $screen = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $image = [System.Drawing.Bitmap]::new($screen.Width, $screen.Height)
+          $graphics = [System.Drawing.Graphics]::FromImage($image)
+          try {
+            $graphics.CopyFromScreen($screen.Location, [System.Drawing.Point]::Empty, $screen.Size)
+            $image.Save("$env:GITHUB_WORKSPACE\failure.png", [System.Drawing.Imaging.ImageFormat]::Png)
+          } finally {
+            $graphics.Dispose()
+            $image.Dispose()
+          }
       - *apt-update
       - name: Install deb and test the desktop entry
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          sudo apt-get install -y ./installer/*.deb xvfb xauth dbus-x11 libglib2.0-bin 2>&1 | tee install.log
+          sudo apt-get install -y ./installer/*.deb xvfb xauth dbus-x11 libglib2.0-bin scrot 2>&1 | tee install.log
           xvfb-run -a dbus-run-session -- /opt/sqlstudio2/runtime/bin/python3 -u scripts/release_acceptance_linux.py 2>&1 | tee acceptance.log
       - name: Install disk image and test the app
         if: runner.os == 'macOS'
@@ -295,7 +315,9 @@ jobs:
         if: always()
         with:
           name: acceptance-${{ matrix.os }}
-          path: '*.log'
+          path: |
+            *.log
+            failure.png
           retention-days: 14
           overwrite: true
 
