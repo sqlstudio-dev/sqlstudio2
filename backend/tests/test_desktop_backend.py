@@ -148,11 +148,11 @@ def deny_writes(folder: Path) -> Callable[[], None]:
 
 
 def can_bind(port: int, host: str = "127.0.0.1") -> bool:
-    """Whether the launcher could bind ``port``. On Linux it sets SO_REUSEADDR (desktop_backend._bound_socket), so
+    """Whether the launcher could bind ``port``. On Linux and macOS it sets SO_REUSEADDR, so
     connections lingering in TIME_WAIT from an earlier run do not make the port look busy here either."""
     try:
         with socket.socket() as sock:
-            if sys.platform.startswith("linux"):
+            if sys.platform.startswith("linux") or sys.platform == "darwin":
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             sock.bind((host, port))
         return True
@@ -281,6 +281,31 @@ class PortSelectionTests(LauncherTestCase):
         self.assertEqual(launch.close(), 0)
         self.assertTrue(can_bind(first + 2), "closing the lifeline releases the port")
         self.assertEqual(self.launch().report()["port"], first + 2)
+
+    @unittest.skipUnless(sys.platform == "darwin", "Darwin TCP port reuse")
+    def test_restart_after_server_closes_connection_first(self) -> None:
+        port = free_ports(2)
+        with desktop_backend.bind_first_free(port) as server:
+            with socket.create_connection(server.getsockname(), timeout=5) as client:
+                # The server closes first during shutdown, leaving its port in TIME_WAIT.
+                connection, _ = server.accept()
+                connection.close()
+                self.assertEqual(client.recv(1), b"")
+        with desktop_backend.bind_first_free(port) as restarted:
+            self.assertEqual(restarted.getsockname(), ("127.0.0.1", port))
+
+    @unittest.skipUnless(sys.platform == "darwin", "Darwin wildcard binding semantics")
+    def test_reuse_skips_ipv4_and_dual_stack_listeners(self) -> None:
+        for family, host in ((socket.AF_INET, "0.0.0.0"), (socket.AF_INET6, "::")):
+            with self.subTest(host=host), socket.socket(family) as other:
+                other.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                if family == socket.AF_INET6:
+                    other.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+                port = free_ports(2)
+                other.bind((host, port))
+                other.listen()
+                with desktop_backend.bind_first_free(port) as backend:
+                    self.assertEqual(backend.getsockname(), ("127.0.0.1", port + 1))
 
     def test_last_port_occupied_ends_start_up_and_keeps_the_saved_port(self) -> None:
         try:

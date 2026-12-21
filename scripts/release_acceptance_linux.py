@@ -59,6 +59,8 @@ from pathlib import Path
 
 import websockets
 
+from release_acceptance import CALL, can_bind, wait
+
 DESKTOP_ENTRY = Path("/usr/share/applications/com.endlesscontrol.desktop.desktop")
 INSTALL = Path("/opt/sqlstudio2")
 HOST = INSTALL / "endless-control"
@@ -93,27 +95,6 @@ def host_ids() -> list[int]:
 def backend_ids() -> list[int]:
     return sorted(pid for pid, line in command_lines().items()
                   if any(argument.endswith("desktop_backend.py") and argument.startswith(str(INSTALL)) for argument in line))
-
-
-def can_bind(port: int) -> bool:
-    """Whether a server could listen on ``port``. SO_REUSEADDR, as servers set it: on Linux, the backend's closed
-    connections stay in TIME_WAIT for a minute and would otherwise block the bind."""
-    try:
-        with socket.socket() as sock:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            sock.bind(("127.0.0.1", port))
-        return True
-    except OSError:
-        return False
-
-
-def wait(condition: Callable[[], bool], seconds: float) -> bool:
-    deadline = time.monotonic() + seconds
-    while time.monotonic() < deadline:
-        if condition():
-            return True
-        time.sleep(0.25)
-    return condition()
 
 
 class Page:
@@ -263,11 +244,6 @@ class X11:
             return sent
         finally:
             x.XCloseDisplay(display)
-
-
-CALL = """const d = window.__ENDLESS_DESKTOP__;
-const call = async (method, path, body) => { const r = await fetch(d.apiUrl + path, { method, headers: { 'Content-Type': 'application/json',
-  'X-Endless-Credential': d.credential }, body: body === undefined ? undefined : JSON.stringify(body) }); return r.status === 204 ? null : r.json(); };"""
 
 
 def close(how: str, port: int, kill: bool = False) -> None:

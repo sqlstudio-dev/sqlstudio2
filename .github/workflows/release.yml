@@ -19,6 +19,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
+      signing: >-
+        ${{ vars.RELEASE_SIGNING == 'true' && toJSON(github.event.repository.fork) == 'false' &&
+            (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
       version: ${{ steps.version.outputs.version }}
       sha: ${{ steps.version.outputs.sha }}
       build-kind: ${{ steps.version.outputs.build-kind }}
@@ -67,17 +70,20 @@ jobs:
           fi
           printf 'version=%s\nsha=%s\nbuild-kind=%s\n' "$version" "$sha" "$build_kind" >> "$GITHUB_OUTPUT"
 
-  web:
+  build:
+    name: Package (${{ matrix.os }})
     needs: prepare
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    outputs:
-      node: ${{ steps.build.outputs.node }}
-    defaults:
-      run:
-        working-directory: web
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix: &platforms
+        os: [windows-2025, macos-15, ubuntu-24.04]
+    env:
+      STAGE_ONLY: ${{ needs.prepare.outputs.signing == 'true' && matrix.os != 'ubuntu-24.04' }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.prepare.outputs.sha }}
           persist-credentials: false
@@ -86,98 +92,222 @@ jobs:
           node-version: '24'
           cache: npm
           cache-dependency-path: web/package-lock.json
-      - name: Build web bundle
-        id: build
-        shell: bash
-        run: |
-          npm ci
-          npm run build
-          node_version=$(node --version)
-          printf 'node=%s\n' "$node_version" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: release-web-dist
-          path: web/dist
-          if-no-files-found: error
-          retention-days: ${{ needs.prepare.outputs.build-kind == 'test' && 14 || 0 }}
-          overwrite: true
-
-  build:
-    name: Build preview (${{ matrix.os }})
-    needs: [prepare, web]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-2025, macos-15, ubuntu-24.04]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.prepare.outputs.sha }}
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: release-web-dist
-          path: web/dist
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.12'
-      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+      - &dotnet
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         if: runner.os == 'Windows'
         with:
           dotnet-version: '10.0.x'
-      - name: Install Linux native build dependencies
+      - &apt-update
+        name: Update Ubuntu repositories
         if: runner.os == 'Linux'
         run: |
-          # The build only needs the Ubuntu repositories.
           sudo find /etc/apt/sources.list.d -maxdepth 1 \( -name '*.list' -o -name '*.sources' \) \
             ! -name ubuntu.sources -delete
           sudo apt-get update -o Acquire::Retries=3 -o APT::Update::Error-Mode=any
-          sudo apt-get install -y pkg-config meson ninja-build libgtk-4-dev libwebkitgtk-6.0-dev
-      - name: Build native host
+      - name: Install Linux native build dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get install -y build-essential pkg-config meson ninja-build libgtk-4-dev libwebkitgtk-6.0-dev dpkg
+      - name: Build installer or stage files for signing
         shell: pwsh
-        run: ./build.ps1 -Target Native -Configuration Release
-      # Bundle the private Python runtime (#7), build and sign installers (#8),
-      # and run installer smoke tests (#9, #7) here when those are available.
-      - name: Assemble and verify preview archive
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($IsMacOS -and $env:RUNNER_ARCH -ne 'ARM64') { throw 'Expected Apple silicon.' }
+          if ($env:STAGE_ONLY -eq 'true') { $env:SQLSTUDIO_PACKAGE_PHASE = 'stage' }
+          else { Write-Host '::notice::Building without distribution signing.' }
+          if ($IsWindows) { ./build.ps1 -Target Package -AcceptWixEula }
+          else { ./build.ps1 -Target Package }
+          # Preserve symlinks and executable modes across the artifact round trip.
+          if ($env:STAGE_ONLY -eq 'true') {
+            $stage = if ($IsWindows) { 'windows-x64/SQLStudio2' } else { 'macos-arm64/dmg' }
+            tar -cf build/release/stage.tar -C build/package $stage
+          }
+      - name: Record build tools
+        shell: pwsh
         env:
-          RELEASE_SHA: ${{ needs.prepare.outputs.sha }}
-          BUILD_KIND: ${{ needs.prepare.outputs.build-kind }}
-          RUNNER_IMAGE: ${{ matrix.os }}
-          WEB_NODE_VERSION: ${{ needs.web.outputs.node }}
-        run: python scripts/package-preview.py
+          IMAGE: ${{ matrix.os }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $runtime = Get-Content backend/packaging/python-runtime.json -Raw | ConvertFrom-Json
+          $info = @(
+            "Commit $(git rev-parse HEAD)"
+            "Image $env:IMAGE $env:ImageVersion, $env:RUNNER_ARCH"
+            "PowerShell $($PSVersionTable.PSVersion)"
+            "Bundled CPython $($runtime.python) ($($runtime.release))"
+            "Node $(node --version), npm $(npm --version)"
+            if ($IsWindows) {
+              ".NET $(dotnet --version)"
+              ([xml](Get-Content hosts/windows.installer/Installer.wixproj -Raw)).Project.Sdk
+            } elseif ($IsMacOS) {
+              swift --version
+              xcodebuild -version
+            } else {
+              "GCC $(gcc -dumpfullversion), Meson $(meson --version), Ninja $(ninja --version)"
+              "GTK $(pkg-config --modversion gtk4), WebKitGTK $(pkg-config --modversion webkitgtk-6.0)"
+              dpkg-deb --version
+            }
+          )
+          $info | Set-Content build/release/build-info.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-preview-${{ matrix.os }}
-          path: release-assets/*
+          name: ${{ env.STAGE_ONLY == 'true' && 'stage' || 'installer' }}-${{ matrix.os }}
+          path: build/release/*
           if-no-files-found: error
           compression-level: 0
           retention-days: ${{ needs.prepare.outputs.build-kind == 'test' && 14 || 0 }}
           overwrite: true
 
-  checksums:
+  sign:
+    name: Sign and package (${{ matrix.os }})
     needs: [prepare, build]
+    if: needs.prepare.outputs.signing == 'true'
+    environment: release
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, macos-15]
+    steps:
+      - *checkout
+      - *dotnet
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: stage-${{ matrix.os }}
+          path: stage
+      - name: Restore staged application
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -ItemType Directory -Path build/package, build/release -Force
+          tar -xf stage/stage.tar -C build/package
+          Move-Item stage/build-info.txt build/release/
+      - name: Sign host and MSI
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          SQLSTUDIO_PACKAGE_PHASE: sign
+          WINDOWS_PFX_BASE64: ${{ secrets.WINDOWS_PFX_BASE64 }}
+          WINDOWS_PFX_PASSWORD: ${{ secrets.WINDOWS_PFX_PASSWORD }}
+        run: ./scripts/package.ps1 -Action Package -AcceptWixEula
+      - name: Sign app and notarize disk image
+        if: runner.os == 'macOS'
+        shell: pwsh
+        env:
+          SQLSTUDIO_PACKAGE_PHASE: sign
+          MACOS_P12_BASE64: ${{ secrets.MACOS_P12_BASE64 }}
+          MACOS_P12_PASSWORD: ${{ secrets.MACOS_P12_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: ./scripts/package.ps1 -Action Package
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: installer-${{ matrix.os }}
+          path: build/release/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: ${{ needs.prepare.outputs.build-kind == 'test' && 14 || 0 }}
+          overwrite: true
+
+  smoke:
+    name: Install and test (${{ matrix.os }})
+    needs: [prepare, build, sign]
+    if: >-
+      !cancelled() && needs.prepare.result == 'success' && needs.build.result == 'success' &&
+      needs.sign.result == (needs.prepare.outputs.signing == 'true' && 'success' || 'skipped')
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix: *platforms
+    steps:
+      - *checkout
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: installer-${{ matrix.os }}
+          path: installer
+      - name: Verify installer digest
+        shell: pwsh
+        run: |
+          $files = @(Get-ChildItem installer -File | Where-Object Extension -in '.msi', '.dmg', '.deb')
+          if ($files.Count -ne 1) { throw 'Expected one installer.' }
+          $hash = (Get-FileHash $files[0].FullName -Algorithm SHA256).Hash
+          if ((Get-Content "$($files[0].FullName).sha256" -Raw).Trim() -ne "$hash  $($files[0].Name)") {
+            throw 'Installer checksum mismatch.'
+          }
+          "$hash  $($files[0].Name)" | Tee-Object -FilePath digest.log
+      # The installed Python includes the locked websockets dependency used by both inspectors.
+      - name: Install MSI and test the Start menu shortcut
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $msi = (Get-Item installer/*.msi).FullName
+          $process = Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /qn /norestart /L*v install.log" -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "msiexec exited $($process.ExitCode)" }
+          & "$env:ProgramFiles/SQLStudio2/runtime/python.exe" -u scripts/release_acceptance_windows.py 2>&1 |
+            Tee-Object -FilePath acceptance.log
+          exit $LASTEXITCODE
+      - *apt-update
+      - name: Install deb and test the desktop entry
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get install -y ./installer/*.deb xvfb xauth dbus-x11 libglib2.0-bin 2>&1 | tee install.log
+          xvfb-run -a dbus-run-session -- /opt/sqlstudio2/runtime/bin/python3 -u scripts/release_acceptance_linux.py 2>&1 | tee acceptance.log
+      - name: Install disk image and test the app
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          SIGNED: ${{ needs.prepare.outputs.signing }}
+        run: |
+          mount="$RUNNER_TEMP/volume"
+          app="$RUNNER_TEMP/SQLStudio2.app"
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount" installer/*.dmg 2>&1 | tee install.log
+          trap 'hdiutil detach "$mount"' EXIT
+          ditto "$mount/SQLStudio2.app" "$app"
+          codesign --verify --deep --strict "$app"
+          if [[ $SIGNED == true ]]; then spctl --assess --type execute "$app"; fi
+          "$app/Contents/Resources/runtime/bin/python3" -B -u scripts/release_acceptance_macos.py "$app" 2>&1 | tee acceptance.log
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: acceptance-${{ matrix.os }}
+          path: '*.log'
+          retention-days: 14
+          overwrite: true
+
+  checksums:
+    needs: [prepare, build, smoke]
+    if: "!cancelled() && needs.build.result == 'success' && needs.smoke.result == 'success'"
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: release-preview-*
-          path: release-assets
-          merge-multiple: true
+          pattern: installer-*
+          path: installers
       - name: Generate SHA-256 checksums
-        working-directory: release-assets
         shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           export LC_ALL=C
           shopt -s nullglob
-          archives=(SQLStudio2-*-preview.zip SQLStudio2-*-preview.tar.gz)
-          if [[ ${#archives[@]} -ne 3 ]]; then
-            printf 'Expected three preview archives, found %s\n' "${#archives[@]}" >&2
+          files=(installers/*/*.msi installers/*/*.dmg installers/*/*.deb)
+          deb_version=${VERSION%%+*}
+          expected=(
+            "installers/installer-windows-2025/SQLStudio2-$VERSION-windows-x64.msi"
+            "installers/installer-macos-15/SQLStudio2-$VERSION-macos-arm64.dmg"
+            "installers/installer-ubuntu-24.04/sqlstudio2_${deb_version//-/~}_amd64.deb"
+          )
+          if [[ ${#files[@]} -ne 3 || "${files[*]}" != "${expected[*]}" ]]; then
+            printf 'Expected one MSI, DMG and deb for %s. Found %s\n' "$VERSION" "${files[*]}" >&2
             exit 1
           fi
-          sha256sum -- "${archives[@]}" > SHA256SUMS
+          mkdir release-assets
+          mv -- "${files[@]}" release-assets/
+          cd release-assets
+          sha256sum -- *.msi *.dmg *.deb > SHA256SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ needs.prepare.outputs.version }}
@@ -188,8 +318,10 @@ jobs:
           overwrite: true
 
   publish:
-    if: needs.prepare.outputs.build-kind == 'release'
-    needs: [prepare, web, build, checksums]
+    if: >-
+      !cancelled() && needs.prepare.outputs.build-kind == 'release' &&
+      needs.build.result == 'success' && needs.smoke.result == 'success' && needs.checksums.result == 'success'
+    needs: [prepare, build, smoke, checksums]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -209,7 +341,9 @@ jobs:
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           sha256sum --check SHA256SUMS
-          assets=(SQLStudio2-*-preview.zip SQLStudio2-*-preview.tar.gz SHA256SUMS)
+          assets=(SQLStudio2-*-windows-x64.msi SQLStudio2-*-macos-arm64.dmg sqlstudio2_*_amd64.deb SHA256SUMS)
+          [[ ${#assets[@]} -eq 4 ]]
+          for file in "${assets[@]}"; do test -f "$file"; done
           prerelease=false
           if [[ ${RELEASE_VERSION%%+*} == *-* ]]; then
             prerelease=true

@@ -47,6 +47,8 @@ from pathlib import Path
 
 import websockets
 
+from release_acceptance import CALL, wait
+
 SHORTCUT = Path(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\SQLStudio2.lnk")
 INSTALL = Path(r"C:\Program Files\SQLStudio2")
 STATE = Path(os.environ["APPDATA"]) / "SQLStudio2"
@@ -85,15 +87,6 @@ def can_bind(port: int) -> bool:
         return False
 
 
-def wait(condition, seconds: float) -> bool:
-    deadline = time.monotonic() + seconds
-    while time.monotonic() < deadline:
-        if condition():
-            return True
-        time.sleep(0.25)
-    return condition()
-
-
 def launch() -> str:
     """Opens the Start menu shortcut, as the Start menu does; returns the page's DevTools socket once configured."""
     os.startfile(str(SHORTCUT))
@@ -122,11 +115,6 @@ def evaluate(socket_url: str, expression: str) -> str:
                         raise RuntimeError(json.dumps(message["result"]["exceptionDetails"])[:500])
                     return str(message["result"]["result"].get("value"))
     return asyncio.run(run())
-
-
-CALL = """const d = window.__ENDLESS_DESKTOP__;
-const call = async (method, path, body) => { const r = await fetch(d.apiUrl + path, { method, headers: { 'Content-Type': 'application/json',
-  'X-Endless-Credential': d.credential }, body: body === undefined ? undefined : JSON.stringify(body) }); return r.status === 204 ? null : r.json(); };"""
 
 
 def close(page_hosts: list[int], how: str, port: int) -> None:

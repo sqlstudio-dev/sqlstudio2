@@ -22,6 +22,7 @@
 
 import hashlib
 import os
+import re
 import shutil
 import subprocess
 import unittest
@@ -152,6 +153,95 @@ class PrepareWorkflowTests(unittest.TestCase):
         self.assertFalse((self.root / "outputs").exists())
 
 
+class WorkflowPolicyTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.workflow = WORKFLOW.read_text(encoding="utf-8")
+        self.jobs = dict(re.findall(
+            r"^  ([a-z]+):\n(.*?)(?=^  [a-z]+:|\Z)", self.workflow.split("\njobs:\n")[1], re.M | re.S
+        ))
+
+    def test_only_publish_can_write(self) -> None:
+        self.assertIn("\npermissions:\n  contents: read\n", self.workflow)
+        self.assertEqual(self.workflow.count("permissions:"), 2)
+        self.assertIn("    permissions:\n      contents: write", self.jobs["publish"])
+        for action in re.findall(r"uses: (.*)", self.workflow):
+            self.assertRegex(action, r"^[^@]+@[0-9a-f]{40} # v[0-9.]+$")
+
+    def test_only_opted_in_nonfork_signing_job_can_use_environment_or_secrets(self) -> None:
+        self.assertNotIn("pull_request", self.workflow)
+        prepare = self.jobs["prepare"]
+        self.assertIn("vars.RELEASE_SIGNING == 'true'", prepare)
+        self.assertIn("toJSON(github.event.repository.fork) == 'false'", prepare)
+        self.assertIn("github.event_name == 'push' || github.event_name == 'workflow_dispatch'", prepare)
+        sign = self.jobs["sign"]
+        self.assertIn("    if: needs.prepare.outputs.signing == 'true'\n    environment: release", sign)
+        self.assertNotIn("ubuntu-", sign)
+        self.assertIn("secrets.WINDOWS_PFX_BASE64", sign)
+        self.assertIn("secrets.MACOS_P12_BASE64", sign)
+        outside = self.workflow.replace(sign, "")
+        self.assertNotIn("environment:", outside)
+        self.assertNotIn("secrets.", outside)
+
+    def test_only_tested_installers_reach_the_draft(self) -> None:
+        build, smoke = self.jobs["build"], self.jobs["smoke"]
+        self.assertIn("./build.ps1 -Target Package -AcceptWixEula", build)
+        self.assertIn("needs: [prepare, build, sign]", smoke)
+        self.assertIn("needs.sign.result == (needs.prepare.outputs.signing == 'true' && 'success' || 'skipped')", smoke)
+        self.assertIn("actions/download-artifact@", smoke)
+        for os_name in ("windows", "linux", "macos"):
+            self.assertIn(f"scripts/release_acceptance_{os_name}.py", smoke)
+        self.assertIn("needs: [prepare, build, smoke]", self.jobs["checksums"])
+        self.assertIn("needs: [prepare, build, smoke, checksums]", self.jobs["publish"])
+        for job in ("checksums", "publish"):
+            self.assertIn("needs.smoke.result == 'success'", self.jobs[job])
+        self.assertIn("needs.checksums.result == 'success'", self.jobs["publish"])
+        self.assertIn("needs.prepare.outputs.build-kind == 'release'", self.jobs["publish"])
+
+
+@unittest.skipUnless(
+    os.name == "posix" and all(shutil.which(tool) for tool in ("bash", "sha256sum")),
+    "checksum workflow tests require bash and sha256sum",
+)
+class ChecksumWorkflowTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.files = [
+            self.root / "installers/installer-windows-2025/SQLStudio2-1.2.3-rc.1+build-windows-x64.msi",
+            self.root / "installers/installer-macos-15/SQLStudio2-1.2.3-rc.1+build-macos-arm64.dmg",
+            self.root / "installers/installer-ubuntu-24.04/sqlstudio2_1.2.3~rc.1_amd64.deb",
+        ]
+        for path in self.files:
+            path.parent.mkdir(parents=True)
+            path.write_bytes(path.name.encode("ascii"))
+            (path.parent / "build-info.txt").touch()
+            path.with_suffix(path.suffix + ".sha256").touch()
+
+    def generate(self) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["bash", "-eo", "pipefail", "-c", step_script("Generate SHA-256 checksums")],
+            cwd=self.root, env=os.environ | {"VERSION": "1.2.3-rc.1+build"},
+            capture_output=True, text=True, timeout=10,
+        )
+
+    def test_only_final_installers_and_recomputed_hashes(self) -> None:
+        expected = [f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}" for p in self.files]
+        result = self.generate()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        assets = self.root / "release-assets"
+        self.assertEqual({p.name for p in assets.iterdir()}, {"SHA256SUMS", *(p.name for p in self.files)})
+        self.assertEqual((assets / "SHA256SUMS").read_text(encoding="utf-8").splitlines(), expected)
+
+    def test_missing_extra_or_substituted_installer_blocks_release(self) -> None:
+        duplicate = self.files[0].parent / self.files[1].name
+        duplicate.touch()
+        self.assertNotEqual(self.generate().returncode, 0)
+        self.files[2].unlink()
+        self.assertNotEqual(self.generate().returncode, 0)
+        duplicate.unlink()
+        self.assertNotEqual(self.generate().returncode, 0)
+        self.assertFalse((self.root / "release-assets").exists())
+
+
 # Simulate an annotated tag and a draft that may change between list and lookup.
 MOCK_GH = """\
 #!/bin/bash
@@ -200,9 +290,9 @@ class PublishWorkflowTests(unittest.TestCase):
         gh.chmod(0o755)
         with (self.root / "SHA256SUMS").open("w", encoding="utf-8") as checksums:
             for name in (
-                "SQLStudio2-test-windows-x64-preview.zip",
-                "SQLStudio2-test-linux-x64-preview.tar.gz",
-                "SQLStudio2-test-macos-arm64-preview.tar.gz",
+                "SQLStudio2-test-windows-x64.msi",
+                "sqlstudio2_test_amd64.deb",
+                "SQLStudio2-test-macos-arm64.dmg",
             ):
                 contents = name.encode("ascii")
                 (self.root / name).write_bytes(contents)
@@ -256,6 +346,15 @@ class PublishWorkflowTests(unittest.TestCase):
                 self.assertEqual("--prerelease" in command, prerelease)
                 self.assertIn("--verify-tag", command)
                 self.assertNotIn("--target", command)
+                self.assertEqual(set(command[3:7]), {
+                    "SQLStudio2-test-windows-x64.msi", "SQLStudio2-test-macos-arm64.dmg",
+                    "sqlstudio2_test_amd64.deb", "SHA256SUMS",
+                })
+
+    def test_corruption_stops_publish_before_any_github_call(self) -> None:
+        (self.root / "sqlstudio2_test_amd64.deb").write_bytes(b"damaged")
+        self.assertNotEqual(self.run_publish("1.1.0").returncode, 0)
+        self.assertEqual(self.calls.read_bytes(), b"")
 
     def test_moved_tag_prevents_creation_and_replacement(self) -> None:
         for release in ("none", "true"):

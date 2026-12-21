@@ -201,9 +201,8 @@ def _bound_socket(host: str, port: int) -> socket.socket:
         if sys.platform == "win32":
             # Nobody else may bind this port while the backend holds it.
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-        elif sys.platform.startswith("linux"):
-            # Lets a restart reuse the port while old connections linger in TIME_WAIT. Linux still refuses the bind when
-            # any socket listens on the port. BSD and macOS would let it share a port bound to another address.
+        elif sys.platform.startswith("linux") or sys.platform == "darwin":
+            # Reuse the saved port while connections closed during shutdown linger in TIME_WAIT.
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind((host, port))
         return sock
@@ -219,9 +218,9 @@ def bind_first_free(start: int, host: str = HOST, bind: Callable[[str, int], soc
     """
     for port in range(start, MAX_PORT + 1):
         try:
-            if sys.platform == "win32":
-                # Windows lets an exclusive bind on 127.0.0.1 succeed while another program listens on 0.0.0.0, and
-                # would then take that program's local connections. Check the wildcard address first.
+            if sys.platform in ("win32", "darwin"):
+                # Windows exclusive binds and macOS SO_REUSEADDR can take loopback traffic
+                # from wildcard listeners. Probe IPv4 wildcard (also conflicts with dual-stack ::).
                 bind("0.0.0.0", port).close()
             sock = bind(host, port)
         except OSError as error:

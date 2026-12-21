@@ -40,8 +40,8 @@ smoke-tests the staged files with their own interpreter, and then builds the art
   `--require-hashes --no-deps --only-binary=:all:`, so a release never resolves anything new or builds from source.
   `pip check` must pass. pip is then removed from the runtime.
 - To change dependencies or the runtime, edit `backend/requirements.txt` or `python-runtime.json`. Then run
-  `pwsh ./build.ps1 -Target Lock` on each platform and commit the lock files. `windows-x64.lock.txt` and
-  `linux-x64.lock.txt` exist so far. Generate the macOS locks on a Mac before packaging there.
+  `pwsh ./build.ps1 -Target Lock` on each platform and commit the lock files. Release builds target
+  `windows-x64`, `linux-x64` and `macos-arm64`. Generate a separate lock on an Intel Mac to package `macos-x64`.
 - Backend sources are precompiled with `--invalidation-mode unchecked-hash`. The read-only install directory never
   needs `__pycache__` writes.
 
@@ -83,8 +83,9 @@ anyway.
   | Linux | `$XDG_CONFIG_HOME/sqlstudio2/config.json` |
 
   The child binds `127.0.0.1` itself and keeps that socket for Uvicorn. When the port is in use, it tries the next one,
-  up to 65535. Any other bind error ends start-up. On Windows the socket is exclusive, and a port with a listener on
-  `0.0.0.0` counts as in use. "Access denied" also counts as in use there, because Windows reports exclusively held
+  up to 65535. Any other bind error ends start-up. Linux and macOS reuse the saved port while closed connections
+  linger in `TIME_WAIT`. Windows and macOS check for wildcard listeners before binding loopback. On Windows the
+  socket is exclusive and "Access denied" also counts as in use, because Windows reports exclusively held
   ports and excluded port ranges that way.
 - **Readiness.** The host writes a random launch identifier and the launch's credential (see below) as the first line
   of the child's stdin. The child answers
@@ -169,8 +170,7 @@ app, the assistant's test provider). Nothing touches the real profile or needs a
 | Read-only install, spaces in paths | Desktop app: the whole app from a read-only install. Launcher (`InstalledLayoutTests`): read-only install with spaces, connector discovery, assistant helper, per-user writes, nothing written into the install. |
 
 macOS and Linux run the launcher tests in CI. The Linux host's unit tests (`meson test -C build/linux/release`) cover
-the page's language tags. Neither host has automated end-to-end tests yet; they are covered by the release acceptance
-checks.
+the page's language tags. The Release workflow also [tests each installed application](release-acceptance.md#automated-installer-checks).
 
 ## Per-user state
 
@@ -245,9 +245,21 @@ per-user state folder are outside the package and have spaces in their names. It
 
 ## Signing
 
-These packages are not signed for distribution. The macOS app is signed ad hoc, which is enough to run it on the
-build machine. Distributing it needs a Developer ID signature and notarization. Windows packages should be
-Authenticode-signed before release.
+By default Windows and Linux packages are unsigned and the macOS app has an ad hoc signature.
+To enable distribution signing in the Release workflow, a maintainer must first create and protect the
+GitHub environment `release`. Require review of the exact revision before signing, including manual branch
+runs. Add these **environment secrets** before setting the **repository variable** `RELEASE_SIGNING` to `true`.
+
+| Platform | Secrets in `release` |
+| --- | --- |
+| Windows | `WINDOWS_PFX_BASE64` (base64 code-signing PFX with private key), `WINDOWS_PFX_PASSWORD` |
+| macOS | `MACOS_P12_BASE64` (base64 Developer ID Application certificate and private key), `MACOS_P12_PASSWORD`, `APPLE_ID`, `APPLE_PASSWORD` (app-specific), `APPLE_TEAM_ID` |
+
+Only the signing job uses this environment. It receives the staged application after the package smoke test.
+On Windows, SignTool signs `WindowsHost.exe` before WiX builds the MSI, then signs the MSI. Both signatures
+use RFC 3161 timestamps and are verified. On macOS, a temporary keychain supplies the identity for signing
+the bundled native code and app with hardened runtime. The job then creates and signs the DMG, waits for
+Apple to accept it and staples the ticket. A signing failure blocks the release. Linux always builds unsigned.
 
 ## Troubleshooting
 
