@@ -86,6 +86,8 @@ def registry_value(root: int, path: str, name: str, value: str) -> Iterator[None
 
     Failing to create or set raises RegistryWriteError after the rollback. A failure of the rollback itself, or of the
     restore on exit, propagates as it is: it leaves the machine changed and must not be mistaken for a denied write.
+    On exit the value is touched only if it is still exactly the one written here; if something else changed it, it is
+    left as found.
     """
     created: list[str] = []
     try:
@@ -107,7 +109,13 @@ def registry_value(root: int, path: str, name: str, value: str) -> Iterator[None
             try:
                 yield
             finally:
-                if previous is None:
+                try:
+                    current = winreg.QueryValueEx(key, name)
+                except FileNotFoundError:
+                    current = None
+                if current != (value, winreg.REG_SZ):
+                    print("WebView2 policy changed during the run; left as is", flush=True)
+                elif previous is None:
                     winreg.DeleteValue(key, name)
                 else:
                     old, kind = previous
@@ -158,7 +166,8 @@ def backend_ids() -> list[int]:
     return [int(x) for x in out.split()]
 
 
-PROCESS_LOOKUP = ("$ErrorActionPreference = 'SilentlyContinue'; [Console]::OutputEncoding = [Text.Encoding]::UTF8; "
+LOOKUP_TIMEOUT = 30
+PROCESS_LOOKUP = ("$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [Text.Encoding]::UTF8; "
                   "ConvertTo-Json -Compress -Depth 3 -InputObject @(Get-CimInstance Win32_Process | ForEach-Object {{ "
                   "[pscustomobject]@{{Id = [int]$_.ProcessId; Parent = [int]$_.ParentProcessId; Name = [string]$_.Name; "
                   "Host = ([string]$_.ExecutablePath -eq '{host}'); "
@@ -167,36 +176,63 @@ PROCESS_LOOKUP = ("$ErrorActionPreference = 'SilentlyContinue'; [Console]::Outpu
 
 def powershell_run(command: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", command], capture_output=True,
-                          text=True, encoding="utf-8", errors="replace")
+                          text=True, encoding="utf-8", errors="replace", timeout=LOOKUP_TIMEOUT)
+
+
+def is_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def is_process(entry: object) -> bool:
+    """Whether a lookup row has every field webview_debug_flag consumes, with the type it expects."""
+    return (isinstance(entry, dict) and is_int(entry.get("Id")) and is_int(entry.get("Parent"))
+            and isinstance(entry.get("Name"), str) and isinstance(entry.get("Host"), bool)
+            and isinstance(entry.get("Flag"), bool))
 
 
 def parse_processes(output: str) -> dict[int, dict] | None:
-    """Reads the lookup's JSON: one object, an array (also with nulls) or nothing; None if it is not that."""
+    """Reads the lookup's JSON: one object, an array (also with nulls) or nothing; None if it is not that.
+
+    Any row that is not well formed makes the whole lookup fail.
+    """
     start = min((i for i in (output.find("["), output.find("{")) if i >= 0), default=-1)
     if start < 0:
         return None
     try:
         entries = json.JSONDecoder().raw_decode(output[start:])[0]
-        if isinstance(entries, dict):
-            entries = [entries]
-        return {int(e["Id"]): e for e in entries if e is not None}
-    except (ValueError, KeyError, TypeError):
+    except (ValueError, RecursionError):
         return None
+    if isinstance(entries, dict):
+        entries = [entries]
+    if not isinstance(entries, list):
+        return None
+    rows = [e for e in entries if e is not None]
+    if not all(is_process(e) for e in rows):
+        return None
+    return {e["Id"]: e for e in rows}
 
 
 def webview_debug_flag() -> tuple[int, int] | None:
     """Counts the msedgewebview2.exe processes descended from the installed host and those with the DevTools argument.
 
-    The argument must be a whole command-line token. Returns None if the process lookup failed and keeps why in
-    LOOKUP_FAILURE: the exit code and the start of its output and error stream, never command lines (the query only emits
-    ids, names and booleans).
+    The argument must be a whole command-line token. Returns None if the process lookup failed (it did not start or
+    time out, exited non-zero, or printed something unusable) and keeps why in LOOKUP_FAILURE: a fixed category, the
+    exit code and the output lengths, never any output text.
     """
     token = re.escape(f"--remote-debugging-port={DEVTOOLS}")
-    run = powershell_run(PROCESS_LOOKUP.format(host=INSTALL / HOST, token=token))
-    processes = parse_processes(run.stdout)
+    try:
+        run = powershell_run(PROCESS_LOOKUP.format(host=INSTALL / HOST, token=token))
+    except subprocess.TimeoutExpired:
+        LOOKUP_FAILURE[:] = [f"timeout after {LOOKUP_TIMEOUT} s"]
+        return None
+    except OSError:
+        LOOKUP_FAILURE[:] = ["PowerShell did not start"]
+        return None
+    processes = parse_processes(run.stdout) if run.returncode == 0 else None
     if processes is None:
-        LOOKUP_FAILURE[:] = [f"exit {run.returncode}, stdout {len(run.stdout)} chars {run.stdout.strip()[:200]!r}, "
-                             f"stderr {run.stderr.strip()[:300]!r}"]
+        category = "non-zero exit" if run.returncode != 0 else "unusable output"
+        LOOKUP_FAILURE[:] = [f"{category}, exit {run.returncode}, stdout {len(run.stdout)} chars, "
+                             f"stderr {len(run.stderr)} chars"]
         return None
 
     def under_host(entry: dict) -> bool:
@@ -208,8 +244,8 @@ def webview_debug_flag() -> tuple[int, int] | None:
                 return True
         return False
 
-    webviews = [e for e in processes.values() if str(e["Name"]).lower() == "msedgewebview2.exe" and under_host(e)]
-    return len(webviews), sum(bool(e["Flag"]) for e in webviews)
+    webviews = [e for e in processes.values() if e["Name"].lower() == "msedgewebview2.exe" and under_host(e)]
+    return len(webviews), sum(e["Flag"] for e in webviews)
 
 
 def report_debug_flag(final: bool = False) -> bool:

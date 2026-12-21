@@ -24,6 +24,7 @@ import io
 import json
 import os
 import runpy
+import subprocess
 import sys
 import unittest
 from contextlib import nullcontext, redirect_stdout
@@ -106,6 +107,25 @@ class WindowsPolicyTests(WindowsScriptCase):
             self.keys[self.policy]["other.exe"] = ("--other", 1)
         self.assertEqual(self.keys[self.policy], {"other.exe": ("--other", 1)})
 
+    def test_value_changed_during_the_run_is_left_as_found(self) -> None:
+        self.keys[self.policy] = {"WindowsHost.exe": ("--previous", 2)}
+        for refreshed in (("--other", 1), (self.flag, 2)):
+            with self.subTest(refreshed=refreshed):
+                stdout = io.StringIO()
+                with redirect_stdout(stdout), self.debug_port_policy():
+                    self.keys[self.policy]["WindowsHost.exe"] = refreshed
+                self.assertEqual(self.keys[self.policy], {"WindowsHost.exe": refreshed})
+                self.assertIn("WebView2 policy changed during the run; left as is", stdout.getvalue())
+                self.assertNotIn("--other", stdout.getvalue())
+                self.keys[self.policy] = {"WindowsHost.exe": ("--previous", 2)}
+
+    def test_value_deleted_during_the_run_stays_deleted(self) -> None:
+        stdout = io.StringIO()
+        with redirect_stdout(stdout), self.debug_port_policy():
+            del self.keys[self.policy]["WindowsHost.exe"]
+        self.assertIn("left as is", stdout.getvalue())
+        self.assertEqual(self.keys, {"Software": {}})
+
     def test_denied_machine_policy_stops_the_run_and_asks_for_an_elevated_shell(self) -> None:
         self.writable = False
         with self.assertRaisesRegex(SystemExit, "elevated shell"), self.debug_port_policy():
@@ -167,8 +187,8 @@ class WebViewDebugFlagTests(WindowsScriptCase):
         self.assertEqual(self.lookup(json.dumps([self.host])), (0, 0))
         self.assertEqual(self.lookup(json.dumps([None, self.host, self.process(20, 10, True), None])), (1, 1))
 
-    def test_process_without_a_parent_or_flag_text_is_tolerated(self) -> None:
-        orphan = {**self.process(20, 0, False), "Parent": None}
+    def test_process_without_a_parent_is_a_root(self) -> None:
+        orphan = self.process(20, 0, False)
         self.assertEqual(self.lookup(json.dumps([self.host, orphan, self.process(21, 10, False)])), (1, 0))
 
     def test_output_with_a_byte_order_mark_or_surrounding_text_is_parsed(self) -> None:
@@ -180,12 +200,54 @@ class WebViewDebugFlagTests(WindowsScriptCase):
         self.assertIsNone(self.lookup(""))
         self.assertIsNone(self.lookup("not json"))
         self.assertIsNone(self.lookup('[{"Id": "x"}]'))
+        self.assertIsNone(self.lookup("[1, 2]"))
+        self.assertIsNone(self.lookup('{"a": 1}'))
+        self.assertIsNone(self.lookup("[" * 5000))
 
-    def test_failed_lookup_keeps_why(self) -> None:
-        self.assertIsNone(self.lookup("", stderr="Get-CimInstance : Access denied", code=1))
+    def test_every_consumed_field_is_validated_per_row(self) -> None:
+        good = self.process(20, 10, True)
+        bad = [{**good, "Id": "20"}, {**good, "Id": True}, {**good, "Id": 2.5}, {**good, "Parent": None},
+               {**good, "Parent": "10"}, {**good, "Name": None}, {**good, "Name": 7}, {**good, "Host": "False"},
+               {**good, "Flag": 1}, {**good, "Flag": None}]
+        bad += [{k: v for k, v in good.items() if k != key} for key in good]
+        for row in bad:
+            with self.subTest(row=row):
+                self.assertIsNone(self.lookup(json.dumps([self.host, row])))
+
+    def test_non_zero_exit_timeout_and_start_failure_are_lookup_failures(self) -> None:
+        function = self.module["webview_debug_flag"]
+        entries = json.dumps([self.host, self.process(20, 10, True)])
+        self.assertIsNone(self.lookup(entries, code=1))
+
+        def timeout(command: str) -> None:
+            raise subprocess.TimeoutExpired("powershell", 30, output="secret", stderr="secret")
+
+        def missing(command: str) -> None:
+            raise FileNotFoundError("secret")
+
+        for raiser in (timeout, missing):
+            with patch.dict(function.__globals__, powershell_run=raiser):
+                self.assertIsNone(function())
+            self.assertNotIn("secret", "".join(self.module["LOOKUP_FAILURE"]))
+        self.assertIn("timeout", self.lookup_reason(timeout))
+
+    def lookup_reason(self, raiser: object) -> str:
+        function = self.module["webview_debug_flag"]
+        with patch.dict(function.__globals__, powershell_run=raiser):
+            function()
+        return "".join(self.module["LOOKUP_FAILURE"])
+
+    def test_query_stops_on_errors_and_runs_with_a_timeout(self) -> None:
+        self.assertIn("$ErrorActionPreference = 'Stop'", self.module["PROCESS_LOOKUP"])
+        function = self.module["powershell_run"]
+        with patch.object(subprocess, "run") as run:
+            function("x")
+        self.assertEqual(run.call_args.kwargs["timeout"], 30)
+
+    def test_failed_lookup_keeps_a_category_exit_code_and_lengths_only(self) -> None:
+        self.assertIsNone(self.lookup("C:\\secret\\path", stderr="Get-CimInstance : Access denied", code=1))
         reason = "".join(self.module["LOOKUP_FAILURE"])
-        self.assertIn("exit 1", reason)
-        self.assertIn("Access denied", reason)
+        self.assertEqual(reason, "non-zero exit, exit 1, stdout 14 chars, stderr 31 chars")
 
     def test_parent_cycles_terminate(self) -> None:
         self.assertEqual(self.lookup(json.dumps([self.process(20, 21, True), self.process(21, 20, True)])), (0, 0))
@@ -193,7 +255,7 @@ class WebViewDebugFlagTests(WindowsScriptCase):
     def test_query_matches_the_flag_as_a_whole_argument_only(self) -> None:
         function = self.module["webview_debug_flag"]
         commands: list[str] = []
-        with patch.dict(function.__globals__, powershell_run=lambda command: commands.append(command) or Mock(stdout="[]")):
+        with patch.dict(function.__globals__, powershell_run=lambda command: commands.append(command) or Mock(stdout="[]", returncode=0)):
             function()
         self.assertIn("(^|\\s)\\x22?\\-\\-remote\\-debugging\\-port=9339\\x22?(\\s|$)", commands[0])
 
@@ -219,7 +281,7 @@ class WebViewDebugFlagTests(WindowsScriptCase):
         self.assertEqual(self.report("", final=False), (False, ""))
         done, text = self.report("", final=True)
         self.assertTrue(done)
-        self.assertIn("process lookup failed (exit 0, stdout 0 chars", text)
+        self.assertIn("process lookup failed (unusable output, exit 0, stdout 0 chars, stderr 0 chars)", text)
 
 
 class FailureDiagnosticsTests(unittest.TestCase):

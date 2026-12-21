@@ -119,21 +119,23 @@ launching and says to run it elevated. For every launch it logs, for the `msedge
 installed `WindowsHost.exe`, how many there are and whether they got the `--remote-debugging-port=9339` argument
 (counts only; it says so when the process lookup failed or no process exists).
 
-If the script is killed hard, remove what it left behind from an elevated PowerShell. Query first and note the prior
-value: the value may be removed only if it equals the test's argument, and the key only if it is empty afterwards (the
-key may belong to your organization's policy).
+Before a local run, record the existing `WindowsHost.exe` value of that key (`reg query
+"HKLM\Software\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments" /v WindowsHost.exe`, or `reg export` it
+to a file). Do not run the script on a machine where it already exists unless you know how to restore it. If the value
+changes during the run, the script leaves it as found and says so.
+
+If the script is killed hard, delete the value from an elevated PowerShell only if it is a `REG_SZ` equal to exactly
+`--remote-debugging-port=9339`. Never delete keys: they may belong to your organization's policy.
 
 ```powershell
 $flag = '--remote-debugging-port=9339'
 $path = 'HKLM:\Software\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
 $name = 'WindowsHost.exe'
 $current = (Get-ItemProperty -Path $path -Name $name -ErrorAction SilentlyContinue).$name
+$kind = if ($null -ne $current) { (Get-Item $path).GetValueKind($name) }
 if ($null -eq $current) { "${name}: absent" }
-elseif ($current -eq $flag) { Remove-ItemProperty -Path $path -Name $name; "${name}: removed" }
+elseif ($kind -eq 'String' -and $current -ceq $flag) { Remove-ItemProperty -Path $path -Name $name; "${name}: removed" }
 else { "${name}: left alone, it holds another value" }
-# The key the script may have created: remove only if no value and no subkey is left (Remove-Item without -Recurse
-# asks before deleting a key that has subkeys).
-if ((Test-Path $path) -and -not (Get-Item $path).ValueCount -and -not (Get-ChildItem $path)) { Remove-Item $path }
 ```
 
 Linux CI uses Xvfb and a D-Bus session with the packaged AppArmor profile and WebKitGTK sandbox enabled.
