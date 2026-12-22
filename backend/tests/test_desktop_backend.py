@@ -471,11 +471,14 @@ class SecondLaunchTests(LauncherTestCase):
         first_port = free_ports(2)
         self.occupy(listener(first_port))
         self.write_config({"backend": {"port": first_port}})
-        first = self.launch(fixture=False)
+        first = self.launch(fixture=False, env={"SQL_API_NO_CREDENTIAL": "ignored-by-desktop"})
         report = first.report()
         self.assertEqual(report["event"], "ready")
         port = report["port"]
         self.assertEqual(port, first_port + 1)
+        self.assertFalse((self.folder / "user data" / "api-credential.json").exists())
+        self.assertEqual(status_of(port, headers={"Origin": f"https://127.0.0.1:{port}",
+                                                  "X-Forwarded-Proto": "https"})[0], 403)
         self.assertEqual(get_json(port, credential=first.credential), {"status": "ok"})
         for path in ("/api/models", "/api/migrations", "/api/connections"):
             self.assertEqual(status_of(port, path, headers={"X-Endless-Credential": first.credential})[0], 200, path)

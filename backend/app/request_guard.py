@@ -22,7 +22,7 @@
 """Request guard for the loopback API: Host and Origin validation and request body limits.
 
 The guard checks browser origins and protects against DNS rebinding before CORS and routing.
-On desktop, CORS answers allowed preflights before the launch credential is checked.
+CORS answers allowed preflights before the launch credential is checked.
 """
 
 import ipaddress
@@ -68,12 +68,27 @@ BODY_LIMITS = (
 )
 
 _DEFAULT_PORTS = {"http": 80, "https": 443, "ws": 80, "wss": 443}
-_HOST_NAME = re.compile(r"^(?:\[[0-9a-f:]+\]|[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)$")
+_HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+
+
+def _valid_host_name(name: str) -> bool:
+    """Validate a lower-case name without a port, using the same syntax for settings and requests."""
+    if re.fullmatch(r"\[[0-9a-f:]+\]", name):
+        try:
+            ipaddress.IPv6Address(name[1:-1])
+        except ValueError:
+            return False
+        return True
+    return len(name) <= 253 and all(_HOST_LABEL.fullmatch(label) for label in name.split("."))
 
 
 def hosts_from_environment() -> frozenset[str]:
     """Extra host names from SQL_API_ALLOWED_HOSTS (comma separated, no ports); empty by default."""
-    return frozenset(item.strip().lower() for item in os.getenv(ALLOWED_HOSTS_ENVIRONMENT, "").split(",") if item.strip())
+    hosts = frozenset(item.strip().lower() for item in os.getenv(ALLOWED_HOSTS_ENVIRONMENT, "").split(",") if item.strip())
+    for host in hosts:
+        if not _valid_host_name(host):
+            raise ValueError(f"{ALLOWED_HOSTS_ENVIRONMENT} requires host names without ports and IPv6 in brackets.")
+    return hosts
 
 
 def body_limit_from_environment() -> int:
@@ -95,14 +110,10 @@ def _parse_host(value: str, default_port: int) -> tuple[str, int] | None:
         if end < 0:
             return None
         name, rest = value[:end + 1], value[end + 1:]
-        try:
-            ipaddress.IPv6Address(name[1:-1])
-        except ValueError:
-            return None
     else:
         name, separator, rest = value.partition(":")
         rest = separator + rest if separator else ""
-    if not _HOST_NAME.match(name):
+    if not _valid_host_name(name):
         return None
     if not rest:
         return name, default_port

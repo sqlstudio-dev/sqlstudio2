@@ -22,9 +22,11 @@
 
 import logging
 import os
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
+from fastapi.concurrency import contextmanager_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
@@ -36,6 +38,8 @@ from app.database.config import DatabaseConnectionConfig
 from app.database.connection_import import discover_connections_xml, parse_connections_xml
 from app.database.connection_store import ConnectionStore, default_connections_file
 from app.database.session_manager import SessionManager
+from app.desktop_credential import (credential_file, declare_credential_header, exclude_identity_query,
+                                    require_credential, standalone_credential)
 from app.migration.execution import ExecutionStore
 from app.migration.jobs import JobRunner
 from app.migration.projects import ProjectStore, default_projects_dir
@@ -66,6 +70,7 @@ def migrate_earlier_state() -> None:
         log.error("Could not copy %d file(s) of earlier state into %s; retrying on the next start", failed, destination)
 
 
+credential = standalone_credential()
 # Before anything reads or writes per-user state: a second backend would mark this one's running migration executions
 # as interrupted (ExecutionStore.recover) and overwrite its saved files. Raises DataDirInUse.
 data_dir_lock = claim_data_dir(user_data_dir())
@@ -100,15 +105,24 @@ restore_jobs = JobRunner()
 
 
 @asynccontextmanager
-async def lifespan(_: FastAPI):
-    yield
-    migration_jobs.shutdown()
-    restore_jobs.shutdown()
-    session_manager.close_all()
+async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    access_log = logging.getLogger("uvicorn.access")
+    access_log.addFilter(exclude_identity_query)
+    try:
+        async with contextmanager_in_threadpool(credential_file(data_dir_lock.path.parent, credential)):
+            yield
+    finally:
+        access_log.removeFilter(exclude_identity_query)
+        migration_jobs.shutdown()
+        restore_jobs.shutdown()
+        session_manager.close_all()
 
 
 app = FastAPI(title="SQLStudio2 SQL API", version="2.0.0", lifespan=lifespan)
 install_request_guard(app)
+if credential is not None:
+    require_credential(app, credential)
+declare_credential_header(app)
 app.include_router(create_connections_router(store, plugins))
 app.include_router(create_sql_router(session_manager, restore_jobs))
 app.include_router(create_models_router(ModelLibrary(default_state_file(), default_models_dir()), plugins))

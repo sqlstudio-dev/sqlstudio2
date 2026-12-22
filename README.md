@@ -211,7 +211,7 @@ From the repository root, run `pwsh ./build.ps1 -Target Test` for the web and ba
 
 Open the repository root in VS Code, install the recommended extensions (C#, Python, Python Debugger), and start **SQLStudio2: debug desktop (native + web + backend)** from Run and Debug (F5). It creates `backend/.venv` if needed, builds the Windows host in Debug, then starts and attaches to:
 
-- the FastAPI backend under debugpy (port 8000; the debugged host owns no backend of its own, so the page uses port 8000 without a credential),
+- the FastAPI backend under debugpy (port 8000; Vite supplies the standalone backend’s credential to the debugged host),
 - the Vite dev server (port 5173),
 - the native host (C#), loading Vite through `ENDLESS_CONTROL_WEB_URL`,
 - the page inside WebView2 (TypeScript breakpoints, through remote debugging port 9222).
@@ -374,7 +374,7 @@ $env:DB_DATABASE = 'sakila'
 ./scripts/build.ps1 -Target React -Start
 ~~~
 
-For API-only startup, run `backend/.venv/Scripts/python -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000` from the repository root. Python packages: FastAPI, Uvicorn (standard extras), PyMySQL (RSA authentication extras), psycopg (binary), and pymssql (its wheels bundle FreeTDS, so no ODBC driver is needed). MySQL and MariaDB share the PyMySQL plugin; PostgreSQL and QuestDB share the psycopg transport but generate engine-specific time-series SQL. Run this way, nothing else owns the backend: a desktop host started without `ENDLESS_BACKEND_DIR` from a development build expects it on port 8000. Installed apps start their own (doc/packaging.md).
+For API-only startup, run `backend/.venv/Scripts/python -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000 --no-proxy-headers` from the repository root. Keep proxy headers disabled so forwarded headers cannot change the scheme used to check the API’s own origin. Python packages: FastAPI, Uvicorn (standard extras), PyMySQL (RSA authentication extras), psycopg (binary), and pymssql (its wheels bundle FreeTDS, so no ODBC driver is needed). MySQL and MariaDB share the PyMySQL plugin; PostgreSQL and QuestDB share the psycopg transport but generate engine-specific time-series SQL. Run this way, nothing else owns the backend: a desktop host started without `ENDLESS_BACKEND_DIR` from a development build expects it on port 8000. Installed apps start their own (doc/packaging.md).
 
 Environment overrides are DB_TYPE, DB_HOST, DB_PORT, DB_USERNAME, DB_DATABASE, DB_RESULT_LIMIT (default 1000 rows per result set), and DB_TIMESERIES_LIMIT (default 100000 rows per time-series fetch); they only shape the seed connection and the row limits — day-to-day connections come from connection.json. DB_PASSWORD is used by the opt-in live test only.
 
@@ -404,13 +404,33 @@ npm --prefix web install
 npm --prefix web run dev
 ~~~
 
-Open http://127.0.0.1:5173. The backend allows Vite on `localhost` or `127.0.0.1` at ports 5173 and 5174 (its first fallback port). Restart the backend after changing the allowlist under *API request guard* below. In a browser the API defaults to http://127.0.0.1:8000; VITE_API_URL can override it at frontend build/start time. A desktop host that owns the backend gives the page the backend's actual address and its launch credential instead (`web/src/api/apiRuntime.ts`). Build with npm --prefix web run build (includes TypeScript checking). Tailwind 4 uses the official Vite plugin; theme tokens live in web/src/console.css. No remote fonts or mock database results are loaded by the application.
+Open http://127.0.0.1:5174 for `npm run dev` or http://127.0.0.1:5173 for the PowerShell launcher. The backend allows Vite on `localhost` or `127.0.0.1` at both ports. Restart the backend after changing the allowlist under *API request guard* below. In a browser the API defaults to http://127.0.0.1:8000; VITE_API_URL can override it at frontend build/start time. A desktop host that owns the backend gives the page the backend's actual address and its launch credential instead (`web/src/api/apiRuntime.ts`). Build with npm --prefix web run build (includes TypeScript checking). Tailwind 4 uses the official Vite plugin; theme tokens live in web/src/console.css. No remote fonts or mock database results are loaded by the application.
+
+### API credential
+
+By default, each launch requires its own `X-Endless-Credential` header for API calls, including `/api/health`. Keep both servers on loopback. Anyone who can read the development HTML or credential file can use the API.
+
+- **Desktop** hosts pass their credential to the backend over stdin and to the page before its scripts run. They never write the credential file. A development host without a bundled backend or `ENDLESS_BACKEND_DIR` can use a separate backend through Vite (`ENDLESS_CONTROL_WEB_URL`). Its static bundle cannot read a standalone credential. Use `pwsh ./build.ps1 -Start` to launch with a host-owned backend.
+- **Standalone** Uvicorn writes `api-credential.json` in the [per-user data folder](doc/packaging.md#per-user-state) and removes it on graceful shutdown. Set the same absolute `ENDLESS_DATA_DIR` for the backend and Vite to override the folder. Vite and the PowerShell launchers resolve relative paths from `backend/`, while manual Uvicorn runs use the current directory.
+- **Vite and the PowerShell launchers** verify the listener without sending the credential. They call the public `GET /api/identity?nonce=…` endpoint with a fresh random nonce (22–128 characters from `[A-Za-z0-9_-]`). Desktop and standalone backends use the launch credential as the HMAC-SHA256 key for `sqlstudio2-identity-v1\n<address>\n<port>\n<nonce>`. The address and port come from the accepted socket. IPv4-mapped addresses use dotted IPv4 form and IPv6 uses compressed lowercase form without brackets. Clients verify the unpadded base64url `proof` against the API URL’s address and port. A response relayed from a different address or port fails verification.
+- **Vite** reads the file on each development HTML request and injects the credential only after verifying the proof from `VITE_API_URL` (default `http://127.0.0.1:8000`). Both clients verify only `127.0.0.1` and `[::1]`. Vite skips injection for `localhost` because Vite and the browser may resolve it to different addresses. It also skips injection for a non-loopback bind address, for `server.allowedHosts` beyond loopback, or when `__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS` is set. A missing file or skipped injection leaves protected calls returning 401. Reload after a backend restart.
+- **PowerShell launchers** accept a matching proof as ready. With authentication disabled, the identity endpoint returns 404 and the launchers require HTTP 200 with exactly `{"status":"ok"}` from `/api/health`.
+- **Swagger** at [`/docs`](http://127.0.0.1:8000/docs), `/docs/oauth2-redirect` and `/openapi.json` are public. To try API calls, select **Authorize** and paste the standalone file’s `credential` value.
+- **Opt-out** for isolated development only. Set `SQL_API_NO_CREDENTIAL=1` to skip the standalone guard and file. This logs a warning and lets any local process use the API. Unset, empty or `0` keeps protection enabled. Other values stop startup. Desktop launches ignore this setting.
+
+This Windows PowerShell example passes the header to curl through stdin to keep the credential out of the command line.
+
+~~~powershell
+$data = if ($env:ENDLESS_DATA_DIR) { $env:ENDLESS_DATA_DIR } else { Join-Path $env:APPDATA 'SQLStudio2' }
+$record = Get-Content -Raw -LiteralPath (Join-Path $data 'api-credential.json') | ConvertFrom-Json
+"X-Endless-Credential: $($record.credential)" | curl.exe -H '@-' http://127.0.0.1:8000/api/health
+~~~
 
 ### API request guard
 
-`backend/app/request_guard.py` checks requests before CORS and routing, including preflights. On desktop, CORS answers allowed preflights without a credential and permits the `X-Endless-Credential` header. The desktop backend requires the launch credential in that header for non-OPTIONS requests. Rejections are JSON `{"detail": ...}` with a fixed message that never repeats what the client sent.
+`backend/app/request_guard.py` checks requests before CORS and routing, including preflights. CORS answers allowed preflights without a credential and permits the `X-Endless-Credential` header. Rejections are JSON `{"detail": ...}` with a fixed message that never repeats what the client sent.
 
-- **Host.** Only `127.0.0.1`, `localhost` and `[::1]`, with the port the server listens on, are served; anything else (DNS rebinding through a foreign host name, a wrong port, a missing or repeated `Host`) gets 400. To serve another host name, list it in `SQL_API_ALLOWED_HOSTS` (comma separated, names without ports; the port must still match). Default: none.
+- **Host.** Only `127.0.0.1`, `localhost` and `[::1]`, with the port the server listens on, are served; anything else (DNS rebinding through a foreign host name, a wrong port, a missing or repeated `Host`) gets 400. To serve another host name, list it in `SQL_API_ALLOWED_HOSTS` (comma-separated names without ports, IPv6 in brackets). Invalid entries stop startup. The port must still match.
 - **Cross-origin requests.** The guard and CORS share the `ALLOWED_ORIGINS` list of `http://localhost:5173`, `http://127.0.0.1:5173`, `http://localhost:5174`, `http://127.0.0.1:5174` (Vite), `https://appassets.example` (Windows) and `sqlstudio://app` (macOS and Linux).
 - **Same-origin requests.** The guard also accepts the API's own loopback origin, for example from its `/docs` page. The `Origin` must exactly match the request scheme, the validated `Host` name (`127.0.0.1`, `localhost` or `[::1]`) and the listening port, omitting port 80 for HTTP and 443 for HTTPS. For `http://127.0.0.1:8000`, both `http://localhost:8000` and `http://[::1]:8000` get 403. Adding a name to `SQL_API_ALLOWED_HOSTS` does not extend this exception or the CORS allowlist.
 - **Other origins.** All other `Origin` values, including `null`, get 403. Requests without `Origin` are allowed unless they carry `Sec-Fetch-Site: cross-site`.
@@ -754,7 +774,7 @@ Implementation verification: production build passed, sixteen backend unit/API t
 
 ### Current scope
 
-The Endless Console sends the whole prompt in one request. Support for multiple statements in that request depends on the driver. The SQL Editor runs scripts statement by statement, including client DELIMITER commands. Stored procedures may return multiple results. The display limit caps row count. Individual cells can still be large, and draining a large result can take time. `DB_TIMESERIES_LIMIT` sets the default per-fetch limit for time-series data. The retained-sample setting limits how much history the browser keeps. Schema browsing, table alteration, and verified TLS depend on connector support. Saved connections can be edited. Heatmaps, state timelines, event markers and annotations, and gauges remain future work for query-result time series. A virtualized data grid, result paging, durable SQL history, session expiration, data editing, OS credential storage, and native streaming transports also remain future work. Run the local API on loopback because it has no authentication.
+The Endless Console sends the whole prompt in one request. Support for multiple statements in that request depends on the driver. The SQL Editor runs scripts statement by statement, including client DELIMITER commands. Stored procedures may return multiple results. The display limit caps row count. Individual cells can still be large, and draining a large result can take time. `DB_TIMESERIES_LIMIT` sets the default per-fetch limit for time-series data. The retained-sample setting limits how much history the browser keeps. Schema browsing, table alteration, and verified TLS depend on connector support. Saved connections can be edited. Heatmaps, state timelines, event markers and annotations, and gauges remain future work for query-result time series. A virtualized data grid, result paging, durable SQL history, session expiration, data editing, OS credential storage, and native streaming transports also remain future work.
 
 Driver behavior reference: https://pymysql.readthedocs.io/en/latest/modules/cursors.html
 Tailwind integration reference: https://tailwindcss.com/docs/installation/using-vite
