@@ -24,6 +24,7 @@
 
 #include <gtk/gtk.h>
 #include <webkit/webkit.h>
+#include <libsoup/soup.h>
 #include <string.h>
 #include "settings.h"
 #include "assistant.h"
@@ -94,7 +95,24 @@ static void apply_theme(WebKitWebView *web_view, gboolean dark) {
     webkit_web_view_set_background_color(web_view, &surface);
 }
 
-/* The page's notices (web/src/host/bridge.ts): its splash is painted, or its theme changed. Only from the trusted page. */
+/* Packaged file pages have an opaque origin. Forward their events to the local API. */
+static void send_log(WebKitWebView *view, const char *frame) {
+    if (strlen(frame) > 512) return;
+    SoupSession *session = g_object_get_data(G_OBJECT(view), "diagnostics-session");
+    if (!session) {
+        session = soup_session_new();
+        soup_session_set_timeout(session, 2);
+        g_object_set_data_full(G_OBJECT(view), "diagnostics-session", session, g_object_unref);
+    }
+    g_autoptr(SoupMessage) message = soup_message_new("POST", "http://127.0.0.1:8000/api/diagnostics/events");
+    soup_message_add_flags(message, SOUP_MESSAGE_NO_REDIRECT);
+    soup_message_headers_append(soup_message_get_request_headers(message), "X-SQLStudio-Native", "1");
+    g_autoptr(GBytes) body = g_bytes_new(frame, strlen(frame));
+    soup_message_set_request_body_from_bytes(message, "application/json", body);
+    soup_session_send_and_read_async(session, message, G_PRIORITY_DEFAULT, NULL, NULL, NULL);
+}
+
+/* Only accept notices from the trusted page. */
 static void host_message(WebKitUserContentManager *manager, JSCValue *value, gpointer user_data) {
     (void)manager;
     WebKitWebView *web_view = WEBKIT_WEB_VIEW(user_data);
@@ -103,6 +121,7 @@ static void host_message(WebKitUserContentManager *manager, JSCValue *value, gpo
     if (!g_strcmp0(notice, "splash-shown")) hide_splash();
     else if (!g_strcmp0(notice, "theme-dark")) apply_theme(web_view, TRUE);
     else if (!g_strcmp0(notice, "theme-light")) apply_theme(web_view, FALSE);
+    else if (g_str_has_prefix(notice, "logging:")) send_log(web_view, notice + strlen("logging:"));
     g_free(notice);
 }
 

@@ -2,6 +2,7 @@ import { useId, useReducer } from 'react';
 import { getEditorSettings, updateEditorSettings, type EditorSettings } from '../../editor/persistence';
 import { CATEGORIES, DEFAULTS, fieldProblem, FIELDS, fieldText, type Category, type Field, type SettingKey, type Values } from '../../settings/settingsSchema';
 import { Modal } from '../ui/Modal';
+import { desktopInstance, notifyHost } from '../../host/bridge';
 
 const saved = (): Values => {
   const settings = getEditorSettings();
@@ -64,6 +65,7 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
           onChange={event => dispatch({ type: 'SEARCHED', search: event.target.value })} />
         {CATEGORIES.map(category => <button key={category} type="button" aria-current={!wanted && category === draft.category ? 'page' : undefined}
           onClick={() => dispatch({ type: 'CATEGORY_SHOWN', category })}>{category}</button>)}
+        {desktopInstance() && <button type="button" onClick={() => notifyHost('diagnostics')}>Diagnostics…</button>}
       </nav>
       <section className="settings-fields" aria-label={wanted ? 'Search results' : draft.category}>
         <h3>{wanted ? `Results for “${draft.search.trim()}”` : draft.category}</h3>

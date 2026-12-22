@@ -337,7 +337,7 @@ describe('Workspace tabs', () => {
     expect((await screen.findByRole('alert')).textContent).toContain('Connection refused');
     fireEvent.click(screen.getByRole('button', { name: 'Reconnect' }));
     await screen.findByText('CONNECTED');
-    expect(sqlApi.createSession).toHaveBeenLastCalledWith('c2', 'wrong', expect.objectContaining({ id: 'c2' }));
+    expect(sqlApi.createSession).toHaveBeenLastCalledWith('c2', 'wrong', expect.objectContaining({ id: 'c2' }), expect.any(String));
 
     fireEvent.click(tab('SQL: test'));
     expect(editorText()).toBe('SELECT mine');

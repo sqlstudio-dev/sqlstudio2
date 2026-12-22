@@ -138,7 +138,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         webView?.underPageBackgroundColor = surface
     }
 
-    /// The page's notices (web/src/host/bridge.ts): its splash is painted, or its theme changed. Only from the trusted page.
+    /// Only accept notices from the trusted main frame.
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
         guard message.name == "endlessHost", message.frameInfo.isMainFrame, isTrusted(message.frameInfo.request.url),
               let notice = message.body as? String else { return }
@@ -146,6 +146,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         case "splash-shown": hideSplash()
         case "theme-dark": applyTheme(dark: true)
         case "theme-light": applyTheme(dark: false)
+        case let frame where frame.hasPrefix("logging:") && frame.utf8.count <= 520:
+            guard let url = URL(string: "http://127.0.0.1:8000/api/diagnostics/events") else { return }
+            var request = URLRequest(url: url, timeoutInterval: 2)
+            request.httpMethod = "POST"
+            request.setValue("1", forHTTPHeaderField: "X-SQLStudio-Native")
+            request.httpBody = Data(frame.dropFirst("logging:".count).utf8)
+            URLSession.shared.dataTask(with: request).resume()
         default: break
         }
     }

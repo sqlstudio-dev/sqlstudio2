@@ -37,6 +37,7 @@ along with this program; if not, write to the Free Software Foundation, Inc.,
   </PropertyGroup>
 
   <ItemGroup>
+    <ProjectReference Include="../../libraries/SQLStudio.Logging.File/SQLStudio.Logging.File.csproj" />
     <EmbeddedResource Include="../resources/SqlStudio.ico" LogicalName="SqlStudio.ico" />
     <Content Include="../../backend/assistant_helper.py" Link="backend/assistant_helper.py" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="../../backend/assistant_codex.py" Link="backend/assistant_codex.py" CopyToOutputDirectory="PreserveNewest" />

@@ -24,6 +24,9 @@
 
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
+using Microsoft.Extensions.Logging;
+using SQLStudio.Logging;
+using SQLStudio.Logging.Storage;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 
@@ -34,11 +37,38 @@ internal static class Program
     [STAThread]
     private static void Main()
     {
+        string directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SQLStudio2");
+        LoggingOptions options;
+        try
+        {
+            options = LoggingOptions.Read(directory);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or InvalidDataException)
+        {
+            Trace.TraceWarning("Invalid logging settings. File logging disabled.");
+            options = new() { Enabled = false };
+        }
+
+        Serilog.Debugging.SelfLog.Enable(_ => Trace.TraceWarning("A diagnostic sink reported a failure."));
+        var files = new LogFiles(directory, options);
+        using var logging = new LoggingService(options, Application.ProductVersion, files.Configure);
+        ILogger logger = logging.Factory.CreateLogger("Application");
+        logger.Record("ApplicationStarting");
+        using var receiver = new LoggingReceiver(logging.InstanceId, logger);
+        AppDomain.CurrentDomain.UnhandledException += (_, failure) =>
+        {
+            logger.Record("UnhandledException", exception: failure.ExceptionObject as Exception);
+            if (failure.IsTerminating)
+                logging.Dispose();
+        };
         // The app's own taskbar identity, so its button shows the app's icon and does not group under dotnet.exe when
         // the debugger starts the host as "dotnet WindowsHost.dll". Failing to set it only affects grouping.
         _ = SetCurrentProcessExplicitAppUserModelID("com.endlesscontrol.desktop");
         ApplicationConfiguration.Initialize();
-        Application.Run(new MainForm());
+        using var window = new MainForm(logging, files, directory);
+        logger.Record("WindowCreated");
+        Application.Run(window);
+        logger.Record("ApplicationStopping");
     }
 
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
@@ -47,30 +77,51 @@ internal static class Program
 
 internal sealed partial class MainForm : Form
 {
-    private const string PackagedHost = "appassets.example";
+    private const string _packagedHost = "appassets.example";
     // The page's background in its dark and light themes (web/src/console.css). The app starts dark; the page then
     // reports its theme and the native frame follows, so nothing flashes in the other colour.
-    private static readonly Color Surface = Color.FromArgb(0x1e, 0x1e, 0x1e);
-    private static readonly Color LightSurface = Color.White;
+    private static readonly Color _surface = Color.FromArgb(0x1e, 0x1e, 0x1e);
+    private static readonly Color _lightSurface = Color.White;
 
-    private readonly WebView2 _webView = new() { Dock = DockStyle.Fill, DefaultBackgroundColor = Surface };
+    private readonly WebView2 _webView = new()
+    {
+        Dock = DockStyle.Fill,
+        DefaultBackgroundColor = _surface
+    };
+
     // The start-up splash, shown natively until the page paints its own identical splash (web/src/components/ui/SplashScreen.tsx).
-    private readonly PictureBox _splash = new() { Dock = DockStyle.Fill, BackColor = Surface, SizeMode = PictureBoxSizeMode.CenterImage };
+    private readonly PictureBox _splash = new()
+    {
+        Dock = DockStyle.Fill,
+        BackColor = _surface,
+        SizeMode = PictureBoxSizeMode.CenterImage
+    };
+
     private readonly System.Windows.Forms.Timer _splashFallback = new() { Interval = 15000 };
     // The splash at CSS pixel size: the page shows it 574 x 339 CSS pixels, centered, so both line up at any DPI.
-    private static readonly Size SplashCssSize = new(574, 339);
+    private static readonly Size _splashCssSize = new(574, 339);
 
     // The only origin the web view may show: the packaged app, or a local development server named by
     // ENDLESS_CONTROL_WEB_URL. Navigation anywhere else is blocked or sent to the system browser.
     private Uri? _trustedOrigin;
-    private AssistantPipe _assistant = new();
+    private readonly LoggingService _logging;
+    private readonly LogFiles _files;
+    private readonly string _settingsDirectory;
+    private readonly ILogger<MainForm> _logger;
+    private AssistantPipe _assistant;
 
-    public MainForm()
+    public MainForm(LoggingService logging, LogFiles files, string settingsDirectory)
     {
+        _logging = logging;
+        _files = files;
+        _settingsDirectory = settingsDirectory;
+        _logger = logging.Factory.CreateLogger<MainForm>();
+        _assistant = new(_logger);
+        _workspace = WorkspaceStore.ForCurrentUser(_logger);
         Text = "SQLStudio2";
-        BackColor = Surface;
+        BackColor = _surface;
         MinimumSize = new Size(720, 520);
-        ClientSize = DefaultClientSize;
+        ClientSize = _defaultClientSize;
         Icon = LoadAppIcon();
         Controls.Add(_webView);
         Controls.Add(_splash);
@@ -84,25 +135,26 @@ internal sealed partial class MainForm : Form
     // dotnet.exe (the host is started as "dotnet WindowsHost.dll"), which would show the .NET logo.
     private static Icon? LoadAppIcon()
     {
-        using var stream = typeof(MainForm).Assembly.GetManifestResourceStream("SqlStudio.ico");
+        using Stream? stream = typeof(MainForm).Assembly.GetManifestResourceStream("SqlStudio.ico");
         return stream is null ? null : new Icon(stream);
     }
 
     /// <summary>The splash image from the packaged web app, scaled to the window's DPI; none when it is not there.</summary>
     private void ShowSplash()
     {
-        var path = Path.Combine(AppContext.BaseDirectory, "web", "dist", "splash@2x.png");
+        string path = Path.Combine(AppContext.BaseDirectory, "web", "dist", "splash@2x.png");
         if (!File.Exists(path))
         {
             HideSplash();
             return;
         }
+
         try
         {
-            using var source = Image.FromFile(path);
-            var size = new Size(SplashCssSize.Width * DeviceDpi / 96, SplashCssSize.Height * DeviceDpi / 96);
+            using Image source = Image.FromFile(path);
+            var size = new Size(_splashCssSize.Width * DeviceDpi / 96, _splashCssSize.Height * DeviceDpi / 96);
             var scaled = new Bitmap(size.Width, size.Height);
-            using (var graphics = Graphics.FromImage(scaled))
+            using (Graphics graphics = Graphics.FromImage(scaled))
             {
                 graphics.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
                 graphics.DrawImage(source, new Rectangle(Point.Empty, size));
@@ -112,7 +164,7 @@ internal sealed partial class MainForm : Form
         }
         catch (Exception ex) when (ex is OutOfMemoryException or IOException or ArgumentException)
         {
-            Trace.TraceError($"The splash image could not be shown: {ex.Message}");
+            _logger.Record("SplashFailed", exception: ex);
             HideSplash();
         }
     }
@@ -121,8 +173,10 @@ internal sealed partial class MainForm : Form
     private void HideSplash()
     {
         _splashFallback.Stop();
-        if (_splash.IsDisposed) return;
-        var image = _splash.Image;
+        if (_splash.IsDisposed)
+            return;
+
+        Image? image = _splash.Image;
         Controls.Remove(_splash);
         _splash.Dispose();
         image?.Dispose();
@@ -130,19 +184,21 @@ internal sealed partial class MainForm : Form
 
 
     private bool IsTrusted(string? address) =>
-        _trustedOrigin is not null && Uri.TryCreate(address, UriKind.Absolute, out var uri) &&
+        _trustedOrigin is not null && Uri.TryCreate(address, UriKind.Absolute, out Uri? uri) &&
         uri.Scheme == _trustedOrigin.Scheme && uri.IdnHost == _trustedOrigin.IdnHost && uri.Port == _trustedOrigin.Port;
 
-    private static void OpenLinkOutside(string address)
+    private void OpenLinkOutside(string address)
     {
-        if (!Uri.TryCreate(address, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps) return;
+        if (!Uri.TryCreate(address, UriKind.Absolute, out Uri? uri) || uri.Scheme != Uri.UriSchemeHttps)
+            return;
+
         try
         {
             Process.Start(new ProcessStartInfo(uri.AbsoluteUri) { UseShellExecute = true })?.Dispose();
         }
         catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
         {
-            Trace.TraceError($"Could not open the link in the browser: {ex.Message}");
+            _logger.Record("LinkOpenFailed", exception: ex);
         }
     }
 
@@ -158,27 +214,30 @@ internal sealed partial class MainForm : Form
     // DWMWA_USE_IMMERSIVE_DARK_MODE: a dark or light caption and buttons to match the page.
     private void UseDarkCaption(bool dark)
     {
-        var enabled = dark ? 1 : 0;
+        int enabled = dark ? 1 : 0;
         _ = DwmSetWindowAttribute(Handle, 20, ref enabled, sizeof(int));
     }
 
     /// <summary>Follows the page's colour theme (web/src/settings/theme.ts): caption, window and web view background.</summary>
     private void ApplyTheme(bool dark)
     {
-        var surface = dark ? Surface : LightSurface;
+        Color surface = dark ? _surface : _lightSurface;
         UseDarkCaption(dark);
         BackColor = surface;
         _webView.DefaultBackgroundColor = surface;
-        if (!_splash.IsDisposed) _splash.BackColor = surface;
+        if (!_splash.IsDisposed)
+            _splash.BackColor = surface;
     }
 
     private async void LoadWebPageAsync(object? sender, EventArgs e)
     {
+        _logger.Record("WindowShown");
         ShowSplash();
-        var pagePath = Path.Combine(AppContext.BaseDirectory, "web", "dist", "index.html");
-        var developmentUrl = Environment.GetEnvironmentVariable("ENDLESS_CONTROL_WEB_URL");
+        string pagePath = Path.Combine(AppContext.BaseDirectory, "web", "dist", "index.html");
+        string? developmentUrl = Environment.GetEnvironmentVariable("ENDLESS_CONTROL_WEB_URL");
         if (string.IsNullOrWhiteSpace(developmentUrl) && !File.Exists(pagePath))
         {
+            _logger.Record("BundleMissing");
             HideSplash();
             MessageBox.Show(this, "Build the React app first with `npm --prefix web run build`.",
                 "Web app not found", MessageBoxButtons.OK, MessageBoxIcon.Error);
@@ -188,37 +247,76 @@ internal sealed partial class MainForm : Form
 
         try
         {
+            _logger.Record("WebViewInitializing");
             await _webView.EnsureCoreWebView2Async();
+            _logger.Record("WebViewReady");
+            await _webView.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(
+                $"window.sqlStudioLogInstance = '{_logging.InstanceId:N}';");
             _webView.CoreWebView2.ProcessFailed += (_, failure) =>
             {
+                _logger.Record("WebViewFailed");
                 if (failure.ProcessFailedKind is CoreWebView2ProcessFailedKind.BrowserProcessExited or CoreWebView2ProcessFailedKind.RenderProcessExited)
                 {
                     _assistant.Dispose();
-                    _assistant = new();
+                    _assistant = new(_logger);
                 }
             };
             _webView.CoreWebView2.WebMessageReceived += async (_, message) =>
             {
-                if (!IsTrusted(message.Source)) return;
+                if (!IsTrusted(message.Source))
+                    return;
+
                 string text;
-                try { text = message.TryGetWebMessageAsString(); }
-                catch (ArgumentException) { return; }
+                try
+                {
+                    text = message.TryGetWebMessageAsString();
+                }
+                catch (ArgumentException)
+                {
+                    return;
+                }
+
+                const string logChannel = "endless.logging:";
+                if (text.StartsWith(logChannel, StringComparison.Ordinal))
+                {
+                    if (text.Length <= logChannel.Length + 512)
+                        Diagnostics.Receive(_logger, "Web", text[logChannel.Length..]);
+
+                    return;
+                }
+
+                if (text == "endless.host:diagnostics")
+                {
+                    BeginInvoke(ShowDiagnostics);
+                    return;
+                }
+
                 if (text == "endless.host:splash-shown")
                 {
                     HideSplash();
                     return;
                 }
+
                 if (text is "endless.host:theme-dark" or "endless.host:theme-light")
                 {
                     ApplyTheme(text == "endless.host:theme-dark");
                     return;
                 }
+
                 const string channel = "endless.assistant:";
-                if (!text.StartsWith(channel, StringComparison.Ordinal)) return;
-                var pipe = _assistant;
+                if (!text.StartsWith(channel, StringComparison.Ordinal))
+                    return;
+
+                AssistantPipe pipe = _assistant;
                 string reply;
-                try { reply = await pipe.RequestAsync(text[channel.Length..]); }
-                catch (Exception) { reply = "{\"error\":\"transport_unavailable\"}"; }
+                try
+                {
+                    reply = await pipe.RequestAsync(text[channel.Length..]);
+                }
+                catch (Exception)
+                {
+                    reply = "{\"error\":\"transport_unavailable\"}";
+                }
                 if (!IsDisposed && ReferenceEquals(pipe, _assistant) && IsTrusted(_webView.Source?.AbsoluteUri))
                     _webView.CoreWebView2.PostWebMessageAsString(channel + reply);
             };
@@ -226,15 +324,22 @@ internal sealed partial class MainForm : Form
             {
                 if (IsTrusted(navigation.Uri))
                 {
+                    _logger.Record("NavigationStarted");
                     _assistant.Dispose();
-                    _assistant = new();
+                    _assistant = new(_logger);
                     return;
                 }
+
                 navigation.Cancel = true;
                 OpenLinkOutside(navigation.Uri);
             };
             // A page that fails to load never paints its splash; the native one gives way to WebView2's error page.
-            _webView.CoreWebView2.NavigationCompleted += (_, completed) => { if (!completed.IsSuccess) HideSplash(); };
+            _webView.CoreWebView2.NavigationCompleted += (_, completed) =>
+            {
+                _logger.Record(completed.IsSuccess ? "NavigationCompleted" : "NavigationFailed");
+                if (!completed.IsSuccess)
+                    HideSplash();
+            };
             // Links that would open a new window go to the system browser instead.
             _webView.CoreWebView2.NewWindowRequested += (_, request) =>
             {
@@ -244,22 +349,27 @@ internal sealed partial class MainForm : Form
             if (!string.IsNullOrWhiteSpace(developmentUrl))
             {
                 // A development server runs on this computer; the host never shows a remote page as the app.
-                if (!Uri.TryCreate(developmentUrl, UriKind.Absolute, out var uri) ||
+                if (!Uri.TryCreate(developmentUrl, UriKind.Absolute, out Uri? uri) ||
                     (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps) || !uri.IsLoopback)
+                {
                     throw new InvalidOperationException("ENDLESS_CONTROL_WEB_URL must be an HTTP or HTTPS URL on this computer (localhost).");
+                }
+
                 _trustedOrigin = new Uri(uri.GetLeftPart(UriPartial.Authority));
                 _webView.CoreWebView2.Navigate(uri.AbsoluteUri);
                 return;
             }
-            _trustedOrigin = new Uri("https://" + PackagedHost);
+
+            _trustedOrigin = new Uri("https://" + _packagedHost);
             _webView.CoreWebView2.SetVirtualHostNameToFolderMapping(
-                PackagedHost,
+                _packagedHost,
                 Path.GetDirectoryName(pagePath)!,
                 CoreWebView2HostResourceAccessKind.DenyCors);
-            _webView.CoreWebView2.Navigate($"https://{PackagedHost}/index.html");
+            _webView.CoreWebView2.Navigate($"https://{_packagedHost}/index.html");
         }
         catch (Exception ex)
         {
+            _logger.Record("WebViewFailed", exception: ex);
             HideSplash();
             MessageBox.Show(this, $"WebView2 could not start:\n\n{ex.Message}",
                 "Unable to display the React app", MessageBoxButtons.OK, MessageBoxIcon.Error);

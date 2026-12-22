@@ -23,6 +23,7 @@
  */
 
 import { sqlApi } from '../api/sqlApi';
+import { operationId, record } from '../logging/diagnostics';
 import type { TargetBinding } from '../assistant/contract';
 import { closeSqlSession, executeStatements } from '../actions/sqlWorkspaceActions';
 import type { ConnectionProfile, SqlSession } from '../models/sql';
@@ -157,7 +158,9 @@ export class SqlWorkspaceSession {
     const password = this.#password;
     this.#connecting = true;
     this.#dispatch({ type: 'SESSION_CREATE_REQUEST' });
-    this.#session = sqlApi.createSession(this.#connection.id, password, this.#connection).then(
+    const operation = operationId();
+    record('ConnectionOpenRequested', operation);
+    this.#session = sqlApi.createSession(this.#connection.id, password, this.#connection, operation).then(
       (created) => {
         if (current !== this.#generation) {
           // The workspace closed while connecting: nobody will use this session.
@@ -168,10 +171,12 @@ export class SqlWorkspaceSession {
         this.metadata?.setSession(created.sessionId);
         this.designer?.setSession(created.sessionId);
         this.#dispatch({ type: 'SESSION_CREATE_SUCCESS', session: created });
+        record('WorkspaceOpened', operation);
         this.#onSessionOpened(this.#connection.id);
         return created;
       },
       (error: unknown) => {
+        record('WorkspaceOpenFailed', operation);
         if (current === this.#generation) {
           this.#connecting = false;
           this.metadata?.setSession(null);

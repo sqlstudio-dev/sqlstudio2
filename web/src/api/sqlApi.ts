@@ -27,7 +27,7 @@ import type { MetadataKind, MetadataRequestBody, MetadataResponse } from '../mod
 import type { CapabilitiesResponse, DdlResponse, DefinitionResponse, PlanResponse, TableDraft } from '../models/tableDesigner';
 import type { ConnectionImportResult, ConnectionInput, ConnectionProfile, ConnectorPlugin, SqlExecutionResponse, SqlSession, TimeSeriesQueryRequest, TimeSeriesQueryResponse } from '../models/sql';
 
-const apiBase = (import.meta.env.VITE_API_URL ?? 'http://127.0.0.1:8000').replace(/\/$/, '');
+import { apiBase, diagnosticHeaders, operationId } from '../logging/diagnostics';
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(apiBase + path, {
@@ -132,14 +132,15 @@ export const sqlApi = {
   updateConnection: (id: string, input: ConnectionInput) => request<ConnectionProfile>('/api/connections/' + encodeURIComponent(id), { method: 'PUT', body: JSON.stringify(input) }),
   deleteConnection: (id: string) => request<void>('/api/connections/' + encodeURIComponent(id), { method: 'DELETE' }),
   importConnections: (xml: string) => request<ConnectionImportResult>('/api/connections/import', { method: 'POST', body: JSON.stringify({ xml }) }),
-  createSession: (connectionId: string, password: string, profile?: ConnectionProfile) => request<SqlSession>('/api/sessions', {
+  createSession: (connectionId: string, password: string, profile?: ConnectionProfile, id = operationId()) => request<SqlSession>('/api/sessions', {
+    headers: diagnosticHeaders(id),
     method: 'POST', body: JSON.stringify({ connectionId, password, expectedParameters: profile?.parameters,
       expectedEndpoint: profile && [profile.type, profile.host, profile.port, profile.username, profile.database,
         ...('tls' in profile ? [profile.tls?.caFile ?? null] : [])] }),
   }),
   closeSession: (id: string) => request<void>('/api/sessions/' + encodeURIComponent(id), { method: 'DELETE', keepalive: true }),
   execute: (sessionId: string, sql: string, signal?: AbortSignal) => request<SqlExecutionResponse>(
-    '/api/sessions/' + encodeURIComponent(sessionId) + '/execute', { method: 'POST', body: JSON.stringify({ sql }), signal },
+    '/api/sessions/' + encodeURIComponent(sessionId) + '/execute', { method: 'POST', headers: diagnosticHeaders(operationId()), body: JSON.stringify({ sql }), signal },
   ),
   cancel: (sessionId: string) => request<{ cancelled: boolean }>('/api/sessions/' + encodeURIComponent(sessionId) + '/cancel', { method: 'POST' }),
   metadata: <K extends MetadataKind>(sessionId: string, body: MetadataRequestBody & { kind: K }, signal?: AbortSignal) => request<MetadataResponse<K>>(

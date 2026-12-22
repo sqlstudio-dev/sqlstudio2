@@ -22,7 +22,8 @@
  * 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
-using System.Diagnostics;
+using Microsoft.Extensions.Logging;
+using SQLStudio.Logging;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
@@ -32,26 +33,28 @@ namespace EndlessControl.Windows;
 /// workspace.json: the host's own state, such as the main window's place. A missing or damaged file reads as empty;
 /// writing replaces one section and keeps the others, through a temporary file so a crash never leaves half a file.
 /// </summary>
-internal sealed class WorkspaceStore(string path)
+internal sealed class WorkspaceStore(string path, ILogger? logger = null)
 {
-    private const long MaxFileSize = 1024 * 1024;
+    private const long _maxFileSize = 1024 * 1024;
 
     internal string FilePath { get; } = path;
 
-    internal static WorkspaceStore ForCurrentUser() => new(Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "EndlessControl", "workspace.json"));
+    internal static WorkspaceStore ForCurrentUser(ILogger logger) => new(Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "EndlessControl", "workspace.json"), logger);
 
     internal JsonObject Load()
     {
         try
         {
             var file = new FileInfo(FilePath);
-            if (!file.Exists || file.Length > MaxFileSize) return [];
+            if (!file.Exists || file.Length > _maxFileSize)
+                return [];
+
             return JsonNode.Parse(File.ReadAllText(FilePath)) as JsonObject ?? [];
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
         {
-            Trace.TraceWarning($"workspace.json could not be read: {ex.Message}");
+            logger?.Record("WorkspaceReadFailed", exception: ex);
             return [];
         }
     }
@@ -59,9 +62,9 @@ internal sealed class WorkspaceStore(string path)
     /// <summary>Replaces one section; false when the file could not be written.</summary>
     internal bool Save(string section, JsonNode value)
     {
-        var workspace = Load();
+        JsonObject workspace = Load();
         workspace[section] = value.DeepClone();
-        var temporary = FilePath + ".tmp";
+        string temporary = FilePath + ".tmp";
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
@@ -71,9 +74,15 @@ internal sealed class WorkspaceStore(string path)
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            Trace.TraceWarning($"workspace.json could not be written: {ex.Message}");
-            try { File.Delete(temporary); }
-            catch (Exception cleanup) when (cleanup is IOException or UnauthorizedAccessException) { }
+            logger?.Record("WorkspaceWriteFailed", exception: ex);
+
+            try
+            {
+                File.Delete(temporary);
+            }
+            catch (Exception cleanup) when (cleanup is IOException or UnauthorizedAccessException)
+            { }
+
             return false;
         }
     }

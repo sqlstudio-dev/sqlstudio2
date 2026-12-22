@@ -30,25 +30,32 @@ namespace EndlessControl.Windows;
 internal readonly record struct WindowGeometry(Rectangle Bounds, bool Maximized)
 {
     // How much of the title bar must be on a display for the window to count as reachable.
-    private const int TitleHeight = 32;
-    private const int ReachableWidth = 120;
+    private const int _titleHeight = 32;
+    private const int _reachableWidth = 120;
 
     /// <summary>Reads the section; null when it is missing or not plausible.</summary>
     internal static WindowGeometry? Parse(JsonNode? section)
     {
         if (section is not JsonObject o || Number(o["x"]) is not { } x || Number(o["y"]) is not { } y ||
             Number(o["width"]) is not { } width || Number(o["height"]) is not { } height || width < 100 || height < 100)
+        {
             return null;
-        return new(new Rectangle(x, y, width, height), o["maximized"] is JsonValue m && m.TryGetValue<bool>(out var maximized) && maximized);
+        }
+
+        return new(new Rectangle(x, y, width, height), o["maximized"] is JsonValue m && m.TryGetValue<bool>(out bool maximized) && maximized);
     }
 
     private static int? Number(JsonNode? node) =>
-        node is JsonValue value && value.TryGetValue<double>(out var n) && Math.Abs(n) <= 100_000 ? (int)Math.Round(n) : null;
+        node is JsonValue value && value.TryGetValue<double>(out double n) && Math.Abs(n) <= 100_000 ? (int)Math.Round(n) : null;
 
     internal JsonObject ToJson(string monitor) => new()
     {
-        ["x"] = Bounds.X, ["y"] = Bounds.Y, ["width"] = Bounds.Width, ["height"] = Bounds.Height,
-        ["maximized"] = Maximized, ["monitor"] = monitor,
+        ["x"] = Bounds.X,
+        ["y"] = Bounds.Y,
+        ["width"] = Bounds.Width,
+        ["height"] = Bounds.Height,
+        ["maximized"] = Maximized,
+        ["monitor"] = monitor,
     };
 
     /// <summary>
@@ -57,11 +64,11 @@ internal readonly record struct WindowGeometry(Rectangle Bounds, bool Maximized)
     /// </summary>
     internal static Rectangle Fit(Rectangle wanted, IReadOnlyList<Rectangle> areas)
     {
-        var title = wanted with { Height = TitleHeight };
-        var reachable = areas.Select(area => (area, shown: Rectangle.Intersect(area, title)))
-            .Where(a => a.shown.Width >= ReachableWidth && a.shown.Height >= TitleHeight)
+        Rectangle title = wanted with { Height = _titleHeight };
+        Rectangle? reachable = areas.Select(area => (area, shown: Rectangle.Intersect(area, title)))
+            .Where(a => a.shown.Width >= _reachableWidth && a.shown.Height >= _titleHeight)
             .OrderByDescending(a => a.shown.Width).Select(a => (Rectangle?)a.area).FirstOrDefault();
-        var target = reachable ?? areas[0];
+        Rectangle target = reachable ?? areas[0];
         var size = new Size(Math.Min(wanted.Width, target.Width), Math.Min(wanted.Height, target.Height));
         return reachable is not null ? new(wanted.Location, size) : Center(size, target);
     }

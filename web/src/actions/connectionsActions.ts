@@ -25,6 +25,7 @@
 import { sqlApi } from '../api/sqlApi';
 import type { ConnectionImportResult, ConnectionInput, ConnectionProfile } from '../models/sql';
 import type { ConnectionsAction } from '../reducers/connectionsReducer';
+import { record } from '../logging/diagnostics';
 
 type Dispatch = (action: ConnectionsAction) => void;
 const messageOf = (error: unknown, fallback: string) => error instanceof Error ? error.message : fallback;
@@ -34,6 +35,7 @@ export async function loadConnections(dispatch: Dispatch): Promise<void> {
   try {
     const [connections, plugins] = await Promise.all([sqlApi.listConnections(), sqlApi.listPlugins()]);
     dispatch({ type: 'CONNECTIONS_LOAD_SUCCESS', connections, plugins });
+    record('ApplicationReady');
   } catch (error) {
     dispatch({ type: 'CONNECTIONS_LOAD_FAILURE', message: messageOf(error, 'Could not load connections.') });
   }

@@ -27,10 +27,12 @@ import { createRoot } from 'react-dom/client';
 import App from './App';
 import { AppProviders } from './AppProviders';
 import { startThemeSync } from './settings/theme';
+import { record } from './logging/diagnostics';
 import './console.css';
 
 // The saved theme before the first render, so the page does not start in the other one, and after every change.
 startThemeSync();
+record('ReactInitialized');
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode><AppProviders><App /></AppProviders></StrictMode>,

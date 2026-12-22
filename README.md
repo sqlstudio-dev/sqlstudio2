@@ -88,6 +88,29 @@ npm --prefix web run build
 
 The output uses relative asset URLs so it can be loaded directly from disk by each native host.
 
+## Diagnostics
+
+On Windows open **Settings → Diagnostics…** to view recent JSON Lines records, choose a minimum level for the selected category, open the folder, export a ZIP, or delete closed logs. Apply each category change before switching categories. Changes apply immediately to this host and are saved in `%LOCALAPPDATA%\SQLStudio2\logging.json`. Restart other desktop instances to pick up saved changes.
+
+Logs are in the `Logs` subdirectory of `%LOCALAPPDATA%\SQLStudio2` on Windows, `~/Library/Application Support/SQLStudio2` on macOS, or `$XDG_STATE_HOME/SQLStudio2` (default `~/.local/state/SQLStudio2`) on Linux. Browser events go to the API machine. Windows sends web events to the trusted WebView2 host. For session and SQL requests the backend forwards events to that instance over a local named pipe, falling back to its own file. Search all files for the same `operationId` to follow an attempt. Startup and independent backend events have their own file.
+
+Example `logging.json` in the parent directory of `Logs`:
+
+```json
+{
+  "enabled": true,
+  "minimumLevel": "Information",
+  "categories": { "Connections": "Debug", "Sql.Execution": "Warning" },
+  "maxFileSizeMB": 20,
+  "retentionDays": 14,
+  "maxDirectorySizeMB": 500
+}
+```
+
+The most specific category wins. Files roll daily and by size. Retention runs when opening new files and skips locked files, so the folder budget is approximate. Delivery is best effort with bounded queues. The Windows counter covers queue overflow for that instance. Logs are local diagnostic data and may be incomplete after a crash.
+
+Register new event IDs, sources, levels and static messages in `backend/app/diagnostics.json`, embedded by `SQLStudio.Logging`. Use `logger.Record("WindowShown")` on a Microsoft `ILogger`, `record('ConnectionDialogOpened')` in React, or `Operation(http).record("ConnectionOpening")` in FastAPI. Extend the web event allowlists in TypeScript and Python together. Keep passwords, SQL, query results, profile names and raw exception text out of events. To add a destination, pass another Serilog registration such as `sinks => sinks.Sink(new MySink())` alongside `files.Configure` in the Windows host. Each destination receives its own asynchronous queue.
+
 ## Run a host
 
 Run commands from the repository root after building the React app.
@@ -152,7 +175,7 @@ swift run --package-path hosts/macos
 
 ### Linux
 
-Requires GTK 4, WebKitGTK 6.0, Meson, and Ninja. On Debian/Ubuntu, install `libgtk-4-dev`, `libwebkitgtk-6.0-dev`, `meson`, and `ninja-build`.
+Requires GTK 4, WebKitGTK 6.0, libsoup 3, Meson, and Ninja. On Debian/Ubuntu, install `libgtk-4-dev`, `libwebkitgtk-6.0-dev`, `libsoup-3.0-dev`, `meson`, and `ninja-build`.
 
 ```sh
 meson setup build/linux hosts/linux

@@ -32,6 +32,7 @@ import { pluginFor } from '../../reducers/connectionsReducer';
 import { LoadingProgress } from '../ui/LoadingProgress';
 import { connectionEndpoint } from '../../models/connectionFields';
 import { ConnectDialog } from './ConnectDialog';
+import { record } from '../../logging/diagnostics';
 import { groupByEngine } from './groupByEngine';
 import { TreeActionsMenu } from './TreeActionsMenu';
 
@@ -92,6 +93,7 @@ export function ConnectionsSidebar({ id, hidden }: { id: string; hidden: boolean
     // The password dialog returns focus to whatever had it; make that the tree item, not a menu that is going away.
     if (menu) items.current.get(`connection:${connection.id}`)?.focus();
     setMenu(null);
+    record('ConnectionDialogOpened');
     setConnecting({ connection, tool });
   };
 
