@@ -1,171 +1,103 @@
 using System.Diagnostics;
-using Microsoft.Extensions.Logging;
+using System.Text.Json;
 using SQLStudio.Logging;
+using SQLStudio.Logging.Storage;
 
 namespace EndlessControl.Windows;
 
 internal sealed partial class MainForm
 {
-    private void ShowDiagnostics()
+    private const string _diagnosticChannel = "endless.diagnostics:";
+    private bool _diagnosticPending;
+
+    private async Task HandleDiagnosticsAsync(string frame)
     {
-        if (IsDisposed || !Enabled)
+        if (_diagnosticPending || frame.Length > 20000)
             return;
 
-        using var dialog = new Form
+        _diagnosticPending = true;
+        AssistantPipe document = _assistant;
+        Guid id = Guid.Empty;
+        string reply;
+        try
         {
-            Text = "Diagnostics · SQLStudio2",
-            StartPosition = FormStartPosition.CenterParent,
-            ClientSize = new Size(920, 540),
-            MinimumSize = new Size(760, 420),
-            ShowInTaskbar = false
-        };
-        var controls = new FlowLayoutPanel
-        {
-            Dock = DockStyle.Top,
-            AutoSize = true,
-            Padding = new Padding(6)
-        };
-        var actions = new FlowLayoutPanel
-        {
-            Dock = DockStyle.Bottom,
-            AutoSize = true,
-            Padding = new Padding(6)
-        };
-        var preview = new TextBox
-        {
-            Dock = DockStyle.Fill,
-            Multiline = true,
-            ScrollBars = ScrollBars.Both,
-            WordWrap = false,
-            ReadOnly = true,
-            AccessibleName = "Recent log entries"
-        };
-        dialog.Controls.AddRange([preview, controls, actions]);
-        LoggingOptions settings = _logging.Options;
-        var enabled = new CheckBox
-        {
-            Text = "Enable logging",
-            Checked = settings.Enabled,
-            AutoSize = true
-        };
-        var category = new ComboBox
-        {
-            DropDownStyle = ComboBoxStyle.DropDownList,
-            AccessibleName = "Category",
-            Width = 190
-        };
-        category.Items.Add("Default level");
-        foreach (string name in Diagnostics.Categories)
-            category.Items.Add(name);
-
-        var level = new ComboBox
-        {
-            DropDownStyle = ComboBoxStyle.DropDownList,
-            AccessibleName = "Minimum level"
-        };
-        static Button Command(string text) => new()
-        {
-            Text = text,
-            AutoSize = true
-        };
-        Button save = Command("Apply");
-        controls.Controls.AddRange([enabled, category, level, save]);
-        category.SelectedIndexChanged += (_, _) =>
-        {
-            level.Items.Clear();
-            if (category.SelectedIndex > 0)
-                level.Items.Add("Inherit");
-
-            foreach (LogLevel value in Enum.GetValues<LogLevel>())
-                level.Items.Add(value);
-
-            level.SelectedItem = category.SelectedIndex == 0 ? settings.MinimumLevel :
-                settings.Categories.TryGetValue(category.Text, out LogLevel selected) ? selected : "Inherit";
-        };
-        category.SelectedIndex = 0;
-
-        async Task RunAsync(Action work)
-        {
-            controls.Enabled = actions.Enabled = false;
-            try
+            using JsonDocument request = JsonDocument.Parse(frame);
+            JsonElement root = request.RootElement;
+            id = root.GetProperty("id").GetGuid();
+            string? action = root.GetProperty("action").GetString();
+            string? destination = null;
+            if (action == "export")
             {
-                await Task.Run(work);
+                using var picker = new SaveFileDialog
+                {
+                    Filter = "ZIP archive|*.zip",
+                    FileName = "SQLStudio2-logs.zip"
+                };
+                if (picker.ShowDialog(this) == DialogResult.OK)
+                    destination = picker.FileName;
             }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
-            {
-                MessageBox.Show(dialog, error.Message, "Diagnostics", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            }
-            finally
-            {
-                controls.Enabled = actions.Enabled = true;
-            }
-        }
 
-        dialog.FormClosing += (_, args) => args.Cancel = !actions.Enabled;
-        save.Click += async (_, _) =>
-        {
-            var categories = new Dictionary<string, LogLevel>(settings.Categories);
-            LogLevel minimum = settings.MinimumLevel;
-            if (category.SelectedIndex == 0)
-                minimum = (LogLevel)level.SelectedItem!;
-            else if (level.SelectedItem is LogLevel selected)
-                categories[category.Text] = selected;
-            else
-                categories.Remove(category.Text);
+            reply = await Task.Run(() =>
+            {
+                switch (action)
+                {
+                    case "save":
+                        _sync.Save(LoggingOptions.Parse(root.GetProperty("settings").GetRawText()));
+                        break;
+                    case "open":
+                        string folder = _files.Folder;
+                        Directory.CreateDirectory(folder);
+                        Process.Start(new ProcessStartInfo(folder) { UseShellExecute = true })?.Dispose();
+                        break;
+                    case "export":
+                        if (destination != null)
+                            _files.Export(destination);
 
-            LoggingOptions updated = settings with
-            {
-                Enabled = enabled.Checked,
-                MinimumLevel = minimum,
-                Categories = categories
-            };
-            await RunAsync(() =>
-            {
-                updated.Save(_settingsDirectory);
-                _logging.Apply(updated);
-                settings = updated;
+                        break;
+                    case "clear":
+                        string expected = root.GetProperty("folder").GetString() ?? throw new InvalidDataException();
+                        _files.Cleanup(clear: true, expectedFolder: expected);
+                        break;
+                    case "read":
+                        break;
+                    default:
+                        throw new InvalidDataException();
+                }
+
+                DateTimeOffset? Bound(string key) => root.TryGetProperty(key, out JsonElement value)
+                    ? value.GetDateTimeOffset() : null;
+                LogCursor? cursor = root.TryGetProperty("cursor", out JsonElement next)
+                    ? new LogCursor(next.GetProperty("file").GetString() ?? "", next.GetProperty("offset").GetInt64())
+                    : null;
+                LogPage page = _files.ReadPage(Bound("from"), Bound("until"), cursor);
+                return JsonSerializer.Serialize(new
+                {
+                    id,
+                    settings = JsonSerializer.Deserialize<JsonElement>(_logging.Options.ToJson()),
+                    defaults = JsonSerializer.Deserialize<JsonElement>(new LoggingOptions().ToJson()),
+                    categories = Diagnostics.Categories,
+                    folder = _files.Folder,
+                    dropped = _logging.Dropped,
+                    entries = page.Entries,
+                    next = page.Next == null ? null : new
+                    {
+                        file = page.Next.File,
+                        offset = page.Next.Offset
+                    }
+                });
             });
-        };
-
-        Button refresh = Command("Refresh");
-        Button open = Command("Open folder");
-        Button export = Command("Export ZIP…");
-        Button clear = Command("Clear closed logs…");
-        var status = new Label { AutoSize = true };
-        actions.Controls.AddRange([refresh, open, export, clear, status]);
-        async Task RefreshAsync()
+        }
+        catch (Exception error)
         {
-            string text = "";
-            await RunAsync(() => text = _files.RecentEntries());
-            preview.Text = text.Length == 0 ? "No logs yet." : text;
-            status.Text = $"Dropped events: {_logging.Dropped}";
+            Trace.TraceWarning("Diagnostics request failed: {0}", error.GetType().Name);
+            reply = JsonSerializer.Serialize(new { id, error = "Diagnostics unavailable" });
+        }
+        finally
+        {
+            _diagnosticPending = false;
         }
 
-        dialog.Shown += async (_, _) => await RefreshAsync();
-        refresh.Click += async (_, _) => await RefreshAsync();
-        open.Click += async (_, _) => await RunAsync(() =>
-        {
-            Directory.CreateDirectory(_files.Folder);
-            Process.Start(new ProcessStartInfo(_files.Folder) { UseShellExecute = true })?.Dispose();
-        });
-        export.Click += async (_, _) =>
-        {
-            using var picker = new SaveFileDialog
-            {
-                Filter = "ZIP archive|*.zip",
-                FileName = "SQLStudio2-logs.zip"
-            };
-            if (picker.ShowDialog(dialog) == DialogResult.OK)
-                await RunAsync(() => _files.Export(picker.FileName));
-        };
-        clear.Click += async (_, _) =>
-        {
-            if (MessageBox.Show(dialog, "Delete all closed log files?", "Diagnostics", MessageBoxButtons.YesNo) != DialogResult.Yes)
-                return;
-
-            await RunAsync(() => _files.Cleanup(clear: true));
-            await RefreshAsync();
-        };
-        dialog.ShowDialog(this);
+        if (!IsDisposed && ReferenceEquals(document, _assistant) && IsTrusted(_webView.Source?.AbsoluteUri))
+            _webView.CoreWebView2.PostWebMessageAsString(_diagnosticChannel + reply);
     }
 }

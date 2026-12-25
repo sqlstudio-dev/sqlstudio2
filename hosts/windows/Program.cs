@@ -53,6 +53,17 @@ internal static class Program
         var files = new LogFiles(directory, options);
         using var logging = new LoggingService(options, Application.ProductVersion, files.Configure);
         ILogger logger = logging.Factory.CreateLogger("Application");
+        using var sync = new LoggingSettingsMonitor(directory, logging, files);
+        Application.ThreadException += (_, failure) =>
+        {
+            logger.Record("UnhandledException", exception: failure.Exception);
+            using var dialog = new ThreadExceptionDialog(failure.Exception);
+            if (dialog.ShowDialog() == DialogResult.Abort)
+                Application.Exit();
+        };
+        TaskScheduler.UnobservedTaskException += (_, failure) =>
+            logger.Record("TaskFailed", exception: failure.Exception);
+        var startup = Stopwatch.StartNew();
         logger.Record("ApplicationStarting");
         using var receiver = new LoggingReceiver(logging.InstanceId, logger);
         AppDomain.CurrentDomain.UnhandledException += (_, failure) =>
@@ -65,8 +76,8 @@ internal static class Program
         // the debugger starts the host as "dotnet WindowsHost.dll". Failing to set it only affects grouping.
         _ = SetCurrentProcessExplicitAppUserModelID("com.endlesscontrol.desktop");
         ApplicationConfiguration.Initialize();
-        using var window = new MainForm(logging, files, directory);
-        logger.Record("WindowCreated");
+        using var window = new MainForm(logging, files, sync);
+        logger.Record("WindowCreated", durationMs: startup.ElapsedMilliseconds);
         Application.Run(window);
         logger.Record("ApplicationStopping");
     }
@@ -106,15 +117,15 @@ internal sealed partial class MainForm : Form
     private Uri? _trustedOrigin;
     private readonly LoggingService _logging;
     private readonly LogFiles _files;
-    private readonly string _settingsDirectory;
+    private readonly LoggingSettingsMonitor _sync;
     private readonly ILogger<MainForm> _logger;
     private AssistantPipe _assistant;
 
-    public MainForm(LoggingService logging, LogFiles files, string settingsDirectory)
+    public MainForm(LoggingService logging, LogFiles files, LoggingSettingsMonitor sync)
     {
         _logging = logging;
         _files = files;
-        _settingsDirectory = settingsDirectory;
+        _sync = sync;
         _logger = logging.Factory.CreateLogger<MainForm>();
         _assistant = new(_logger);
         _workspace = WorkspaceStore.ForCurrentUser(_logger);
@@ -247,9 +258,11 @@ internal sealed partial class MainForm : Form
 
         try
         {
+            var initialization = Stopwatch.StartNew();
+            var navigationTimer = new Stopwatch();
             _logger.Record("WebViewInitializing");
             await _webView.EnsureCoreWebView2Async();
-            _logger.Record("WebViewReady");
+            _logger.Record("WebViewReady", durationMs: initialization.ElapsedMilliseconds);
             await _webView.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(
                 $"window.sqlStudioLogInstance = '{_logging.InstanceId:N}';");
             _webView.CoreWebView2.ProcessFailed += (_, failure) =>
@@ -285,9 +298,9 @@ internal sealed partial class MainForm : Form
                     return;
                 }
 
-                if (text == "endless.host:diagnostics")
+                if (text.StartsWith(_diagnosticChannel, StringComparison.Ordinal))
                 {
-                    BeginInvoke(ShowDiagnostics);
+                    await HandleDiagnosticsAsync(text[_diagnosticChannel.Length..]);
                     return;
                 }
 
@@ -324,6 +337,7 @@ internal sealed partial class MainForm : Form
             {
                 if (IsTrusted(navigation.Uri))
                 {
+                    navigationTimer.Restart();
                     _logger.Record("NavigationStarted");
                     _assistant.Dispose();
                     _assistant = new(_logger);
@@ -336,7 +350,7 @@ internal sealed partial class MainForm : Form
             // A page that fails to load never paints its splash; the native one gives way to WebView2's error page.
             _webView.CoreWebView2.NavigationCompleted += (_, completed) =>
             {
-                _logger.Record(completed.IsSuccess ? "NavigationCompleted" : "NavigationFailed");
+                _logger.Record(completed.IsSuccess ? "NavigationCompleted" : "NavigationFailed", durationMs: navigationTimer.ElapsedMilliseconds);
                 if (!completed.IsSuccess)
                     HideSplash();
             };

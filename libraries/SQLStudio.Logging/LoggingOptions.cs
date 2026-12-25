@@ -12,6 +12,8 @@ public sealed record LoggingOptions
     public LogLevel MinimumLevel { get; init; } = LogLevel.Information;
 #endif
     public Dictionary<string, LogLevel> Categories { get; init; } = [];
+    public bool FileEnabled { get; init; } = true;
+    public string Subfolder { get; init; } = "";
     public int MaxFileSizeMB { get; init; } = 20;
     public int RetentionDays { get; init; } = 14;
     public int MaxDirectorySizeMB { get; init; } = 500;
@@ -35,7 +37,8 @@ public sealed record LoggingOptions
 
     private void Validate()
     {
-        if (Categories is null || Categories.Count > 100 || MaxFileSizeMB is < 1 or > 1024 ||
+        if (Subfolder is null || !System.Text.RegularExpressions.Regex.IsMatch(Subfolder, @"\A[A-Za-z0-9_-]{0,64}\z") ||
+            Categories is null || Categories.Count > 100 || MaxFileSizeMB is < 1 or > 1024 ||
             RetentionDays is < 1 or > 3650 || MaxDirectorySizeMB < MaxFileSizeMB || MaxDirectorySizeMB > 102400)
         {
             throw new InvalidDataException("Invalid logging settings.");
@@ -48,10 +51,22 @@ public sealed record LoggingOptions
         if (!File.Exists(path))
             return new();
 
-        if (new FileInfo(path).Length > 16384)
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+        if (stream.Length > 16384)
             throw new InvalidDataException("Logging settings are too large.");
 
-        LoggingOptions settings = JsonSerializer.Deserialize<LoggingOptions>(File.ReadAllText(path), Diagnostics.Json)
+        using var reader = new StreamReader(stream);
+        return Parse(reader.ReadToEnd());
+    }
+
+    public string ToJson() => JsonSerializer.Serialize(this, Diagnostics.Json);
+
+    public static LoggingOptions Parse(string json)
+    {
+        if (System.Text.Encoding.UTF8.GetByteCount(json) > 16384)
+            throw new InvalidDataException("Logging settings are too large.");
+
+        LoggingOptions settings = JsonSerializer.Deserialize<LoggingOptions>(json, Diagnostics.Json)
             ?? throw new InvalidDataException("Missing logging settings.");
         settings.Validate();
         return settings;
@@ -64,8 +79,21 @@ public sealed record LoggingOptions
         string temporary = Path.Combine(directory, Path.GetRandomFileName());
         try
         {
-            File.WriteAllText(temporary, JsonSerializer.Serialize(this, Diagnostics.Json));
-            File.Move(temporary, Path.Combine(directory, "logging.json"), overwrite: true);
+            File.WriteAllText(temporary, ToJson());
+            string destination = Path.Combine(directory, "logging.json");
+            for (int attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    File.Move(temporary, destination, overwrite: true);
+                    break;
+                }
+                catch (Exception error) when (attempt < 4 && error is IOException or UnauthorizedAccessException)
+                {
+                    // A concurrent Python reader can briefly block replacement on Windows.
+                    Thread.Sleep(15);
+                }
+            }
         }
         finally
         {

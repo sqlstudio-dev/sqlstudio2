@@ -35,7 +35,7 @@ from app.database.config import DatabaseConnectionConfig
 from app.database.connection_import import discover_connections_xml, parse_connections_xml
 from app.database.connection_store import ConnectionStore, default_connections_file
 from app.database.session_manager import SessionManager
-from app.diagnostics import create_diagnostics_router, diagnostic_session
+from app.diagnostics import DiagnosticMiddleware, create_diagnostics_router, diagnostic_session
 from app.migration.execution import ExecutionStore
 from app.migration.jobs import JobRunner
 from app.migration.projects import ProjectStore, default_projects_dir
@@ -90,6 +90,7 @@ origins = ["http://localhost:5173", "http://127.0.0.1:5173",
 app.add_middleware(CORSMiddleware, allow_origins=origins,
                    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
                    allow_headers=["Content-Type", "X-Operation-Id", "X-SQLStudio-Instance"])
+app.add_middleware(DiagnosticMiddleware)
 app.include_router(create_diagnostics_router(origins))
 app.include_router(create_connections_router(store, plugins))
 app.include_router(create_sql_router(session_manager, restore_jobs))

@@ -147,21 +147,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         case "theme-dark": applyTheme(dark: true)
         case "theme-light": applyTheme(dark: false)
         case let frame where frame.hasPrefix("logging:") && frame.utf8.count <= 520:
-            guard let url = URL(string: "http://127.0.0.1:8000/api/diagnostics/events") else { return }
-            var request = URLRequest(url: url, timeoutInterval: 2)
-            request.httpMethod = "POST"
-            request.setValue("1", forHTTPHeaderField: "X-SQLStudio-Native")
-            request.httpBody = Data(frame.dropFirst("logging:".count).utf8)
-            URLSession.shared.dataTask(with: request).resume()
+            sendLog(String(frame.dropFirst("logging:".count)))
         default: break
         }
     }
 
-    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { hideSplash() }
-    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { hideSplash() }
+    private func sendLog(_ frame: String) {
+        guard let url = URL(string: "http://127.0.0.1:8000/api/diagnostics/events") else { return }
+        var request = URLRequest(url: url, timeoutInterval: 2)
+        request.httpMethod = "POST"
+        request.setValue("1", forHTTPHeaderField: "X-SQLStudio-Native")
+        request.httpBody = Data(frame.utf8)
+        URLSession.shared.dataTask(with: request).resume()
+    }
+
+    private func webKitFailure(_ error: Error? = nil) {
+        if let error = error as NSError?, error.domain == NSURLErrorDomain && error.code == NSURLErrorCancelled { return }
+        sendLog("{\"eventName\":\"WebKitFailed\",\"operationId\":\"\(UUID().uuidString)\"}")
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { webKitFailure(error); hideSplash() }
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { webKitFailure(error); hideSplash() }
     func applicationWillTerminate(_ notification: Notification) { assistant?.stop(); settings.flush() }
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) { assistant?.stop() }
-    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { assistant?.stop() }
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { webKitFailure(); assistant?.stop() }
 
     // --- trusted page and navigation ---
 

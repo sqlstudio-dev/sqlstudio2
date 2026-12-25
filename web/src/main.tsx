@@ -30,10 +30,17 @@ import { startThemeSync } from './settings/theme';
 import { record } from './logging/diagnostics';
 import './console.css';
 
+window.addEventListener('error', () => record('PageError'));
+window.addEventListener('unhandledrejection', () => record('PromiseRejected'));
+
 // The saved theme before the first render, so the page does not start in the other one, and after every change.
 startThemeSync();
 record('ReactInitialized');
 
-createRoot(document.getElementById('root')!).render(
+createRoot(document.getElementById('root')!, {
+  onUncaughtError(error) { record('RenderFailed'); console.error(error); },
+  onCaughtError(error) { record('RenderFailed'); console.error(error); },
+  onRecoverableError(error) { record('RenderRecovered'); console.warn(error); },
+}).render(
   <StrictMode><AppProviders><App /></AppProviders></StrictMode>,
 );

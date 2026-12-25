@@ -22,6 +22,7 @@
  * 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
+import { record } from '../logging/diagnostics';
 import { useSyncExternalStore } from 'react';
 import type { TableDesign } from '../tableDesigner/design';
 import { DEFAULT_PREVIEW_LIMIT } from '../sql/identifiers';
@@ -36,7 +37,7 @@ function read<T>(key: string): T | null {
   try { const raw = storage()?.getItem(key); return raw ? JSON.parse(raw) as T : null; } catch { return null; }
 }
 function write(key: string, value: unknown): void {
-  try { storage()?.setItem(key, JSON.stringify(value)); } catch { /* quota or privacy mode: kept in memory only */ }
+  try { storage()?.setItem(key, JSON.stringify(value)); } catch { record('EditorStorageFailed'); }
 }
 function remove(key: string): void {
   try { storage()?.removeItem(key); } catch { /* ignore */ }
@@ -87,6 +88,7 @@ export function getEditorSettings(): EditorSettings {
   return settings;
 }
 export function updateEditorSettings(patch: Partial<EditorSettings>): void {
+  record('SettingsSaved');
   settings = sanitize({ ...getEditorSettings(), ...patch });
   write(SETTINGS_KEY, settings);
   for (const listener of [...settingsListeners]) listener();

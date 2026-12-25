@@ -95,10 +95,14 @@ internal static class Program
                 using var reader = new StreamReader(stream);
                 return reader.ReadToEnd().Contains("ConnectionOpened");
             }), 3000), "Receive a Python pipe event.");
+            Check(files.ReadPage(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddMinutes(1))
+                .Entries.Any(item => item.GetProperty("eventName").GetString() == "ConnectionOpened"),
+                "Time filtering includes an active log before its writer closes.");
             logging.Apply(options with { Enabled = false });
             logger.Record("UnhandledException");
         }
 
+        Check(files.Files().Single().Name.Contains($"-Desktop-{Environment.ProcessId}."), "Readable desktop name.");
         string[] lines = File.ReadAllLines(files.Files().Single().FullName);
         Check(probe.Count == 3, "An unavailable destination cannot disable another plug-in.");
         Check(lines.Length == 3, "Filters and shutdown flush apply to all transports.");
@@ -107,7 +111,7 @@ internal static class Program
         Check(events.Count(item => item["operationId"]?.GetValue<Guid>() == operation) == 2, "Correlate a session.");
         Check(events.Any(item => item["eventId"]?.GetValue<int>() == 3001), "Stable numeric event ID.");
         File.AppendAllText(files.Files().Single().FullName, "{");
-        Check(files.RecentEntries().Contains(operation.ToString()), "The viewer tolerates a partial final line.");
+        Check(files.RecentEvents().Any(item => item.GetProperty("operationId").ToString() == operation.ToString()), "The viewer tolerates a partial final line.");
         string unrelated = Path.Combine(files.Folder, "other.jsonl");
         File.WriteAllText(unrelated, "unrelated");
         string archive = Path.Combine(folder.Path, "test.zip");
@@ -117,16 +121,55 @@ internal static class Program
         files.Cleanup(clear: true);
         Check(!files.Files().Any() && File.Exists(unrelated), "Clear only application logs.");
 
+        string legacy = Path.Combine(files.Folder, $"SQLStudio2-{Guid.NewGuid():N}-20260101.jsonl");
+        File.WriteAllText(legacy, lines[0]);
+        Check(files.RecentEvents().Length == 1, "Read legacy JSONL files.");
+        DateTimeOffset start = DateTimeOffset.Parse("2026-03-01T15:00:00Z");
+        File.WriteAllLines(legacy, Enumerable.Range(0, 3200).Select(index =>
+            System.Text.Json.JsonSerializer.Serialize(new { timestamp = start.AddSeconds(index), index })));
+        LogPage first = files.ReadPage(start, start.AddSeconds(1500));
+        LogPage second = files.ReadPage(start, start.AddSeconds(1500), first.Next);
+        Check(first.Next != null && second.Next == null &&
+            first.Entries.Concat(second.Entries).Select(item => item.GetProperty("index").GetInt32())
+                .SequenceEqual(Enumerable.Range(0, 1500).Reverse()), "Time filter and paging span blocks without gaps.");
+        files.Cleanup(clear: true);
+
+        var dynamicFiles = new LogFiles(folder.Path, options with { FileEnabled = false });
+        var independent = new ProbeSink();
+        using (var logging = new LoggingService(options, "test", dynamicFiles.Configure, sink => sink.Sink(independent)))
+        {
+            ILogger logger = logging.Factory.CreateLogger("Load");
+            logger.Record("ConnectionOpened");
+        }
+
+        Check(independent.Count == 1 && !dynamicFiles.Files().Any(), "File switch is independent of other plugins.");
+        using (var logging = new LoggingService(options, "test", dynamicFiles.Configure))
+        using (var sync = new LoggingSettingsMonitor(folder.Path, logging, dynamicFiles))
+        {
+            sync.Save(options with { Subfolder = "session" });
+            ILogger logger = logging.Factory.CreateLogger("Test");
+            logger.Record("ConnectionOpened");
+            Check(SpinWait.SpinUntil(() => dynamicFiles.Files().Any(), 3000), "Logging enabled without restart.");
+            (options with { Subfolder = "second" }).Save(folder.Path);
+            Check(SpinWait.SpinUntil(() => logging.Options.Subfolder == "second", 3500), "Observe an external update.");
+            logger.Record("ConnectionOpened");
+        }
+
+        Check(dynamicFiles.RecentEvents().Length == 1, "New events use the updated folder.");
         var rolling = new LogFiles(folder.Path, options with { MaxFileSizeMB = 1 });
+        int count = int.TryParse(Environment.GetEnvironmentVariable("SQLSTUDIO_LOG_STRESS"), out int total) ? total : 4000;
+        long dropped;
         using (var logging = new LoggingService(options, "test", rolling.Configure))
         {
             ILogger logger = logging.Factory.CreateLogger("Test");
-            for (int index = 0; index < 4000; index++)
-                logger.Record("ConnectionOpened", Guid.NewGuid());
+            Parallel.For(0, count, _ => logger.Record("ConnectionOpened", Guid.NewGuid()));
+            dropped = logging.Dropped;
         }
         FileInfo[] parts = rolling.Files().ToArray();
-        Check(parts.Length > 1 && parts.Sum(file => File.ReadLines(file.FullName).Count()) == 4000,
-            "Rolling by size keeps every event.");
+        int written = parts.Sum(file => File.ReadLines(file.FullName).Count());
+        Console.WriteLine($"Desktop diagnostics: {written} written, {dropped} dropped.");
+        Check(parts.Length > 1 && written + dropped == count && (count > 10000 || dropped == 0),
+            "Rolling by size accounts for all events.");
         parts[0].LastWriteTimeUtc = DateTime.UtcNow.AddDays(-20);
         rolling.Cleanup();
         Check(rolling.Files().Count() == parts.Length - 1, "Expired files are removed across instances.");

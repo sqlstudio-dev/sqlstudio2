@@ -125,8 +125,20 @@ static void host_message(WebKitUserContentManager *manager, JSCValue *value, gpo
     g_free(notice);
 }
 
+static void webkit_failure(WebKitWebView *view) {
+    g_autofree char *id = g_uuid_string_random();
+    g_autofree char *frame = g_strdup_printf("{\"eventName\":\"WebKitFailed\",\"operationId\":\"%s\"}", id);
+    send_log(view, frame);
+}
+
+static void webkit_terminated(WebKitWebView *view, WebKitWebProcessTerminationReason reason, gpointer data) {
+    (void)reason; (void)data;
+    webkit_failure(view);
+}
+
 static gboolean load_failed(WebKitWebView *web_view, WebKitLoadEvent event, char *uri, GError *error, gpointer user_data) {
-    (void)web_view; (void)event; (void)uri; (void)error; (void)user_data;
+    (void)event; (void)uri; (void)user_data;
+    if (!g_error_matches(error, WEBKIT_NETWORK_ERROR, WEBKIT_NETWORK_ERROR_CANCELLED)) webkit_failure(web_view);
     hide_splash();
     return FALSE; /* WebKit shows its own error page */
 }
@@ -189,6 +201,7 @@ static void activate(GtkApplication *application, gpointer user_data) {
     GdkRGBA surface = { 0x1e / 255.0, 0x1e / 255.0, 0x1e / 255.0, 1.0 };
     webkit_web_view_set_background_color(web_view, &surface);
     g_signal_connect(web_view, "decide-policy", G_CALLBACK(decide_policy), NULL);
+    g_signal_connect(web_view, "web-process-terminated", G_CALLBACK(webkit_terminated), NULL);
     g_signal_connect(web_view, "load-failed", G_CALLBACK(load_failed), NULL);
     WebKitUserContentManager *content = webkit_web_view_get_user_content_manager(web_view);
     g_signal_connect(content, "script-message-received::endlessHost", G_CALLBACK(host_message), web_view);

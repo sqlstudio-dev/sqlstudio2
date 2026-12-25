@@ -31,11 +31,12 @@ type Dispatch = (action: ConnectionsAction) => void;
 const messageOf = (error: unknown, fallback: string) => error instanceof Error ? error.message : fallback;
 
 export async function loadConnections(dispatch: Dispatch): Promise<void> {
+  const started = performance.now();
   dispatch({ type: 'CONNECTIONS_LOAD_REQUEST' });
   try {
     const [connections, plugins] = await Promise.all([sqlApi.listConnections(), sqlApi.listPlugins()]);
     dispatch({ type: 'CONNECTIONS_LOAD_SUCCESS', connections, plugins });
-    record('ApplicationReady');
+    record('ApplicationReady', undefined, Math.round(performance.now() - started));
   } catch (error) {
     dispatch({ type: 'CONNECTIONS_LOAD_FAILURE', message: messageOf(error, 'Could not load connections.') });
   }

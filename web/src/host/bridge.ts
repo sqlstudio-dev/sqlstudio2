@@ -26,7 +26,7 @@
  * One-way notices from the page to the native desktop host (WebView2 on Windows, WKWebView on macOS, WebKitGTK on
  * Linux). In a browser there is no host and nothing is sent. The hosts accept these only from the trusted app page.
  */
-type HostNotice = 'splash-shown' | 'theme-dark' | 'theme-light' | 'diagnostics';
+type HostNotice = 'splash-shown' | 'theme-dark' | 'theme-light';
 
 interface HostWindow {
   sqlStudioLogInstance?: string;

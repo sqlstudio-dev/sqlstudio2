@@ -31,7 +31,7 @@ import { apiBase, diagnosticHeaders, operationId } from '../logging/diagnostics'
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(apiBase + path, {
-    ...init, headers: { 'Content-Type': 'application/json', ...init?.headers },
+    ...init, headers: { ...diagnosticHeaders(operationId()), 'Content-Type': 'application/json', ...init?.headers },
   });
   if (response.status === 204) return undefined as T;
   const body = await response.json().catch(() => null);
@@ -98,7 +98,7 @@ export const sqlApi = {
     const format = file.name.toLowerCase().endsWith('.zip') ? 'zip' : 'sql';
     const query = new URLSearchParams({ schema, confirm, format, attempt });
     const response = await fetch(apiBase + restoreUrl(session) + '?' + query, {
-      method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file,
+      method: 'POST', headers: { ...diagnosticHeaders(operationId()), 'Content-Type': 'application/octet-stream' }, body: file,
     });
     const data = await response.json();
     if (!response.ok || typeof data?.id !== 'string') throw new Error(typeof data?.detail === 'string' ? data.detail : 'Upload failed.');
@@ -113,7 +113,7 @@ export const sqlApi = {
     { method: 'POST', body: JSON.stringify({ action }) }),
   exportData: async (session: string, options: Record<string, unknown>, signal: AbortSignal) => {
     const response = await fetch(apiBase + '/api/sessions/' + encodeURIComponent(session) + '/administration/export', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(options), signal,
+      method: 'POST', headers: { ...diagnosticHeaders(operationId()), 'Content-Type': 'application/json' }, body: JSON.stringify(options), signal,
     });
     if (!response.ok) {
       const body = await response.json().catch(() => null);
@@ -140,7 +140,7 @@ export const sqlApi = {
   }),
   closeSession: (id: string) => request<void>('/api/sessions/' + encodeURIComponent(id), { method: 'DELETE', keepalive: true }),
   execute: (sessionId: string, sql: string, signal?: AbortSignal) => request<SqlExecutionResponse>(
-    '/api/sessions/' + encodeURIComponent(sessionId) + '/execute', { method: 'POST', headers: diagnosticHeaders(operationId()), body: JSON.stringify({ sql }), signal },
+    '/api/sessions/' + encodeURIComponent(sessionId) + '/execute', { method: 'POST', body: JSON.stringify({ sql }), signal },
   ),
   cancel: (sessionId: string) => request<{ cancelled: boolean }>('/api/sessions/' + encodeURIComponent(sessionId) + '/cancel', { method: 'POST' }),
   metadata: <K extends MetadataKind>(sessionId: string, body: MetadataRequestBody & { kind: K }, signal?: AbortSignal) => request<MetadataResponse<K>>(

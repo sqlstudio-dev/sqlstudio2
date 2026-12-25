@@ -250,6 +250,7 @@ export class SqlWorkspaceSession {
     this.#documentNumber += 1;
     const document: SqlDocument = emptyDocument(crypto.randomUUID(), title ?? `Query ${this.#documentNumber}`, sql);
     this.#dispatch({ type: 'DOCUMENT_OPENED', document });
+    record('DocumentOpened');
     return document.id;
   };
   /** Opens a Create Table design bound to this workspace's connection and `schema`; returns its document id. */
@@ -263,6 +264,7 @@ export class SqlWorkspaceSession {
     if (open) { this.activateDocument(open.id); return open.id; }
     const document = tableDesignDocument(crypto.randomUUID(), design);
     this.#dispatch({ type: 'DOCUMENT_OPENED', document });
+    record('DocumentOpened');
     return document.id;
   };
   readonly changeDesign = (documentId: string, action: TableDesignAction): void => this.#dispatch({ type: 'TABLE_DESIGN_CHANGED', documentId, action });
@@ -271,7 +273,10 @@ export class SqlWorkspaceSession {
     const replacement = emptyDocument(crypto.randomUUID(), `Query ${this.#documentNumber + 1}`);
     const before = this.#state;
     this.#dispatch({ type: 'DOCUMENT_CLOSED', documentId, replacement });
-    if (this.#state !== before) this.#selections.delete(documentId);
+    if (this.#state !== before) {
+      record('DocumentClosed');
+      this.#selections.delete(documentId);
+    }
     if (this.#state !== before && this.#state.documents[0]?.id === replacement.id) this.#documentNumber += 1;
   };
 
@@ -281,6 +286,7 @@ export class SqlWorkspaceSession {
    */
   dispose(): void {
     if (this.#disposed) return;
+    record('WorkspaceClosed');
     this.#disposed = true;
     this.#generation += 1;
     this.#password = null;

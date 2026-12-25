@@ -90,15 +90,26 @@ The output uses relative asset URLs so it can be loaded directly from disk by ea
 
 ## Diagnostics
 
-On Windows open **Settings → Diagnostics…** to view recent JSON Lines records, choose a minimum level for the selected category, open the folder, export a ZIP, or delete closed logs. Apply each category change before switching categories. Changes apply immediately to this host and are saved in `%LOCALAPPDATA%\SQLStudio2\logging.json`. Restart other desktop instances to pick up saved changes.
+Open **View → Diagnostics…** below Agents in the desktop app. The React panel uses WebView2 messages on Windows and the trusted local Python helper on macOS and Linux. Browser pages can submit catalogued events but cannot manage local files. The panel reads logs on the desktop machine. A remote API has its own files and configuration.
+
+- **Events** lets you select a local time range with **From** and **Through**. Apply the range to remember it on this device. Both minutes are included. Empty bounds are open, and **All time** resets both. The range filters the viewer and performance statistics without changing what is recorded or exported. Drag the title bar to move Diagnostics, or drag an edge or corner to resize it. Double-click the title bar or use the maximize and restore button to toggle between the full application area and the previous position and size. Clicking the workspace keeps Diagnostics open. Drag a column edge or focus it and use the arrow keys. Double-click an edge to restore its default width. The window position, size and separate column widths for Events and Performance are remembered locally. Search for text or an operation ID and combine level, category and source filters. Select a row for JSON, copying and operation filtering. Auto-refresh runs every three seconds while visible.
+- **Performance** shows count, mean, nearest-rank P95 and maximum duration for the filtered sample. Durations are per event. A request can have several correlated events. Debug logging includes completed requests, and requests lasting at least one second also generate a warning. Health checks and the diagnostic transport are excluded.
+- **Logging** controls the global switch, default and category levels, file provider, optional subfolder under `Logs`, maximum file and directory sizes and retention. Use **Apply** to save changes, including resets. Other Windows instances check for changes every second. The backend reloads on the next local batch.
+- **Export ZIP** includes matching files in the active folder. Windows prompts for a destination. WebKit hosts create a ZIP in the active folder and display its path. Clear removes closed log files after confirmation. Archives and previous subfolders are outside automatic cleanup.
+
+The viewer scans files in order of last modification, reading each backwards. Use **Load more** for additional matching events. This pauses auto-refresh. Windows loads up to 1,000 events per batch and WebKit replies fit the helper's 64 KiB limit. Loaded entries are sorted by timestamp. Search and performance summaries cover the loaded entries. Refresh restarts the scan.
 
 Logs are in the `Logs` subdirectory of `%LOCALAPPDATA%\SQLStudio2` on Windows, `~/Library/Application Support/SQLStudio2` on macOS, or `$XDG_STATE_HOME/SQLStudio2` (default `~/.local/state/SQLStudio2`) on Linux. Browser events go to the API machine. Windows sends web events to the trusted WebView2 host. For session and SQL requests the backend forwards events to that instance over a local named pipe, falling back to its own file. Search all files for the same `operationId` to follow an attempt. Startup and independent backend events have their own file.
+
+File names use local date, time, role and process ID, for example `SQLStudio2-2026-12-22-150208-Desktop-1234.jsonl` or `SQLStudio2-2026-12-22-150208-Backend-5678_001.jsonl`. Timestamps inside the files are UTC. A new line holds one event. Rotated parts use numeric suffixes. The panel and retention also recognize older GUID names.
 
 Example `logging.json` in the parent directory of `Logs`:
 
 ```json
 {
   "enabled": true,
+  "fileEnabled": true,
+  "subfolder": "",
   "minimumLevel": "Information",
   "categories": { "Connections": "Debug", "Sql.Execution": "Warning" },
   "maxFileSizeMB": 20,
@@ -110,6 +121,14 @@ Example `logging.json` in the parent directory of `Logs`:
 The most specific category wins. Files roll daily and by size. Retention runs when opening new files and skips locked files, so the folder budget is approximate. Delivery is best effort with bounded queues. The Windows counter covers queue overflow for that instance. Logs are local diagnostic data and may be incomplete after a crash.
 
 Register new event IDs, sources, levels and static messages in `backend/app/diagnostics.json`, embedded by `SQLStudio.Logging`. Use `logger.Record("WindowShown")` on a Microsoft `ILogger`, `record('ConnectionDialogOpened')` in React, or `Operation(http).record("ConnectionOpening")` in FastAPI. Extend the web event allowlists in TypeScript and Python together. Keep passwords, SQL, query results, profile names and raw exception text out of events. To add a destination, pass another Serilog registration such as `sinks => sinks.Sink(new MySink())` alongside `files.Configure` in the Windows host. Each destination receives its own asynchronous queue.
+
+### Diagnostics validation
+
+The regular backend and host tests cover settings, filters, legacy files, rotation, concurrent writers, exception handling and queue accounting. For optional load testing set `SQLSTUDIO_LOG_STRESS` to `100000` or `1000000` for the test process. Temporary files can use several hundred MB. From `backend`, run `.venv/bin/python -m unittest discover -s tests -p test_diagnostics.py -v` (Windows uses `.venv/Scripts/python`). From the repository root on Windows run `dotnet run --project hosts/windows.tests/HostTests.csproj -c Release`. Remove the variable after testing.
+
+Burst tests submit events without throttling and check that written plus dropped equals submitted. Each queue holds 10,000 events. The backend also drains after every 2,000 events in a separate sustained run and requires zero losses. These queues prioritize application responsiveness and are unsuitable for audit records.
+
+For a native smoke test on each platform, start the local API and host. Apply Debug to a fresh subfolder, connect to a test database and execute a query. Check the correlated events, timings, open-folder action and ZIP. Disable file output and verify writes stop. Restore defaults and check a second instance picks them up. Use a disposable subfolder to test clearing.
 
 ## Run a host
 

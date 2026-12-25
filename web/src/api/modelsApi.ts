@@ -27,11 +27,11 @@ import { ApiError } from './apiError';
 import type { ModelDocument, ModelEngineeringResult, ModelingHomeData, ModelSummary, NewModelRequest, OpenedModel } from '../models/modeling';
 import type { CapabilitiesResponse, PlanResponse, TableDraft } from '../models/tableDesigner';
 
-const apiBase = (import.meta.env.VITE_API_URL ?? 'http://127.0.0.1:8000').replace(/\/$/, '');
+import { apiBase, diagnosticHeaders, operationId } from '../logging/diagnostics';
 
 async function request<T>(path: string, method: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   const response = await fetch(`${apiBase}/api/models${path}`, {
-    method, signal, headers: { 'Content-Type': 'application/json' }, ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    method, signal, headers: { ...diagnosticHeaders(operationId()), 'Content-Type': 'application/json' }, ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
   const data = await response.json().catch(() => null);
   if (!response.ok) throw new ApiError(typeof data?.detail === 'string' ? data.detail : `Model request failed (${response.status})`, response.status);
