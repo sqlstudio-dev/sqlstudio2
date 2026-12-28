@@ -391,7 +391,15 @@ def run(arguments: argparse.Namespace, reporter: Reporter, log_path: Path | None
     except StartupError as error:
         return fail(error.reason, str(error))
 
-    server = uvicorn.Server(uvicorn.Config(application, log_config=None, access_log=False, lifespan="on"))
+    class DesktopServer(uvicorn.Server):
+        async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
+            # Uvicorn waits for active requests before it sends the lifespan shutdown event.
+            cancel_calls = getattr(getattr(application, "state", None), "cancel_agent_calls", None)
+            if cancel_calls is not None:
+                cancel_calls()
+            await super().shutdown(sockets)
+
+    server = DesktopServer(uvicorn.Config(application, log_config=None, access_log=False, lifespan="on"))
     ready = False
 
     def announce() -> None:

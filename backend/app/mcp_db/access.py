@@ -20,7 +20,7 @@
 # along with this program; if not, write to the Free Software Foundation, Inc.,
 # 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
 
-"""Which saved connections an MCP client may use. The file is re-read on every call, so a revoked grant stops working at once."""
+"""Resolve sharing grants from the app's live profiles or the standalone server's file."""
 
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ import re
 import sys
 
 from app.database.connection_store import ConnectionProfile, ConnectionStore
-from app.mcp_db.errors import UNKNOWN_CONNECTION, McpToolError
+from app.mcp_db.errors import UnknownConnectionError
 
 _MCP_ID = re.compile(r"[0-9a-f]{16}")
 
@@ -53,4 +53,18 @@ def find_shared_profile(store: ConnectionStore, connection_id: str) -> Connectio
         matches = [profile for profile in load_shared_profiles(store) if profile.mcpId == connection_id]
         if len(matches) == 1:
             return matches[0]
-    raise McpToolError(UNKNOWN_CONNECTION)
+    raise UnknownConnectionError()
+
+
+def find_live_shared_profile(store: ConnectionStore, connection_id: str) -> ConnectionProfile:
+    """Resolve the page's saved id and check its grant against one snapshot of the live store."""
+    profiles = store.list()
+    matches = [profile for profile in profiles if profile.id == connection_id]
+    if len(matches) != 1:
+        raise UnknownConnectionError()
+    profile = matches[0]
+    if profile.mcpAccess not in ("read", "write") or not _MCP_ID.fullmatch(profile.mcpId):
+        raise UnknownConnectionError()
+    if sum(other.mcpId == profile.mcpId for other in profiles) != 1:
+        raise UnknownConnectionError()
+    return profile

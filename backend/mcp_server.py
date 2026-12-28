@@ -29,6 +29,7 @@ stdout belongs to the MCP protocol; diagnostics go to stderr. Tools: ``list_conn
 import json
 import sys
 from collections import Counter
+from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -36,11 +37,13 @@ from typing import Annotated, Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from mcp.server.mcpserver import MCPServer  # noqa: E402
+from mcp.server.mcpserver.exceptions import ToolError  # noqa: E402
 from mcp.types import CallToolResult, TextContent  # noqa: E402
 
 from app.database.connection_store import ConnectionStore, default_connections_file  # noqa: E402
 from app.mcp_db.access import load_shared_profiles  # noqa: E402
-from app.mcp_db.cancel import run_cancellable  # noqa: E402
+from app.mcp_db.cancel import CancelToken, run_cancellable  # noqa: E402
+from app.mcp_db.errors import McpToolError  # noqa: E402
 from app.mcp_db.limits import DEFAULT_ROWS, MAX_ROWS  # noqa: E402
 from app.mcp_db.service import McpDatabaseService  # noqa: E402
 
@@ -67,6 +70,13 @@ def tool_result(data: dict[str, Any]) -> CallToolResult:
     return CallToolResult(content=[TextContent(type="text", text=text)], structured_content=data)
 
 
+async def database_result(call: Callable[[CancelToken], dict[str, Any]]) -> CallToolResult:
+    try:
+        return tool_result(await run_cancellable(call))
+    except McpToolError as error:
+        raise ToolError(str(error)) from None
+
+
 READ_ONLY_NOTE = ("PostgreSQL: the database enforces read-only access, but a dedicated read-only database role is strongly recommended. "
                   "MySQL and MariaDB: the query is refused unless the connection's database user has read privileges only. "
                   "SQLite and DuckDB: the file is opened read-only and cannot reach other files.")
@@ -88,7 +98,7 @@ def create_server(store: ConnectionStore, service: McpDatabaseService | None = N
                              "default) and primary key.")
     async def inspect_schema(connection_id: str, schema: str | None = None, table: str | None = None) -> Annotated[CallToolResult, dict[str, Any]]:
         """connection_id: the id from list_connections. schema/table: exact names as stored (case-sensitive)."""
-        return tool_result(await run_cancellable(lambda token: database.inspect_schema(connection_id, schema, table, token)))
+        return await database_result(lambda token: database.inspect_schema(connection_id, schema, table, token))
 
     @server.tool(description="Run one read-only SQL statement (SELECT, VALUES or WITH ... SELECT) on a shared connection "
                              "(PostgreSQL, MySQL, MariaDB, SQLite, DuckDB). " + READ_ONLY_NOTE + f" Results are bounded: at most {DEFAULT_ROWS} rows by "
@@ -98,7 +108,7 @@ def create_server(store: ConnectionStore, service: McpDatabaseService | None = N
                              "text, json or binary values. Inspect the schema first.")
     async def run_query(connection_id: str, sql: str, max_rows: int | None = None) -> Annotated[CallToolResult, dict[str, Any]]:
         """connection_id: the id from list_connections. sql: a single statement. max_rows: optional row cap."""
-        return tool_result(await run_cancellable(lambda token: database.run_query(connection_id, sql, max_rows, token)))
+        return await database_result(lambda token: database.run_query(connection_id, sql, max_rows, token))
 
     return server
 

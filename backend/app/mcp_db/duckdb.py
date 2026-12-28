@@ -263,6 +263,8 @@ class DuckDbEngine(McpEngine):
         if duckdb is None or not isinstance(error, duckdb.Error):
             return McpToolError("The database request failed.")
         message = str(error)
+        if isinstance(error, duckdb.ConnectionException) and "different configuration" in message.lower():
+            return McpToolError("The DuckDB file is open in the app. Disconnect it there or use a copy of the file.")
         if isinstance(error, duckdb.InterruptException):
             return timeout(limits.statement_timeout_seconds)
         if isinstance(error, duckdb.IOException):

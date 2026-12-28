@@ -24,7 +24,7 @@
 
 from __future__ import annotations
 
-import sys
+import logging
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -35,7 +35,7 @@ from app.database.mcp_secrets import resolve_password
 from app.mcp_db.access import find_shared_profile
 from app.mcp_db.cancel import CancelToken
 from app.mcp_db.engine import McpEngine, UnsupportedEngineError
-from app.mcp_db.errors import McpToolError
+from app.mcp_db.errors import McpToolError, UnknownConnectionError
 from app.mcp_db.limits import MAX_CONCURRENT_CALLS, MAX_SQL_CHARS, QueryLimits
 from app.mcp_db.duckdb import DuckDbEngine
 from app.mcp_db.mysql import MariaDbEngine, MySqlEngine
@@ -45,19 +45,24 @@ from app.mcp_db.sqlite import SqliteEngine
 from app.plugins.base import ConnectorPlugin
 from app.plugins.loader import PluginRegistry, load_plugins
 
+logger = logging.getLogger(__name__)
 SLOT_POLL_SECONDS = 0.1
 
 
-def default_engines() -> dict[str, McpEngine]:
+def default_engines(*, log_privileges: bool = True) -> dict[str, McpEngine]:
     """Engines by connector plugin id. Add another engine here when it exists."""
-    return {engine.engine_id: engine for engine in (PostgresEngine(), MySqlEngine(), MariaDbEngine(), SqliteEngine(), DuckDbEngine())}
+    engines = (PostgresEngine(), MySqlEngine(log_privileges=log_privileges), MariaDbEngine(log_privileges=log_privileges),
+               SqliteEngine(), DuckDbEngine())
+    return {engine.engine_id: engine for engine in engines}
 
 
 class McpDatabaseService:
     def __init__(self, store: ConnectionStore, *, limits: QueryLimits | None = None, engines: Mapping[str, McpEngine] | None = None,
                  plugins: PluginRegistry | None = None, password_source: Callable[[str], str] = resolve_password,
-                 max_concurrent_calls: int = MAX_CONCURRENT_CALLS) -> None:
+                 max_concurrent_calls: int = MAX_CONCURRENT_CALLS,
+                 profile_lookup: Callable[[ConnectionStore, str], ConnectionProfile] = find_shared_profile) -> None:
         self._store = store
+        self._profile_lookup = profile_lookup
         self.limits = limits or QueryLimits()
         self._engines = dict(engines if engines is not None else default_engines())
         self._plugins = plugins
@@ -99,14 +104,16 @@ class McpDatabaseService:
     def _execute(self, tool: str, connection_id: str, token: CancelToken | None, operation: Callable[[McpEngine, ConnectorPlugin, Any], dict[str, Any]],
                  validate: Callable[[], None]) -> dict[str, Any]:
         # The grant is checked before anything else, so every refusal of an unusable id looks the same.
-        find_shared_profile(self._store, connection_id)
+        grant_id = self._profile_lookup(self._store, connection_id).mcpId
         validate()
         token = token or CancelToken()
         self._acquire_slot(token)
         try:
             token.raise_if_cancelled()
             # Sharing, connection settings and credentials can all change while a call is queued.
-            profile = find_shared_profile(self._store, connection_id)
+            profile = self._profile_lookup(self._store, connection_id)
+            if profile.mcpId != grant_id:
+                raise UnknownConnectionError()
             engine, plugin = self._engine_for(profile)
             password = self._password_source(profile.mcpId)
             token.raise_if_cancelled()
@@ -142,7 +149,7 @@ class McpDatabaseService:
             raise
         except Exception as error:
             # Class name only: driver messages quote the host, the user and the database.
-            print(f"sqlstudio2-mcp: {tool} failed ({engine.log_label(error)}).", file=sys.stderr)
+            logger.warning("sqlstudio2-mcp: %s failed (%s).", tool, engine.log_label(error))
             raise engine.translate_error(error, token.reason, self.limits) from None
         finally:
             watchdog.cancel()

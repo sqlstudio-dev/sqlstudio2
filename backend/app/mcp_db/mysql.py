@@ -31,9 +31,9 @@ time limit, one statement per call (the multi-statement client flag is verified 
 
 from __future__ import annotations
 
+import logging
 import math
 import re
-import sys
 from collections.abc import Iterable
 from typing import Any
 
@@ -52,6 +52,7 @@ except ImportError:  # pragma: no cover - the driver is optional; the service re
     pymysql = None  # type: ignore[assignment]
     CLIENT = None  # type: ignore[assignment]
 
+logger = logging.getLogger(__name__)
 SYSTEM_SCHEMAS = ("mysql", "sys", "information_schema", "performance_schema")
 TABLE_KINDS = {"BASE TABLE": "table", "SYSTEM VERSIONED": "table", "VIEW": "view", "SYSTEM VIEW": "view", "SEQUENCE": "sequence"}
 #: Seconds added to the call's watchdog for socket reads and writes: a dead server cannot hold a worker thread forever.
@@ -137,7 +138,9 @@ class MySqlEngine(McpEngine):
     plugin_file = "mysql_connector.py"
     keywords = ("SELECT", "WITH", "VALUES", "TABLE", "SHOW", "DESCRIBE", "DESC", "EXPLAIN")
 
-    def __init__(self, *, require_read_only_account: bool = True, require_read_statement: bool = True) -> None:
+    def __init__(self, *, require_read_only_account: bool = True, require_read_statement: bool = True,
+                 log_privileges: bool = True) -> None:
+        self._log_privileges = log_privileges
         #: Only tests switch these off, to show what the transaction layer alone does and does not stop.
         self._require_read_only_account = require_read_only_account
         self._require_read_statement = require_read_statement
@@ -233,11 +236,12 @@ class MySqlEngine(McpEngine):
         try:
             lines = [parse_grant(text) for text in self.grant_lines(connection)]
         except Exception as error:  # noqa: BLE001 - any failure to read the grants means: refuse
-            print(f"sqlstudio2-mcp: cannot verify the account's privileges ({type(error).__name__}).", file=sys.stderr)
+            logger.warning("sqlstudio2-mcp: cannot verify the account's privileges (%s).", type(error).__name__)
             raise McpToolError(UNVERIFIED_ACCOUNT_MESSAGE) from None
         unsafe = unsafe_privileges(line for line in lines if line is not None)
         if unsafe:
-            print(f"sqlstudio2-mcp: run_query refused, the account holds: {', '.join(unsafe)[:300]}.", file=sys.stderr)
+            if self._log_privileges:
+                logger.warning("sqlstudio2-mcp: run_query refused, the account holds: %s.", ", ".join(unsafe)[:300])
             raise McpToolError(READ_ONLY_ACCOUNT_MESSAGE)
 
     @staticmethod

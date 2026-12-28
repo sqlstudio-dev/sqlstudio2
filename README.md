@@ -284,6 +284,8 @@ The MySQL CLI equivalent is `mysql --ssl-mode=VERIFY_IDENTITY --ssl-ca=company-c
 
 ### MCP server (AI agents)
 
+For the built-in assistant, the page can send `POST /api/agent/connections/{connection_id}/schema` with optional `schema` and `table`, or `POST /api/agent/connections/{connection_id}/query` with `sql` and optional `max_rows`. Both use the saved connection ID and the page's desktop credential, require sharing, and apply the same read-only limits as the tools below. If DuckDB already has the file open in the app, disconnect it there or use a copy.
+
 `backend/mcp_server.py` is a separate local stdio MCP server. An MCP client (Claude Code, Claude Desktop, Cursor, …) launches it, so it works with the desktop app closed. It never listens on a network port. stdout carries only MCP messages; diagnostics go to stderr, never with passwords, hosts or users. It offers three tools:
 
 | Tool | What it does |

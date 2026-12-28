@@ -22,14 +22,19 @@
 
 """Errors that reach an MCP client."""
 
-from mcp.server.mcpserver.exceptions import ToolError
-
 UNKNOWN_CONNECTION = "Unknown or unshared connection."
 
 
-class McpToolError(ToolError):
+class McpToolError(Exception):
     """A failure whose message is safe to show to an agent.
 
     The text is fixed or built from the agent's own input and the database's SQL diagnostics. It never contains a host,
     port, user, database name, password or connection string.
     """
+
+
+class UnknownConnectionError(McpToolError):
+    """A missing, ambiguous or revoked grant."""
+
+    def __init__(self) -> None:
+        super().__init__(UNKNOWN_CONNECTION)
