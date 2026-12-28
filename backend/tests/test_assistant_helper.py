@@ -84,7 +84,8 @@ class AssistantContractTests(unittest.TestCase):
     def test_each_target_reads_its_context_and_proposes_its_own_change(self) -> None:
         self.enter_patch.stop()
         service = Service(test_provider=True)
-        for kind, read, proposal in (("console", "read_console_context", "propose_console_input"),
+        for kind, read, proposal in (("sql", "read_sql_context", "propose_sql_edit"),
+                                     ("console", "read_console_context", "propose_console_input"),
                                      ("model", "read_model", "propose_model_changes")):
             target = {"kind": kind, "workspace": "w", "document": "d"}
             session = service.handle({"id": "o", "op": "open", "args": {"provider": "fixture", "target": target}})

@@ -1,9 +1,11 @@
-import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
 import type { AgentStatus } from '../../assistant/agentTabs';
 import { assistantClient, type BoundSession } from '../../assistant/client';
 import { providerLabels, type ModelChoice, type Provider } from '../../assistant/contract';
 import type { AgentTarget } from '../../assistant/targets';
+import { isDatabaseTool } from '../../assistant/tools';
 import { useAgentTarget } from '../../assistant/useAgentTarget';
+import { useDatabaseTools, type DatabaseRecord } from '../../assistant/useDatabaseTools';
 import { ProposalReview } from '../ProposalReview';
 import { Composer, type ComposerProps } from './Composer';
 import { MESSAGE_CHARS, type SharedComposer } from './composerShared';
@@ -30,7 +32,10 @@ const messagesFor = (name: string): Record<string, string> => ({
 
 type Phase = 'idle' | 'starting' | 'running' | 'stopping';
 /** One exchange as shown: what the user asked, the agent's streamed reply, and how the turn ended. */
-interface Turn { id: number; prompt: string; answer: string; status: 'running' | 'completed' | 'cancelled' | 'failed'; error?: string }
+interface Turn {
+  id: number; prompt: string; answer: string; status: 'running' | 'completed' | 'cancelled' | 'failed'; error?: string;
+  reads: DatabaseRecord[];
+}
 /** The transcript keeps the latest turns and the end of a long reply. */
 const MAX_TURNS = 50;
 const MAX_ANSWER = 65536;
@@ -64,6 +69,13 @@ export function ChatConversation({ provider, target, first, choice, autoApprove,
   const [phase, setPhase] = useState<Phase>('idle');
   const [message, setMessage] = useState('');
   const { view, error, activity, closed, handle, decide, dismiss } = useAgentTarget(target);
+  const record = useCallback((read: DatabaseRecord) => {
+    setTurns(previous => {
+      const last = previous.at(-1);
+      return last ? [...previous.slice(0, -1), { ...last, reads: [...last.reads, read] }] : previous;
+    });
+  }, []);
+  const { view: database, start: startRead, cancel: cancelRead } = useDatabaseTools(target, record);
   const list = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
   useEffect(() => {
@@ -77,10 +89,11 @@ export function ChatConversation({ provider, target, first, choice, autoApprove,
   // Follow the reply as it streams, unless the user scrolled up to read.
   useLayoutEffect(() => {
     if (list.current && follow.current) list.current.scrollTop = list.current.scrollHeight;
-  }, [turns, view, activity, message]);
+  }, [turns, view, activity, message, database]);
 
   const last = turns.at(-1);
-  const status: AgentStatus = closed ? 'closed' : view?.state === 'ready' || view?.state === 'checking' ? 'review'
+  const status: AgentStatus = closed ? 'closed' : database ? database.decide ? 'permission' : 'reading'
+    : view?.state === 'ready' || view?.state === 'checking' ? 'review'
     : phase === 'starting' ? 'starting' : phase !== 'idle' ? 'running' : last?.status === 'failed' ? 'failed' : last?.status === 'cancelled' ? 'stopped' : 'idle';
   useEffect(() => { onStatus(status); }, [onStatus, status]);
 
@@ -103,7 +116,7 @@ export function ChatConversation({ provider, target, first, choice, autoApprove,
   const send = async (text: string) => {
     setPhase('starting'); setMessage(''); dismiss();
     follow.current = true;
-    setTurns(previous => [...previous, { id: (previous.at(-1)?.id ?? 0) + 1, prompt: text, answer: '', status: 'running' as const }].slice(-MAX_TURNS));
+    setTurns(previous => [...previous, { id: (previous.at(-1)?.id ?? 0) + 1, prompt: text, answer: '', reads: [], status: 'running' as const }].slice(-MAX_TURNS));
     try {
       const current = session.current ?? await assistantClient.open(provider, target.binding, choice);
       if (!mounted.current) { await current.close(); return; }
@@ -126,6 +139,12 @@ export function ChatConversation({ provider, target, first, choice, autoApprove,
         const events = await current.poll();
         for (const e of events) {
           if (controller.signal.aborted) return;
+          if (e.type === 'tool.request' && isDatabaseTool(e.tool)) {
+            startRead(current, e, controller.signal, fail);
+            continue;
+          }
+          if (e.type === 'tool.expired') cancelRead(e.call);
+          if (e.type === 'turn.completed' || e.type === 'session.closed') cancelRead();
           if (e.type === 'text.delta') setTurns(previous => previous.length ? [...previous.slice(0, -1),
             { ...previous.at(-1)!, answer: (previous.at(-1)!.answer + e.text).slice(-MAX_ANSWER) }] : previous);
           await handle(current, e, controller.signal);
@@ -140,10 +159,11 @@ export function ChatConversation({ provider, target, first, choice, autoApprove,
     };
     void poll();
     return () => { controller.abort(); clearTimeout(timer); };
-  }, [phase, handle, name]);
+  }, [phase, handle, name, startRead, cancelRead]);
   const stop = async () => {
     const current = session.current;
     if (!current || phase !== 'running') return;
+    cancelRead();
     setPhase('stopping');
     try {
       for (const e of await current.cancel()) await handle(current, e, new AbortController().signal);
@@ -176,13 +196,28 @@ export function ChatConversation({ provider, target, first, choice, autoApprove,
       onScroll={event => { const element = event.currentTarget; follow.current = element.scrollHeight - element.scrollTop - element.clientHeight < 24; }}>
       {turns.map((turn, index) => <div key={turn.id} className="agent-turn" data-turn={turn.status}>
         <p className="agent-user">{turn.prompt}</p>
+        {turn.reads.map(read => <div key={read.call} className="agent-database">
+          <pre>{read.statement}</pre>
+          <p className={read.failed ? 'agent-error' : 'agent-note'}>{read.tool} · {read.outcome}</p>
+        </div>)}
         {turn.answer && <div className="agent-answer" aria-label={index === turns.length - 1 ? `${name} reply` : undefined}>{turn.answer}
           {turn.status === 'running' && <span aria-hidden="true" className="agent-caret">▍</span>}</div>}
-        {turn.status === 'running' && !turn.answer && !activity && <p className="agent-note" role="status">Thinking…</p>}
+        {turn.status === 'running' && !turn.answer && !activity && !database && <p className="agent-note" role="status">Thinking…</p>}
         {turn.status === 'cancelled' && <p className="agent-note">Stopped.</p>}
         {turn.status === 'failed' && <p className="agent-error" role="alert">{turn.error ?? 'The answer failed.'}</p>}
       </div>)}
       {activity && <p role="status" className="agent-activity">… {activity}</p>}
+      {database && <section className="agent-proposal" aria-label="Database access">
+        <h3>{database.tool} · {database.name}</h3>
+        <pre dir="ltr">{database.statement}</pre>
+        {database.decide ? <>
+          <p>Allow read-only queries and schema reads on this connection for this conversation? Results are sent to the model provider ({provider === 'codex' ? 'OpenAI' : 'Anthropic'}).</p>
+          <div className="agent-actions">
+            <button type="button" className="secondary-button" onClick={() => database.decide?.(false)}>Don't allow</button>
+            <button type="button" className="run-button" onClick={() => database.decide?.(true)}>Allow</button>
+          </div>
+        </> : <p role="status">Reading database…</p>}
+      </section>}
       {view && <ProposalReview view={view} onDecide={decide} onDismiss={dismiss} />}
       {error && <p role="alert" className="agent-error">{error}</p>}
       {message && <p role="status" className="agent-note">{message}</p>}

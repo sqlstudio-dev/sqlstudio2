@@ -60,7 +60,7 @@ function cachedSchema(session: SqlWorkspaceSession): JsonObject {
 /**
  * The agent target of one SQL Editor query document. Reads share the selected SQL (or the statement at the caret), the
  * dialect, the default schema and cached schema metadata. Proposals replace exactly the SQL last shared, at the revision
- * it was shared at, as one undoable editor change; or open a new query document. Nothing runs.
+ * it was shared at, as one undoable editor change, or open a new query document. Applying a proposal never runs SQL.
  */
 export function sqlEditorTarget(session: SqlWorkspaceSession, documentId: string, facts: WorkspaceFacts): AgentTarget | null {
   const document = session.getState().documents.find(item => item.id === documentId);
@@ -76,7 +76,8 @@ export function sqlEditorTarget(session: SqlWorkspaceSession, documentId: string
 
   return {
     binding, title: `${document.title} · ${facts.label}`,
-    shares: 'The selected SQL (or the statement at the caret), the dialect, the default schema and schema names the editor has already loaded.',
+    connection: () => session.getState().connection,
+    shares: 'Shares selected or current SQL, dialect, default schema and cached names. Database reads need your permission.',
     async read(tool) {
       if (tool !== 'read_sql_context') throw new ReadError('unknown_tool', 'This target offers read_sql_context.');
       const doc = current();
@@ -144,7 +145,7 @@ function executionSummary(execution: SqlExecution | undefined, sample: boolean):
 
 /**
  * The agent target of an Endless Console. Reads share the input buffer and a summary of the last execution: its SQL,
- * status, error and result shape. Rows are shared only as a small sample the user turned on. A proposal replaces the
+ * status, error and result shape. This summary can include a small opt-in row sample. A proposal replaces the
  * input buffer; the user runs it with the console's own controls.
  */
 export function consoleTarget(session: SqlWorkspaceSession, facts: WorkspaceFacts): AgentTarget | null {
@@ -160,7 +161,8 @@ export function consoleTarget(session: SqlWorkspaceSession, facts: WorkspaceFact
   };
   return {
     binding, title: facts.label,
-    shares: 'The input buffer, the dialect and a summary of the last execution or error. Result rows are not shared unless you include a sample.',
+    connection: () => session.getState().connection,
+    shares: 'Shares input, dialect and the last execution summary, with an optional row sample. Database reads need your permission.',
     sample: { get: () => shareSample, set: share => { shareSample = share; } },
     async read(tool) {
       if (tool !== 'read_console_context') throw new ReadError('unknown_tool', 'This target offers read_console_context.');

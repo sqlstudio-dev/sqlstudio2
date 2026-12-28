@@ -5,6 +5,7 @@ import hmac
 import json
 import secrets
 import threading
+import time
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from socket import socket
@@ -13,12 +14,15 @@ from uuid import uuid4
 
 from assistant_tools import ToolError, check_call, tools_for
 
+CALL_SECONDS = 120
+
 
 @dataclass
 class ToolCall:
     name: str
     arguments: dict[str, Any]
     id: str = field(default_factory=lambda: uuid4().hex)
+    expires_at: int = field(default_factory=lambda: int((time.time() + CALL_SECONDS) * 1000))
     done: threading.Event = field(default_factory=threading.Event)
     text: str = "The editor session closed or the request expired."
     success: bool = False
@@ -131,7 +135,7 @@ class EditorTools:
                 if self.closed or self.pending:
                     return {**envelope, "error": {"code": -32000, "message": "Editor unavailable"}}
                 self.pending = call
-            call.done.wait(120)
+            call.done.wait(CALL_SECONDS)
             with self.lock:
                 if self.pending is call:
                     self.pending = None

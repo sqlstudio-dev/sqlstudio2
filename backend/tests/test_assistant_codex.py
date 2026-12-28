@@ -70,6 +70,18 @@ class CodexAdapterTests(unittest.TestCase):
         self.assertIsNotNone(process.child.poll())
         self.assertFalse(Path(process.directory.name).exists())
 
+    def test_query_result_cannot_advance_the_shared_revision(self) -> None:
+        self.scenario = "database"
+        session = self.send("open", target=self.target, provider="codex")["events"][0]["session"]
+        args = {"session": session, "target": self.target}
+        turn = self.send("start", **args, prompt="Review", revision=3)["events"][0]["turn"]
+        for name, revision in (("read_sql_context", 4), ("run_query", 5)):
+            request = self.next_event(args)
+            self.assertEqual(request["tool"], name)
+            self.send("toolResult", **args, turn=turn, call=request["call"], revision=revision, result={})
+        proposal = self.next_event(args)
+        self.assertEqual((proposal["tool"], proposal["revision"]), ("propose_sql_edit", 4))
+
     def test_lists_the_account_models_across_pages_and_validates_a_choice(self) -> None:
         models = self.send("models", provider="codex")["models"]
         self.assertEqual(models, [

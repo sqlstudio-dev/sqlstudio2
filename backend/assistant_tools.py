@@ -13,6 +13,7 @@ Message = dict[str, Any]
 CATALOG: Message = json.loads((Path(__file__).resolve().parent / "assistant_tools.json").read_text(encoding="utf-8"))
 LIMITS: Mapping[str, int] = CATALOG["limits"]
 KINDS = ("sql", "console", "model")
+DATABASE_TOOLS = frozenset({"run_query", "inspect_schema"})
 MAX_DEPTH = 12
 
 
@@ -110,7 +111,7 @@ def problem(schema: Mapping[str, Any], value: object, path: str = "input", depth
     if kind in ("integer", "number"):
         if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
             return f"{path}: expected {kind}"
-        if kind == "integer" and (not isinstance(value, int) or abs(value) > 2**53 - 1):
+        if kind == "integer" and (not float(value).is_integer() or abs(value) > 2**53 - 1):
             return f"{path}: expected integer"
         if "minimum" in schema and value < schema["minimum"]:
             return f"{path}: at least {schema['minimum']}"
@@ -132,6 +133,8 @@ def check_call(target: str, name: object, arguments: object) -> Tool:
         raise ToolError(f"invalid_input: {found}")
     if tool.kind == "proposal" and encoded_size(arguments) > LIMITS["changeBytes"]:
         raise ToolError("invalid_input: the proposal is too large; propose fewer or smaller changes")
+    if tool.name in DATABASE_TOOLS and encoded_size(arguments) > LIMITS["resultBytes"]:
+        raise ToolError("invalid_input: the database request is too large")
     return tool
 
 

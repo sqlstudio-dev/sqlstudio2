@@ -21,7 +21,7 @@ from assistant_codex import CodexError, CodexProcess
 from assistant_claude import (FAILURES as CLAUDE_FAILURES, SERVER as CLAUDE_SERVER, ClaudeChat, ClaudeError,
                               availability as claude_availability, models as claude_models, sign_in as claude_sign_in)
 from assistant_models import ModelError, clean_models, model_choice
-from assistant_tools import CATALOG, LIMITS, TOOLS, ToolError, check_call, encoded_size, tools_for
+from assistant_tools import CATALOG, DATABASE_TOOLS, LIMITS, TOOLS, ToolError, check_call, encoded_size, tools_for
 
 
 MAX_BYTES = 65536
@@ -74,6 +74,7 @@ class Session:
     sequence: int = 0
     turn: str | None = None
     call: str | None = None
+    database_call: bool = False
     proposal: str | None = None
     base: int = 0
     process: CodexProcess | None = None
@@ -93,6 +94,7 @@ class Session:
     def finish(self, status: str) -> Message:
         event = self.event("turn.completed", turn=self.turn, status=status)
         self.turn = self.call = self.proposal = None
+        self.database_call = False
         self.rpc_id = None
         self.wrote = self.interrupted = False
         self.failure = None
@@ -154,10 +156,17 @@ class Session:
             events.extend(self.claude_message(chat, message))
         # An editor tool call waits on the MCP endpoint, which validated it against the catalog, until it is answered.
         pending = chat.tools.current()
+        if self.database_call and self.call and (not pending or pending.id != self.call):
+            events.append(self.event("tool.expired", turn=self.turn, call=self.call))
+            self.call = None
+            self.database_call = False
         if pending and pending.id != self.asked:
             if self.turn:
                 self.asked = pending.id
-                events.append(self.request(pending.name, pending.arguments, pending.id))
+                request = self.request(pending.name, pending.arguments, pending.id)
+                if self.database_call:
+                    request["expiresAt"] = pending.expires_at
+                events.append(request)
             else:
                 chat.tools.answer(pending.id, "No answer is running.", False)
         return events
@@ -203,6 +212,7 @@ class Session:
         """The editor event for a validated tool call: a context read to answer, or a proposal to review."""
         if TOOLS[tool].kind == "read":
             self.call = ident or uuid4().hex
+            self.database_call = tool in DATABASE_TOOLS
             return self.event("tool.request", turn=self.turn, call=self.call, tool=tool, revision=self.base, input=arguments)
         self.proposal = ident or uuid4().hex
         return self.event("proposal", turn=self.turn, proposal=self.proposal, tool=tool, revision=self.base, change=arguments)
@@ -387,7 +397,7 @@ class Service:
                 return [session.event("turn.started", turn=session.turn)]
             # The test provider reads its target's context, then proposes the catalog example for that target.
             session.turn = uuid4().hex
-            read = next(tool for tool in tools_for(session.target.kind) if tool.kind == "read")
+            read = next(tool for tool in tools_for(session.target.kind) if tool.kind == "read" and tool.name not in DATABASE_TOOLS)
             return [session.event("turn.started", turn=session.turn), session.request(read.name, {})]
         if identifier(args["turn"]) != session.turn:
             raise ProtocolError("unknown_turn")
@@ -399,14 +409,17 @@ class Service:
             result = args["result"]
             if not isinstance(result, dict) or encoded_size(result) > LIMITS["resultBytes"]:
                 raise ProtocolError("bad_result")
-            # Later proposals are checked against the revision this context was read at.
-            session.base = revision(args["revision"])
+            # Only a context read observes the document. Database results cannot make a stale proposal current.
+            current = revision(args["revision"])
+            if not session.database_call:
+                session.base = current
+            session.database_call = False
             session.call = None
             text, success = json.dumps(result, separators=(",", ":")), "error" not in result
             if session.claude:
                 # A call that expired was already refused to Claude, which carries on with its turn.
                 answered = session.claude.tools.answer(args["call"], text, success)
-                return [session.event("tool.answered", turn=session.turn, call=args["call"])] if answered else []
+                return [session.event("tool.answered" if answered else "tool.expired", turn=session.turn, call=args["call"])]
             if session.process:
                 session.respond(text, success)
                 return [session.event("tool.answered", turn=session.turn, call=args["call"])]

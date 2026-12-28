@@ -325,7 +325,7 @@ button.editor-tab { padding-right:14px; }
 .agent-tab-label { white-space:nowrap; }
 .agent-dot { flex:0 0 auto; width:6px; height:6px; border-radius:50%; background:var(--st-muted); }
 .agent-dot[data-busy] { background:var(--st-accent-text); animation:agent-pulse 1.2s ease-in-out infinite; }
-.agent-dot[data-status="review"] { background:var(--st-warning); }
+.agent-dot:is([data-status="review"],[data-status="permission"]) { background:var(--st-warning); }
 .agent-dot[data-status="failed"], .agent-dot[data-status="closed"] { background:var(--st-error); }
 @keyframes agent-pulse { 50% { opacity:.3; } }
 .agent-tab-close { display:flex; align-items:center; justify-content:center; width:20px; height:20px; margin-right:4px; padding:0; border:0; border-radius:4px; color:var(--st-muted); background:none; opacity:0; cursor:pointer; }
@@ -342,7 +342,7 @@ button.editor-tab { padding-right:14px; }
 .agent-heading { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
 .agent-name { font-weight:600; }
 .agent-state { color:var(--st-muted); font-size:11px; }
-.agent-state[data-status="review"] { color:var(--st-warning); }
+.agent-state:is([data-status="review"],[data-status="permission"]) { color:var(--st-warning); }
 .agent-state[data-status="failed"], .agent-state[data-status="closed"] { color:var(--st-error); }
 .agent-new { margin-left:auto; }
 .agent-target { margin:0; overflow:hidden; color:var(--st-muted); font-size:11px; text-overflow:ellipsis; white-space:nowrap; }
@@ -361,6 +361,8 @@ button.editor-tab { padding-right:14px; }
 .agent-transcript { display:flex; flex:1; min-height:0; flex-direction:column; gap:12px; padding:12px; overflow-y:auto; }
 .agent-intro p { margin:0; color:var(--st-muted); line-height:1.5; }
 .agent-turn { display:flex; flex-direction:column; gap:6px; }
+.agent-database { padding:6px 8px; border-left:2px solid var(--st-border); background:var(--st-surface); overflow-wrap:anywhere; }
+.agent-database pre { margin:0 0 4px; max-height:6rem; font-size:12px; }
 .agent-user { align-self:flex-end; max-width:85%; margin:0 0 0 24px; padding:6px 10px; border-radius:8px; white-space:pre-wrap; overflow-wrap:anywhere;
   background:color-mix(in srgb, var(--st-accent) 22%, transparent); }
 .agent-answer { margin-right:8px; line-height:1.55; white-space:pre-wrap; overflow-wrap:anywhere; }

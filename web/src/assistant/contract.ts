@@ -1,4 +1,4 @@
-import { isReadTool, parseChange, type JsonObject, type ProposalChange, type ReadTool } from './tools';
+import { isDatabaseTool, isReadTool, parseChange, type DatabaseTool, type JsonObject, type ProposalChange, type ReadTool } from './tools';
 
 export type Provider = 'codex' | 'claude' | 'fixture';
 export interface Target { kind: 'sql' | 'console' | 'model'; workspace: string; document: string }
@@ -41,7 +41,7 @@ export interface Commands {
   cancel: SessionArgs & { turn: string };
   close: SessionArgs;
   poll: SessionArgs;
-  /** `revision` is the target revision the result was read at; later proposals are checked against it. */
+  /** Only document reads update the revision later proposals are checked against. */
   toolResult: SessionArgs & { turn: string; call: string; revision: number; result: JsonObject };
   resolve: SessionArgs & { turn: string; proposal: string; decision: Decision; revision: number; detail: string };
 }
@@ -50,7 +50,8 @@ type EventBody =
   | { type: 'turn.started'; turn: string }
   | { type: 'text.delta'; turn: string; text: string }
   | { type: 'tool.answered'; turn: string; call: string }
-  | { type: 'tool.request'; turn: string; call: string; tool: ReadTool; revision: number; input: JsonObject }
+  | { type: 'tool.expired'; turn: string; call: string }
+  | { type: 'tool.request'; turn: string; call: string; tool: ReadTool | DatabaseTool; revision: number; input: JsonObject; expiresAt?: number }
   | { type: 'proposal'; turn: string; proposal: string; revision: number; change: ProposalChange }
   | { type: 'proposal.resolved'; turn: string; proposal: string; outcome: Decision }
   | { type: 'turn.completed'; turn: string; status: 'completed' | 'cancelled' | 'failed'; reason?: FailureReason }
@@ -74,8 +75,9 @@ function event(v: unknown): v is AgentEvent {
   switch (v.type) {
     case 'turn.started': return true;
     case 'text.delta': return typeof v.text === 'string' && v.text.length <= 4096;
-    case 'tool.answered': return id(v.call);
-    case 'tool.request': return id(v.call) && isReadTool(v.tool) && count(v.revision) && record(v.input);
+    case 'tool.expired': case 'tool.answered': return id(v.call);
+    case 'tool.request': return id(v.call) && isReadTool(v.tool) && count(v.revision) && record(v.input)
+      && (v.expiresAt === undefined || count(v.expiresAt));
     case 'proposal': return id(v.proposal) && count(v.revision) && parseChange(v.tool, v.change) !== null;
     case 'proposal.resolved': return id(v.proposal) && decisions.includes(v.outcome);
     case 'turn.completed': return v.status === 'completed' || v.status === 'cancelled' ||
@@ -118,6 +120,7 @@ export class SessionStream {
   private closed = false;
   turn: string | null = null;
   call: string | null = null;
+  private databaseCall = false;
   proposal: string | null = null;
 
   constructor(readonly session: string) {}
@@ -144,13 +147,14 @@ export class SessionStream {
     if (e.turn !== this.turn) return false;
     switch (e.type) {
       case 'text.delta': return true;
-      case 'tool.answered':
+      case 'tool.expired': case 'tool.answered':
         if (e.call !== this.call) return false;
         this.call = null;
         return true;
       case 'tool.request':
         if (this.call || this.proposal) return false;
         this.call = e.call;
+        this.databaseCall = isDatabaseTool(e.tool);
         return true;
       case 'proposal':
         if (this.proposal) return false;
@@ -162,7 +166,7 @@ export class SessionStream {
         this.proposal = null;
         return true;
       case 'turn.completed':
-        if (e.status === 'completed' && (this.proposal || this.call)) return false;
+        if (e.status === 'completed' && (this.proposal || (this.call && !this.databaseCall))) return false;
         this.turn = this.call = this.proposal = null;
         return true;
     }

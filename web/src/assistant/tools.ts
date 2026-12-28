@@ -15,6 +15,8 @@ interface ToolDefinition { name: string; targets: readonly string[]; kind: strin
 
 export type TargetKind = 'sql' | 'console' | 'model';
 export type ReadTool = 'read_sql_context' | 'read_console_context' | 'read_model' | 'read_model_types';
+export type DatabaseTool = 'inspect_schema' | 'run_query';
+export const isDatabaseTool = (tool: unknown): tool is DatabaseTool => tool === 'inspect_schema' || tool === 'run_query';
 export type ProposalTool = 'propose_sql_edit' | 'propose_new_query' | 'propose_console_input' | 'propose_model_changes';
 
 export interface ColumnSpec {
@@ -67,7 +69,7 @@ export function problem(schema: JsonSchema, value: unknown, path = 'input', dept
       if (missing) return `${path}.${missing}: required`;
       const extra = schema.additionalProperties ?? true;
       for (const [name, item] of entries) {
-        if (name.length > 128) return `${path}: invalid property name`;
+        if ([...name].length > 128) return `${path}: invalid property name`;
         // Own properties only: inherited names such as constructor must not count as declared.
         const own = schema.properties && Object.hasOwn(schema.properties, name) ? schema.properties[name] : undefined;
         const sub = own ?? extra;
@@ -88,12 +90,14 @@ export function problem(schema: JsonSchema, value: unknown, path = 'input', dept
       }
       return null;
     }
-    case 'string':
+    case 'string': {
       if (typeof value !== 'string') return `${path}: expected string`;
-      if (value.length < (schema.minLength ?? 0)) return schema.minLength === 1 ? `${path}: must not be empty` : `${path}: too short`;
-      if (schema.maxLength !== undefined && value.length > schema.maxLength) return `${path}: at most ${schema.maxLength} characters`;
+      const length = [...value].length;
+      if (length < (schema.minLength ?? 0)) return schema.minLength === 1 ? `${path}: must not be empty` : `${path}: too short`;
+      if (schema.maxLength !== undefined && length > schema.maxLength) return `${path}: at most ${schema.maxLength} characters`;
       if (schema.pattern && !new RegExp(schema.pattern).test(value)) return `${path}: invalid format`;
       return null;
+    }
     case 'integer': case 'number':
       if (typeof value !== 'number' || !Number.isFinite(value) || (schema.type === 'integer' && !Number.isSafeInteger(value))) return `${path}: expected ${schema.type}`;
       if (schema.minimum !== undefined && value < schema.minimum) return `${path}: at least ${schema.minimum}`;
@@ -109,10 +113,15 @@ export function callProblem(kind: TargetKind, tool: unknown, input: unknown): st
   const definition = typeof tool === 'string' ? byName.get(tool) : undefined;
   if (!definition || !definition.targets.includes(kind)) return 'unknown_tool: this editor target does not offer that tool';
   const found = problem(definition.inputSchema, input);
-  return found && `invalid_input: ${found}`;
+  if (found) return `invalid_input: ${found}`;
+  if (definition.kind === 'proposal' && encodedSize(input) > toolLimits.changeBytes)
+    return 'invalid_input: the proposal is too large; propose fewer or smaller changes';
+  if (isDatabaseTool(tool) && encodedSize(input) > toolLimits.resultBytes)
+    return 'invalid_input: the database request is too large';
+  return null;
 }
 
-export const isReadTool = (tool: unknown): tool is ReadTool => typeof tool === 'string' && byName.get(tool)?.kind === 'read';
+export const isReadTool = (tool: unknown): tool is ReadTool | DatabaseTool => typeof tool === 'string' && byName.get(tool)?.kind === 'read';
 export const isProposalTool = (tool: unknown): tool is ProposalTool => typeof tool === 'string' && byName.get(tool)?.kind === 'proposal';
 export const toolTargets = (tool: string): readonly string[] => byName.get(tool)?.targets ?? [];
 
@@ -124,4 +133,4 @@ export function parseChange(tool: unknown, change: unknown): ProposalChange | nu
 }
 
 /** Serialized size as the helper measures it (JSON with non-ASCII escaped), so both sides agree on limits. */
-export const encodedSize = (value: unknown) => JSON.stringify(value).replace(/[\u0080-￿]/g, '\\uXXXX').length;
+export const encodedSize = (value: unknown) => JSON.stringify(value).replace(/[\u007f-￿]/g, '\\uXXXX').length;

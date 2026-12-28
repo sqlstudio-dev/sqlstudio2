@@ -8,6 +8,16 @@ FIXTURE = Path(__file__).resolve().parents[2] / "tests/fixtures/assistant-tool-i
 
 
 class ToolCatalogTests(unittest.TestCase):
+    def test_database_reads_are_bounded_and_follow_context(self) -> None:
+        for kind in ("sql", "console"):
+            reads = [tool.name for tool in tools_for(kind) if tool.kind == "read"]
+            self.assertEqual(reads, [f"read_{kind}_context", "inspect_schema", "run_query"])
+            check_call(kind, "inspect_schema", {"schema": "🛒" * 256})
+            with self.assertRaisesRegex(ToolError, "at most 8192"):
+                check_call(kind, "run_query", {"sql": "x" * 8193})
+            with self.assertRaisesRegex(ToolError, "too large"):
+                check_call(kind, "run_query", {"sql": "🛒" * 8192})
+
     def test_every_target_reads_context_and_offers_a_proposal(self) -> None:
         for kind in KINDS:
             with self.subTest(kind=kind):

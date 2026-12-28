@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { BoundSession } from './client';
 import type { AgentEvent, Decision } from './contract';
 import { readContext, type AgentTarget, type Prepared, type Review } from './targets';
-import type { ProposalChange, ReadTool } from './tools';
+import { isDatabaseTool, type ProposalChange, type ReadTool } from './tools';
 
 /** A proposal on screen: being checked, waiting for the user, or settled (with how, for the user to see why). */
 export type ProposalView =
@@ -62,7 +62,7 @@ export function useAgentTarget(target: AgentTarget) {
 
   /** Handles one event from a poll; resolves once any read was answered or proposal checked. */
   const handle = useCallback(async (session: BoundSession, event: AgentEvent, signal: AbortSignal) => {
-    if (event.type === 'tool.request') {
+    if (event.type === 'tool.request' && !isDatabaseTool(event.tool)) {
       setActivity(readLabels[event.tool]);
       try {
         const { revision, result } = await readContext(target, event.tool, signal);

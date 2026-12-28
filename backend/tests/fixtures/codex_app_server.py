@@ -19,7 +19,10 @@ def main(scenario: str) -> None:
             if msg["id"] == "bad":
                 result = msg["result"]
                 assert result["success"] is False and result["contentItems"][0]["text"].startswith("unknown_tool")
-            if msg["id"] == "read" and json.loads(msg["result"]["contentItems"][0]["text"]) == {"sql": "select 1"}:
+            if msg["id"] == "read" and scenario == "database":
+                emit(id="query", method="item/tool/call", params={"threadId": "thread", "turnId": "turn1",
+                     "callId": "query", "tool": "run_query", "arguments": {"sql": "SELECT 1"}})
+            elif msg["id"] == "query" or (msg["id"] == "read" and json.loads(msg["result"]["contentItems"][0]["text"]) == {"sql": "select 1"}):
                 emit(id="edit", method="item/tool/call", params={"threadId": "thread", "turnId": "turn1",
                      "callId": "two", "tool": "propose_sql_edit", "arguments": {"summary": "Uppercase", "replacement": "SELECT 1;"}})
             elif msg["id"] == "edit":
@@ -44,7 +47,8 @@ def main(scenario: str) -> None:
             result = {"data": [{}] if scenario == "external" else [], "nextCursor": None}
         elif method == "thread/start":
             assert params["environments"] == [] and params["ephemeral"] and not params["allowProviderModelFallback"]
-            assert {tool["name"] for tool in params["dynamicTools"]} == {"read_sql_context", "propose_sql_edit", "propose_new_query"}
+            assert {tool["name"] for tool in params["dynamicTools"]} == {
+                "read_sql_context", "propose_sql_edit", "propose_new_query", "inspect_schema", "run_query"}
             assert params["developerInstructions"].startswith("You assist with one SQL Editor")
             result = {"thread": {"id": "thread"}, "modelProvider": "openai", "approvalPolicy": "never",
                       "runtimeWorkspaceRoots": [], "sandbox": {"type": "readOnly", "networkAccess": False}}

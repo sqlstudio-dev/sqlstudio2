@@ -15,6 +15,7 @@ import { MESSAGE_CHARS, type SharedComposer } from './composerShared';
 const names: Record<AgentProvider, string> = { codex: 'Codex', claude: 'Claude Code' };
 const accounts: Record<AgentProvider, string> = { codex: 'ChatGPT', claude: 'Claude' };
 const statusLabels: Record<AgentStatus, string> = {
+  permission: 'Allow database access?', reading: 'Reading database',
   idle: 'Ready', starting: 'Starting', running: 'Working', review: 'Proposal to review', stopped: 'Stopped', failed: 'Needs attention', closed: 'Document closed',
 };
 /** The provider's state in a word or two, for the tab header; the setup block explains it. */
@@ -173,7 +174,7 @@ function EmptyConversation({ provider, title, ready, shared, onStart }: {
       <p>{title ? <>Ask about <strong>{title}</strong>, for example: “Explain this query”, “Add an index for the slow join”, “Add a table for invoices”.</>
         : `Open a query, a console or a model to work on it with ${names[provider]}.`}</p>
       <p>Your messages, and the details {names[provider]} reads from the document to answer, are sent to {names[provider]} with your own {accounts[provider]} account.
-        It changes the document only when you press Apply.</p>
+        {' '}{shared.props.kind !== 'model' && 'Database reads need your permission, even with Auto on. '}Auto applies document proposals without asking.</p>
     </div>
     {shared.notes}
     <Composer {...shared.props} text={text} onText={setText} onKeyDown={keys} onSubmit={submit} onStop={() => undefined}

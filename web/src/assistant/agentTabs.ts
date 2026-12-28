@@ -3,7 +3,7 @@ import { isEffort, isModelId, type ModelChoice, type ModelInfo } from './contrac
 
 export type AgentProvider = 'codex' | 'claude';
 /** What a provider tab's agent is doing, for the tab strip and its header. */
-export type AgentStatus = 'idle' | 'starting' | 'running' | 'review' | 'stopped' | 'failed' | 'closed';
+export type AgentStatus = 'idle' | 'starting' | 'running' | 'review' | 'permission' | 'reading' | 'stopped' | 'failed' | 'closed';
 
 /**
  * The Agents panel's provider tabs, as in mStitch: which ones the user closed and which one was last chosen, each

@@ -1,5 +1,6 @@
 import type { TargetBinding } from './contract';
 import type { ModelIssue } from '../models/modeling';
+import type { ConnectionProfile } from '../models/sql';
 import type { ModelChangeItem } from '../modeling/modelProposal';
 import { encodedSize, toolLimits, type JsonObject, type ProposalChange, type ReadTool } from './tools';
 
@@ -21,13 +22,15 @@ export type Prepared =
 /**
  * One editor target an agent session is bound to. Reads share only context relevant to the target; proposals are
  * prepared (checked, previewed, validated) without side effects, and `apply` commits one through the editor's own
- * commands as a single undoable change. Nothing here executes SQL.
+ * commands as a single undoable change. Database calls are handled separately from context reads.
  */
 export interface AgentTarget {
   binding: TargetBinding;
   title: string;
   /** What reads share automatically, for the user to see. */
   shares: string;
+  /** Page only. Never include the connection in the helper binding or a tool response. */
+  connection?(): ConnectionProfile | null;
   read(tool: ReadTool, signal: AbortSignal): Promise<JsonObject>;
   prepare(change: ProposalChange, revision: number, signal: AbortSignal): Promise<Prepared>;
   /** Console only: whether reads include a bounded sample of the last result's rows. Off unless the user turns it on. */

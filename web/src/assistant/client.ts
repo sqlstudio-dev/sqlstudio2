@@ -128,7 +128,10 @@ export class BoundSession {
     this.revision();
     return this.replay((await this.client.request('poll', this.args)).events);
   }
-  /** Answers a context read with the result read at `revision`. */
+  pending(call: string) {
+    return !this.closing && !!this.stream.turn && this.stream.call === call;
+  }
+  /** Answers a read. Database responses preserve the last document revision. */
   async answer(call: string, revision: number, result: JsonObject) {
     this.revision();
     if (call !== this.stream.call || !this.stream.turn) throw new Error('Unknown assistant call.');

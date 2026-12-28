@@ -8,6 +8,7 @@ import { modelTarget } from '../src/assistant/modelTarget';
 import type { AgentTarget } from '../src/assistant/targets';
 import { consoleTarget, sqlEditorTarget, type WorkspaceFacts } from '../src/assistant/workspaceTargets';
 import { AgentsPanel, type CurrentTarget } from '../src/components/agents/AgentsPanel';
+import { ConnectionsContext } from '../src/context/ConnectionsContext';
 import type { ModelDocument } from '../src/models/modeling';
 import type { ConnectionProfile } from '../src/models/sql';
 import { initialModelingState, modelingReducer, type ModelingState } from '../src/modeling/modelingReducer';
@@ -406,5 +407,189 @@ describe('Agents panel', () => {
     try {
       expect(await screen.findByText('Local agents require the desktop app.')).toBeTruthy();
     } finally { view.unmount(); }
+  });
+});
+
+describe('database tools in a conversation', () => {
+  const profile: ConnectionProfile = { ...connection, id: 'private-id', mcpId: '0123456789abcdef', mcpAccess: 'read' };
+  const sql = 'SELECT  id, name\nFROM customers WHERE id = 1;';
+  const query = (call: string) => ({ ...read('t', call, 0, 'run_query'), input: { sql, max_rows: 2 } });
+  const inspect = (call: string) => ({ ...read('t', call, 0, 'inspect_schema'), input: { schema: 'main', table: 'items' } });
+  const done = { type: 'turn.completed', turn: 't', status: 'completed' };
+  const rows = { columns: [{ name: 'id' }], rows: [[1], [2]], row_count: 2, truncated: true, truncated_reason: 'rows' };
+  const allow = () => screen.findByRole('button', { name: 'Allow' });
+  const turn = (host: FakeAgentHost, ...events: Record<string, unknown>[]) => host.push(host.sessionIds('codex')[0], ...events.map(e => [e]));
+  const setup = (saved = profile) => {
+    const session = new SqlWorkspaceSession('notebook', saved, 'private-password', () => undefined);
+    const target = consoleTarget(session, facts)!;
+    const view = panel(fixed(target, 'console:w'));
+    return { session, target, view };
+  };
+
+  it('uses the current saved grant in an older editor tab and never retries a successful read after an edit', async () => {
+    const host = new FakeAgentHost().install().script('codex', [[query('one')]]);
+    const pending = Promise.withResolvers<Response>();
+    const fetch = vi.fn(() => pending.promise);
+    vi.stubGlobal('fetch', fetch);
+    const { session, current } = workspace();
+    const renderPanel = (grant: string) => <ConnectionsContext.Provider value={{
+      state: { status: 'ready', plugins: [], error: null, connections: [{ ...profile, id: connection.id, mcpId: grant }] },
+      reload: vi.fn(), add: vi.fn(), update: vi.fn(), remove: vi.fn(), importXml: vi.fn(), setMcpAccess: vi.fn(), markUsed: vi.fn(),
+    }}><AgentsPanel open current={current} onHide={() => undefined} /></ConnectionsContext.Provider>;
+    const view = render(renderPanel('0123456789abcdef'));
+    try {
+      await ask('Check');
+      fireEvent.click(await allow());
+      act(() => session.setSql('SELECT 2'));
+      pending.resolve(Response.json(rows));
+      await waitFor(() => expect(host.calls('toolResult')[0]?.args).toMatchObject({ result: rows, revision: 0 }));
+      view.rerender(renderPanel('fedcba9876543210'));
+      turn(host, query('two'));
+      expect(await allow()).toBeTruthy();
+      expect(fetch).toHaveBeenCalledOnce();
+    } finally { view.unmount(); session.dispose(); }
+  });
+
+  it('requires explicit consent even with Auto, shows exact SQL, and reuses permission across turns without sharing the connection', async () => {
+    localStorage.setItem('endless.agents.tabs', JSON.stringify({ ...DEFAULT_AGENT_PREFS, autoApprove: true }));
+    const host = new FakeAgentHost().install().script('codex', [[query('one')]]);
+    const fetch = vi.fn().mockResolvedValueOnce(Response.json({ ...rows, host: 'private-host' }))
+      .mockResolvedValueOnce(Response.json({ detail: 'Table not found.' }, { status: 422 }));
+    vi.stubGlobal('fetch', fetch);
+    const { session, view } = setup();
+    try {
+      await ask('Check this');
+      const button = await allow();
+      const confirmation = screen.getByRole('region', { name: 'Database access' });
+      expect(confirmation.textContent).toContain('run_query · Prod');
+      expect(confirmation.textContent).toContain('sent to the model provider');
+      expect(confirmation.querySelector('pre')?.textContent).toBe(sql);
+      expect(fetch).not.toHaveBeenCalled();
+      fireEvent.click(button);
+      await waitFor(() => expect(host.calls('toolResult')[0]?.args.result).toEqual(rows));
+      expect(fetch.mock.calls[0][0]).toMatch(/\/api\/agent\/connections\/private-id\/query$/);
+      expect(JSON.parse(fetch.mock.calls[0][1].body)).toEqual({ sql, max_rows: 2 });
+      turn(host, done);
+      await screen.findByRole('button', { name: 'Send' });
+      turn(host, inspect('two'));
+      await ask('What columns?');
+      await waitFor(() => expect(host.calls('toolResult')[1]?.args.result).toEqual({ error: 'database_error', message: 'Table not found.' }));
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(fetch.mock.calls[1][0]).toMatch(/\/private-id\/schema$/);
+      expect(screen.getByText('run_query · 2 rows · truncated')).toBeTruthy();
+      expect(screen.getByText('inspect_schema · Table not found.')).toBeTruthy();
+      expect(view.container.querySelector('.agent-database pre')?.textContent).toBe(sql);
+      expect(JSON.stringify(host.requests)).not.toMatch(/private-|0123456789abcdef|Prod/);
+    } finally { view.unmount(); session.dispose(); }
+  });
+
+  it('declines further reads in the same turn, then asks again on the next turn', async () => {
+    const host = new FakeAgentHost().install().script('codex', [[inspect('one')]]);
+    const fetch = vi.fn();
+    vi.stubGlobal('fetch', fetch);
+    const { session, view } = setup();
+    try {
+      await ask('Inspect');
+      const decline = await screen.findByRole('button', { name: "Don't allow" });
+      expect(screen.getByRole('region', { name: 'Database access' }).textContent).toContain('items');
+      fireEvent.click(decline);
+      await waitFor(() => expect(host.calls('toolResult')).toHaveLength(1));
+      turn(host, query('two'));
+      await waitFor(() => expect(host.calls('toolResult')).toHaveLength(2));
+      for (const call of host.calls('toolResult')) expect(call.args.result).toMatchObject({ error: 'declined' });
+      turn(host, done);
+      await screen.findByRole('button', { name: 'Send' });
+      turn(host, query('three'));
+      await ask('Try again');
+      expect(await allow()).toBeTruthy();
+      expect(fetch).not.toHaveBeenCalled();
+    } finally { view.unmount(); session.dispose(); }
+  });
+
+  it.each([false, true])('explains sharing when refused (backend refusal %s)', async backend => {
+    const host = new FakeAgentHost().install().script('codex', [[query('one')]]);
+    const fetch = vi.fn().mockResolvedValue(Response.json({ detail: 'denied' }, { status: 403 }));
+    vi.stubGlobal('fetch', fetch);
+    const { session, view } = setup(backend ? profile : connection);
+    try {
+      await ask('Try');
+      if (backend) fireEvent.click(await allow());
+      await waitFor(() => expect(host.calls('toolResult')[0]?.args.result).toMatchObject({
+        error: 'not_shared', message: expect.stringContaining('Turn on AI agent sharing'),
+      }));
+      expect(screen.getByText(/Turn on AI agent sharing/)).toBeTruthy();
+      expect(fetch).toHaveBeenCalledTimes(backend ? 1 : 0);
+    } finally { view.unmount(); session.dispose(); }
+  });
+
+  it('asks again if the bound connection changes or a new conversation starts', async () => {
+    const host = new FakeAgentHost().install().script('codex', [[query('one')]]).script('codex', [[query('new')]]);
+    const fetch = vi.fn().mockImplementation(() => Promise.resolve(Response.json(rows)));
+    vi.stubGlobal('fetch', fetch);
+    const { session, target, view } = setup();
+    try {
+      await ask('Read');
+      fireEvent.click(await allow());
+      await waitFor(() => expect(host.calls('toolResult')).toHaveLength(1));
+      const other = { ...profile, id: 'other', name: 'Other' };
+      target.connection = () => other;
+      act(() => session.setSql('changed'));
+      turn(host, query('two'));
+      const again = await allow();
+      expect(screen.getByText('run_query · Other')).toBeTruthy();
+      fireEvent.click(again);
+      await waitFor(() => expect(host.calls('toolResult')).toHaveLength(2));
+      turn(host, done);
+      await screen.findByRole('button', { name: 'Send' });
+      await waitFor(() => expect(screen.getByRole('button', { name: 'New conversation' })).toHaveProperty('disabled', false));
+      fireEvent.click(screen.getByRole('button', { name: 'New conversation' }));
+      await waitFor(() => expect(host.calls('close')).toHaveLength(1));
+      await ask('Read again');
+      await waitFor(() => expect(host.calls('open')).toHaveLength(2));
+      expect(await allow()).toBeTruthy();
+      expect(fetch).toHaveBeenCalledTimes(2);
+    } finally { view.unmount(); session.dispose(); }
+  });
+
+  it.each(['stop', 'workspace', 'conversation', 'tab', 'turn', 'expiry'])('aborts on %s and never reruns a query after an edit', async reason => {
+    const host = new FakeAgentHost().install().script('codex', [[query('one')]]);
+    const fetch = vi.fn((_url: string, options: RequestInit) => new Promise<Response>((_, reject) => {
+      options.signal!.addEventListener('abort', () => reject(new Error('cancelled')));
+    }));
+    vi.stubGlobal('fetch', fetch);
+    const { session, view } = setup();
+    try {
+      await ask('Read');
+      fireEvent.click(await allow());
+      const signal = fetch.mock.calls[0][1].signal!;
+      act(() => session.setSql('new text'));
+      expect(signal.aborted).toBe(false);
+      if (reason === 'stop') fireEvent.click(screen.getByRole('button', { name: 'Stop' }));
+      if (reason === 'workspace') act(() => session.dispose());
+      if (reason === 'conversation') fireEvent.click(screen.getByRole('button', { name: 'New conversation' }));
+      if (reason === 'tab') fireEvent.click(screen.getByRole('button', { name: 'Close the Codex tab' }));
+      if (reason === 'turn') turn(host, done);
+      if (reason === 'expiry') turn(host, { type: 'tool.expired', turn: 't', call: 'one' });
+      await waitFor(() => expect(signal.aborted).toBe(true));
+      expect(fetch).toHaveBeenCalledOnce();
+      expect(host.calls('toolResult')).toHaveLength(0);
+    } finally { view.unmount(); session.dispose(); }
+  });
+
+  it('removes expired Claude permissions while polling and ignores stale clicks', async () => {
+    const host = new FakeAgentHost().install().script('claude', [[query('old')]]);
+    const fetch = vi.fn();
+    vi.stubGlobal('fetch', fetch);
+    const { session, view } = setup();
+    try {
+      await ask('Read', 'Claude Code');
+      const stale = await allow();
+      host.push(host.sessionIds('claude')[0], [{ type: 'tool.expired', turn: 't', call: 'old' }],
+        [{ ...query('late'), expiresAt: Date.now() - 1 }]);
+      await waitFor(() => expect(host.calls('toolResult')[0]?.args.result).toMatchObject({ error: 'expired' }));
+      expect(screen.queryByRole('button', { name: 'Allow' })).toBeNull();
+      fireEvent.click(stale);
+      expect(fetch).not.toHaveBeenCalled();
+    } finally { view.unmount(); session.dispose(); }
   });
 });

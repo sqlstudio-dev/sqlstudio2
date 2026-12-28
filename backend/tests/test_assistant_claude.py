@@ -119,6 +119,30 @@ class ClaudeIntegrationTests(unittest.TestCase):
         self.assertEqual(len([e for e in self.logged() if isinstance(e, list)]), 1)
         self.assertIsNone(server.current())
 
+    def test_console_database_results_keep_revision_and_expiry_releases_call(self) -> None:
+        self.target["kind"] = "console"
+        args, server = self.open()
+        self.assertEqual({tool["name"] for tool in server.tools},
+                         {"read_console_context", "propose_console_input", "inspect_schema", "run_query"})
+        turn = self.send("start", **args, prompt="hold", revision=3)[0]["turn"]
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with patch("assistant_claude_mcp.CALL_SECONDS", 0.5):
+                expired = pool.submit(rpc, server, "tools/call", {"name": "run_query", "arguments": {"sql": "SELECT 1"}})
+                query = self.until(args, "tool.request")
+                self.assertIn("expiresAt", query)
+                self.assertTrue(expired.result(timeout=3)[1]["result"]["isError"])
+                self.assertEqual(self.until(args, "tool.expired")["call"], query["call"])
+            schema = pool.submit(rpc, server, "tools/call", {"name": "inspect_schema", "arguments": {}})
+            request = self.until(args, "tool.request")
+            self.send("toolResult", **args, turn=turn, call=request["call"], revision=9, result={"schemas": []})
+            self.assertFalse(schema.result(timeout=3)[1]["result"]["isError"])
+            proposal = pool.submit(rpc, server, "tools/call", {"name": "propose_console_input",
+                                   "arguments": {"summary": "Example", "sql": "SELECT 1"}})
+            edit = self.until(args, "proposal")
+            self.send("resolve", **args, turn=turn, proposal=edit["proposal"], revision=9, decision="stale", detail="")
+            self.assertTrue(proposal.result(timeout=3)[1]["result"]["isError"])
+            self.assertEqual(edit["revision"], 3)
+
     def test_stop_interrupts_the_turn_and_calls_outside_a_turn_are_refused(self) -> None:
         args, server = self.open()
         with ThreadPoolExecutor(max_workers=1) as pool:

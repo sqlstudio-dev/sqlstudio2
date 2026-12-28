@@ -7,9 +7,10 @@ import inputs from '../../tests/fixtures/assistant-tool-inputs.json';
 import { modelsApi } from '../src/api/modelsApi';
 import { sqlApi } from '../src/api/sqlApi';
 import type { TargetBinding } from '../src/assistant/contract';
+import { boundedDatabaseResult } from '../src/assistant/databaseTools';
 import { modelTarget } from '../src/assistant/modelTarget';
 import { readContext, type AgentTarget } from '../src/assistant/targets';
-import { callProblem, parseChange, type JsonObject, type ModelOperation, type ProposalChange, type TargetKind } from '../src/assistant/tools';
+import { callProblem, encodedSize, parseChange, toolLimits, type JsonObject, type ModelOperation, type ProposalChange, type TargetKind } from '../src/assistant/tools';
 import { consoleTarget, sqlEditorTarget, type WorkspaceFacts } from '../src/assistant/workspaceTargets';
 import { AgentsPanel } from '../src/components/agents/AgentsPanel';
 import { CodeEditor, type CodeEditorHandle } from '../src/components/sql-editor/CodeEditor';
@@ -36,6 +37,36 @@ beforeEach(() => {
   vi.mocked(sqlApi.closeSession).mockResolvedValue(undefined);
 });
 afterEach(() => { vi.clearAllMocks(); vi.unstubAllGlobals(); });
+
+describe('assistant database limits', () => {
+  it('counts Unicode characters for input, escaped bytes for the bridge', () => {
+    expect(callProblem('sql', 'inspect_schema', { schema: '🛒'.repeat(256) })).toBeNull();
+    expect(callProblem('console', 'run_query', { sql: '🛒'.repeat(8192) })).toContain('too large');
+    expect(callProblem('sql', 'run_query', { sql: 'x'.repeat(8193) })).toContain('at most 8192');
+  });
+
+  it('trims complete rows, and refuses one oversized row', () => {
+    const row = ['🐈'.repeat(2000), 'ok'];
+    const result = boundedDatabaseResult({ columns: [], rows: [row, row, row], row_count: 3, truncated: false });
+    expect(result).toEqual({ columns: [], rows: [row, row], row_count: 2, truncated: true, truncated_reason: 'bytes' });
+    expect(encodedSize(result)).toBeLessThanOrEqual(toolLimits.resultBytes);
+    expect(boundedDatabaseResult({ columns: [], rows: [[...row, ...row, ...row]] })).toMatchObject({ error: 'too_large' });
+  });
+
+  it('retains the prefix across schema groups and whole columns within a table', () => {
+    const entry = { name: '名'.repeat(200), type: 'int' };
+    const first = { name: 'a', tables: [entry] };
+    const tables = Array(80).fill(entry);
+    const result = boundedDatabaseResult({ schemas: [first, { name: 'b', tables }], object_count: 81 });
+    expect(result).toMatchObject({ truncated: true, truncated_reason: 'bytes' });
+    expect(result.schemas).toEqual([first, { name: 'b', tables: tables.slice(0, Number(result.object_count) - 1) }]);
+    expect(encodedSize(result)).toBeLessThanOrEqual(toolLimits.resultBytes);
+    const detail = boundedDatabaseResult({ schema: 'a', table: 't', columns: tables, primary_key: ['id'] });
+    expect(detail).toMatchObject({ truncated: true, truncated_reason: 'bytes', primary_key: ['id'] });
+    expect(encodedSize(detail)).toBeLessThanOrEqual(toolLimits.resultBytes);
+    expect(detail.columns).toContainEqual(entry);
+  });
+});
 
 describe('editor tool catalog', () => {
   it('accepts and refuses the shared tool inputs exactly as the Python helper does', () => {
