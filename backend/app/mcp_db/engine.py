@@ -43,6 +43,12 @@ class McpEngine(ABC):
     def connect(self, plugin: ConnectorPlugin, profile: ConnectionProfile, password: str, limits: QueryLimits) -> Any:
         """Open a connection whose session the database itself keeps read-only and time-limited."""
 
+    def use_schema(self, connection: Any, schema: str) -> None:
+        """Make unqualified names resolve in the tab's default schema, on engines where the tab can select one.
+
+        The default does nothing. PostgreSQL tabs cannot select a schema (the tab reports its database name), and SQLite and
+        DuckDB calls open the file fresh."""
+
     @abstractmethod
     def inspect_schema(self, connection: Any, schema: str | None, table: str | None) -> dict[str, Any]:
         """Bounded catalog data: tables of every (or one) schema, or the columns and primary key of one table."""

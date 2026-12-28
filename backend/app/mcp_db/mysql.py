@@ -40,7 +40,9 @@ from typing import Any
 from app.database.connection_store import ConnectionProfile
 from app.mcp_db.engine import McpEngine
 from app.mcp_db.errors import McpToolError
-from app.mcp_db.grants import Role, UnreadableGrantError, parse_grant, parse_role_list, unsafe_privileges
+from app.mcp_db.grants import (
+    OBJECT_READ_PRIVILEGES, Role, UnreadableGrantError, parse_grant, parse_role_list, unsafe_privileges,
+)
 from app.mcp_db.limits import SCHEMA_OBJECTS, TABLE_COLUMNS, QueryLimits
 from app.mcp_db.results import collect_rows
 from app.plugins.base import ConnectorPlugin
@@ -61,6 +63,8 @@ MAX_GRANT_LINES = 2000
 MESSAGE_CHARS = 200
 
 READ_ONLY_ACCOUNT_MESSAGE = "This connection's database user can modify data; share a read-only user to enable queries."
+BROAD_READ_ACCOUNT_MESSAGE = ("This connection's database user can read every database or a system schema (mysql, "
+                              "performance_schema, sys); share a user limited to the databases it needs to enable queries.")
 UNVERIFIED_ACCOUNT_MESSAGE = ("Cannot verify that this connection's database user is read-only, so queries are disabled. "
                               "Share a read-only user to enable them.")
 STATEMENT_MESSAGE = ("run_query takes one read-only statement that starts with {keywords} "
@@ -68,12 +72,16 @@ STATEMENT_MESSAGE = ("run_query takes one read-only statement that starts with {
 SHOW_MESSAGE = ("SHOW is limited to TABLES, FULL TABLES, COLUMNS, FULL COLUMNS, INDEX, CREATE TABLE, CREATE VIEW, "
                 "TABLE STATUS and DATABASES; use SELECT on information_schema for anything else.")
 HINT_MESSAGE = "The optimizer hints MAX_EXECUTION_TIME and SET_VAR are not allowed."
+SCHEMA_MESSAGE = ("The tab's default schema cannot be used: it does not exist, or the database user of this connection "
+                  "may not use it.")
 
 #: Server error codes whose message only talks about the agent's own SQL (names it used, syntax, data it wrote in literals).
 SQL_ERRORS = frozenset({1046, 1052, 1054, 1064, 1065, 1066, 1109, 1111, 1140, 1146, 1241, 1242, 1248, 1267, 1292, 1305, 1318, 1582,
                         1583, 1630, 1690})
 PRIVILEGE_ERRORS = frozenset({1044, 1095, 1142, 1143, 1227, 1370})
 READ_ONLY_ERRORS = frozenset({1290, 1792})
+#: ``USE`` refused: no access to the database, unknown database, name too long (MySQL) or invalid.
+SCHEMA_ERRORS = frozenset({1044, 1049, 1059, 1102})
 #: Server unreachable, login refused, protocol broken: the message would quote the host, port or user.
 CONNECTION_ERRORS = frozenset({1040, 1042, 1043, 1045, 1049, 1129, 1130, 2002, 2003, 2005, 2006, 2013, 2026, 2055})
 TIMEOUT_ERRORS = frozenset({3024, 1969})  # MySQL max_execution_time, MariaDB max_statement_time
@@ -180,6 +188,14 @@ class MySqlEngine(McpEngine):
             # Garbage collection of the abandoned result would try to read the rest from the closed socket.
             result.unbuffered_active = False
 
+    def use_schema(self, connection: Any, schema: str) -> None:
+        try:
+            connection.select_db(schema)  # sent as a protocol command, never as SQL text
+        except pymysql.Error as error:
+            if error.args and error.args[0] in SCHEMA_ERRORS:
+                raise McpToolError(SCHEMA_MESSAGE) from None
+            raise
+
     # -- run_query -------------------------------------------------------------------------------------------------
 
     def run_query(self, plugin: ConnectorPlugin, connection: Any, sql: str, max_rows: int) -> dict[str, Any]:
@@ -235,8 +251,12 @@ class MySqlEngine(McpEngine):
         except Exception as error:  # noqa: BLE001 - any failure to read the grants means: refuse
             logger.warning("Cannot verify the account's privileges (%s).", type(error).__name__)
             raise McpToolError(UNVERIFIED_ACCOUNT_MESSAGE) from None
-        if unsafe_privileges(line for line in lines if line is not None):
-            raise McpToolError(READ_ONLY_ACCOUNT_MESSAGE)
+        unsafe = unsafe_privileges(line for line in lines if line is not None)
+        if unsafe:
+            # Fixed privilege texts only: no account, host or user schema names.
+            logger.warning("Queries are disabled; the account has: %s.", ", ".join(unsafe))
+            broad_reads = all(" ON " in name and name.partition(" ON ")[0] in OBJECT_READ_PRIVILEGES for name in unsafe)
+            raise McpToolError(BROAD_READ_ACCOUNT_MESSAGE if broad_reads else READ_ONLY_ACCOUNT_MESSAGE)
 
     @staticmethod
     def _query(connection: Any, sql: str, limit: int = MAX_GRANT_LINES) -> list[tuple[Any, ...]]:

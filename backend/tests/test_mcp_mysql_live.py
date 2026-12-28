@@ -23,8 +23,8 @@
 """Opt-in live checks of the assistant database tools against a real MySQL or MariaDB server.
 
 Set ``MCP_MYSQL_LIVE_TEST=1`` and ``MCP_MYSQL_HOST``, ``MCP_MYSQL_PORT``, ``MCP_MYSQL_USER``, ``MCP_MYSQL_PASSWORD``,
-``MCP_MYSQL_DATABASE``. The login must be an administrator: it creates and drops the databases ``mcp_live_test`` and
-``mcp_live_hidden`` and the accounts ``mcp_live_*``. MySQL or MariaDB is detected from the server version.
+``MCP_MYSQL_DATABASE``. The login must be an administrator: it creates and drops the databases ``mcp_live_test``,
+``mcp_live_staging`` and ``mcp_live_hidden`` and the accounts ``mcp_live_*``. MySQL or MariaDB is detected from the server version.
 """
 
 import json
@@ -42,7 +42,7 @@ from app.database.connection_store import ConnectionStore
 from app.mcp_db.cancel import run_cancellable
 from app.mcp_db.errors import McpToolError
 from app.mcp_db.limits import BYTE_BUDGET, CELL_CHARS, QueryLimits
-from app.mcp_db.mysql import MariaDbEngine, MySqlEngine
+from app.mcp_db.mysql import SCHEMA_MESSAGE, MariaDbEngine, MySqlEngine
 from app.mcp_db.service import McpDatabaseService
 from app.plugins.loader import load_plugins
 from tests.agent_requests import disconnect_query
@@ -56,6 +56,7 @@ SETTINGS = {name: os.getenv(f"MCP_MYSQL_{name.upper()}", "") for name in ("host"
 ENABLED = os.getenv("MCP_MYSQL_LIVE_TEST") == "1" and pymysql is not None and all(SETTINGS.values())
 SCHEMA = "mcp_live_test"
 HIDDEN = "mcp_live_hidden"
+STAGING = "mcp_live_staging"
 PASSWORD = "live-test-pw"
 #: account name -> grants (with {s} for the schema). Every account is dropped in the teardown.
 ACCOUNTS = {
@@ -73,6 +74,7 @@ ACCOUNTS = {
     "mcp_live_process": ["GRANT SELECT ON {s}.* TO '{u}'@'%'", "GRANT PROCESS ON *.* TO '{u}'@'%'"],
     "mcp_live_nested": [],
     "mcp_live_nestedw": [],
+    "mcp_live_two": ["GRANT SELECT ON {s}.* TO '{u}'@'%'", f"GRANT SELECT ON {STAGING}.* TO '{{u}}'@'%'"],
 }
 ROLES = ("mcp_live_writer", "mcp_live_reader", "mcp_live_outer", "mcp_live_outerw")
 #: What a MariaDB ``SHOW GRANTS`` or ``SHOW CREATE USER`` prints for the connection's own account; no result may carry it.
@@ -106,7 +108,9 @@ class McpMysqlLiveTest(unittest.TestCase):
         cls.kind = "mariadb" if cls.maria else "mysql"
         cls.teardown_database()
         statements = [
-            f"CREATE DATABASE {SCHEMA}", f"CREATE DATABASE {HIDDEN}",
+            f"CREATE DATABASE {SCHEMA}", f"CREATE DATABASE {HIDDEN}", f"CREATE DATABASE {STAGING}",
+            f"CREATE TABLE {STAGING}.customers (id INT PRIMARY KEY, name VARCHAR(50) NOT NULL)",
+            f"INSERT INTO {STAGING}.customers VALUES (9, 'Staging')",
             f"CREATE TABLE {HIDDEN}.secrets (id INT PRIMARY KEY)",
             f"CREATE TABLE {SCHEMA}.customers (id INT PRIMARY KEY, name VARCHAR(50) NOT NULL, note TEXT) ENGINE=InnoDB",
             f"CREATE TABLE {SCHEMA}.orders (order_id INT, line INT, customer_id INT NOT NULL, total DECIMAL(10,2) NOT NULL DEFAULT 0, "
@@ -169,7 +173,7 @@ class McpMysqlLiveTest(unittest.TestCase):
 
     @classmethod
     def teardown_database(cls) -> None:
-        for database in (SCHEMA, HIDDEN):
+        for database in (SCHEMA, HIDDEN, STAGING):
             cls.admin_execute(f"DROP DATABASE IF EXISTS {database}")
         for account in ACCOUNTS:
             cls.admin_execute(f"DROP USER IF EXISTS '{account}'@'%'")
@@ -290,6 +294,30 @@ class McpMysqlLiveTest(unittest.TestCase):
         self.assertEqual(status, 499)
         self.assert_no_sessions()
 
+    # -- the tab's default schema ------------------------------------------------------------------------------------
+
+    def test_unqualified_names_resolve_in_the_tabs_default_schema(self) -> None:
+        sql = "SELECT DATABASE(), name FROM customers ORDER BY id"
+        profile_default = self.service.run_query("mcp_live_two", sql)
+        self.assertEqual(profile_default["rows"], [[SCHEMA, "Ada"], [SCHEMA, "Grace"]])
+        self.assertEqual(self.service.run_query("mcp_live_two", sql, default_schema=STAGING)["rows"], [[STAGING, "Staging"]])
+        # The next call opens a new session: nothing carries over, and writes stay refused in the selected schema.
+        self.assertEqual(self.service.run_query("mcp_live_two", sql)["rows"], profile_default["rows"])
+        with self.assertRaises(McpToolError):
+            self.service.run_query("mcp_live_two", "DELETE FROM customers", default_schema=STAGING)
+        self.assertEqual(self.sql(f"SELECT COUNT(*) FROM {STAGING}.customers"), [(1,)])
+        self.assert_no_sessions()
+
+    def test_a_default_schema_the_login_may_not_use_is_refused_without_naming_anything(self) -> None:
+        for schema in (HIDDEN, "mcp_live_missing", "x" * 100, "odd`; DROP TABLE customers"):
+            for call in (lambda: self.service.run_query(self.RO, "SELECT 1", default_schema=schema),
+                         lambda: self.service.inspect_schema(self.RO, default_schema=schema)):
+                with self.subTest(schema=schema[:20]), self.assertRaises(McpToolError) as caught:
+                    call()
+                self.assertEqual(str(caught.exception), SCHEMA_MESSAGE)
+        self.assertEqual(self.count("customers"), 2)
+        self.assert_no_sessions()
+
     # -- read-only: the account is the boundary ------------------------------------------------------------------------
 
     def snapshot(self) -> Any:
@@ -323,11 +351,15 @@ class McpMysqlLiveTest(unittest.TestCase):
         self.assert_no_sessions()
 
     def test_an_account_that_can_modify_data_is_refused_by_name_of_its_privileges_not_by_the_sql(self) -> None:
-        for account in ("mcp_live_rw", "mcp_live_exec", "mcp_live_grant", "mcp_live_rolew", "mcp_live_nestedw", "mcp_live_global",
-                        "mcp_live_mysqlschema", "mcp_live_perfschema", "mcp_live_process"):
+        writer = "This connection's database user can modify data; share a read-only user to enable queries."
+        broad = ("This connection's database user can read every database or a system schema (mysql, performance_schema, sys); "
+                 "share a user limited to the databases it needs to enable queries.")
+        for account, message in (("mcp_live_rw", writer), ("mcp_live_exec", writer), ("mcp_live_grant", writer),
+                                 ("mcp_live_rolew", writer), ("mcp_live_nestedw", writer), ("mcp_live_process", writer),
+                                 ("mcp_live_global", broad), ("mcp_live_mysqlschema", broad), ("mcp_live_perfschema", broad)):
             with self.subTest(account=account), self.assertRaises(McpToolError) as caught:
                 self.query("SELECT 1", connection=account)
-            self.assertEqual(str(caught.exception), "This connection's database user can modify data; share a read-only user to enable queries.")
+            self.assertEqual(str(caught.exception), message)
         self.assertEqual(self.snapshot()[0], [(1, "Ada", None), (2, "Grace", "vip")])
         # Inspecting the schema stays available for them.
         self.assertIn("customers", [t["name"] for s in self.service.inspect_schema("mcp_live_rw", SCHEMA)["schemas"] for t in s["tables"]])
@@ -344,7 +376,7 @@ class McpMysqlLiveTest(unittest.TestCase):
         for account in ("mcp_live_global", "mcp_live_mysqlschema", "mcp_live_perfschema"):
             with self.subTest(account=account), self.assertRaises(McpToolError) as caught:
                 self.query("SELECT user, host FROM mysql.user", connection=account)
-            self.assertIn("can modify data", str(caught.exception))
+            self.assertIn("can read every database", str(caught.exception))
 
     def test_a_nested_default_role_is_judged_by_what_it_grants(self) -> None:
         self.assertEqual(self.query(f"SELECT COUNT(*) FROM {SCHEMA}.customers", connection="mcp_live_nested")["rows"], [[2]])

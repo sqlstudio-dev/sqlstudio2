@@ -68,13 +68,16 @@ class McpDatabaseService:
         self._password_source = password_source
 
     def inspect_schema(self, connection_id: str, schema: str | None = None, table: str | None = None,
-                       token: CancelToken | None = None) -> dict[str, Any]:
+                       token: CancelToken | None = None, *, approved_grant: str | None = None,
+                       default_schema: str | None = None) -> dict[str, Any]:
         def operation(engine: McpEngine, plugin: ConnectorPlugin, connection: Any) -> dict[str, Any]:
             return engine.inspect_schema(connection, schema, table)
 
-        return self._execute("inspect_schema", connection_id, token, operation, lambda: self._check_names(schema, table))
+        return self._execute("inspect_schema", connection_id, token, operation,
+                             lambda: self._check_names(schema, table, default_schema), approved_grant, default_schema)
 
-    def run_query(self, connection_id: str, sql: str, max_rows: int | None = None, token: CancelToken | None = None) -> dict[str, Any]:
+    def run_query(self, connection_id: str, sql: str, max_rows: int | None = None, token: CancelToken | None = None, *,
+                  approved_grant: str | None = None, default_schema: str | None = None) -> dict[str, Any]:
         limit = 0
 
         def validate() -> None:
@@ -84,22 +87,25 @@ class McpDatabaseService:
             if len(sql) > MAX_SQL_CHARS:
                 raise McpToolError(f"sql is longer than {MAX_SQL_CHARS} characters.")
             limit = resolve_max_rows(max_rows)
+            self._check_names(default_schema)
 
         def operation(engine: McpEngine, plugin: ConnectorPlugin, connection: Any) -> dict[str, Any]:
             return engine.run_query(plugin, connection, sql, limit)
 
-        return self._execute("run_query", connection_id, token, operation, validate)
+        return self._execute("run_query", connection_id, token, operation, validate, approved_grant, default_schema)
 
     @staticmethod
-    def _check_names(schema: str | None, table: str | None) -> None:
-        for value in (schema, table):
+    def _check_names(*names: str | None) -> None:
+        for value in names:
             if value is not None and (not isinstance(value, str) or not value or len(value) > 256):
                 raise McpToolError("schema and table must be non-empty names.")
 
     def _execute(self, tool: str, connection_id: str, token: CancelToken | None, operation: Callable[[McpEngine, ConnectorPlugin, Any], dict[str, Any]],
-                 validate: Callable[[], None]) -> dict[str, Any]:
+                 validate: Callable[[], None], approved_grant: str | None, default_schema: str | None) -> dict[str, Any]:
         # The grant is checked before anything else, so every refusal of an unusable id looks the same.
         grant_id = find_live_shared_profile(self._store, connection_id).mcpId
+        if approved_grant is not None and approved_grant != grant_id:
+            raise UnknownConnectionError()  # the user allowed reads for an earlier grant of this connection
         validate()
         token = token or CancelToken()
         self._acquire_slot(token)
@@ -112,7 +118,7 @@ class McpDatabaseService:
             engine, plugin = self._engine_for(profile)
             password = self._password_source(profile.mcpId)
             token.raise_if_cancelled()
-            return self._run_on_connection(tool, profile, engine, plugin, password, token, operation)
+            return self._run_on_connection(tool, profile, engine, plugin, password, token, operation, default_schema)
         finally:
             self._slots.release()
 
@@ -126,7 +132,8 @@ class McpDatabaseService:
                 raise McpToolError("Too many database calls are running at once. Wait for them to finish and try again.")
 
     def _run_on_connection(self, tool: str, profile: ConnectionProfile, engine: McpEngine, plugin: ConnectorPlugin, password: str,
-                           token: CancelToken, operation: Callable[[McpEngine, ConnectorPlugin, Any], dict[str, Any]]) -> dict[str, Any]:
+                           token: CancelToken, operation: Callable[[McpEngine, ConnectorPlugin, Any], dict[str, Any]],
+                           default_schema: str | None) -> dict[str, Any]:
         watchdog = threading.Timer(self.limits.watchdog_seconds, token.request, args=("timeout",))
         watchdog.daemon = True
         connection: Any = None
@@ -135,6 +142,8 @@ class McpDatabaseService:
             connection = engine.connect(plugin, profile, password, self.limits)
             token.attach(engine.cancel_action(plugin, connection, profile, password))
             token.raise_if_cancelled()
+            if default_schema is not None:
+                engine.use_schema(connection, default_schema)
             result = operation(engine, plugin, connection)
             # A cancelled statement can still end normally (MySQL's SLEEP() returns 1 when killed); that result is not valid.
             if token.reason is not None:

@@ -92,7 +92,7 @@
       "name": "inspect_schema",
       "targets": ["sql", "console"],
       "kind": "read",
-      "description": "With permission, list tables and views on this tab's shared connection, optionally in one schema. Pass both schema and table for columns and primary key. Use main for SQLite. Check truncated before assuming a list is complete.",
+      "description": "With permission, list tables and views on this tab's shared connection, optionally in one schema. Pass both schema and table for columns and primary key. Use main for SQLite. The result's database field names where unqualified names resolve. Check truncated before assuming a list is complete.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -105,6 +105,7 @@
         "not_shared": "The user can turn on AI agent sharing for this connection.",
         "declined": "The user declined database access for this turn.",
         "expired": "The request timed out.",
+        "connection_changed": "The connection changed; the user may need to reopen the tab.",
         "database_error": "The schema could not be read.",
         "too_large": "Request fewer objects."
       },
@@ -114,7 +115,7 @@
       "name": "run_query",
       "targets": ["sql", "console"],
       "kind": "read",
-      "description": "With permission, run one read-only SELECT on this tab's shared connection. Returns columns and rows, 200 rows by default, up to 1000, subject to a byte limit. Check truncated and narrow the query if needed. Never attempt writes.",
+      "description": "With permission, run one read-only SELECT on this tab's shared connection. Returns columns and rows, 200 rows by default, up to 1000, subject to a byte limit. Unqualified names resolve in the database named by the result's database field. Check truncated and narrow the query if needed. Never attempt writes.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -128,6 +129,7 @@
         "not_shared": "The user can turn on AI agent sharing for this connection.",
         "declined": "The user declined database access for this turn.",
         "expired": "The request timed out.",
+        "connection_changed": "The connection changed; the user may need to reopen the tab.",
         "database_error": "The statement was refused or failed.",
         "too_large": "Select fewer columns or shorter values."
       },

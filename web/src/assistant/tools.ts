@@ -132,5 +132,11 @@ export function parseChange(tool: unknown, change: unknown): ProposalChange | nu
   return { ...change, tool } as ProposalChange;
 }
 
-/** Serialized size as the helper measures it (JSON with non-ASCII escaped), so both sides agree on limits. */
-export const encodedSize = (value: unknown) => JSON.stringify(value).replace(/[\u007f-￿]/g, '\\uXXXX').length;
+/**
+ * Serialized size as the helper measures it (JSON with non-ASCII escaped), never smaller than its measure. Python pads a
+ * one-digit negative exponent (1e-07 where JavaScript writes 1e-7); counting those inside strings too only over-counts.
+ */
+export const encodedSize = (value: unknown) => {
+  const json = JSON.stringify(value);
+  return json.replace(/[\u007f-￿]/g, '\\uXXXX').length + (json.match(/e-\d(?!\d)/g)?.length ?? 0);
+};

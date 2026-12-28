@@ -466,18 +466,18 @@ describe('database tools in a conversation', () => {
       expect(confirmation.querySelector('pre')?.textContent).toBe(sql);
       expect(fetch).not.toHaveBeenCalled();
       fireEvent.click(button);
-      await waitFor(() => expect(host.calls('toolResult')[0]?.args.result).toEqual(rows));
+      await waitFor(() => expect(host.calls('toolResult')[0]?.args.result).toEqual({ database: 'shop', ...rows }));
       expect(fetch.mock.calls[0][0]).toMatch(/\/api\/agent\/connections\/private-id\/query$/);
-      expect(JSON.parse(fetch.mock.calls[0][1].body)).toEqual({ sql, max_rows: 2 });
+      expect(JSON.parse(fetch.mock.calls[0][1].body)).toEqual({ sql, max_rows: 2, mcp_id: profile.mcpId, default_schema: 'shop' });
       turn(host, done);
       await screen.findByRole('button', { name: 'Send' });
       turn(host, inspect('two'));
       await ask('What columns?');
-      await waitFor(() => expect(host.calls('toolResult')[1]?.args.result).toEqual({ error: 'database_error', message: 'Table not found.' }));
+      await waitFor(() => expect(host.calls('toolResult')[1]?.args.result).toEqual({ error: 'database_error', message: 'Table not found.', database: 'shop' }));
       expect(fetch).toHaveBeenCalledTimes(2);
       expect(fetch.mock.calls[1][0]).toMatch(/\/private-id\/schema$/);
-      expect(screen.getByText('run_query · 2 rows · truncated')).toBeTruthy();
-      expect(screen.getByText('inspect_schema · Table not found.')).toBeTruthy();
+      expect(screen.getByText('run_query · shop · max_rows 2 · 2 rows · truncated')).toBeTruthy();
+      expect(screen.getByText('inspect_schema · shop · Table not found.')).toBeTruthy();
       expect(view.container.querySelector('.agent-database pre')?.textContent).toBe(sql);
       expect(JSON.stringify(host.requests)).not.toMatch(/private-|0123456789abcdef|Prod/);
     } finally { view.unmount(); session.dispose(); }
@@ -527,12 +527,13 @@ describe('database tools in a conversation', () => {
     const fetch = vi.fn().mockImplementation(() => Promise.resolve(Response.json(rows)));
     vi.stubGlobal('fetch', fetch);
     const { session, target, view } = setup();
+    let shown = profile;
+    target.connection = () => shown;
     try {
       await ask('Read');
       fireEvent.click(await allow());
       await waitFor(() => expect(host.calls('toolResult')).toHaveLength(1));
-      const other = { ...profile, id: 'other', name: 'Other' };
-      target.connection = () => other;
+      shown = { ...profile, id: 'other', name: 'Other' };
       act(() => session.setSql('changed'));
       turn(host, query('two'));
       const again = await allow();
@@ -574,6 +575,91 @@ describe('database tools in a conversation', () => {
       expect(fetch).toHaveBeenCalledOnce();
       expect(host.calls('toolResult')).toHaveLength(0);
     } finally { view.unmount(); session.dispose(); }
+  });
+
+  it('runs in the tab\'s current default schema without asking again, and names it in the prompt and history', async () => {
+    const host = new FakeAgentHost().install().script('codex', [[query('one')]]);
+    const fetch = vi.fn().mockImplementation(() => Promise.resolve(Response.json(rows)));
+    vi.stubGlobal('fetch', fetch);
+    const { session, target, view } = setup();
+    let schema = 'staging';
+    target.defaultSchema = () => schema;
+    try {
+      await ask('Count');
+      const button = await allow();
+      const prompt = screen.getByRole('region', { name: 'Database access' }).textContent;
+      expect(prompt).toContain('db:3306 as u');
+      expect(prompt).toContain('Unqualified names resolve in staging. max_rows: 2.');
+      fireEvent.click(button);
+      await waitFor(() => expect(host.calls('toolResult')[0]?.args.result).toMatchObject({ database: 'staging' }));
+      schema = 'archive';
+      turn(host, query('two'));
+      await waitFor(() => expect(host.calls('toolResult')).toHaveLength(2));
+      expect(screen.queryByRole('button', { name: 'Allow' })).toBeNull();
+      expect(fetch.mock.calls.map(call => JSON.parse(call[1].body).default_schema)).toEqual(['staging', 'archive']);
+      expect(screen.getByText('run_query · staging · max_rows 2 · 2 rows · truncated')).toBeTruthy();
+      expect(screen.getByText('run_query · archive · max_rows 2 · 2 rows · truncated')).toBeTruthy();
+    } finally { view.unmount(); session.dispose(); }
+  });
+
+  it('asks for the tab to be reopened once the saved connection has another endpoint', async () => {
+    const host = new FakeAgentHost().install().script('codex', [[query('one')]]);
+    const fetch = vi.fn();
+    vi.stubGlobal('fetch', fetch);
+    const { session, current } = workspace();
+    const view = render(<ConnectionsContext.Provider value={{
+      state: { status: 'ready', plugins: [], error: null, connections: [{ ...profile, id: connection.id, host: 'elsewhere' }] },
+      reload: vi.fn(), add: vi.fn(), update: vi.fn(), remove: vi.fn(), importXml: vi.fn(), setMcpAccess: vi.fn(), markUsed: vi.fn(),
+    }}><AgentsPanel open current={current} onHide={() => undefined} /></ConnectionsContext.Provider>);
+    try {
+      await ask('Check');
+      await waitFor(() => expect(host.calls('toolResult')[0]?.args.result).toMatchObject({
+        error: 'connection_changed', message: expect.stringContaining('Reopen the tab'),
+      }));
+      expect(screen.queryByRole('button', { name: 'Allow' })).toBeNull();
+      expect(fetch).not.toHaveBeenCalled();
+    } finally { view.unmount(); session.dispose(); }
+  });
+
+  it('answers a result the helper refuses as too large and keeps the conversation', async () => {
+    const host = new FakeAgentHost().install().script('codex', [[query('one')]]);
+    host.refusedResults.push('bad_result');
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json(rows)));
+    const { session, view } = setup();
+    try {
+      await ask('Read');
+      fireEvent.click(await allow());
+      await waitFor(() => expect(host.calls('toolResult')).toHaveLength(2));
+      expect(host.calls('toolResult')[1].args.result).toMatchObject({ error: 'too_large' });
+      expect(screen.getByText(/run_query · shop · max_rows 2 · The result is too large/)).toBeTruthy();
+      expect(view.container.querySelectorAll('.agent-database')).toHaveLength(1);
+      expect(host.calls('close')).toHaveLength(0);
+      expect(screen.queryByRole('alert')).toBeNull();
+    } finally { view.unmount(); session.dispose(); }
+  });
+
+  it('shows hidden characters as escapes, says how much a clipped box holds, and sends the SQL unchanged', async () => {
+    const hidden = "SELECT '\u202Eb' AS a\u200B\n-- end";
+    const host = new FakeAgentHost().install().script('codex', [[{ ...query('one'), input: { sql: hidden } }]]);
+    const fetch = vi.fn().mockResolvedValue(Response.json(rows));
+    vi.stubGlobal('fetch', fetch);
+    Object.defineProperty(HTMLPreElement.prototype, 'scrollHeight', { configurable: true, get: () => 500 });
+    const { session, view } = setup();
+    try {
+      await ask('Read');
+      const button = await allow();
+      const prompt = screen.getByRole('region', { name: 'Database access' });
+      expect(prompt.querySelector('pre')?.textContent).toBe("SELECT '\\u202Eb' AS a\\u200B\n-- end");
+      expect(prompt.textContent).toContain(`2 lines, ${hidden.length} characters`);
+      fireEvent.click(button);
+      await waitFor(() => expect(host.calls('toolResult')).toHaveLength(1));
+      expect(JSON.parse(fetch.mock.calls[0][1].body).sql).toBe(hidden);
+      expect(view.container.querySelector('.agent-database pre')?.textContent).toContain('\\u202E');
+      expect(view.container.querySelector('.agent-database')?.textContent).toContain('2 lines');
+    } finally {
+      Reflect.deleteProperty(HTMLPreElement.prototype, 'scrollHeight');
+      view.unmount(); session.dispose();
+    }
   });
 
   it('removes expired Claude permissions while polling and ignores stale clicks', async () => {

@@ -6,6 +6,8 @@ import type { AgentTarget } from '../../assistant/targets';
 import { isDatabaseTool } from '../../assistant/tools';
 import { useAgentTarget } from '../../assistant/useAgentTarget';
 import { useDatabaseTools, type DatabaseRecord } from '../../assistant/useDatabaseTools';
+import { visibleText } from '../../assistant/visibleText';
+import { CodeBlock } from '../CodeBlock';
 import { ProposalReview } from '../ProposalReview';
 import { Composer, type ComposerProps } from './Composer';
 import { MESSAGE_CHARS, type SharedComposer } from './composerShared';
@@ -29,6 +31,10 @@ const messagesFor = (name: string): Record<string, string> => ({
   claude_overloaded: 'Claude is overloaded. Try again in a moment.',
   claude_max_turns: 'The answer took too many steps and was stopped.',
 });
+
+/** The database and row limit a database call ran with, as part of its one-line description. */
+const scope = (read: Pick<DatabaseRecord, 'database' | 'maxRows'>) =>
+  `${read.database ? ` · ${visibleText(read.database)}` : ''}${read.maxRows === null ? '' : ` · max_rows ${read.maxRows}`}`;
 
 type Phase = 'idle' | 'starting' | 'running' | 'stopping';
 /** One exchange as shown: what the user asked, the agent's streamed reply, and how the turn ended. */
@@ -72,7 +78,7 @@ export function ChatConversation({ provider, target, first, choice, autoApprove,
   const record = useCallback((read: DatabaseRecord) => {
     setTurns(previous => {
       const last = previous.at(-1);
-      return last ? [...previous.slice(0, -1), { ...last, reads: [...last.reads, read] }] : previous;
+      return last ? [...previous.slice(0, -1), { ...last, reads: [...last.reads.filter(item => item.call !== read.call), read] }] : previous;
     });
   }, []);
   const { view: database, start: startRead, cancel: cancelRead } = useDatabaseTools(target, record);
@@ -197,8 +203,8 @@ export function ChatConversation({ provider, target, first, choice, autoApprove,
       {turns.map((turn, index) => <div key={turn.id} className="agent-turn" data-turn={turn.status}>
         <p className="agent-user">{turn.prompt}</p>
         {turn.reads.map(read => <div key={read.call} className="agent-database">
-          <pre>{read.statement}</pre>
-          <p className={read.failed ? 'agent-error' : 'agent-note'}>{read.tool} · {read.outcome}</p>
+          <CodeBlock text={read.statement} />
+          <p className={read.failed ? 'agent-error' : 'agent-note'}>{read.tool}{scope(read)} · {visibleText(read.outcome)}</p>
         </div>)}
         {turn.answer && <div className="agent-answer" aria-label={index === turns.length - 1 ? `${name} reply` : undefined}>{turn.answer}
           {turn.status === 'running' && <span aria-hidden="true" className="agent-caret">▍</span>}</div>}
@@ -209,7 +215,11 @@ export function ChatConversation({ provider, target, first, choice, autoApprove,
       {activity && <p role="status" className="agent-activity">… {activity}</p>}
       {database && <section className="agent-proposal" aria-label="Database access">
         <h3>{database.tool} · {database.name}</h3>
-        <pre dir="ltr">{database.statement}</pre>
+        <p className="agent-note">{visibleText(database.endpoint)}</p>
+        <p className="agent-note">{database.database
+          ? <>Unqualified names resolve in <strong>{visibleText(database.database)}</strong>.</>
+          : 'No default database is selected.'}{database.maxRows !== null && ` max_rows: ${database.maxRows}.`}</p>
+        <CodeBlock text={database.statement} />
         {database.decide ? <>
           <p>Allow read-only queries and schema reads on this connection for this conversation? Results are sent to the model provider ({provider === 'codex' ? 'OpenAI' : 'Anthropic'}).</p>
           <div className="agent-actions">

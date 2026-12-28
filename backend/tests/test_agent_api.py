@@ -33,6 +33,7 @@ from contextlib import closing
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import duckdb
@@ -79,38 +80,59 @@ class AgentApiTests(unittest.TestCase):
         self.password = self.enterContext(patch("app.database.mcp_secrets.read_password", return_value=""))
         self.client = self.enterContext(TestClient(self.app, base_url="http://127.0.0.1:8000", headers={HEADER: CREDENTIAL}))
 
+    def post(self, url: str, body: dict[str, object], **options: Any) -> Any:
+        """Call as the page does: with the connection's current grant, unless the test names another."""
+        profile = self.store.get(url.split("/")[-2])
+        return self.client.post(url, json={"mcp_id": profile.mcpId if profile else GRANT, **body}, **options)
+
+    def test_a_call_must_name_the_current_grant(self) -> None:
+        refusal = self.post(f"{BASE}/missing/query", {"sql": "SELECT 1"}).json()
+        self.store.set_mcp_access("saved", "read")  # shared again: the earlier approval no longer counts
+        for url, body in ((QUERY, {"sql": "SELECT 1"}), (SCHEMA, {})):
+            stale = self.post(url, {**body, "mcp_id": GRANT})
+            self.assertEqual((stale.status_code, stale.json()), (403, refusal))
+            self.assertEqual(self.client.post(url, json=body).status_code, 422)  # no grant at all
+        self.password.assert_not_called()
+
+    def test_default_schema_is_validated_and_changes_nothing_on_sqlite(self) -> None:
+        for url, body in ((QUERY, {"sql": "SELECT count(*) FROM items"}), (SCHEMA, {})):
+            self.assertEqual(self.post(url, {**body, "default_schema": "elsewhere"}).status_code, 200)
+            for invalid in ("", "x" * 257):
+                reply = self.post(url, {**body, "default_schema": invalid})
+                self.assertEqual((reply.status_code, reply.json()), (422, {"detail": "schema and table must be non-empty names."}))
+
     def test_open_sqlite_tab_allows_schema_and_read_but_no_write(self) -> None:
-        self.assertEqual(self.client.post(SCHEMA, json={}).json()["object_count"], 1)
-        columns = self.client.post(SCHEMA, json={"schema": "main", "table": "items"})
+        self.assertEqual(self.post(SCHEMA, {}).json()["object_count"], 1)
+        columns = self.post(SCHEMA, {"schema": "main", "table": "items"})
         self.assertEqual(columns.json()["primary_key"], ["id"])
-        result = self.client.post(QUERY, json={"sql": "SELECT id FROM items ORDER BY id", "max_rows": 1})
+        result = self.post(QUERY, {"sql": "SELECT id FROM items ORDER BY id", "max_rows": 1})
         self.assertEqual(result.status_code, 200)
         self.assertEqual(result.json()["rows"], [[1]])
         self.assertTrue(result.json()["truncated"])
         self.assertEqual(result.json()["truncated_reason"], "rows")
         self.password.assert_called_with(GRANT)
-        refused = self.client.post(QUERY, json={"sql": "DELETE FROM items"})
+        refused = self.post(QUERY, {"sql": "DELETE FROM items"})
         self.assertEqual(refused.status_code, 422)
         self.assertIn("read-only", refused.json()["detail"])
         self.assertEqual(self.tab.execute("SELECT count(*) FROM items").fetchone(), (2,))
 
     def test_row_limit_is_capped_and_invalid_arguments_are_refused(self) -> None:
         sql = "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n) SELECT i FROM n"
-        result = self.client.post(QUERY, json={"sql": sql, "max_rows": MAX_ROWS + 100}).json()
+        result = self.post(QUERY, {"sql": sql, "max_rows": MAX_ROWS + 100}).json()
         self.assertEqual(result["row_count"], MAX_ROWS)
         self.assertTrue(result["truncated"])
-        invalid = self.client.post(QUERY, json={"sql": sql, "max_rows": 0})
+        invalid = self.post(QUERY, {"sql": sql, "max_rows": 0})
         self.assertEqual(invalid.status_code, 422)
         self.assertIn("positive integer", invalid.json()["detail"])
 
     def test_same_refusal_for_missing_unshared_invalid_revoked_and_edited(self) -> None:
-        missing = self.client.post(f"{BASE}/missing/query", json={"sql": "select 1"})
+        missing = self.post(f"{BASE}/missing/query", {"sql": "select 1"})
         self.assertEqual(missing.status_code, 403)
         self.assertIn("sharing", missing.json()["detail"])
 
         def refused(profile_id: str) -> None:
             for tool, body in (("schema", {}), ("query", {"sql": "select 1"})):
-                reply = self.client.post(f"{BASE}/{profile_id}/{tool}", json=body)
+                reply = self.post(f"{BASE}/{profile_id}/{tool}", body)
                 self.assertEqual((reply.status_code, reply.json()), (403, missing.json()))
 
         refused("legacy")
@@ -132,15 +154,15 @@ class AgentApiTests(unittest.TestCase):
             acquire(service, token)
 
         with patch.object(McpDatabaseService, "_acquire_slot", regrant):
-            result = self.client.post(QUERY, json={"sql": "select 1"})
+            result = self.post(QUERY, {"sql": "select 1"})
         self.assertEqual(result.status_code, 403)
         self.password.assert_not_called()
-        self.assertEqual(self.client.post(QUERY, json={"sql": "select 1"}).status_code, 200)
+        self.assertEqual(self.post(QUERY, {"sql": "select 1"}).status_code, 200)
 
     def test_agent_call_does_not_reload_or_drop_legacy_profile_on_save(self) -> None:
         before = self.store.list()
         with patch.object(self.store, "load", side_effect=AssertionError("unexpected reload")):
-            self.assertEqual(self.client.post(SCHEMA, json={}).status_code, 200)
+            self.assertEqual(self.post(SCHEMA, {}).status_code, 200)
             self.store.save()
         self.assertEqual(self.store.load(), before)
         self.assertIsNotNone(self.store.get("legacy"))
@@ -151,19 +173,19 @@ class AgentApiTests(unittest.TestCase):
         url = f"{BASE}/duck/query"
         with duckdb.connect(str(path)) as tab:
             tab.execute("CREATE TABLE items AS SELECT 42 AS id")
-            reply = self.client.post(url, json={"sql": "SELECT * FROM items"})
+            reply = self.post(url, {"sql": "SELECT * FROM items"})
             self.assertEqual(reply.status_code, 422)
             self.assertIn("open in the app", reply.json()["detail"])
             self.assertIn("copy", reply.json()["detail"])
             self.assertNotIn(str(path), reply.text)
-        self.assertEqual(self.client.post(url, json={"sql": "SELECT * FROM items"}).json()["rows"], [[42]])
+        self.assertEqual(self.post(url, {"sql": "SELECT * FROM items"}).json()["rows"], [[42]])
 
     def test_request_guard_credential_and_validation(self) -> None:
-        self.assertEqual(self.client.post(SCHEMA, json={}, headers={HEADER: "wrong"}).status_code, 401)
-        self.assertEqual(self.client.post(SCHEMA, json={}, headers={"Origin": "https://foreign.example"}).status_code, 403)
+        self.assertEqual(self.post(SCHEMA, {}, headers={HEADER: "wrong"}).status_code, 401)
+        self.assertEqual(self.post(SCHEMA, {}, headers={"Origin": "https://foreign.example"}).status_code, 403)
         for url, body in ((QUERY, {"password": "SECRET"}), (QUERY, {"sql": "SECRET", "max_rows": True}),
                           (SCHEMA, {"schema": ["SECRET"]})):
-            reply = self.client.post(url, json=body)
+            reply = self.post(url, body)
             self.assertEqual(reply.status_code, 422)
             self.assertNotIn("SECRET", reply.text)
             self.assertEqual(set(reply.json()["detail"][0]), {"loc", "msg", "type"})
@@ -173,7 +195,7 @@ class AgentApiTests(unittest.TestCase):
         self.store.add(replace(self.profile, id="other", type="clickhouse", mcpId="a" * 16))
         for url, sql, detail in ((f"{BASE}/other/query", "SELECT 1", "Not supported yet for clickhouse connections."),
                                  (QUERY, "  ", "sql must not be empty.")):
-            response = self.client.post(url, json={"sql": sql})
+            response = self.post(url, {"sql": sql})
             self.assertEqual((response.status_code, response.json()), (422, {"detail": detail}))
         self.password.assert_not_called()
 
@@ -183,7 +205,7 @@ class AgentApiTests(unittest.TestCase):
             patch("app.mcp_db.postgres.PostgresEngine.connect", side_effect=psycopg.OperationalError("SECRET")),
             self.assertLogs("app.mcp_db.service") as logs,
         ):
-            response = self.client.post(f"{BASE}/pg/schema", json={})
+            response = self.post(f"{BASE}/pg/schema", {})
         self.assertEqual(response.status_code, 422)
         self.assertIn("server is reachable", response.json()["detail"])
         self.assertNotIn("SECRET", response.text + str(logs.output))
@@ -191,7 +213,7 @@ class AgentApiTests(unittest.TestCase):
     def test_unexpected_error_is_redacted(self) -> None:
         self.password.side_effect = RuntimeError("SECRET endpoint, user, path and password")
         with self.assertLogs("app.api.agent") as logs:
-            reply = self.client.post(QUERY, json={"sql": "SELECT 'SECRET'"})
+            reply = self.post(QUERY, {"sql": "SELECT 'SECRET'"})
         self.assertEqual(reply.status_code, 500)
         self.assertIn("RuntimeError", logs.output[0])
         self.assertNotIn("SECRET", reply.text + str(logs.output))
@@ -221,10 +243,11 @@ class AgentApiTests(unittest.TestCase):
         sql = "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n) SELECT sum(i) FROM n"
         with patch.object(SqliteEngine, "restrict", staticmethod(observe)):
             cancel = self.app.state.cancel_agent_calls if shutdown else None
-            status = self.client.portal.call(interrupt_query, self.app, QUERY, sql, wait_running, CREDENTIAL, cancel)
+            body = {"sql": sql, "mcp_id": GRANT}
+            status = self.client.portal.call(interrupt_query, self.app, QUERY, body, wait_running, CREDENTIAL, cancel)
             self.assertEqual(status, 499)
         # One slot only. The next request must get it well before the 30 s statement timeout.
         start = time.monotonic()
-        result = self.client.post(QUERY, json={"sql": "SELECT 1"})
+        result = self.post(QUERY, {"sql": "SELECT 1"})
         self.assertEqual(result.json()["rows"], [[1]])
         self.assertLess(time.monotonic() - start, 5)

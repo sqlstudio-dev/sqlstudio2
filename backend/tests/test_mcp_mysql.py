@@ -226,11 +226,13 @@ class AccountCheckTest(unittest.TestCase):
         self.assertIsNone(message)
         self.assertEqual(connection.sql(), ["SHOW GRANTS", "SELECT @@GLOBAL.mandatory_roles"])
 
-    def test_a_write_privilege_refuses_without_logging_grants(self) -> None:
-        message, log, _ = self.check(MySqlEngine(), {"SHOW GRANTS": [*self.RO, "GRANT INSERT, UPDATE ON `app`.* TO `ro`@`%`"],
+    def test_a_write_privilege_refuses_and_logs_only_privilege_names(self) -> None:
+        with self.assertLogs("app.mcp_db.mysql") as captured:
+            message, _, _ = self.check(MySqlEngine(), {"SHOW GRANTS": [*self.RO, "GRANT INSERT, UPDATE ON `app`.* TO `ro`@`%`"],
                                                     "SELECT @@GLOBAL.mandatory_roles": [""]})
         self.assertEqual(message, self.WRITER)
-        self.assertEqual(log, "")
+        self.assertEqual([record.getMessage() for record in captured.records],
+                         ["Queries are disabled; the account has: INSERT, UPDATE."])
 
     def test_mysql_roles_are_expanded_with_using_including_mandatory_roles(self) -> None:
         responses = {"SHOW GRANTS FOR CURRENT_USER() USING": [*self.RO, "GRANT DELETE ON `app`.* TO `ro`@`%`"],
@@ -290,12 +292,14 @@ class AccountCheckTest(unittest.TestCase):
         self.assertIsNone(message)
         self.assertEqual(connection.sql(), ["SELECT CURRENT_ROLE()", "SHOW GRANTS"])
 
-    def test_a_global_select_refuses_without_logging_the_grant(self) -> None:
+    def test_broad_reads_are_named_as_the_reason(self) -> None:
         for grant in ("GRANT SELECT ON *.* TO `ro`@`%`", "GRANT SELECT ON `mysql`.* TO `ro`@`%`", "GRANT SELECT ON `mysql`.`user` TO `ro`@`%`"):
             with self.subTest(grant=grant):
-                message, log, _ = self.check(MySqlEngine(), {"SHOW GRANTS": [grant], "SELECT @@GLOBAL.mandatory_roles": [""]})
-                self.assertEqual(message, self.WRITER)
-                self.assertEqual(log, "")
+                with self.assertLogs("app.mcp_db.mysql") as captured:
+                    message, _, _ = self.check(MySqlEngine(), {"SHOW GRANTS": [grant], "SELECT @@GLOBAL.mandatory_roles": [""]})
+                self.assertIn("can read every database or a system schema", message)
+                self.assertIn("SELECT ON", captured.records[0].getMessage())
+                self.assertNotIn("`ro`", captured.records[0].getMessage())
 
 
 class StatementAllowlistTest(unittest.TestCase):
@@ -509,6 +513,21 @@ class RunQueryTest(unittest.TestCase):
         connection = self.connection([(1, "a")], **{"SHOW GRANTS": ["GRANT ALL PRIVILEGES ON *.* TO `u`@`%`"]})
         MySqlEngine(require_read_only_account=False).run_query(self.PLUGIN, connection, "SELECT n, s FROM t", 5)
         self.assertNotIn("SHOW GRANTS", connection.sql())
+
+
+class DefaultSchemaTest(unittest.TestCase):
+    def test_the_schema_is_selected_by_the_driver_and_refusals_name_nothing(self) -> None:
+        selected: list[str] = []
+        MySqlEngine().use_schema(SimpleNamespace(select_db=selected.append), "odd`; DROP")
+        self.assertEqual(selected, ["odd`; DROP"])  # a protocol command: never quoted into SQL
+        for code in (1044, 1049, 1059, 1102):
+            def refuse(schema: str, code: int = code) -> None:
+                raise pymysql.err.OperationalError(code, f"Access denied for user 'SECRET' to database '{schema}'")
+
+            with self.subTest(code=code), self.assertRaises(McpToolError) as caught:
+                MariaDbEngine().use_schema(SimpleNamespace(select_db=refuse), "SECRET")
+            self.assertIn("default schema cannot be used", str(caught.exception))
+            self.assertNotIn("SECRET", str(caught.exception))
 
 
 class FinishTest(unittest.TestCase):

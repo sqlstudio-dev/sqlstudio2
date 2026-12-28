@@ -59,7 +59,7 @@ def command() -> list[str]:
 def signed_in(binary: str) -> bool:
     """Whether Claude Code has an account signed in, from its own status command. Only the flag is read."""
     result = subprocess.run([binary, "auth", "status", "--json"], capture_output=True, timeout=10, creationflags=FLAGS,
-                            check=False)
+                            env=environment(), check=False)
     try:
         return json.loads(result.stdout.decode("utf-8")).get("loggedIn") is True
     except (UnicodeDecodeError, ValueError, RecursionError, AttributeError):
@@ -79,7 +79,7 @@ def availability() -> str:
 def sign_in() -> subprocess.Popen[bytes]:
     """Claude Code's own sign-in: it opens the browser and stores the login itself; the editor never sees credentials."""
     return subprocess.Popen([runtime(), "auth", "login", "--claudeai"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL, creationflags=FLAGS)
+                            stderr=subprocess.DEVNULL, env=environment(), creationflags=FLAGS)
 
 
 def workspace(private: Path) -> Path:
@@ -99,7 +99,9 @@ def workspace(private: Path) -> Path:
 
 
 def environment() -> dict[str, str]:
-    return {**os.environ, "ENABLE_CLAUDEAI_MCP_SERVERS": "false"}
+    """Claude Code's environment: the user's, without the database passwords the backend may be given there."""
+    inherited = {name: value for name, value in os.environ.items() if not name.upper().startswith("SQLSTUDIO_PASSWORD_")}
+    return {**inherited, "ENABLE_CLAUDEAI_MCP_SERVERS": "false"}
 
 
 def models() -> list[dict[str, object]]:

@@ -23,8 +23,9 @@
  */
 
 import { useRef, useState, type FormEvent } from 'react';
+import { endpointText } from '../../assistant/databaseTools';
 import { useConnections } from '../../hooks/useConnections';
-import { connectionEndpoint, isFileEngine } from '../../models/connectionFields';
+import { isFileEngine } from '../../models/connectionFields';
 import type { McpAccess } from '../../models/sql';
 import { Modal } from '../ui/Modal';
 
@@ -70,7 +71,7 @@ export function McpAccessDialog({ connectionId, onClose }: McpAccessDialogProps)
     description="Let the assistant in this app’s SQL Editor and Endless Console tabs read this connection.">
     <form className="dialog-form" onSubmit={submit}>
       <p className="form-note" aria-label="Shared endpoint">
-        {connection.name}: {connectionEndpoint({ type: connection.type, ...expected })}{expected.username ? ` as ${expected.username}` : ''}
+        {connection.name}: {endpointText({ type: connection.type, ...expected })}
         {isFileEngine(connection.type) || !expected.database ? '' : ` (database ${expected.database})`}
       </p>
       <p className="form-note">The assistant asks for permission before the first database read in each conversation.

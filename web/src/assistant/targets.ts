@@ -31,6 +31,8 @@ export interface AgentTarget {
   shares: string;
   /** Page only. Never include the connection in the helper binding or a tool response. */
   connection?(): ConnectionProfile | null;
+  /** Page only. The tab's current default schema, or its database name where the engine cannot select a schema. */
+  defaultSchema?(): string | null;
   read(tool: ReadTool, signal: AbortSignal): Promise<JsonObject>;
   prepare(change: ProposalChange, revision: number, signal: AbortSignal): Promise<Prepared>;
   /** Console only: whether reads include a bounded sample of the last result's rows. Off unless the user turns it on. */

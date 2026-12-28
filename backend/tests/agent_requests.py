@@ -34,7 +34,7 @@ from app.desktop_credential import HEADER
 from app.mcp_db.service import McpDatabaseService
 
 
-async def interrupt_query(app: ASGIApp, path: str, sql: str, wait_running: Callable[[], None],
+async def interrupt_query(app: ASGIApp, path: str, body: dict[str, object], wait_running: Callable[[], None],
                           credential: str = "", shutdown: Callable[[], None] | None = None) -> int:
     headers = [(b"host", b"127.0.0.1:8000"), (b"content-type", b"application/json")]
     if credential:
@@ -44,7 +44,7 @@ async def interrupt_query(app: ASGIApp, path: str, sql: str, wait_running: Calla
         "server": ("127.0.0.1", 8000), "headers": headers,
     }
     messages: asyncio.Queue[Message] = asyncio.Queue()
-    await messages.put({"type": "http.request", "body": json.dumps({"sql": sql}).encode()})
+    await messages.put({"type": "http.request", "body": json.dumps(body).encode()})
     status = 0
 
     async def send(message: Message) -> None:
@@ -65,4 +65,5 @@ async def interrupt_query(app: ASGIApp, path: str, sql: str, wait_running: Calla
 async def disconnect_query(service: McpDatabaseService, profile_id: str, sql: str, wait_running: Callable[[], None]) -> int:
     app = FastAPI()
     app.include_router(create_agent_router(service))
-    return await interrupt_query(app, f"/api/agent/connections/{profile_id}/query", sql, wait_running)
+    body = {"sql": sql, "mcp_id": service._store.get(profile_id).mcpId}
+    return await interrupt_query(app, f"/api/agent/connections/{profile_id}/query", body, wait_running)

@@ -176,6 +176,15 @@ class McpPostgresLiveTest(unittest.TestCase):
         self.assertEqual(answer["rows"], [["Grace", "300.50"], ["Ada", "200.25"]])
         self.assertEqual((answer["row_count"], answer["truncated"]), (2, False))
 
+    def test_the_tabs_database_name_as_default_schema_leaves_the_search_path_alone(self) -> None:
+        # A PostgreSQL tab cannot select a schema; what it reports as its default schema is the database name.
+        sql = "SELECT current_database(), current_setting('search_path')"
+        plain = self.query(sql)["rows"]
+        sent = self.service.run_query("main", sql, default_schema=SETTINGS["database"])["rows"]
+        self.assertEqual(sent, plain)
+        self.assertEqual(plain[0][0], SETTINGS["database"])
+        self.assert_no_sessions()
+
     def wait_for_query(self) -> None:
         self.wait_for(lambda: self.mcp_sessions(fetching=True) > 0, "the query to start")
 

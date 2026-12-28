@@ -3,16 +3,19 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { undo } from '@codemirror/commands';
 import { EditorView } from '@codemirror/view';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import sizes from '../../tests/fixtures/assistant-result-sizes.json';
 import inputs from '../../tests/fixtures/assistant-tool-inputs.json';
 import { modelsApi } from '../src/api/modelsApi';
 import { sqlApi } from '../src/api/sqlApi';
 import type { TargetBinding } from '../src/assistant/contract';
-import { boundedDatabaseResult } from '../src/assistant/databaseTools';
+import { boundedDatabaseResult, databaseUsed, sameEndpoint } from '../src/assistant/databaseTools';
 import { modelTarget } from '../src/assistant/modelTarget';
 import { readContext, type AgentTarget } from '../src/assistant/targets';
 import { callProblem, encodedSize, parseChange, toolLimits, type JsonObject, type ModelOperation, type ProposalChange, type TargetKind } from '../src/assistant/tools';
+import { visibleText } from '../src/assistant/visibleText';
 import { consoleTarget, sqlEditorTarget, type WorkspaceFacts } from '../src/assistant/workspaceTargets';
 import { AgentsPanel } from '../src/components/agents/AgentsPanel';
+import { ProposalReview } from '../src/components/ProposalReview';
 import { CodeEditor, type CodeEditorHandle } from '../src/components/sql-editor/CodeEditor';
 import { getEditorSettings } from '../src/editor/persistence';
 import type { ModelDocument, ModelEngineeringResult } from '../src/models/modeling';
@@ -43,6 +46,51 @@ describe('assistant database limits', () => {
     expect(callProblem('sql', 'inspect_schema', { schema: '🛒'.repeat(256) })).toBeNull();
     expect(callProblem('console', 'run_query', { sql: '🛒'.repeat(8192) })).toContain('too large');
     expect(callProblem('sql', 'run_query', { sql: 'x'.repeat(8193) })).toContain('at most 8192');
+  });
+
+  it('never measures a value smaller than the Python helper does', () => {
+    for (const { helperBytes, value } of sizes) expect(encodedSize(value)).toBeGreaterThanOrEqual(helperBytes);
+  });
+
+  it('trims small floats to what the helper accepts, counting its padded exponents', () => {
+    const rows = Array.from({ length: 1000 }, () => Array<number>(4).fill(1.23556e-7));
+    const result = boundedDatabaseResult({ columns: [], rows, row_count: rows.length, truncated: false }) as { rows: number[][] };
+    const helper = JSON.stringify(result).replace(/e-7/g, 'e-07').length;
+    expect(result.rows.length).toBeLessThan(rows.length);
+    expect(helper).toBeLessThanOrEqual(toolLimits.resultBytes);
+  });
+
+  it('keeps the database name when trimming a table list', () => {
+    const tables = Array.from({ length: 2000 }, (_, index) => ({ name: `table_${index}_${'x'.repeat(40)}`, kind: 'table' }));
+    expect(boundedDatabaseResult({ database: 'staging', schemas: [{ name: 'staging', tables }], object_count: 2000 }))
+      .toMatchObject({ database: 'staging', truncated: true });
+  });
+
+  it('names where unqualified names resolve, and compares a tab\'s endpoint with the saved one', () => {
+    expect(databaseUsed(connection, 'staging')).toBe('staging');
+    expect(databaseUsed(connection, null)).toBe('shop');
+    expect(databaseUsed({ ...connection, type: 'postgresql' }, 'ignored')).toBe('shop');
+    expect(databaseUsed({ ...connection, type: 'sqlite', database: '/private/file.db' }, '/private/file.db')).toBe('main');
+    expect(sameEndpoint(connection, { ...connection, name: 'Renamed', tls: null, parameters: {} })).toBe(true);
+    for (const change of [{ host: 'x' }, { port: 1 }, { username: 'x' }, { database: 'x' }, { tls: { caFile: 'ca' } }, { parameters: { a: '1' } }]) {
+      expect(sameEndpoint(connection, { ...connection, ...change })).toBe(false);
+    }
+  });
+
+  it('shows every character that hides or reorders text, and nothing else', () => {
+    expect(visibleText('a\u202Eb\u2066c\u200Bd\uFEFFe\u0000f\rg\u2028h\u{E0041}i\u3164'))
+      .toBe('a\\u202Eb\\u2066c\\u200Bd\\uFEFFe\\u0000f\\u000Dg\\u2028h\\u{E0041}i\\u3164');
+    const plain = "SELECT 'zażółć 🛒'\r\n\tFROM t;\n";
+    expect(visibleText(plain)).toBe(plain);
+  });
+
+  it('escapes them in a proposal under review as well', () => {
+    const view = render(<ProposalReview onDecide={() => undefined} onDismiss={() => undefined}
+      view={{ id: 'p', state: 'ready', summary: 'Tidy\u202E', review: { kind: 'sql-edit', before: 'select 1', after: 'select 1 -- \u2066x' } }} />);
+    expect(view.container.textContent).toContain('Tidy\\u202E');
+    expect(view.container.textContent).toContain('select 1 -- \\u2066x');
+    expect(view.container.textContent).not.toMatch(/[\u202E\u2066]/);
+    view.unmount();
   });
 
   it('trims complete rows, and refuses one oversized row', () => {

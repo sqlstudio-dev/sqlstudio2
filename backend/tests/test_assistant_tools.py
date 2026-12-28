@@ -5,6 +5,7 @@ from pathlib import Path
 from assistant_tools import CATALOG, KINDS, LIMITS, TOOLS, ToolError, check_call, codex_tools, encoded_size, problem, tools_for
 
 FIXTURE = Path(__file__).resolve().parents[2] / "tests/fixtures/assistant-tool-inputs.json"
+SIZES = FIXTURE.with_name("assistant-result-sizes.json")
 
 
 class ToolCatalogTests(unittest.TestCase):
@@ -25,6 +26,11 @@ class ToolCatalogTests(unittest.TestCase):
                 self.assertEqual(kinds, {"read", "proposal"})
                 self.assertTrue(CATALOG["instructions"][kind])
                 self.assertEqual([tool["name"] for tool in codex_tools(kind)], [tool.name for tool in tools_for(kind)])
+
+    def test_result_sizes_match_the_fixture_the_page_is_tested_against(self) -> None:
+        for case in json.loads(SIZES.read_text(encoding="utf-8")):
+            with self.subTest(case=case["helperBytes"]):
+                self.assertEqual(encoded_size(case["value"]), case["helperBytes"])
 
     def test_every_tool_documents_errors_and_has_a_valid_bounded_example(self) -> None:
         for item in CATALOG["tools"]:

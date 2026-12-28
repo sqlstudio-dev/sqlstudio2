@@ -14,6 +14,8 @@ export class FakeAgentHost {
   private readonly sessions = new Map<string, FakeSession>();
   private readonly scripts: Record<string, Body[][][]> = { codex: [], claude: [] };
   private deferred?: { id: string; op: string; args: Record<string, unknown> };
+  /** Errors the helper answers the next `toolResult` requests with, leaving their calls open. */
+  readonly refusedResults: string[] = [];
   providers = [{ id: 'codex', state: 'ready' }, { id: 'claude', state: 'ready' }];
   /** What `models` answers per provider; a missing entry fails the request, as a provider that lists nothing. */
   models: Record<string, Body[]> = {
@@ -55,6 +57,8 @@ export class FakeAgentHost {
     const session = this.sessions.get(String(args.session));
     if (!session || session.closed) return JSON.stringify({ id, error: 'unknown_session' });
     this.requests.push({ op, args, session: session.id, provider: session.provider });
+    const refused = op === 'toolResult' ? this.refusedResults.shift() : undefined;
+    if (refused) return JSON.stringify({ id, error: refused });
     switch (op) {
       case 'start': return this.reply(id, session, [{ type: 'turn.started', turn: 't' }]);
       case 'poll': return this.reply(id, session, session.steps.shift() ?? []);

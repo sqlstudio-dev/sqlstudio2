@@ -39,12 +39,21 @@ from app.mcp_db.service import McpDatabaseService
 logger = logging.getLogger(__name__)
 
 
-class SchemaRequest(BaseModel):
+class AgentRequest(BaseModel):
+    """What the page adds to a tool call; the agent supplies neither."""
+
+    #: The grant the user allowed. A call for any other grant of the connection is refused.
+    mcp_id: str
+    #: The tab's default schema, so unqualified names resolve as they do in the tab.
+    default_schema: str | None = None
+
+
+class SchemaRequest(AgentRequest):
     schema_name: str | None = Field(default=None, alias="schema")
     table: str | None = None
 
 
-class QueryRequest(BaseModel):
+class QueryRequest(AgentRequest):
     sql: str
     max_rows: StrictInt | None = None
 
@@ -100,10 +109,14 @@ def create_agent_router(database: McpDatabaseService) -> APIRouter:
 
     @router.post("/schema")
     async def inspect_schema(connection_id: str, body: SchemaRequest, request: Request) -> Response:
-        return await run(request, lambda token: database.inspect_schema(connection_id, body.schema_name, body.table, token))
+        return await run(request, lambda token: database.inspect_schema(
+            connection_id, body.schema_name, body.table, token, approved_grant=body.mcp_id,
+            default_schema=body.default_schema))
 
     @router.post("/query")
     async def run_query(connection_id: str, body: QueryRequest, request: Request) -> Response:
-        return await run(request, lambda token: database.run_query(connection_id, body.sql, body.max_rows, token))
+        return await run(request, lambda token: database.run_query(
+            connection_id, body.sql, body.max_rows, token, approved_grant=body.mcp_id,
+            default_schema=body.default_schema))
 
     return router

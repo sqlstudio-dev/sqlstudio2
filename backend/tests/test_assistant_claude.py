@@ -13,7 +13,8 @@ from unittest.mock import patch
 
 from pathlib import Path
 
-from assistant_claude import ClaudeError, availability, workspace
+from app.database.mcp_secrets import PASSWORD_ENV_PREFIX
+from assistant_claude import ClaudeError, availability, environment, sign_in, signed_in, workspace
 from assistant_claude_mcp import EditorTools
 from assistant_helper import ProtocolError, Service
 
@@ -142,6 +143,20 @@ class ClaudeIntegrationTests(unittest.TestCase):
             self.send("resolve", **args, turn=turn, proposal=edit["proposal"], revision=9, decision="stale", detail="")
             self.assertTrue(proposal.result(timeout=3)[1]["result"]["isError"])
             self.assertEqual(edit["revision"], 3)
+
+    def test_database_passwords_stay_out_of_claude_codes_environment(self) -> None:
+        secrets = {PASSWORD_ENV_PREFIX + "0123456789abcdef": "SECRET", "sqlstudio_password_x": "SECRET", "KEPT": "yes"}
+        with patch.dict(os.environ, secrets):
+            inherited = environment()
+            self.assertNotIn("SECRET", inherited.values())
+            self.assertEqual(inherited["KEPT"], "yes")
+            for start in (signed_in, sign_in):
+                with patch("assistant_claude.subprocess.run") as run, patch("assistant_claude.subprocess.Popen") as popen, \
+                        patch("assistant_claude.runtime", return_value="claude"):
+                    run.return_value.stdout = b"{}"
+                    start(*(["claude"] if start is signed_in else []))
+                    call = (run if start is signed_in else popen).call_args
+                    self.assertNotIn("SECRET", call.kwargs["env"].values())
 
     def test_stop_interrupts_the_turn_and_calls_outside_a_turn_are_refused(self) -> None:
         args, server = self.open()

@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -109,9 +110,11 @@ def problem(schema: Mapping[str, Any], value: object, path: str = "input", depth
             return f"{path}: invalid format"
         return None
     if kind in ("integer", "number"):
-        if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
+        # Integers are never converted to float here: a huge one would raise instead of being refused.
+        if (isinstance(value, bool) or not isinstance(value, int | float)
+                or (not math.isfinite(value) if isinstance(value, float) else abs(value) > sys.float_info.max)):
             return f"{path}: expected {kind}"
-        if kind == "integer" and (not float(value).is_integer() or abs(value) > 2**53 - 1):
+        if kind == "integer" and ((isinstance(value, float) and not value.is_integer()) or abs(value) > 2**53 - 1):
             return f"{path}: expected integer"
         if "minimum" in schema and value < schema["minimum"]:
             return f"{path}: at least {schema['minimum']}"
