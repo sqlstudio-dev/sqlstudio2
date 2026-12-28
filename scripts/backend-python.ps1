@@ -21,7 +21,24 @@
 # along with this program; if not, write to the Free Software Foundation, Inc.,
 # 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
 
-# Provides shared Python version checks for the build and development launcher.
+# Shared Python version and backend readiness checks for development launchers.
+
+function Test-BackendHealth([string] $Url) {
+    try {
+        $response = Invoke-WebRequest -Uri "$Url/api/health" -NoProxy -MaximumRedirection 0 -TimeoutSec 2 `
+            -SkipHttpErrorCheck -ErrorAction SilentlyContinue
+    }
+    catch { return $false }
+    if ($null -eq $response) { return $false }
+
+    try { $body = ConvertFrom-Json -InputObject $response.Content -AsHashtable -NoEnumerate -ErrorAction Stop }
+    catch { $body = $null }
+    if ($body -is [System.Collections.IDictionary]) {
+        if ($response.StatusCode -eq 401 -and 'Missing or invalid SQLStudio2 API credential.'.Equals($body['detail'])) { return $true }
+        if ($response.StatusCode -eq 200 -and 'ok'.Equals($body['status'])) { return $true }
+    }
+    throw "Port $(([uri] $Url).Port) is serving an unexpected application. Stop that server before starting this backend."
+}
 
 function Test-BackendPythonVersion([string] $Interpreter) {
     $PSNativeCommandUseErrorActionPreference = $false

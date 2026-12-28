@@ -148,7 +148,6 @@ $buildNative = $Target -in 'All', 'Native'
 $npm = if ($IsWindows) { 'npm.cmd' } else { 'npm' }
 $venvPython = if ($IsWindows) { 'backend/.venv/Scripts/python.exe' } else { 'backend/.venv/bin/python' }
 . (Join-Path $PSScriptRoot 'scripts/backend-python.ps1')
-. (Join-Path $PSScriptRoot 'scripts/backend-health.ps1')
 
 function Install-WebDependencies {
     Require-Tool 'node' 'Install Node.js ^22.22.2 || ^24.15.0 || >=26.0.0.'

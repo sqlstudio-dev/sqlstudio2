@@ -328,23 +328,11 @@ Open http://127.0.0.1:5174 for `npm run dev` or http://127.0.0.1:5173 for the Po
 
 ### API credential
 
-By default, each launch requires its own `X-Endless-Credential` header for API calls, including `/api/health`. Keep both servers on loopback. Anyone who can read the development HTML or credential file can use the API.
+The standalone backend is for development only. Uvicorn writes a fresh credential to the owner-only `api-credential.json` in the [per-user data folder](doc/packaging.md#per-user-state) and removes it on graceful shutdown. Desktop hosts supply their own credential in memory.
 
-- **Desktop** hosts pass their credential to the backend over stdin and to the page before its scripts run. They never write the credential file. A development host without a bundled backend or `ENDLESS_BACKEND_DIR` can use a separate backend through Vite (`ENDLESS_CONTROL_WEB_URL`). Its static bundle cannot read a standalone credential. Use `pwsh ./build.ps1 -Start` to launch with a host-owned backend.
-- **Standalone** Uvicorn writes `api-credential.json` in the [per-user data folder](doc/packaging.md#per-user-state) and removes it on graceful shutdown. Set the same absolute `ENDLESS_DATA_DIR` for the backend and Vite to override the folder. Vite and the PowerShell launchers resolve relative paths from `backend/`, while manual Uvicorn runs use the current directory.
-- **Vite and the PowerShell launchers** verify the listener without sending the credential. They call the public `GET /api/identity?nonce=…` endpoint with a fresh random nonce (22–128 characters from `[A-Za-z0-9_-]`). Desktop and standalone backends use the launch credential as the HMAC-SHA256 key for `sqlstudio2-identity-v1\n<address>\n<port>\n<nonce>`. The address and port come from the accepted socket. IPv4-mapped addresses use dotted IPv4 form and IPv6 uses compressed lowercase form without brackets. Clients verify the unpadded base64url `proof` against the API URL’s address and port. A response relayed from a different address or port fails verification.
-- **Vite** reads the file on each development HTML request and injects the credential only after verifying the proof from `VITE_API_URL` (default `http://127.0.0.1:8000`). Both clients verify only `127.0.0.1` and `[::1]`. Vite skips injection for `localhost` because Vite and the browser may resolve it to different addresses. It also skips injection for a non-loopback bind address, for `server.allowedHosts` beyond loopback, or when `__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS` is set. A missing file or skipped injection leaves protected calls returning 401. Reload after a backend restart.
-- **PowerShell launchers** accept a matching proof as ready. With authentication disabled, the identity endpoint returns 404 and the launchers require HTTP 200 with exactly `{"status":"ok"}` from `/api/health`.
-- **Swagger** at [`/docs`](http://127.0.0.1:8000/docs), `/docs/oauth2-redirect` and `/openapi.json` are public. To try API calls, select **Authorize** and paste the standalone file’s `credential` value.
-- **Opt-out** for isolated development only. Set `SQL_API_NO_CREDENTIAL=1` to skip the standalone guard and file. This logs a warning and lets any local process use the API. Unset, empty or `0` keeps protection enabled. Other values stop startup. Desktop launches ignore this setting.
+Vite reads the file on each page load when both servers use loopback (`localhost`, `127.0.0.1` or `[::1]`) and Vite allows no extra hosts. Keep the development page private and reload it after restarting the backend. If overriding `ENDLESS_DATA_DIR`, use the same absolute path for both servers.
 
-This Windows PowerShell example passes the header to curl through stdin to keep the credential out of the command line.
-
-~~~powershell
-$data = if ($env:ENDLESS_DATA_DIR) { $env:ENDLESS_DATA_DIR } else { Join-Path $env:APPDATA 'SQLStudio2' }
-$record = Get-Content -Raw -LiteralPath (Join-Path $data 'api-credential.json') | ConvertFrom-Json
-"X-Endless-Credential: $($record.credential)" | curl.exe -H '@-' http://127.0.0.1:8000/api/health
-~~~
+API calls including `/api/health` require the file’s `credential` value in `X-Endless-Credential`. The public [Swagger UI](http://127.0.0.1:8000/docs) accepts it under **Authorize**. The schema at `/openapi.json` is public. For isolated development, `SQL_API_NO_CREDENTIAL=1` disables the standalone guard and file, allowing any local process to call the API.
 
 ### API request guard
 

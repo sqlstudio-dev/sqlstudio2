@@ -34,7 +34,7 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-. (Join-Path $PSScriptRoot 'backend-health.ps1')
+. (Join-Path $PSScriptRoot 'backend-python.ps1')
 $workspacePath = Split-Path -Parent $PSScriptRoot
 $viteUrl = 'http://127.0.0.1:5173'
 $apiUrl = 'http://127.0.0.1:8000'

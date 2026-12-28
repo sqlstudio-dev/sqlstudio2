@@ -35,9 +35,7 @@ runs outside this guard.
 
 from __future__ import annotations
 
-import base64
 import hmac
-import ipaddress
 import json
 import logging
 import os
@@ -51,13 +49,10 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote
 
 from fastapi import FastAPI
 from starlette.applications import Starlette
-from starlette.datastructures import QueryParams
 from starlette.middleware import Middleware
-from starlette.responses import JSONResponse
 
 log = logging.getLogger(__name__)
 HEADER = "X-Endless-Credential"
@@ -67,8 +62,6 @@ CREDENTIAL = re.compile(r"[A-Za-z0-9_-]{32,256}")
 _HEADER_KEY = HEADER.lower().encode("ascii")
 _REFUSED = json.dumps({"detail": "Missing or invalid SQLStudio2 API credential."}).encode()
 _PUBLIC_PATHS = frozenset({"/docs", "/docs/oauth2-redirect", "/openapi.json"})
-_IDENTITY_PATH = "/api/identity"
-_NONCE = re.compile(r"[A-Za-z0-9_-]{22,128}")
 _desktop_launch = ContextVar("desktop_launch", default=False)
 
 
@@ -149,13 +142,6 @@ def declare_credential_header(app: FastAPI) -> None:
     app.openapi = openapi
 
 
-def exclude_identity_query(record: logging.LogRecord) -> bool:
-    """Omit GET requests with a query on the exact identity path from Uvicorn's access log."""
-    request, separator, _ = record.getMessage().partition("?")
-    _, _, path = request.partition('"GET ')
-    return not separator or unquote(path) != _IDENTITY_PATH
-
-
 def _validated(credential: str) -> bytes:
     if not CREDENTIAL.fullmatch(credential):
         raise ValueError("The desktop credential must be 32 to 256 URL-safe characters.")
@@ -163,7 +149,7 @@ def _validated(credential: str) -> bytes:
 
 
 class CredentialGuard:
-    """Prove the listener's identity and require its launch credential on protected requests."""
+    """Require the launch credential on protected requests."""
 
     def __init__(self, app: Any, credential: str) -> None:
         self.app = app
@@ -176,30 +162,8 @@ class CredentialGuard:
                 supplied = value
         return hmac.compare_digest(supplied, self._credential)
 
-    def _identity(self, scope: dict[str, Any]) -> JSONResponse:
-        nonces = QueryParams(scope["query_string"]).getlist("nonce")
-        if len(nonces) != 1 or not _NONCE.fullmatch(nonces[0]):
-            return JSONResponse({"detail": "Invalid identity nonce."}, status_code=400)
-        # A relay can forward the Host header. Bind the proof to the accepted socket instead.
-        server = scope.get("server")
-        if not server or server[1] is None:
-            return JSONResponse({"detail": "Missing listening address."}, status_code=400)
-        try:
-            address = ipaddress.ip_address(server[0])
-        except ValueError:
-            return JSONResponse({"detail": "Invalid listening address."}, status_code=400)
-        if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
-            address = address.ipv4_mapped
-        message = f"sqlstudio2-identity-v1\n{address}\n{server[1]}\n{nonces[0]}".encode("ascii")
-        digest = hmac.digest(self._credential, message, "sha256")
-        proof = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
-        return JSONResponse({"proof": proof}, headers={"Cache-Control": "no-store"})
-
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         kind = scope["type"]
-        if kind == "http" and scope.get("method") == "GET" and scope.get("path") == _IDENTITY_PATH:
-            await self._identity(scope)(scope, receive, send)
-            return
         if (kind == "http" and scope.get("method") != "OPTIONS"
                 and scope.get("path") not in _PUBLIC_PATHS and not self._allowed(scope)):
             await send({"type": "http.response.start", "status": 401,

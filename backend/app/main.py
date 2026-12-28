@@ -38,7 +38,7 @@ from app.database.config import DatabaseConnectionConfig
 from app.database.connection_import import discover_connections_xml, parse_connections_xml
 from app.database.connection_store import ConnectionStore, default_connections_file
 from app.database.session_manager import SessionManager
-from app.desktop_credential import (credential_file, declare_credential_header, exclude_identity_query,
+from app.desktop_credential import (credential_file, declare_credential_header,
                                     require_credential, standalone_credential)
 from app.migration.execution import ExecutionStore
 from app.migration.jobs import JobRunner
@@ -106,13 +106,10 @@ restore_jobs = JobRunner()
 
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-    access_log = logging.getLogger("uvicorn.access")
-    access_log.addFilter(exclude_identity_query)
     try:
         async with contextmanager_in_threadpool(credential_file(data_dir_lock.path.parent, credential)):
             yield
     finally:
-        access_log.removeFilter(exclude_identity_query)
         migration_jobs.shutdown()
         restore_jobs.shutdown()
         session_manager.close_all()
