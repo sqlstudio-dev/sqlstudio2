@@ -20,4 +20,4 @@
 # along with this program; if not, write to the Free Software Foundation, Inc.,
 # 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
 
-"""Database tools of the stdio MCP server (``backend/mcp_server.py``): shared-connection access, bounded results, per-engine code."""
+"""Assistant database tools, sharing checks and bounded results."""

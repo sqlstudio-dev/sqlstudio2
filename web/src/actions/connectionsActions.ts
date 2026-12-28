@@ -70,7 +70,7 @@ async function refreshConnection(id: string, dispatch: Dispatch): Promise<void> 
   } catch { /* keep the current state */ }
 }
 
-/** Grants or revokes sharing with MCP clients; the password goes to the system keychain and is never returned. */
+/** Grants or revokes sharing with the assistant. The password goes to the system keychain and is never returned. */
 export async function setMcpAccess(id: string, input: McpAccessInput, dispatch: Dispatch): Promise<ConnectionProfile> {
   let connection: ConnectionProfile;
   try {

@@ -20,7 +20,7 @@
 # along with this program; if not, write to the Free Software Foundation, Inc.,
 # 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
 
-"""MySQL and MariaDB engines of the MCP database tools.
+"""MySQL and MariaDB engines of the assistant database tools.
 
 Unlike PostgreSQL, these servers cannot make a session read-only in a way the session cannot undo, and a stored procedure that
 issues ``COMMIT`` leaves a ``READ ONLY`` transaction (probed on MySQL 8.4 and MariaDB 11.8). The boundary is therefore the
@@ -40,7 +40,7 @@ from typing import Any
 from app.database.connection_store import ConnectionProfile
 from app.mcp_db.engine import McpEngine
 from app.mcp_db.errors import McpToolError
-from app.mcp_db.grants import GrantLine, Role, UnreadableGrantError, parse_grant, parse_role_list, unsafe_privileges
+from app.mcp_db.grants import Role, UnreadableGrantError, parse_grant, parse_role_list, unsafe_privileges
 from app.mcp_db.limits import SCHEMA_OBJECTS, TABLE_COLUMNS, QueryLimits
 from app.mcp_db.results import collect_rows
 from app.plugins.base import ConnectorPlugin
@@ -135,12 +135,9 @@ def leading_keywords(sql: str, count: int = 2) -> list[str]:
 class MySqlEngine(McpEngine):
     engine_id = "mysql"
     connection_types = ("mysql",)
-    plugin_file = "mysql_connector.py"
     keywords = ("SELECT", "WITH", "VALUES", "TABLE", "SHOW", "DESCRIBE", "DESC", "EXPLAIN")
 
-    def __init__(self, *, require_read_only_account: bool = True, require_read_statement: bool = True,
-                 log_privileges: bool = True) -> None:
-        self._log_privileges = log_privileges
+    def __init__(self, *, require_read_only_account: bool = True, require_read_statement: bool = True) -> None:
         #: Only tests switch these off, to show what the transaction layer alone does and does not stop.
         self._require_read_only_account = require_read_only_account
         self._require_read_statement = require_read_statement
@@ -236,12 +233,9 @@ class MySqlEngine(McpEngine):
         try:
             lines = [parse_grant(text) for text in self.grant_lines(connection)]
         except Exception as error:  # noqa: BLE001 - any failure to read the grants means: refuse
-            logger.warning("sqlstudio2-mcp: cannot verify the account's privileges (%s).", type(error).__name__)
+            logger.warning("Cannot verify the account's privileges (%s).", type(error).__name__)
             raise McpToolError(UNVERIFIED_ACCOUNT_MESSAGE) from None
-        unsafe = unsafe_privileges(line for line in lines if line is not None)
-        if unsafe:
-            if self._log_privileges:
-                logger.warning("sqlstudio2-mcp: run_query refused, the account holds: %s.", ", ".join(unsafe)[:300])
+        if unsafe_privileges(line for line in lines if line is not None):
             raise McpToolError(READ_ONLY_ACCOUNT_MESSAGE)
 
     @staticmethod
@@ -366,7 +360,6 @@ class MySqlEngine(McpEngine):
 class MariaDbEngine(MySqlEngine):
     engine_id = "mariadb"
     connection_types = ("mariadb",)
-    plugin_file = "mariadb_connector.py"
     keywords = ("SELECT", "WITH", "VALUES", "SHOW", "DESCRIBE", "DESC", "EXPLAIN")
 
     def time_limit_statement(self, limits: QueryLimits) -> str:

@@ -20,13 +20,13 @@
 # along with this program; if not, write to the Free Software Foundation, Inc.,
 # 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
 
-"""PostgreSQL engine of the MCP database tools.
+"""PostgreSQL engine of the assistant database tools.
 
 Read-only is enforced by the database, never by inspecting the SQL: the session starts with
 ``default_transaction_read_only=on``, every call runs in a ``READ ONLY`` transaction, and the user's SQL goes through a
 server-side cursor (``DECLARE ... CURSOR``), which PostgreSQL only accepts for one SELECT/VALUES style statement. The
 session setting alone is not a boundary (a client can undo it), so a dedicated role with SELECT-only grants is strongly
-advised (see README, "MCP server").
+advised (see README, "Assistant database access").
 """
 
 from __future__ import annotations
@@ -94,7 +94,6 @@ HAVING bool_and(has_column_privilege(c.oid, a.attnum, 'SELECT'))
 class PostgresEngine(McpEngine):
     engine_id = "postgresql"
     connection_types = ("postgresql", "postgres")
-    plugin_file = "postgresql_connector.py"
 
     def connect(self, plugin: ConnectorPlugin, profile: ConnectionProfile, password: str, limits: QueryLimits) -> Any:
         options = dict(profile.transport_kwargs(plugin))

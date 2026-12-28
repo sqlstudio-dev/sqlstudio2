@@ -22,7 +22,6 @@
 
 """The built-in assistant's database routes, including real file locks and ASGI cancellation."""
 
-import asyncio
 import json
 import runpy
 import sqlite3
@@ -37,8 +36,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 import duckdb
+import psycopg
 from fastapi.testclient import TestClient
-from starlette.types import Message, Scope
 
 from app.database.connection_store import ConnectionProfile
 from app.desktop_credential import HEADER, require_credential
@@ -47,6 +46,7 @@ from app.mcp_db.limits import MAX_ROWS
 from app.mcp_db.service import McpDatabaseService
 from app.mcp_db.sqlite import SqliteEngine
 from app.plugins.loader import load_plugins
+from tests.agent_requests import interrupt_query
 
 BASE = "/api/agent/connections"
 QUERY = f"{BASE}/saved/query"
@@ -63,14 +63,14 @@ class AgentApiTests(unittest.TestCase):
         self.tab.executescript("CREATE TABLE items(id INTEGER PRIMARY KEY); INSERT INTO items VALUES (1), (2);")
         self.profile = ConnectionProfile("saved", "Private", "sqlite", "", 0, database=str(database),
                                          mcpAccess="read", mcpId=GRANT)
-        # A legacy entry without a type is retained by normal app loads but skipped by the stdio server.
+        # A legacy entry without a type is retained on load but cannot carry a sharing grant.
         path = self.root / "connection.json"
         path.write_text(json.dumps({"connections": [self.profile.to_json(), {"id": "legacy"}]}), encoding="utf-8")
-        plugins = load_plugins(only={"sqlite_connector.py", "duckdb_connector.py"})
+        plugins = load_plugins(only={"sqlite_connector.py", "duckdb_connector.py", "postgresql_connector.py"})
         with (
             patch.dict("os.environ", {"ENDLESS_DATA_DIR": str(self.root)}, clear=True),
             patch("app.plugins.loader.load_plugins", return_value=plugins),
-            patch("app.api.agent.McpDatabaseService", partial(McpDatabaseService, max_concurrent_calls=1)),
+            patch("app.mcp_db.service.McpDatabaseService", partial(McpDatabaseService, max_concurrent_calls=1)),
         ):
             module = runpy.run_module("app.main")
         self.addCleanup(module["data_dir_lock"].close)
@@ -169,6 +169,25 @@ class AgentApiTests(unittest.TestCase):
             self.assertEqual(set(reply.json()["detail"][0]), {"loc", "msg", "type"})
         self.password.assert_not_called()
 
+    def test_unsupported_engine_and_blank_sql_return_safe_tool_errors(self) -> None:
+        self.store.add(replace(self.profile, id="other", type="clickhouse", mcpId="a" * 16))
+        for url, sql, detail in ((f"{BASE}/other/query", "SELECT 1", "Not supported yet for clickhouse connections."),
+                                 (QUERY, "  ", "sql must not be empty.")):
+            response = self.client.post(url, json={"sql": sql})
+            self.assertEqual((response.status_code, response.json()), (422, {"detail": detail}))
+        self.password.assert_not_called()
+
+    def test_unreachable_server_does_not_expose_connection_details(self) -> None:
+        self.store.add(replace(self.profile, id="pg", type="postgresql", host="SECRET", mcpId="f" * 16))
+        with (
+            patch("app.mcp_db.postgres.PostgresEngine.connect", side_effect=psycopg.OperationalError("SECRET")),
+            self.assertLogs("app.mcp_db.service") as logs,
+        ):
+            response = self.client.post(f"{BASE}/pg/schema", json={})
+        self.assertEqual(response.status_code, 422)
+        self.assertIn("server is reachable", response.json()["detail"])
+        self.assertNotIn("SECRET", response.text + str(logs.output))
+
     def test_unexpected_error_is_redacted(self) -> None:
         self.password.side_effect = RuntimeError("SECRET endpoint, user, path and password")
         with self.assertLogs("app.api.agent") as logs:
@@ -196,29 +215,14 @@ class AgentApiTests(unittest.TestCase):
 
             connection.set_progress_handler(progress, 1000)
 
-        async def drive_request() -> None:
-            scope: Scope = {
-                "type": "http", "method": "POST", "scheme": "http", "path": QUERY, "query_string": b"",
-                "server": ("127.0.0.1", 8000), "headers": [(b"host", b"127.0.0.1:8000"),
-                    (HEADER.lower().encode(), CREDENTIAL.encode()), (b"content-type", b"application/json")],
-            }
-            messages: asyncio.Queue[Message] = asyncio.Queue()
-            sql = "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n) SELECT sum(i) FROM n"
-            await messages.put({"type": "http.request", "body": json.dumps({"sql": sql}).encode()})
+        def wait_running() -> None:
+            self.assertTrue(running.wait(3))
 
-            async def send(message: Message) -> None:
-                pass
-
-            async with asyncio.timeout(5), asyncio.TaskGroup() as group:
-                group.create_task(self.app(scope, messages.get, send))
-                self.assertTrue(await asyncio.to_thread(running.wait, 3))
-                if shutdown:
-                    self.app.state.cancel_agent_calls()
-                else:
-                    await messages.put({"type": "http.disconnect"})
-
+        sql = "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n) SELECT sum(i) FROM n"
         with patch.object(SqliteEngine, "restrict", staticmethod(observe)):
-            self.client.portal.call(drive_request)
+            cancel = self.app.state.cancel_agent_calls if shutdown else None
+            status = self.client.portal.call(interrupt_query, self.app, QUERY, sql, wait_running, CREDENTIAL, cancel)
+            self.assertEqual(status, 499)
         # One slot only. The next request must get it well before the 30 s statement timeout.
         start = time.monotonic()
         result = self.client.post(QUERY, json={"sql": "SELECT 1"})

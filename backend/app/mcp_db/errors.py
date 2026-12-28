@@ -20,7 +20,7 @@
 # along with this program; if not, write to the Free Software Foundation, Inc.,
 # 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
 
-"""Errors that reach an MCP client."""
+"""Errors that reach the assistant."""
 
 UNKNOWN_CONNECTION = "Unknown or unshared connection."
 

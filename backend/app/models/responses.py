@@ -86,7 +86,6 @@ class McpAccessRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     access: Literal["none", "read", "write"]
     expected: McpExpectedEndpoint | None = None
-    label: str = Field(default="", max_length=4096)
     password: str | None = Field(default=None, max_length=4096, repr=False)
 
 

@@ -26,7 +26,7 @@ import type { ConnectionProfile } from '../../models/sql';
 
 export const isShared = (connection: ConnectionProfile) => (connection.mcpAccess ?? 'none') !== 'none';
 
-/** Marks a connection that external AI agents can use. */
+/** Marks a connection that the assistant can read. */
 export function McpBadge() {
-  return <span className="mcp-badge" title="Shared with AI agents (MCP)" aria-label="Shared with AI agents">MCP</span>;
+  return <span className="mcp-badge" title="Shared with the assistant" aria-label="Shared with the assistant">AI</span>;
 }

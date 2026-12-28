@@ -27,10 +27,8 @@ from __future__ import annotations
 import json
 import os
 import secrets
-import sys
 import time
 from dataclasses import asdict, dataclass, field, replace
-from itertools import count
 from pathlib import Path
 from threading import RLock
 from typing import Any
@@ -42,11 +40,10 @@ from app.plugins.base import ConnectorPlugin
 
 STORE_VERSION = 1
 
-#: How far an external MCP client may use a connection; anything unknown is treated as "none".
+#: Assistant access in saved profiles. Unknown levels are treated as "none".
 MCP_ACCESS_LEVELS = ("none", "read", "write")
 #: Levels the app can grant today; "write" comes with the write tools.
 MCP_GRANTABLE_LEVELS = ("none", "read")
-MCP_LABEL_MAX_LENGTH = 120
 
 
 @dataclass(frozen=True)
@@ -63,11 +60,11 @@ class ConnectionProfile:
     options: dict[str, Any] = field(default_factory=dict)
     tls: VerifiedTLS | None = None
     parameters: dict[str, str] = field(default_factory=dict)
-    #: Sharing policy for the stdio MCP server. Absent in older files, which means "none".
+    #: Sharing policy for the assistant. Absent in older files, which means "none".
     mcpAccess: str = "none"
-    #: Neutral label the user approved for agents; the profile name is never shown unless it equals this.
+    #: Legacy label retained when reading and saving existing profiles.
     mcpLabel: str = ""
-    #: Random per-grant id (16 hex chars) the MCP server returns instead of ``id``; cleared with the grant.
+    #: Random per-grant keychain id (16 hex chars), cleared with the grant.
     mcpId: str = ""
 
     def transport_kwargs(self, plugin: ConnectorPlugin) -> dict[str, Any]:
@@ -115,7 +112,7 @@ def _text_or_empty(value: Any) -> str:
 
 
 def _is_readable_entry(entry: Any) -> bool:
-    """Raw fields the MCP output derives from must already be non-empty UTF-8 strings; nothing is stringified."""
+    """Only original, non-empty UTF-8 ids and engine names may carry a grant."""
     return isinstance(entry, dict) and all(_text_or_empty(entry.get(key)) for key in ("id", "type"))
 
 
@@ -128,7 +125,7 @@ class ConnectionStore:
     def __init__(self, path: Path) -> None:
         self.path = path
         self._lock = RLock()
-        #: Serializes every operation that changes an MCP grant together with its keychain entry (grant, revoke,
+        #: Serializes every operation that changes an assistant grant together with its keychain entry (grant, revoke,
         #: endpoint edit, delete). Held across keychain calls, so it is separate from the short-lived ``_lock``.
         self.mcp_lock = RLock()
         self._connections: list[ConnectionProfile] = []
@@ -137,25 +134,14 @@ class ConnectionStore:
     def exists(self) -> bool:
         return self.path.is_file()
 
-    def load(self, *, skip_invalid: bool = False) -> list[ConnectionProfile]:
-        """Read the file. ``skip_invalid`` drops entries that do not parse (read-only consumers such as the MCP server)."""
+    def load(self) -> list[ConnectionProfile]:
+        """Read the saved profiles."""
         with self._lock:
             self._connections = []
             if self.path.is_file():
                 data = json.loads(self.path.read_text(encoding="utf-8") or "{}")
                 entries = data.get("connections", data if isinstance(data, list) else [])
-                if skip_invalid:
-                    self._connections = []
-                    for entry in entries:
-                        if not _is_readable_entry(entry):
-                            print("connection store: skipped an unreadable profile.", file=sys.stderr)
-                            continue
-                        try:
-                            self._connections.append(ConnectionProfile.from_json(entry))
-                        except (ValueError, TypeError, AttributeError, OverflowError):
-                            print("connection store: skipped an unreadable profile.", file=sys.stderr)
-                else:
-                    self._connections = [ConnectionProfile.from_json(entry) for entry in entries if isinstance(entry, dict)]
+                self._connections = [ConnectionProfile.from_json(entry) for entry in entries if isinstance(entry, dict)]
             self._loaded = True
             return list(self._connections)
 
@@ -225,26 +211,19 @@ class ConnectionStore:
                     return updated
             return None
 
-    def set_mcp_access(self, connection_id: str, access: str, label: str = "",
-                       mcp_id: str | None = None) -> ConnectionProfile | None:
-        """Grant or revoke sharing with MCP clients; None if the id is unknown.
+    def set_mcp_access(self, connection_id: str, access: str, *, mcp_id: str | None = None) -> ConnectionProfile | None:
+        """Grant or revoke assistant access. Return None if the id is unknown.
 
         Every grant gets a random ``mcpId`` (the caller may supply the one it already used for the keychain entry).
         """
         if access not in MCP_GRANTABLE_LEVELS:
-            raise ValueError(f"MCP access '{access}' cannot be granted.")
+            raise ValueError(f"Assistant access '{access}' cannot be granted.")
         with self._lock:
             for index, current in enumerate(self.list()):
                 if current.id != connection_id:
                     continue
-                if access == "none":
-                    updated = replace(current, mcpAccess="none", mcpLabel="", mcpId="")
-                else:
-                    cleaned = label.strip()[:MCP_LABEL_MAX_LENGTH].strip()
-                    taken = {c.mcpLabel for c in self._connections if c.mcpAccess != "none" and c.id != current.id}
-                    number = next(n for n in count(1) if f"{current.type} connection {n}" not in taken)
-                    updated = replace(current, mcpAccess=access, mcpId=mcp_id or secrets.token_hex(8),
-                                      mcpLabel=cleaned or f"{current.type} connection {number}")
+                grant = "" if access == "none" else mcp_id or secrets.token_hex(8)
+                updated = replace(current, mcpAccess=access, mcpId=grant, mcpLabel="")
                 self._connections[index] = updated
                 try:
                     self.save()

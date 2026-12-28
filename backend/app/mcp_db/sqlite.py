@@ -20,7 +20,7 @@
 # along with this program; if not, write to the Free Software Foundation, Inc.,
 # 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
 
-"""SQLite engine of the MCP database tools.
+"""SQLite engine of the assistant database tools.
 
 The database file is opened read-only by SQLite itself (``file:<path>?mode=ro``), and an authorizer then denies everything
 but reading: ``ATTACH`` and ``DETACH`` (so no other file is reachable, and ``VACUUM INTO`` cannot write one), writes,
@@ -101,7 +101,6 @@ def observed_type(values: tuple[Any, ...]) -> str:
 class SqliteEngine(McpEngine):
     engine_id = "sqlite"
     connection_types = ("sqlite",)
-    plugin_file = "sqlite_connector.py"
 
     def connect(self, plugin: ConnectorPlugin, profile: ConnectionProfile, password: str, limits: QueryLimits) -> Any:
         # No driver option of the profile is used: this session must not be configurable by what the user saved for the editor.

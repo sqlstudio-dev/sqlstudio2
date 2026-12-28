@@ -21,8 +21,6 @@
 # 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
 
 import secrets
-import sys
-from pathlib import Path
 from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -35,9 +33,6 @@ from app.database.connection_store import ConnectionProfile, ConnectionStore
 from app.models.responses import ConnectionCreateRequest, ConnectionImportRequest, McpAccessRequest, McpExpectedEndpoint
 from app.plugins.loader import PluginRegistry
 from app.plugins.tls import VerifiedTLS
-
-
-MCP_SERVER_SCRIPT = Path(__file__).resolve().parents[2] / "mcp_server.py"
 
 
 def create_connections_router(store: ConnectionStore, plugins: PluginRegistry) -> APIRouter:
@@ -132,7 +127,7 @@ def create_connections_router(store: ConnectionStore, plugins: PluginRegistry) -
                                    else "The connection was not shared.")
                         raise HTTPException(status_code=503, detail=f"{error} {outcome}") from error
             try:
-                profile = store.set_mcp_access(connection_id, request.access, request.label, mcp_id)
+                profile = store.set_mcp_access(connection_id, request.access, mcp_id=mcp_id)
             except BaseException:
                 if mcp_id and request.password:
                     mcp_secrets.delete_password(mcp_id)
@@ -153,16 +148,9 @@ def create_connections_router(store: ConnectionStore, plugins: PluginRegistry) -
         except (ValidationError, ValueError):
             raise HTTPException(status_code=422, detail="Invalid sharing request.") from None
         if request.access == "write":
-            raise HTTPException(status_code=422, detail="Write access for AI agents is not available yet.")
+            raise HTTPException(status_code=422, detail="The assistant only supports read access.")
         profile = await run_in_threadpool(change_mcp_access, connection_id, request)
         return profile.to_json()
-
-    @router.get("/mcp/client-config")
-    async def mcp_client_config() -> dict[str, object]:
-        """Configuration to paste into an MCP client; it contains paths only, never a password."""
-        return {"mcpServers": {"sqlstudio2": {
-            "command": sys.executable, "args": [str(MCP_SERVER_SCRIPT)],
-            "env": {"ENDLESS_CONNECTIONS_FILE": str(store.path.resolve())}}}}
 
     @router.delete("/connections/{connection_id}", status_code=204)
     async def remove_connection(connection_id: str) -> Response:

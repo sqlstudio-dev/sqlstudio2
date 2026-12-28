@@ -20,7 +20,7 @@
 # along with this program; if not, write to the Free Software Foundation, Inc.,
 # 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
 
-"""System keychain entries for connections shared with MCP clients (service ``SQLStudio2``, account = ``mcpId``).
+"""System keychain entries for connections shared with the assistant (service ``SQLStudio2``, account = ``mcpId``).
 
 Passwords never reach ``connection.json``, logs or API responses; error messages never include them.
 """
@@ -35,7 +35,7 @@ from keyring.backends import chainer, fail, null
 from keyring.errors import KeyringError, PasswordDeleteError
 
 KEYCHAIN_SERVICE = "SQLStudio2"
-#: Fallback for machines without a usable keychain: ``SQLSTUDIO_PASSWORD_<mcpId>`` in the MCP client configuration.
+#: Fallback for machines without a usable keychain: ``SQLSTUDIO_PASSWORD_<mcpId>`` in the backend environment.
 PASSWORD_ENV_PREFIX = "SQLSTUDIO_PASSWORD_"
 
 logger = logging.getLogger(__name__)
@@ -82,9 +82,9 @@ def delete_password(mcp_id: str) -> None:
         except Exception:  # noqa: BLE001 - a failing read is itself a failed cleanup
             missing = False
         if not missing:
-            logger.warning("Could not delete the keychain entry of an MCP grant (%s).", type(error).__name__)
+            logger.warning("Could not delete the keychain entry of an assistant grant (%s).", type(error).__name__)
     except Exception as error:  # noqa: BLE001 - backends raise arbitrary errors; the caller must not fail on cleanup
-        logger.warning("Could not delete the keychain entry of an MCP grant (%s).", type(error).__name__)
+        logger.warning("Could not delete the keychain entry of an assistant grant (%s).", type(error).__name__)
 
 
 def read_password(mcp_id: str) -> str | None:
@@ -92,7 +92,7 @@ def read_password(mcp_id: str) -> str | None:
     try:
         return keyring.get_password(KEYCHAIN_SERVICE, mcp_id)
     except Exception as error:  # noqa: BLE001 - a missing backend, a locked keychain and a refused prompt all mean "no entry"
-        logger.warning("Could not read the keychain entry of an MCP grant (%s).", type(error).__name__)
+        logger.warning("Could not read the keychain entry of an assistant grant (%s).", type(error).__name__)
         return None
 
 

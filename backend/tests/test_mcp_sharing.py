@@ -20,7 +20,7 @@
 # along with this program; if not, write to the Free Software Foundation, Inc.,
 # 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
 
-import sys
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -88,20 +88,17 @@ class McpSharingTests(unittest.TestCase):
         return {account for _, account in self.keyring.entries}
 
     def test_grant_sets_fields_and_new_id_per_grant(self) -> None:
-        first = self.share(label="  Analytics  ", password=PASSWORD)
+        first = self.share(password=PASSWORD)
         self.assertEqual(first.status_code, 200, first.text)
         profile = first.json()
-        self.assertEqual((profile["mcpAccess"], profile["mcpLabel"]), ("read", "Analytics"))
+        self.assertEqual((profile["mcpAccess"], profile["mcpLabel"]), ("read", ""))
         self.assertRegex(profile["mcpId"], r"[0-9a-f]{16}")
         self.assertEqual(self.keyring.entries, {("SQLStudio2", profile["mcpId"]): PASSWORD})
         self.assertEqual(self.store.get(self.connection_id).mcpId, profile["mcpId"])
         second = self.share(password=PASSWORD).json()
         self.assertNotEqual(second["mcpId"], profile["mcpId"])
-        self.assertEqual(second["mcpLabel"], "sqlite connection 1")
+        self.assertEqual(second["mcpLabel"], "")
         self.assertEqual(self.accounts(), {second["mcpId"]})
-
-    def test_label_is_limited_to_120_characters(self) -> None:
-        self.assertEqual(len(self.share(label="x" * 500).json()["mcpLabel"]), 120)
 
     def test_passwordless_grant_stores_nothing(self) -> None:
         self.assertEqual(self.share().json()["mcpAccess"], "read")
@@ -149,7 +146,6 @@ class McpSharingTests(unittest.TestCase):
         self.assertNotIn(PASSWORD, response.text)
         self.assertNotIn(PASSWORD, self.client.get("/api/connections").text)
         self.assertNotIn(PASSWORD, self.store.path.read_text(encoding="utf-8"))
-        self.assertNotIn(PASSWORD, self.client.get("/api/mcp/client-config").text)
 
     def test_failed_delete_does_not_fail_the_action(self) -> None:
         self.share(password=PASSWORD)
@@ -293,33 +289,59 @@ class McpSharingTests(unittest.TestCase):
         self.assertIn("PasswordDeleteError", "\n".join(logs.output))
         self.assertNotIn(PASSWORD, "\n".join(logs.output))
 
-    def test_generated_labels_use_the_first_unused_number(self) -> None:
-        ids = [self.connection_id] + [self.client.post("/api/connections", json={**self.payload, "name": f"c{i}"}).json()["id"] for i in (2, 3)]
-        labels = []
-        for connection_id in ids[:2]:
-            self.connection_id = connection_id
-            labels.append(self.share().json()["mcpLabel"])
-        self.assertEqual(labels, ["sqlite connection 1", "sqlite connection 2"])
-        self.client.put(f"/api/connections/{ids[0]}/mcp", json={"access": "none"})
-        self.connection_id = ids[2]
-        self.assertEqual(self.share().json()["mcpLabel"], "sqlite connection 1")
-        self.connection_id = ids[0]
-        self.assertEqual(self.share().json()["mcpLabel"], "sqlite connection 3")
-
-    def test_client_config_shape(self) -> None:
-        config = self.client.get("/api/mcp/client-config").json()
-        server = config["mcpServers"]["sqlstudio2"]
-        self.assertEqual(server["command"], sys.executable)
-        self.assertTrue(Path(server["args"][0]).is_absolute())
-        self.assertEqual(Path(server["args"][0]).name, "mcp_server.py")
-        self.assertTrue(Path(server["args"][0]).is_file())
-        self.assertEqual(server["env"], {"ENDLESS_CONNECTIONS_FILE": str(self.store.path.resolve())})
-
     def test_store_rejects_write_grant(self) -> None:
         with self.assertRaises(ValueError):
             self.store.set_mcp_access(self.connection_id, "write")
         self.assertIsNone(self.store.set_mcp_access("nope", "read"))
         self.assertIsInstance(self.store.get(self.connection_id), ConnectionProfile)
+
+
+class SavedGrantTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "connection.json"
+        self.profile = ConnectionProfile("saved", "Reporting", "postgresql", "db.internal.example", 5432,
+                                         mcpAccess="write", mcpId="1" * 16, mcpLabel="Legacy")
+
+    def test_policy_defaults_to_none_survives_edit_and_roundtrip(self) -> None:
+        self.path.write_text(json.dumps({"connections": [{"id": "old"}, {"id": "b", "type": "mysql", "mcpAccess": "read"}]}),
+                             encoding="utf-8")
+        store = ConnectionStore(self.path)
+        self.assertEqual([c.mcpAccess for c in store.load()], ["none", "read"])
+        edited = store.update(ConnectionProfile.from_json({"id": "b", "name": "Renamed", "mcpAccess": "write"}))
+        self.assertEqual(edited.mcpAccess, "read")
+        self.assertEqual([c.mcpAccess for c in store.load()], ["none", "read"])
+
+    def test_update_resets_grant_only_when_the_endpoint_or_identity_changes(self) -> None:
+        for change in ({"name": "Renamed"}, {"host": "other.example"}, {"port": 5433}, {"username": "someone"},
+                       {"database": "other"}, {"parameters": {"path": "/x.db"}}):
+            with self.subTest(change=change):
+                self.path.write_text(json.dumps({"connections": [self.profile.to_json()]}), encoding="utf-8")
+                store = ConnectionStore(self.path)
+                store.update(ConnectionProfile.from_json({**self.profile.to_json(), **change}))
+                edited = store.load()[0]
+                self.assertEqual((edited.mcpAccess, edited.mcpLabel, edited.mcpId),
+                                 ("write", "Legacy", "1" * 16) if "name" in change else ("none", "", ""))
+
+    def test_repaired_ids_and_engine_names_never_inherit_grants(self) -> None:
+        for field in ("id", "type"):
+            for value in (7, "", "\ud800", {"host": "private"}, ["postgresql"], None):
+                with self.subTest(field=field, value=value):
+                    entry = {**self.profile.to_json(), field: value}
+                    self.path.write_text(json.dumps({"connections": [entry]}), encoding="utf-8")
+                    store = ConnectionStore(self.path)
+                    repaired = store.load()[0]
+                    self.assertEqual((repaired.mcpAccess, repaired.mcpLabel, repaired.mcpId), ("none", "", ""))
+                    store.save()
+                    restored = store.load()[0]
+                    self.assertEqual(restored.mcpAccess, "none")
+                    if field == "id" and value == 7:
+                        self.assertEqual(restored.id, "7")
+
+    def test_malformed_legacy_labels_are_discarded(self) -> None:
+        for label in ({"a": 1}, ["x"], 5, True, None, "\ud800"):
+            profile = ConnectionProfile.from_json({**self.profile.to_json(), "mcpLabel": label})
+            self.assertEqual(profile.mcpLabel, "")
+            self.assertEqual(profile.mcpId, self.profile.mcpId)
 
 
 if __name__ == "__main__":

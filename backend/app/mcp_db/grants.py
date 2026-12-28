@@ -22,7 +22,7 @@
 
 """Reading what a MySQL or MariaDB account may do from ``SHOW GRANTS`` text.
 
-MySQL has no database-enforced read-only account mode, so the MCP tools refuse ``run_query`` unless the account holds nothing
+MySQL has no database-enforced read-only account mode, so the assistant tools refuse ``run_query`` unless the account holds nothing
 but harmless privileges. The check is an allowlist: a privilege this module does not know is treated as a write privilege.
 The grant lines of MariaDB contain a password hash; nothing here ever puts a line into a message.
 """

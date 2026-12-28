@@ -82,6 +82,6 @@ export function TreeActionsMenu({ connection, tools, x, y, onChoose, onEdit, onS
     }}>Edit connection</li>}
     {onShare && <li role="menuitem" tabIndex={-1} onClick={onShare} onKeyDown={(event) => {
       if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onShare(); }
-    }}>AI agent access (MCP)…</li>}
+    }}>AI agent access…</li>}
   </ul>;
 }

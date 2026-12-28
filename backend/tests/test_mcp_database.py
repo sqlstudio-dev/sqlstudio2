@@ -20,12 +20,11 @@
 # along with this program; if not, write to the Free Software Foundation, Inc.,
 # 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
 
-"""MCP database tools without a database: access checks, credentials, errors, limits, cancellation and the stdio tool schemas."""
+"""Assistant database tools: access checks, credentials, errors, limits and cancellation."""
 
 import io
 import json
 import os
-import sys
 import tempfile
 import threading
 import time
@@ -42,8 +41,6 @@ from unittest.mock import patch
 
 import anyio
 import psycopg
-from mcp import Client
-from mcp.client.stdio import StdioServerParameters
 
 from app.database import mcp_secrets
 from app.database.connection_store import ConnectionStore
@@ -53,20 +50,17 @@ from app.mcp_db.errors import UNKNOWN_CONNECTION, McpToolError
 from app.mcp_db.limits import BYTE_BUDGET, CELL_CHARS, FETCH_BATCH, FETCH_BYTES, MAX_ROWS, QueryLimits
 from app.mcp_db.postgres import PostgresEngine
 from app.mcp_db.results import collect_rows, next_fetch_size, resolve_max_rows
-from app.mcp_db.access import find_shared_profile
 from app.mcp_db.service import McpDatabaseService
 from app.plugins.loader import PluginRegistry, load_plugins
 
-import mcp_server  # noqa: E402 - the stdio entry point; importing it only defines the server factory
-
-SERVER = Path(__file__).resolve().parents[1] / "mcp_server.py"
 HOST, USER, DATABASE, PASSWORD = "db.internal.example", "app_user", "secretdb", "s3cret-pw-value"
-MCP_ID = "0123456789abcdef"
+PROFILE_ID = "internal-id"
+GRANT_ID = "0123456789abcdef"
 
 
-def profile(connection_id: str = "internal-id", **extra: object) -> dict[str, object]:
+def profile(connection_id: str = PROFILE_ID, **extra: object) -> dict[str, object]:
     return {"id": connection_id, "name": "Reporting", "type": "postgresql", "host": HOST, "port": 5432,
-            "username": USER, "database": DATABASE, "mcpAccess": "read", "mcpId": MCP_ID, **extra}
+            "username": USER, "database": DATABASE, "mcpAccess": "read", "mcpId": GRANT_ID, **extra}
 
 
 class StoreCase(unittest.TestCase):
@@ -111,7 +105,6 @@ class FakePlugin:
 class FakeEngine(McpEngine):
     engine_id = "postgresql"
     connection_types = ("postgresql", "postgres")
-    plugin_file = "postgresql_connector.py"
 
     def __init__(self) -> None:
         self.passwords: list[str] = []
@@ -179,16 +172,13 @@ class AccessTest(ServiceCase):
     def test_missing_unshared_and_invalid_ids_all_give_the_same_error(self) -> None:
         store = self.write(profile("a"), profile("b", mcpAccess="none", mcpId="aaaaaaaaaaaaaaaa"),
                            profile("c", mcpId="not-a-valid-id"), profile("d", mcpId=""))
-        for connection_id in ("ffffffffffffffff",       # no such grant
-                              "aaaaaaaaaaaaaaaa",       # known id, but not shared
-                              "not-a-valid-id", "", "A" * 16, "a",
-                              "a",                      # the profile's own id is not a credential
-                              5, None, ["0123456789abcdef"]):
+        for connection_id in ("missing", "b", "c", "d", GRANT_ID, 5, None, [GRANT_ID]):
             with self.subTest(connection_id=connection_id):
                 self.assert_unknown(connection_id, store)
 
     def test_an_id_held_by_two_profiles_is_refused(self) -> None:
-        self.assert_unknown(MCP_ID, self.write(profile("a"), profile("b")))
+        self.assert_unknown("a", self.write(profile("a"), profile("b")))
+        self.assert_unknown("a", self.write(profile("a"), profile("a", mcpId="f" * 16)))
 
     def test_access_is_checked_before_the_arguments(self) -> None:
         service = self.service(self.write(profile()))
@@ -199,18 +189,20 @@ class AccessTest(ServiceCase):
     def test_a_grant_revoked_between_calls_stops_working(self) -> None:
         store = self.write(profile())
         service = self.service(store)
-        self.assertEqual(service.run_query(MCP_ID, "select 1")["rows"], [[1]])
-        self.write(profile(mcpAccess="none", mcpId=""))
+        self.assertEqual(service.run_query(PROFILE_ID, "select 1")["rows"], [[1]])
+        store.set_mcp_access(PROFILE_ID, "none")
         with self.assertRaises(McpToolError) as caught:
-            service.run_query(MCP_ID, "select 1")
+            service.run_query(PROFILE_ID, "select 1")
         self.assertEqual(str(caught.exception), UNKNOWN_CONNECTION)
 
-    def test_a_regranted_connection_needs_the_new_id(self) -> None:
-        service = self.service(self.write(profile()))
-        self.write(profile(mcpId="fedcba9876543210"))
-        with self.assertRaises(McpToolError):
-            service.run_query(MCP_ID, "select 1")
-        self.assertEqual(service.run_query("fedcba9876543210", "select 1")["rows"], [[1]])
+    def test_a_regranted_connection_uses_the_new_grant_for_credentials(self) -> None:
+        store = self.write(profile())
+        service = self.service(store)
+        service._password_source = lambda grant: grant
+        service.run_query(PROFILE_ID, "select 1")
+        store.set_mcp_access(PROFILE_ID, "read", mcp_id="fedcba9876543210")
+        service.run_query(PROFILE_ID, "select 1")
+        self.assertEqual(self.engine.passwords, [GRANT_ID, "fedcba9876543210"])
 
     def run_queued(self, service: McpDatabaseService, while_waiting: Callable[[], None]) -> None:
         service._slots = threading.BoundedSemaphore(1)
@@ -223,16 +215,17 @@ class AccessTest(ServiceCase):
 
         with ThreadPoolExecutor(max_workers=1) as pool:
             with service._slots, patch.object(service._slots, "acquire", side_effect=wait_for_slot):
-                result = pool.submit(service.run_query, MCP_ID, "select 1")
+                result = pool.submit(service.run_query, PROFILE_ID, "select 1")
                 self.assertTrue(waiting.wait(timeout=5))
                 while_waiting()
             result.result(timeout=5)
 
     def test_a_grant_revoked_while_waiting_for_a_slot_prevents_connecting(self) -> None:
-        service = self.service(self.write(profile()))
+        store = self.write(profile())
+        service = self.service(store)
 
         def revoke() -> None:
-            self.write(profile(mcpAccess="none", mcpId=""))
+            store.set_mcp_access(PROFILE_ID, "none")
 
         with self.assertRaises(McpToolError) as caught:
             self.run_queued(service, revoke)
@@ -250,51 +243,23 @@ class AccessTest(ServiceCase):
         self.run_queued(service, rotate)
         self.assertEqual(self.engine.passwords, ["new"])
 
-    def test_an_unreadable_file_grants_nothing_and_logs_only_the_error_class(self) -> None:
-        self.path.write_text('{"connections": [SECRET-TOKEN', encoding="utf-8")
-        log = io.StringIO()
-        with redirect_stderr(log):
-            self.assert_unknown(MCP_ID, ConnectionStore(self.path))
-        self.assertNotIn("SECRET-TOKEN", log.getvalue())
-
     def test_inputs_are_validated_after_access(self) -> None:
         service = self.service(self.write(profile()))
         for sql in ("", "  \n\t ", None, "x" * 100_001):
             with self.subTest(sql=str(sql)[:10]), self.assertRaises(McpToolError):
-                service.run_query(MCP_ID, sql)
+                service.run_query(PROFILE_ID, sql)
         for max_rows in (0, -1, True, "5", 2.5):
             with self.subTest(max_rows=max_rows), self.assertRaises(McpToolError):
-                service.run_query(MCP_ID, "select 1", max_rows)
+                service.run_query(PROFILE_ID, "select 1", max_rows)
         with self.assertRaises(McpToolError):
-            service.inspect_schema(MCP_ID, "", "t")
+            service.inspect_schema(PROFILE_ID, "", "t")
         self.assertEqual(self.engine.passwords, [])
 
     def test_max_rows_defaults_and_is_capped(self) -> None:
         service = self.service(self.write(profile()))
-        self.assertEqual(service.run_query(MCP_ID, "select 1")["max_rows"], 200)
-        self.assertEqual(service.run_query(MCP_ID, "select 1", 10_000)["max_rows"], MAX_ROWS)
-        self.assertEqual(service.run_query(MCP_ID, "select 1", 7)["max_rows"], 7)
-
-
-class PluginLoadingTest(ServiceCase):
-    def test_simultaneous_first_calls_load_the_connector_once(self) -> None:
-        store = self.write(profile())
-        service = McpDatabaseService(store, engines={"postgresql": FakeEngine()}, password_source=lambda mcp_id: "")
-        loads: list[int] = []
-
-        def slow_load(only: set[str]) -> PluginRegistry:
-            loads.append(1)
-            time.sleep(0.2)
-            return PluginRegistry([FakePlugin()])
-
-        shared_profile = find_shared_profile(store, MCP_ID)
-        with patch("app.mcp_db.service.load_plugins", slow_load):
-            threads = [threading.Thread(target=service._engine_for, args=(shared_profile,)) for _ in range(8)]
-            for thread in threads:
-                thread.start()
-            for thread in threads:
-                thread.join(10)
-        self.assertEqual(len(loads), 1)
+        self.assertEqual(service.run_query(PROFILE_ID, "select 1")["max_rows"], 200)
+        self.assertEqual(service.run_query(PROFILE_ID, "select 1", 10_000)["max_rows"], MAX_ROWS)
+        self.assertEqual(service.run_query(PROFILE_ID, "select 1", 7)["max_rows"], 7)
 
 
 class UnsupportedEngineTest(ServiceCase):
@@ -304,19 +269,13 @@ class UnsupportedEngineTest(ServiceCase):
                 service = self.service(self.write(profile(type=connection_type)))
                 for call in (service.run_query, service.inspect_schema):
                     with self.assertRaises(McpToolError) as caught:
-                        call(MCP_ID, "select 1") if call == service.run_query else call(MCP_ID)
+                        call(PROFILE_ID, "select 1") if call == service.run_query else call(PROFILE_ID)
                     self.assertEqual(str(caught.exception), f"Not supported yet for {connection_type} connections.")
                 self.assertEqual(self.engine.passwords, [])
 
-    def test_unsupported_types_do_not_import_any_driver(self) -> None:
-        service = McpDatabaseService(self.write(profile(type="clickhouse")))
-        with self.assertRaises(McpToolError):
-            service.run_query(MCP_ID, "select 1")
-        self.assertEqual(service._loaded, {})
-
     def test_the_postgres_alias_is_served(self) -> None:
         service = self.service(self.write(profile(type="postgres")))
-        self.assertEqual(service.run_query(MCP_ID, "select 1")["rows"], [[1]])
+        self.assertEqual(service.run_query(PROFILE_ID, "select 1")["rows"], [[1]])
 
 
 class PasswordSourceTest(StoreCase):
@@ -336,26 +295,26 @@ class PasswordSourceTest(StoreCase):
         environment = patch.dict(os.environ, {}, clear=False)
         environment.start()
         self.addCleanup(environment.stop)
-        os.environ.pop(mcp_secrets.PASSWORD_ENV_PREFIX + MCP_ID, None)
+        os.environ.pop(mcp_secrets.PASSWORD_ENV_PREFIX + GRANT_ID, None)
 
     def connect_with(self) -> str:
         engine = FakeEngine()
         service = McpDatabaseService(self.write(profile()), engines={"postgresql": engine}, plugins=PluginRegistry([FakePlugin()]))
-        service.run_query(MCP_ID, "select 1")
+        service.run_query(PROFILE_ID, "select 1")
         return engine.passwords[-1]
 
     def test_keychain_wins_over_the_environment(self) -> None:
-        self.entries[("SQLStudio2", MCP_ID)] = "from-keychain"
-        os.environ[mcp_secrets.PASSWORD_ENV_PREFIX + MCP_ID] = "from-env"
+        self.entries[("SQLStudio2", GRANT_ID)] = "from-keychain"
+        os.environ[mcp_secrets.PASSWORD_ENV_PREFIX + GRANT_ID] = "from-env"
         self.assertEqual(self.connect_with(), "from-keychain")
 
     def test_environment_is_used_without_a_keychain_entry(self) -> None:
-        os.environ[mcp_secrets.PASSWORD_ENV_PREFIX + MCP_ID] = "from-env"
+        os.environ[mcp_secrets.PASSWORD_ENV_PREFIX + GRANT_ID] = "from-env"
         self.assertEqual(self.connect_with(), "from-env")
 
     def test_a_broken_keychain_falls_back_to_the_environment_and_logs_only_the_class(self) -> None:
         self.raises = RuntimeError(f"keychain locked, password={PASSWORD}")
-        os.environ[mcp_secrets.PASSWORD_ENV_PREFIX + MCP_ID] = "from-env"
+        os.environ[mcp_secrets.PASSWORD_ENV_PREFIX + GRANT_ID] = "from-env"
         with self.assertLogs(mcp_secrets.logger, "WARNING") as logged:
             self.assertEqual(self.connect_with(), "from-env")
         self.assertNotIn(PASSWORD, "\n".join(logged.output))
@@ -386,7 +345,7 @@ class ErrorMessageTest(ServiceCase):
     def fail(self, error: BaseException) -> tuple[str, str]:
         log = io.StringIO()
         with redirect_stderr(log), self.assertRaises(McpToolError) as caught:
-            self.real_service(error).run_query(MCP_ID, "select 1")
+            self.real_service(error).run_query(PROFILE_ID, "select 1")
         self.assertIsNone(caught.exception.__cause__)
         self.assertTrue(caught.exception.__suppress_context__)  # the driver's message never reaches a traceback
         return str(caught.exception), log.getvalue()
@@ -575,7 +534,7 @@ class CancellationTest(ServiceCase):
         service = self.service(self.write(profile()), engine, plugin, QueryLimits(30, 0.2))
         started = time.monotonic()
         with self.assertRaises(McpToolError) as caught:
-            service.run_query(MCP_ID, "select pg_sleep(60)")
+            service.run_query(PROFILE_ID, "select pg_sleep(60)")
         self.assertLess(time.monotonic() - started, 5)
         self.assertEqual(str(caught.exception), "fake error (timeout)")
         self.assertEqual(plugin.cancel_calls, 1)
@@ -587,7 +546,7 @@ class CancellationTest(ServiceCase):
         service = self.service(self.write(profile()), engine, limits=QueryLimits(30, 20))
         service._slots = threading.BoundedSemaphore(2)
         results: list[dict[str, Any]] = []
-        threads = [threading.Thread(target=lambda: results.append(service.run_query(MCP_ID, "select 1"))) for _ in range(6)]
+        threads = [threading.Thread(target=lambda: results.append(service.run_query(PROFILE_ID, "select 1"))) for _ in range(6)]
         for thread in threads:
             thread.start()
         deadline = time.monotonic() + 5
@@ -605,17 +564,17 @@ class CancellationTest(ServiceCase):
         service._slots = threading.BoundedSemaphore(1)
         started = time.monotonic()
         with service._slots, self.assertRaisesRegex(McpToolError, "Too many database calls"):
-            service.run_query(MCP_ID, "select 2")
+            service.run_query(PROFILE_ID, "select 2")
         self.assertLess(time.monotonic() - started, 5)
         self.assertEqual(self.engine.passwords, [])
-        self.assertEqual(service.run_query(MCP_ID, "select 3")["sql"], "select 3")  # the slot is free again
+        self.assertEqual(service.run_query(PROFILE_ID, "select 3")["sql"], "select 3")  # the slot is free again
 
     def test_a_call_cancelled_while_it_waits_for_a_slot_leaves_at_once(self) -> None:
         engine = FakeEngine()
         engine.gate = threading.Event()
         service = self.service(self.write(profile()), engine, limits=QueryLimits(30, 20))
         service._slots = threading.BoundedSemaphore(1)
-        holder = threading.Thread(target=lambda: service.run_query(MCP_ID, "select 1"))
+        holder = threading.Thread(target=lambda: service.run_query(PROFILE_ID, "select 1"))
         holder.start()
         while engine.running < 1:
             time.sleep(0.01)
@@ -623,7 +582,7 @@ class CancellationTest(ServiceCase):
         threading.Timer(0.2, token.request, args=("client",)).start()
         started = time.monotonic()
         with self.assertRaisesRegex(McpToolError, "cancelled"):
-            service.run_query(MCP_ID, "select 2", None, token)
+            service.run_query(PROFILE_ID, "select 2", None, token)
         self.assertLess(time.monotonic() - started, 3)
         engine.gate.set()
         holder.join(10)
@@ -631,7 +590,7 @@ class CancellationTest(ServiceCase):
 
     def test_a_finished_call_leaves_no_watchdog_behind(self) -> None:
         service = self.service(self.write(profile()), limits=QueryLimits(30, 0.2))
-        service.run_query(MCP_ID, "select 1")
+        service.run_query(PROFILE_ID, "select 1")
         time.sleep(0.5)
         self.assertEqual(self.plugin.cancel_calls, 0)
         self.assertEqual(self.engine.finished, 1)
@@ -641,7 +600,7 @@ class CancellationTest(ServiceCase):
         engine.operation_error = RuntimeError("boom")
         service = self.service(self.write(profile()), engine)
         with self.assertRaises(McpToolError):
-            service.run_query(MCP_ID, "select 1")
+            service.run_query(PROFILE_ID, "select 1")
         self.assertEqual((engine.finished, self.plugin.closed[0].closed), (1, True))
 
     def test_a_failed_connect_has_nothing_to_close(self) -> None:
@@ -649,7 +608,7 @@ class CancellationTest(ServiceCase):
         engine.connect_error = RuntimeError("down")
         service = self.service(self.write(profile()), engine)
         with self.assertRaises(McpToolError):
-            service.run_query(MCP_ID, "select 1")
+            service.run_query(PROFILE_ID, "select 1")
         self.assertEqual((engine.finished, self.plugin.closed), (0, []))
 
     def test_cancellation_at_slot_acquisition_releases_the_slot_without_connecting(self) -> None:
@@ -663,7 +622,7 @@ class CancellationTest(ServiceCase):
             return acquire(timeout=timeout)
 
         with patch.object(service._slots, "acquire", side_effect=cancel_on_acquire), self.assertRaisesRegex(McpToolError, "cancelled"):
-            service.inspect_schema(MCP_ID, token=token)
+            service.inspect_schema(PROFILE_ID, token=token)
         self.assertEqual(self.engine.passwords, [])
         self.assertTrue(service._slots.acquire(blocking=False))
         service._slots.release()
@@ -677,7 +636,7 @@ class CancellationTest(ServiceCase):
             return FakeConnection()
 
         with patch.object(self.engine, "connect", side_effect=connect), self.assertRaises(McpToolError):
-            service.run_query(MCP_ID, "select 1", token=token)
+            service.run_query(PROFILE_ID, "select 1", token=token)
         self.assertEqual((self.plugin.cancel_calls, self.engine.finished), (1, 1))
 
     def test_token_runs_the_cancel_once_attached_and_keeps_the_first_reason(self) -> None:
@@ -700,7 +659,7 @@ class CancellationTest(ServiceCase):
         token.attach(broken)
         token.request("client")
 
-    def test_an_mcp_cancellation_cancels_the_database_work(self) -> None:
+    def test_a_request_cancellation_cancels_the_database_work(self) -> None:
         finished = threading.Event()
         seen: list[str | None] = []
 
@@ -718,83 +677,6 @@ class CancellationTest(ServiceCase):
 
         anyio.run(main)
         self.assertEqual(seen, ["client"])
-
-
-EXPECTED_TOOLS = {"list_connections", "inspect_schema", "run_query"}
-
-
-class ToolResultTest(unittest.TestCase):
-    def test_the_text_copy_is_compact_json_next_to_the_structured_result(self) -> None:
-        data = {"columns": [{"name": "n", "type": "int4"}], "rows": [[1, "é"], [2, None]], "row_count": 2, "truncated": False}
-        result = mcp_server.tool_result(data)
-        text = result.content[0].text
-        self.assertEqual(text, '{"columns":[{"name":"n","type":"int4"}],"rows":[[1,"é"],[2,null]],"row_count":2,"truncated":false}')
-        self.assertEqual(json.loads(text), data)
-        self.assertEqual(result.structured_content, data)
-        self.assertFalse(result.is_error)
-
-
-class McpToolSchemaTest(StoreCase):
-    def call(self, connections: list[dict[str, object]], tool: str | None = None, arguments: dict[str, Any] | None = None) -> Any:
-        self.write(*connections)
-        parameters = StdioServerParameters(command=sys.executable, args=["-I", str(SERVER)],
-                                           env={"ENDLESS_CONNECTIONS_FILE": str(self.path),
-                                                "PYTHON_KEYRING_BACKEND": "keyring.backends.null.Keyring"})
-
-        async def run() -> Any:
-            async with Client(parameters) as client:
-                if tool is None:
-                    return (await client.list_tools()).tools
-                return await client.call_tool(tool, arguments or {})
-
-        return anyio.run(run)
-
-    def test_the_three_tools_have_typed_schemas(self) -> None:
-        tools = {tool.name: tool for tool in self.call([])}
-        self.assertEqual(set(tools), EXPECTED_TOOLS)
-        schema = lambda name: tools[name].input_schema  # noqa: E731
-        self.assertEqual(schema("inspect_schema")["required"], ["connection_id"])
-        self.assertEqual(set(schema("inspect_schema")["properties"]), {"connection_id", "schema", "table"})
-        self.assertEqual(schema("run_query")["required"], ["connection_id", "sql"])
-        self.assertEqual(set(schema("run_query")["properties"]), {"connection_id", "sql", "max_rows"})
-        self.assertEqual(schema("run_query")["properties"]["sql"]["type"], "string")
-        self.assertIn({"type": "integer"}, schema("run_query")["properties"]["max_rows"]["anyOf"])
-        self.assertEqual(schema("list_connections")["properties"], {})
-        for name in ("inspect_schema", "run_query"):  # the compact text copy keeps the structured output schema
-            self.assertEqual(tools[name].output_schema["type"], "object")
-
-    def test_the_query_tool_documents_read_only_limits_and_the_recommended_role(self) -> None:
-        tools = {tool.name: tool for tool in self.call([])}
-        description = tools["run_query"].description
-        for expected in ("read-only", "dedicated read-only database role", "200", "1000", "truncated", "PostgreSQL", "MySQL", "MariaDB", "SQLite", "DuckDB"):
-            self.assertIn(expected, description)
-
-    def test_an_unknown_or_unshared_id_gives_one_error_over_stdio(self) -> None:
-        connections = [profile(), profile("other", mcpAccess="none", mcpId="aaaaaaaaaaaaaaaa")]
-        for tool, arguments in (("run_query", {"sql": "select 1"}), ("inspect_schema", {})):
-            for connection_id in ("ffffffffffffffff", "aaaaaaaaaaaaaaaa", "internal-id"):
-                with self.subTest(tool=tool, connection_id=connection_id):
-                    result = self.call(connections, tool, {"connection_id": connection_id, **arguments})
-                    self.assertTrue(result.is_error)
-                    self.assertEqual(result.content[0].text, f"Error executing tool {tool}: {UNKNOWN_CONNECTION}")
-
-    def test_unsupported_engines_and_empty_sql_fail_cleanly_over_stdio(self) -> None:
-        result = self.call([profile(type="clickhouse")], "run_query", {"connection_id": MCP_ID, "sql": "select 1"})
-        self.assertTrue(result.is_error)
-        self.assertIn("Not supported yet for clickhouse connections.", result.content[0].text)
-        result = self.call([profile()], "run_query", {"connection_id": MCP_ID, "sql": "   "})
-        self.assertTrue(result.is_error)
-        self.assertIn("sql must not be empty.", result.content[0].text)
-        for leaked in (HOST, USER, DATABASE):
-            self.assertNotIn(leaked, result.content[0].text)
-
-    def test_a_database_that_is_down_returns_a_generic_error_over_stdio(self) -> None:
-        # Nothing listens on this port; the driver error names the host, port and user.
-        result = self.call([profile(host="127.0.0.1", port=1)], "inspect_schema", {"connection_id": MCP_ID})
-        self.assertTrue(result.is_error)
-        text = result.content[0].text
-        for leaked in ("127.0.0.1", "port 1", USER, DATABASE, "refused"):
-            self.assertNotIn(leaked, text)
 
 
 if __name__ == "__main__":

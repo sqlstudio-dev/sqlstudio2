@@ -20,7 +20,7 @@
 # along with this program; if not, write to the Free Software Foundation, Inc.,
 # 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
 
-"""MySQL and MariaDB engines of the MCP database tools without a server: grants, statements, errors, cleanup, no draining."""
+"""MySQL and MariaDB engines of the assistant database tools without a server: grants, statements, errors, cleanup, no draining."""
 
 import io
 import itertools
@@ -41,7 +41,7 @@ from app.mcp_db.limits import SCHEMA_OBJECTS, QueryLimits
 from app.mcp_db.mysql import MariaDbEngine, MySqlEngine, leading_keywords
 from app.mcp_db.service import McpDatabaseService, default_engines
 from app.plugins.loader import PluginRegistry, load_plugins
-from tests.test_mcp_database import HOST, MCP_ID, PASSWORD, USER, DATABASE, FakePlugin, ServiceCase, StoreCase, profile
+from tests.test_mcp_database import HOST, PROFILE_ID, PASSWORD, USER, DATABASE, FakePlugin, ServiceCase, StoreCase, profile
 
 PASSWORD_HASH = "*D821809F681A40A6E379B50D0463EFAE20BDD122"
 
@@ -226,11 +226,11 @@ class AccountCheckTest(unittest.TestCase):
         self.assertIsNone(message)
         self.assertEqual(connection.sql(), ["SHOW GRANTS", "SELECT @@GLOBAL.mandatory_roles"])
 
-    def test_a_write_privilege_refuses_with_the_documented_message_and_names_it_only_on_stderr(self) -> None:
+    def test_a_write_privilege_refuses_without_logging_grants(self) -> None:
         message, log, _ = self.check(MySqlEngine(), {"SHOW GRANTS": [*self.RO, "GRANT INSERT, UPDATE ON `app`.* TO `ro`@`%`"],
                                                     "SELECT @@GLOBAL.mandatory_roles": [""]})
         self.assertEqual(message, self.WRITER)
-        self.assertIn("INSERT, UPDATE", log)
+        self.assertEqual(log, "")
 
     def test_mysql_roles_are_expanded_with_using_including_mandatory_roles(self) -> None:
         responses = {"SHOW GRANTS FOR CURRENT_USER() USING": [*self.RO, "GRANT DELETE ON `app`.* TO `ro`@`%`"],
@@ -290,13 +290,12 @@ class AccountCheckTest(unittest.TestCase):
         self.assertIsNone(message)
         self.assertEqual(connection.sql(), ["SELECT CURRENT_ROLE()", "SHOW GRANTS"])
 
-    def test_a_global_select_refuses_with_the_documented_message_and_names_only_a_fixed_text(self) -> None:
+    def test_a_global_select_refuses_without_logging_the_grant(self) -> None:
         for grant in ("GRANT SELECT ON *.* TO `ro`@`%`", "GRANT SELECT ON `mysql`.* TO `ro`@`%`", "GRANT SELECT ON `mysql`.`user` TO `ro`@`%`"):
             with self.subTest(grant=grant):
                 message, log, _ = self.check(MySqlEngine(), {"SHOW GRANTS": [grant], "SELECT @@GLOBAL.mandatory_roles": [""]})
                 self.assertEqual(message, self.WRITER)
-                self.assertIn("SELECT ON ", log)
-                self.assertNotIn("user", log)
+                self.assertEqual(log, "")
 
 
 class StatementAllowlistTest(unittest.TestCase):
@@ -595,7 +594,7 @@ class ErrorMessageTest(ServiceCase):
                                      password_source=lambda mcp_id: PASSWORD)
         log = io.StringIO()
         with redirect_stderr(log), self.assertRaises(McpToolError) as caught:
-            service.run_query(MCP_ID, "select 1")
+            service.run_query(PROFILE_ID, "select 1")
         self.assertIsNone(caught.exception.__cause__)
         self.assertTrue(caught.exception.__suppress_context__)
         return str(caught.exception), log.getvalue()
@@ -655,15 +654,13 @@ class ErrorMessageTest(ServiceCase):
 
 
 class WiringTest(ServiceCase):
-    def test_the_default_engines_load_only_the_driver_file_of_the_one_in_use(self) -> None:
+    def test_default_engines_use_the_registered_connector_for_mariadb(self) -> None:
         engines = default_engines()
         self.assertEqual(set(engines), {"postgresql", "mysql", "mariadb", "sqlite", "duckdb"})
-        self.assertEqual((engines["mysql"].plugin_file, engines["mariadb"].plugin_file), ("mysql_connector.py", "mariadb_connector.py"))
         self.assertTrue(all(isinstance(engine, McpEngine) for engine in engines.values()))
-        service = McpDatabaseService(self.write(profile(type="mariadb")))
+        service = McpDatabaseService(self.write(profile(type="mariadb")), plugins=load_plugins(only={"mariadb_connector.py"}))
         engine, plugin = service._engine_for(ConnectionStore(self.path).load()[0])
         self.assertEqual((engine.engine_id, plugin.id), ("mariadb", "mariadb"))
-        self.assertEqual(set(service._loaded), {"mariadb"})
 
     def test_a_result_that_arrives_after_a_cancel_is_discarded(self) -> None:
         # MySQL's SLEEP() returns 1 when the statement is killed; the call must still report the cancel.
@@ -673,7 +670,7 @@ class WiringTest(ServiceCase):
                                      password_source=lambda mcp_id: "", limits=QueryLimits(30, 0.2))
         engine.run_query = lambda *args: (plugin.cancelled.wait(5), {"rows": [[1]]})[1]  # type: ignore[method-assign]
         with self.assertRaisesRegex(McpToolError, "fake error \\(timeout\\)"):
-            service.run_query(MCP_ID, "select 1")
+            service.run_query(PROFILE_ID, "select 1")
         self.assertEqual(engine.finished, 1)
 
 

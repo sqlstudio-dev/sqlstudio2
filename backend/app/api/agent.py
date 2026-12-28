@@ -32,12 +32,9 @@ from fastapi import APIRouter, FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field, StrictInt
 
-from app.database.connection_store import ConnectionStore
-from app.mcp_db.access import find_live_shared_profile
 from app.mcp_db.cancel import CancelToken, run_cancellable
 from app.mcp_db.errors import McpToolError, UnknownConnectionError
-from app.mcp_db.service import McpDatabaseService, default_engines
-from app.plugins.loader import PluginRegistry
+from app.mcp_db.service import McpDatabaseService
 
 logger = logging.getLogger(__name__)
 
@@ -72,10 +69,8 @@ async def _watch_disconnect(request: Request, scope: anyio.CancelScope) -> None:
     scope.cancel()
 
 
-def create_agent_router(store: ConnectionStore, plugins: PluginRegistry) -> APIRouter:
+def create_agent_router(database: McpDatabaseService) -> APIRouter:
     """Share one concurrency limit across the app's agent calls."""
-    database = McpDatabaseService(store, plugins=plugins, profile_lookup=find_live_shared_profile,
-                                  engines=default_engines(log_privileges=False))
     active: set[anyio.CancelScope] = set()
 
     def cancel_calls() -> None:

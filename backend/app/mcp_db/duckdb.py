@@ -20,7 +20,7 @@
 # along with this program; if not, write to the Free Software Foundation, Inc.,
 # 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
 
-"""DuckDB engine of the MCP database tools.
+"""DuckDB engine of the assistant database tools.
 
 The file is opened with ``read_only=True`` whatever the saved profile says, and the same ``connect`` call sets
 ``enable_external_access=false`` (no reading or writing of other files, no ``COPY``, ``ATTACH``, ``EXPORT``, extension
@@ -128,7 +128,6 @@ class DuckDbSession:
 class DuckDbEngine(McpEngine):
     engine_id = "duckdb"
     connection_types = ("duckdb",)
-    plugin_file = "duckdb_connector.py"
     #: ``SELECT`` covers VALUES, WITH, FROM-first, DESCRIBE, SUMMARIZE and SHOW; everything else (PRAGMA, CALL, SET, COPY, ...) is refused.
     #: ``EXPLAIN`` is accepted only through ``explained_sql``, which checks what it explains.
     statement_types = ("SELECT", "EXPLAIN")

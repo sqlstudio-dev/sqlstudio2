@@ -22,31 +22,25 @@
  * 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
-import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { sqlApi } from '../../api/sqlApi';
+import { useRef, useState, type FormEvent } from 'react';
 import { useConnections } from '../../hooks/useConnections';
 import { connectionEndpoint, isFileEngine } from '../../models/connectionFields';
 import type { McpAccess } from '../../models/sql';
-import { copyText } from '../../editor/clipboard';
 import { Modal } from '../ui/Modal';
 
 interface McpAccessDialogProps { connectionId: string; onClose: () => void }
 
-/** Shares one saved connection with external AI agents. Only read access can be granted here. */
+/** Shares one saved connection with the assistant. Only read access can be granted here. */
 export function McpAccessDialog({ connectionId, onClose }: McpAccessDialogProps) {
   const { state, setMcpAccess } = useConnections();
   const connection = state.connections.find((item) => item.id === connectionId);
   const storedAccess = connection?.mcpAccess ?? 'none';
-  const shared = storedAccess !== 'none';
   const [access, setAccess] = useState<McpAccess>(storedAccess);
-  const [label, setLabel] = useState(connection?.mcpLabel ?? '');
   // The password lives in the input only: it is read on submit and cleared, never kept in React state.
   const passwordInput = useRef<HTMLInputElement>(null);
   // Only whether the field is non-empty is tracked (for the dirty check), never its value.
   const [hasPassword, setHasPassword] = useState(false);
-  // What the backend holds as of the last successful save; Save stays disabled until the form differs from it.
-  const [saved, setSaved] = useState<{ access: McpAccess; label: string }>(
-    () => ({ access: storedAccess, label: connection?.mcpLabel ?? '' }));
+  const [saved, setSaved] = useState(storedAccess);
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -55,19 +49,9 @@ export function McpAccessDialog({ connectionId, onClose }: McpAccessDialogProps)
   const [expected] = useState(() => connection ? {
     host: connection.host, port: connection.port, username: connection.username, database: connection.database,
     tls: connection.tls ?? null, parameters: connection.parameters ?? {} } : null);
-  // The client configuration holds no secrets; it is loaded ahead of the click so copying needs no await
-  // (WebKit's copy command requires the user gesture to still be active).
-  const [clientConfig, setClientConfig] = useState<string | null>(null);
-  useEffect(() => {
-    if (!shared) { setClientConfig(null); return; }
-    let current = true;
-    sqlApi.mcpClientConfig().then((config) => { if (current) setClientConfig(JSON.stringify(config, null, 2)); },
-      (cause: unknown) => { if (current) setError(cause instanceof Error ? cause.message : 'Could not load the client configuration.'); });
-    return () => { current = false; };
-  }, [shared]);
   if (!connection || !expected) return null;
 
-  const changed = access !== saved.access || (access === 'read' && (label.trim() !== saved.label || hasPassword));
+  const changed = access !== saved || (access === 'read' && hasPassword);
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
@@ -76,52 +60,38 @@ export function McpAccessDialog({ connectionId, onClose }: McpAccessDialogProps)
     const password = passwordInput.current?.value ?? '';
     try {
       await setMcpAccess(connection.id, access === 'read'
-        ? { access, label: label.trim(), expected, ...(password ? { password } : {}) } : { access });
-      setSaved({ access, label: access === 'read' ? label.trim() : saved.label });
-      setMessage(access === 'read' ? 'Shared with AI agents.' : 'Sharing is off.');
+        ? { access, expected, ...(password ? { password } : {}) } : { access });
+      setSaved(access);
+      setMessage(access === 'read' ? 'Shared with the assistant.' : 'Sharing is off.');
     } catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not change sharing.'); }
     finally { if (passwordInput.current) passwordInput.current.value = ''; setHasPassword(false); setSaving(false); }
   };
-  const copyConfiguration = () => {
-    if (clientConfig === null) return;
-    setError(null); setMessage(null);
-    void copyText(clientConfig).then((copied) => {
-      if (copied) setMessage('Client configuration copied to the clipboard.');
-      else setError('Clipboard access is unavailable.');
-    });
-  };
-
-  return <Modal title="AI agent access (MCP)" onClose={onClose}
-    description="Let external AI agents use this connection through the local MCP server. The connection name, host and port are never shown to agents.">
+  return <Modal title="AI agent access" onClose={onClose}
+    description="Let the assistant in this app’s SQL Editor and Endless Console tabs read this connection.">
     <form className="dialog-form" onSubmit={submit}>
       <p className="form-note" aria-label="Shared endpoint">
         {connection.name}: {connectionEndpoint({ type: connection.type, ...expected })}{expected.username ? ` as ${expected.username}` : ''}
         {isFileEngine(connection.type) || !expected.database ? '' : ` (database ${expected.database})`}
       </p>
+      <p className="form-note">The assistant asks for permission before the first database read in each conversation.
+        Schema details and query results are sent to the model provider.</p>
       <fieldset className="mcp-access-options">
         <legend>Access</legend>
         <label className="connection-tls-toggle"><input type="radio" name="mcp-access" checked={access === 'none'} onChange={() => { setAccess('none'); setHasPassword(false); }} />Off</label>
         <label className="connection-tls-toggle"><input type="radio" name="mcp-access" checked={access === 'read'} onChange={() => setAccess('read')} />Read only</label>
         <label className="connection-tls-toggle">
           <input type="radio" name="mcp-access" checked={access === 'write'} disabled />
-          Read and write ({saved.access === 'write' ? 'set outside this dialog' : 'coming later'})
+          Read and write ({saved === 'write' ? 'set outside this dialog' : 'coming later'})
         </label>
       </fieldset>
       {access === 'read' && <>
-        <label>Label shown to agents
-          <input value={label} maxLength={120} placeholder={`${connection.type} connection`} onChange={(event) => setLabel(event.target.value)} />
-        </label>
         <label>Password (optional)
           <input ref={passwordInput} type="password" autoComplete="off" aria-describedby="mcp-password-note"
             onInput={(event) => setHasPassword(event.currentTarget.value !== '')} />
         </label>
-        <p className="form-note" id="mcp-password-note">Stored in the system keychain for agents. Leave empty if the connection has no password.
+        <p className="form-note" id="mcp-password-note">Stored in the system keychain for the assistant. Leave empty if the connection has no password.
           Every save creates a new grant, so enter the password again.</p>
       </>}
-      {shared && <section className="mcp-client-config" aria-label="Client configuration">
-        <button type="button" className="secondary-button" disabled={clientConfig === null} onClick={copyConfiguration}>Copy client configuration</button>
-        <p className="form-note">Paste it into the MCP servers section of Claude Desktop (claude_desktop_config.json) or Claude Code (.mcp.json, or add it with <code>claude mcp add-json</code>).</p>
-      </section>}
       {message && <p className="form-note" role="status">{message}</p>}
       {error && <p className="form-error" role="alert">{error}</p>}
       <div className="dialog-actions">

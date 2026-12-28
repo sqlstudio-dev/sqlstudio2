@@ -20,7 +20,7 @@
 # along with this program; if not, write to the Free Software Foundation, Inc.,
 # 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
 
-"""What an engine must provide to serve the MCP database tools. One subclass per supported connector."""
+"""What an engine must provide to serve the assistant database tools. One subclass per supported connector."""
 
 from __future__ import annotations
 
@@ -36,11 +36,8 @@ from app.plugins.base import ConnectorPlugin
 
 
 class McpEngine(ABC):
-    #: The connector plugin id this engine serves, the connection ``type`` values it accepts, and the plugin file it needs
-    #: (only that file is imported, so a PostgreSQL grant does not load every driver).
     engine_id: str
     connection_types: tuple[str, ...]
-    plugin_file: str
 
     @abstractmethod
     def connect(self, plugin: ConnectorPlugin, profile: ConnectionProfile, password: str, limits: QueryLimits) -> Any:
@@ -63,7 +60,7 @@ class McpEngine(ABC):
         return partial(plugin.cancel, connection, profile.host, profile.port, profile.username, password)
 
     def log_label(self, error: BaseException) -> str:
-        """What the stderr log says about a driver failure: class name and SQLSTATE, never the message."""
+        """What the log says about a driver failure: class name and SQLSTATE, never the message."""
         return f"{type(error).__name__}, {getattr(error, 'sqlstate', None)}"
 
     def finish(self, plugin: ConnectorPlugin, connection: Any) -> None:
