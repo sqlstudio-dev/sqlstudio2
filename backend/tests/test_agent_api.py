@@ -94,6 +94,20 @@ class AgentApiTests(unittest.TestCase):
             self.assertEqual(self.client.post(url, json=body).status_code, 422)  # no grant at all
         self.password.assert_not_called()
 
+    def test_postgres_requires_a_database_for_new_and_existing_grants(self) -> None:
+        pg = replace(self.profile, id="pg", type="postgresql", host="localhost", port=5432, database="", mcpId="f" * 16)
+        self.store.add(pg)
+        expected = {"host": pg.host, "port": pg.port, "database": "", "username": pg.username, "parameters": {}}
+        grant = self.client.put("/api/connections/pg/mcp", json={"access": "read", "expected": expected})
+        self.assertEqual(grant.status_code, 422)
+        self.assertIn("Set the database", grant.json()["detail"])
+        with patch("app.mcp_db.postgres.PostgresEngine.connect") as connect:
+            for operation, body in (("query", {"sql": "SELECT 1"}), ("schema", {})):
+                reply = self.post(f"{BASE}/pg/{operation}", body)
+                self.assertEqual((reply.status_code, reply.json()), (422, grant.json()))
+            connect.assert_not_called()
+        self.password.assert_not_called()
+
     def test_default_schema_is_validated_and_changes_nothing_on_sqlite(self) -> None:
         for url, body in ((QUERY, {"sql": "SELECT count(*) FROM items"}), (SCHEMA, {})):
             self.assertEqual(self.post(url, {**body, "default_schema": "elsewhere"}).status_code, 200)

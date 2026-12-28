@@ -32,7 +32,7 @@ from typing import Any
 
 from app.database.connection_store import ConnectionProfile, ConnectionStore
 from app.database.mcp_secrets import resolve_password
-from app.mcp_db.access import find_live_shared_profile
+from app.mcp_db.access import find_live_shared_profile, sharing_problem
 from app.mcp_db.cancel import CancelToken
 from app.mcp_db.engine import McpEngine, UnsupportedEngineError
 from app.mcp_db.errors import McpToolError, UnknownConnectionError
@@ -78,6 +78,7 @@ class McpDatabaseService:
 
     def run_query(self, connection_id: str, sql: str, max_rows: int | None = None, token: CancelToken | None = None, *,
                   approved_grant: str | None = None, default_schema: str | None = None) -> dict[str, Any]:
+        token = token or CancelToken()
         limit = 0
 
         def validate() -> None:
@@ -90,7 +91,7 @@ class McpDatabaseService:
             self._check_names(default_schema)
 
         def operation(engine: McpEngine, plugin: ConnectorPlugin, connection: Any) -> dict[str, Any]:
-            return engine.run_query(plugin, connection, sql, limit)
+            return engine.run_query(plugin, connection, sql, limit, token)
 
         return self._execute("run_query", connection_id, token, operation, validate, approved_grant, default_schema)
 
@@ -115,6 +116,8 @@ class McpDatabaseService:
             profile = find_live_shared_profile(self._store, connection_id)
             if profile.mcpId != grant_id:
                 raise UnknownConnectionError()
+            if problem := sharing_problem(profile):
+                raise McpToolError(problem)
             engine, plugin = self._engine_for(profile)
             password = self._password_source(profile.mcpId)
             token.raise_if_cancelled()
@@ -144,6 +147,7 @@ class McpDatabaseService:
             token.raise_if_cancelled()
             if default_schema is not None:
                 engine.use_schema(connection, default_schema)
+                token.raise_if_cancelled()
             result = operation(engine, plugin, connection)
             # A cancelled statement can still end normally (MySQL's SLEEP() returns 1 when killed); that result is not valid.
             if token.reason is not None:

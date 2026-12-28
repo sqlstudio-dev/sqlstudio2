@@ -61,8 +61,9 @@ export function useDatabaseTools(target: AgentTarget, record: (entry: DatabaseRe
     const source = connection.current;
     const statement = tool === 'run_query' ? String(input.sql) : JSON.stringify(input, null, 2);
     // Captured once: what the prompt and the history show is what the request sends.
-    const defaultSchema = target.defaultSchema?.() ?? null;
-    const info = { call, tool, statement, database: source ? databaseUsed(source, defaultSchema) : null,
+    const mysql = source?.type === 'mysql' || source?.type === 'mariadb';
+    const defaultSchema = mysql && target.defaultSchema ? target.defaultSchema() : null;
+    const info = { call, tool, statement, database: source && defaultSchema !== undefined ? databaseUsed(source, defaultSchema) : null,
       maxRows: typeof input.max_rows === 'number' ? input.max_rows : null };
     const outdated = () => {
       const tab = target.connection?.();
@@ -104,6 +105,11 @@ export function useDatabaseTools(target: AgentTarget, record: (entry: DatabaseRe
     if (refused.current === signal) return finish(declined);
     if (!source?.mcpAccess || source.mcpAccess === 'none' || !source.mcpId) return finish(notShared);
     if (outdated()) return finish(reopenTab);
+    if (defaultSchema === undefined) return finish({ error: 'database_error',
+      message: 'The current database is unknown. Run a plain USE name in this tab before asking again.' });
+    if ((source.type === 'postgresql' || source.type === 'postgres') && !source.database.trim()) {
+      return finish({ error: 'database_error', message: 'Set the database in the PostgreSQL connection before sharing it with the assistant.' });
+    }
     if (Date.now() >= deadline) return finish(expired);
     const prompt = { ...info, name: source.name, endpoint: endpointText(source) };
     const scope = { id: source.id, grant: source.mcpId, defaultSchema, database: info.database };

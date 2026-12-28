@@ -30,6 +30,7 @@ from functools import partial
 from typing import Any
 
 from app.database.connection_store import ConnectionProfile
+from app.mcp_db.cancel import CancelToken
 from app.mcp_db.errors import McpToolError
 from app.mcp_db.limits import QueryLimits
 from app.plugins.base import ConnectorPlugin
@@ -54,7 +55,8 @@ class McpEngine(ABC):
         """Bounded catalog data: tables of every (or one) schema, or the columns and primary key of one table."""
 
     @abstractmethod
-    def run_query(self, plugin: ConnectorPlugin, connection: Any, sql: str, max_rows: int) -> dict[str, Any]:
+    def run_query(self, plugin: ConnectorPlugin, connection: Any, sql: str, max_rows: int,
+                  token: CancelToken | None = None) -> dict[str, Any]:
         """Run one read-only statement and return a bounded ``{columns, rows, row_count, truncated, ...}`` result."""
 
     @abstractmethod

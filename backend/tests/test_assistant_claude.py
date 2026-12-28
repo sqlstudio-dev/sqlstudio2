@@ -14,7 +14,7 @@ from unittest.mock import patch
 from pathlib import Path
 
 from app.database.mcp_secrets import PASSWORD_ENV_PREFIX
-from assistant_claude import ClaudeError, availability, environment, sign_in, signed_in, workspace
+from assistant_claude import ClaudeError, availability, environment, runtime, sign_in, signed_in, workspace
 from assistant_claude_mcp import EditorTools
 from assistant_helper import ProtocolError, Service
 
@@ -150,6 +150,11 @@ class ClaudeIntegrationTests(unittest.TestCase):
             inherited = environment()
             self.assertNotIn("SECRET", inherited.values())
             self.assertEqual(inherited["KEPT"], "yes")
+            with patch("assistant_claude.executable", return_value="claude"), patch("assistant_claude.subprocess.run") as run:
+                run.return_value = subprocess.CompletedProcess([], 0, stdout=b"2.1.334 (Claude Code)")
+                self.assertEqual(runtime(), "claude")
+                self.assertEqual(run.call_args.args[0], ["claude", "--version"])
+                self.assertNotIn("SECRET", run.call_args.kwargs["env"].values())
             for start in (signed_in, sign_in):
                 with patch("assistant_claude.subprocess.run") as run, patch("assistant_claude.subprocess.Popen") as popen, \
                         patch("assistant_claude.runtime", return_value="claude"):

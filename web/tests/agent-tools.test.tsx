@@ -79,16 +79,24 @@ describe('assistant database limits', () => {
 
   it('shows every character that hides or reorders text, and nothing else', () => {
     expect(visibleText('a\u202Eb\u2066c\u200Bd\uFEFFe\u0000f\rg\u2028h\u{E0041}i\u3164'))
-      .toBe('a\\u202Eb\\u2066c\\u200Bd\\uFEFFe\\u0000f\\u000Dg\\u2028h\\u{E0041}i\\u3164');
+      .toBe('a⟦U+202E⟧b⟦U+2066⟧c⟦U+200B⟧d⟦U+FEFF⟧e⟦U+0000⟧f⟦U+000D⟧g⟦U+2028⟧h⟦U+E0041⟧i⟦U+3164⟧');
     const plain = "SELECT 'zażółć 🛒'\r\n\tFROM t;\n";
     expect(visibleText(plain)).toBe(plain);
+  });
+
+  it('distinguishes hidden identifiers from literal backslashes and escape markers', () => {
+    const names = ['a\u200Bb', 'a\\u200Bb', 'a⟦U+200B⟧b'];
+    expect(names.map(name => visibleText(`SELECT "${name}"`))).toEqual([
+      'SELECT "a⟦U+200B⟧b"', 'SELECT "a\\u200Bb"', 'SELECT "a⟦U+27E6⟧U+200B⟧b"',
+    ]);
+    expect(visibleText(' \u2800\u00A0\u3000')).toBe(' ⟦U+2800⟧⟦U+00A0⟧⟦U+3000⟧');
   });
 
   it('escapes them in a proposal under review as well', () => {
     const view = render(<ProposalReview onDecide={() => undefined} onDismiss={() => undefined}
       view={{ id: 'p', state: 'ready', summary: 'Tidy\u202E', review: { kind: 'sql-edit', before: 'select 1', after: 'select 1 -- \u2066x' } }} />);
-    expect(view.container.textContent).toContain('Tidy\\u202E');
-    expect(view.container.textContent).toContain('select 1 -- \\u2066x');
+    expect(view.container.textContent).toContain('Tidy⟦U+202E⟧');
+    expect(view.container.textContent).toContain('select 1 -- ⟦U+2066⟧x');
     expect(view.container.textContent).not.toMatch(/[\u202E\u2066]/);
     view.unmount();
   });

@@ -38,10 +38,11 @@ from collections.abc import Iterable
 from typing import Any
 
 from app.database.connection_store import ConnectionProfile
+from app.mcp_db.cancel import CancelToken
 from app.mcp_db.engine import McpEngine
 from app.mcp_db.errors import McpToolError
 from app.mcp_db.grants import (
-    OBJECT_READ_PRIVILEGES, Role, UnreadableGrantError, parse_grant, parse_role_list, unsafe_privileges,
+    GRANT_OPTION, OBJECT_READ_PRIVILEGES, PROTECTED_SCHEMAS, Role, UnreadableGrantError, parse_grant, parse_role_list, unsafe_privileges,
 )
 from app.mcp_db.limits import SCHEMA_OBJECTS, TABLE_COLUMNS, QueryLimits
 from app.mcp_db.results import collect_rows
@@ -62,6 +63,11 @@ IO_TIMEOUT_MARGIN_SECONDS = 10
 MAX_GRANT_LINES = 2000
 MESSAGE_CHARS = 200
 
+WRITE_PRIVILEGES = {"INSERT", "UPDATE", "DELETE", "CREATE", "DROP", "ALTER", "INDEX", "ALL PRIVILEGES"}
+BROAD_READS = {f"{name} ON {scope}" for name in OBJECT_READ_PRIVILEGES
+               for scope in ("*.*", *(f"the {schema} schema" for schema in PROTECTED_SCHEMAS))}
+KNOWN_UNSAFE = WRITE_PRIVILEGES | BROAD_READS | {"PROCESS", "EXECUTE", GRANT_OPTION, "FILE", "SUPER", "TRIGGER", "EVENT"}
+DISALLOWED_ACCOUNT_MESSAGE = "This connection's database user has privileges the assistant may not use."
 READ_ONLY_ACCOUNT_MESSAGE = "This connection's database user can modify data; share a read-only user to enable queries."
 BROAD_READ_ACCOUNT_MESSAGE = ("This connection's database user can read every database or a system schema (mysql, "
                               "performance_schema, sys); share a user limited to the databases it needs to enable queries.")
@@ -198,16 +204,21 @@ class MySqlEngine(McpEngine):
 
     # -- run_query -------------------------------------------------------------------------------------------------
 
-    def run_query(self, plugin: ConnectorPlugin, connection: Any, sql: str, max_rows: int) -> dict[str, Any]:
+    def run_query(self, plugin: ConnectorPlugin, connection: Any, sql: str, max_rows: int,
+                  token: CancelToken | None = None) -> dict[str, Any]:
         if self._require_read_statement:
             status = getattr(connection, "server_status", 0)
             self.require_allowed_statement(sql, no_backslash_escapes=bool(status & SERVER_STATUS.SERVER_STATUS_NO_BACKSLASH_ESCAPES))
         if self._require_read_only_account:
             self.require_read_only_account(connection)
+            if token is not None:
+                token.raise_if_cancelled()
         cursor = connection.cursor()
         drained = False
         try:
             cursor.execute("START TRANSACTION READ ONLY")
+            if token is not None:
+                token.raise_if_cancelled()
             cursor.execute(sql)
             if cursor.description is None:
                 drained = True
@@ -254,9 +265,13 @@ class MySqlEngine(McpEngine):
         unsafe = unsafe_privileges(line for line in lines if line is not None)
         if unsafe:
             # Fixed privilege texts only: no account, host or user schema names.
-            logger.warning("Queries are disabled; the account has: %s.", ", ".join(unsafe))
-            broad_reads = all(" ON " in name and name.partition(" ON ")[0] in OBJECT_READ_PRIVILEGES for name in unsafe)
-            raise McpToolError(BROAD_READ_ACCOUNT_MESSAGE if broad_reads else READ_ONLY_ACCOUNT_MESSAGE)
+            labels = [name if name in KNOWN_UNSAFE else "an unrecognized privilege" for name in unsafe]
+            logger.warning("Queries are disabled; the account has: %s.", ", ".join(labels))
+            if WRITE_PRIVILEGES.intersection(unsafe):
+                raise McpToolError(READ_ONLY_ACCOUNT_MESSAGE)
+            if BROAD_READS.issuperset(unsafe):
+                raise McpToolError(BROAD_READ_ACCOUNT_MESSAGE)
+            raise McpToolError(DISALLOWED_ACCOUNT_MESSAGE)
 
     @staticmethod
     def _query(connection: Any, sql: str, limit: int = MAX_GRANT_LINES) -> list[tuple[Any, ...]]:

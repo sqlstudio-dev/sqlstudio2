@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import Any
 
 from app.database.connection_store import ConnectionProfile
+from app.mcp_db.cancel import CancelToken
 from app.mcp_db.engine import McpEngine
 from app.mcp_db.errors import McpToolError
 from app.mcp_db.files import database_file
@@ -139,8 +140,11 @@ class SqliteEngine(McpEngine):
 
     # -- run_query -------------------------------------------------------------------------------------------------
 
-    def run_query(self, plugin: ConnectorPlugin, connection: Any, sql: str, max_rows: int) -> dict[str, Any]:
+    def run_query(self, plugin: ConnectorPlugin, connection: Any, sql: str, max_rows: int,
+                  token: CancelToken | None = None) -> dict[str, Any]:
         # ``execute`` takes one statement: a second one is a ProgrammingError before anything runs.
+        if token is not None:
+            token.raise_if_cancelled()
         cursor = connection.execute(sql)
         try:
             if cursor.description is None:

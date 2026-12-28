@@ -35,6 +35,7 @@ from pymysql.constants import CLIENT, SERVER_STATUS
 
 from app.database.connection_store import ConnectionStore
 from app.mcp_db.engine import McpEngine
+from app.mcp_db.cancel import CancelToken
 from app.mcp_db.errors import McpToolError
 from app.mcp_db.grants import Role, Target, UnreadableGrantError, parse_grant, parse_role_list, unsafe_privileges
 from app.mcp_db.limits import SCHEMA_OBJECTS, QueryLimits
@@ -233,6 +234,14 @@ class AccountCheckTest(unittest.TestCase):
         self.assertEqual(message, self.WRITER)
         self.assertEqual([record.getMessage() for record in captured.records],
                          ["Queries are disabled; the account has: INSERT, UPDATE."])
+
+    def test_disallowed_privileges_do_not_imply_writes_or_log_unknown_server_text(self) -> None:
+        for privilege, label in (("PROCESS", "PROCESS"), ("CUSTOM_DYNAMIC", "an unrecognized privilege")):
+            with self.subTest(privilege=privilege), self.assertLogs("app.mcp_db.mysql") as logs:
+                message, _, _ = self.check(MySqlEngine(), {"SHOW GRANTS": [*self.RO, f"GRANT {privilege} ON *.* TO `ro`"],
+                                                           "SELECT @@GLOBAL.mandatory_roles": [""]})
+                self.assertIn("privileges the assistant may not use", message)
+                self.assertEqual(logs.records[0].getMessage(), f"Queries are disabled; the account has: {label}.")
 
     def test_mysql_roles_are_expanded_with_using_including_mandatory_roles(self) -> None:
         responses = {"SHOW GRANTS FOR CURRENT_USER() USING": [*self.RO, "GRANT DELETE ON `app`.* TO `ro`@`%`"],
@@ -673,6 +682,35 @@ class ErrorMessageTest(ServiceCase):
 
 
 class WiringTest(ServiceCase):
+    def test_cancellation_during_setup_never_submits_user_sql(self) -> None:
+        plugins = load_plugins(only={"mysql_connector.py"})
+        plugin = plugins.for_type("mysql")
+        engine = MySqlEngine()
+        service = McpDatabaseService(self.write(profile(type="mysql")), plugins=plugins, engines={"mysql": engine},
+                                     password_source=lambda _: "")
+        for stage in ("select_db", "SHOW GRANTS", "START TRANSACTION"):
+            token = CancelToken()
+
+            def cancel(sql: str, args: Any) -> tuple[None, list[Any]]:
+                token.request("client")
+                return None, []
+
+            connection = ScriptedConnection({"SHOW GRANTS": AccountCheckTest.RO, "SELECT @@GLOBAL.mandatory_roles": [""],
+                                             stage: cancel})
+            with (
+                self.subTest(stage=stage),
+                patch.object(engine, "connect", return_value=connection),
+                patch.object(plugin, "cancel") as stop,
+                patch.object(connection, "select_db", create=True, side_effect=lambda name: connection.respond("select_db", name)),
+            ):
+                with self.assertRaisesRegex(McpToolError, "cancelled"):
+                    service.run_query(PROFILE_ID, "SELECT 1", token=token, default_schema="app")
+                stop.assert_called_once()
+                self.assertNotIn("SELECT 1", connection.sql())
+                if stage == "select_db":
+                    self.assertEqual(connection.sql(), [])
+                self.assertEqual((connection.rolled_back, connection.closed), (1, True))
+
     def test_default_engines_use_the_registered_connector_for_mariadb(self) -> None:
         engines = default_engines()
         self.assertEqual(set(engines), {"postgresql", "mysql", "mariadb", "sqlite", "duckdb"})

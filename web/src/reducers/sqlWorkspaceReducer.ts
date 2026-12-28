@@ -48,6 +48,7 @@ export interface SqlWorkspaceState {
   documents: SqlDocument[]; activeDocumentId: string;
   /** The session's default schema as far as this workspace knows: the profile's, then whatever USE set. */
   defaultSchema: string | null;
+  schemaUnknown: boolean;
 }
 
 export type SqlWorkspaceAction =
@@ -64,7 +65,7 @@ export type SqlWorkspaceAction =
   | { type: 'EXECUTE_SQL_REQUEST'; documentId: string; execution: SqlExecution }
   | { type: 'EXECUTE_SQL_SUCCESS' | 'EXECUTE_SQL_FAILURE'; documentId: string; id: string; execution: SqlExecution }
   | { type: 'CLEAR_EXECUTIONS'; documentId: string }
-  | { type: 'DEFAULT_SCHEMA_CHANGED'; schema: string | null };
+  | { type: 'DEFAULT_SCHEMA_CHANGED'; schema: string | null | undefined };
 
 export const emptyDocument = (id: string, title: string, sql = ''): QueryDocument => ({ kind: 'query', id, title, sql, editRevision: 0, executions: [] });
 export const tableDesignDocument = (id: string, design: TableDesign): TableDesignDocument =>
@@ -72,7 +73,7 @@ export const tableDesignDocument = (id: string, design: TableDesign): TableDesig
 
 export const initialSqlWorkspaceState = (kind: SqlWorkspaceKind): SqlWorkspaceState => ({
   kind, connection: null, session: null, sessionStatus: 'idle', sessionError: null,
-  documents: [emptyDocument('document', kind === 'notebook' ? 'Notebook' : 'Query 1')], activeDocumentId: 'document', defaultSchema: null,
+  documents: [emptyDocument('document', kind === 'notebook' ? 'Notebook' : 'Query 1')], activeDocumentId: 'document', defaultSchema: null, schemaUnknown: false,
 });
 
 export const activeDocument = (state: SqlWorkspaceState): SqlDocument =>
@@ -113,7 +114,7 @@ export function sqlWorkspaceReducer(state: SqlWorkspaceState, action: SqlWorkspa
       // A session for a connection this workspace no longer shows is stale.
       if (state.connection?.id !== action.session.connectionId) return state;
       return { ...state, session: action.session, sessionStatus: 'ready', sessionError: null,
-        defaultSchema: action.session.database || state.defaultSchema };
+        defaultSchema: action.session.database || state.connection.database || null, schemaUnknown: false };
     case 'SESSION_CREATE_FAILURE':
       return state.connection ? { ...state, sessionStatus: 'error', sessionError: action.message } : state;
     case 'DOCUMENT_OPENED':
@@ -153,7 +154,8 @@ export function sqlWorkspaceReducer(state: SqlWorkspaceState, action: SqlWorkspa
       return updateDocument(state, action.documentId, (document) => document.executions.some((item) => item.status === 'pending')
         ? document : { ...document, executions: [], ...(state.kind === 'notebook' && document.kind === 'query' ? { sql: '' } : {}) });
     case 'DEFAULT_SCHEMA_CHANGED':
-      return state.defaultSchema === action.schema ? state : { ...state, defaultSchema: action.schema };
+      return !state.schemaUnknown && state.defaultSchema === action.schema ? state
+        : { ...state, defaultSchema: action.schema ?? null, schemaUnknown: action.schema === undefined };
     default: return assertNever(action);
   }
 }

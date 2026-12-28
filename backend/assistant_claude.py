@@ -44,7 +44,7 @@ def executable() -> str:
 
 def runtime() -> str:
     path = executable()
-    result = subprocess.run([path, "--version"], capture_output=True, timeout=3, creationflags=FLAGS, check=False)
+    result = subprocess.run([path, "--version"], capture_output=True, timeout=3, creationflags=FLAGS, env=environment(), check=False)
     version = re.fullmatch(rb"(\d+)\.(\d+)\.(\d+) \(Claude Code\)", result.stdout.strip())
     if result.returncode or not version or tuple(map(int, version.groups())) < (2, 1, 334):
         raise ClaudeError("claude_incompatible")

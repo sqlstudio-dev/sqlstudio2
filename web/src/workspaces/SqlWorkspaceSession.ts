@@ -42,10 +42,25 @@ export interface RunRequest { documentId?: string; statements: string[]; sql: st
 /** How a run ended: `completed` of `total` statements succeeded; a run that never started completes none. */
 export interface RunOutcome { completed: number; total: number }
 
-/** `USE name` / `` USE `na``me` `` as a whole statement: the schema it selects, else null. */
-export function schemaSelectedBy(statement: string): string | null {
-  const match = /^\s*USE\s+(?:`((?:[^`]|``)+)`|([A-Za-z0-9_$]+))\s*;?\s*$/i.exec(statement);
-  return match ? (match[1]?.replaceAll('``', '`') ?? match[2]) : null;
+/** A selected name, null for unrelated SQL, or undefined when the session may have switched to an unknown schema. */
+export function schemaSelectedBy(statement: string): string | null | undefined {
+  // Only skip trivia between tokens. Comment markers inside a quoted name belong to the name.
+  const trivia = /(?:[ \t\r\n\f\v]+|(?:#|--(?=\s))[^\r\n]*|\/\*(?!M?!)[\s\S]*?\*\/)*/iy;
+  const skip = (offset: number) => {
+    trivia.lastIndex = offset;
+    trivia.exec(statement);
+    return trivia.lastIndex;
+  };
+  const start = skip(0);
+  if (/^\/\*M?!/i.test(statement.slice(start))) return /\bUSE\b/i.test(statement.slice(start)) ? undefined : null;
+  if (!/^USE(?![\w$\u0080-\uFFFF])/i.test(statement.slice(start))) return null;
+  const from = skip(start + 3);
+  const match = /^(?:`((?:[^`]|``)+)`|([\w$\u0080-\uFFFF]+))/.exec(statement.slice(from));
+  if (!match) return undefined;
+  let end = skip(from + match[0].length);
+  if (statement[end] === ';') end = skip(end + 1);
+  if (end !== statement.length) return undefined;
+  return match[1]?.replaceAll('``', '`') ?? match[2];
 }
 
 /**

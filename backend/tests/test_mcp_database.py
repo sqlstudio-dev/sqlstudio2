@@ -126,7 +126,7 @@ class FakeEngine(McpEngine):
     def inspect_schema(self, connection: Any, schema: str | None, table: str | None) -> dict[str, Any]:
         return {"schemas": [], "schema_argument": schema, "table_argument": table}
 
-    def run_query(self, plugin: Any, connection: Any, sql: str, max_rows: int) -> dict[str, Any]:
+    def run_query(self, plugin: Any, connection: Any, sql: str, max_rows: int, token: CancelToken | None = None) -> dict[str, Any]:
         if self.block_until_cancelled is not None:
             self.block_until_cancelled.wait(10)
             raise RuntimeError("cancelled")

@@ -30,6 +30,7 @@ from starlette.concurrency import run_in_threadpool
 from app.database import mcp_secrets
 from app.database.connection_import import ConnectionImportError, parse_connections_xml
 from app.database.connection_store import ConnectionProfile, ConnectionStore
+from app.mcp_db.access import sharing_problem
 from app.models.responses import ConnectionCreateRequest, ConnectionImportRequest, McpAccessRequest, McpExpectedEndpoint
 from app.plugins.loader import PluginRegistry
 from app.plugins.tls import VerifiedTLS
@@ -118,6 +119,8 @@ def create_connections_router(store: ConnectionStore, plugins: PluginRegistry) -
             if request.access == "read":
                 if request.expected is None or not endpoint_matches(previous, request.expected):
                     raise HTTPException(status_code=409, detail="The connection changed; reopen the dialog.")
+                if problem := sharing_problem(previous):
+                    raise HTTPException(status_code=422, detail=problem)
                 mcp_id = secrets.token_hex(8)
                 if request.password:
                     try:

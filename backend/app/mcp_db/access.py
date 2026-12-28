@@ -32,6 +32,13 @@ from app.mcp_db.errors import UnknownConnectionError
 _MCP_ID = re.compile(r"[0-9a-f]{16}")
 
 
+def sharing_problem(profile: ConnectionProfile) -> str | None:
+    """Require a named PostgreSQL database before granting or using access."""
+    if profile.type.lower() in ("postgresql", "postgres") and not profile.database.strip():
+        return "Set the database in the PostgreSQL connection before sharing it with the assistant."
+    return None
+
+
 def find_live_shared_profile(store: ConnectionStore, connection_id: str) -> ConnectionProfile:
     """Resolve the page's saved id and check its grant against one snapshot of the live store."""
     profiles = store.list()

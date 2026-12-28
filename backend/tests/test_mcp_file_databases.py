@@ -47,7 +47,7 @@ import duckdb
 from app.database.connection_store import ConnectionStore
 from app.mcp_db import duckdb as duckdb_engine
 from app.mcp_db import sqlite as sqlite_engine
-from app.mcp_db.cancel import run_cancellable
+from app.mcp_db.cancel import CancelToken, run_cancellable
 from app.mcp_db.errors import McpToolError
 from app.mcp_db.limits import BYTE_BUDGET, CELL_CHARS, QueryLimits
 from app.mcp_db.service import McpDatabaseService, default_engines
@@ -592,9 +592,10 @@ class DuckDbTest(CommonBehaviour, FileDatabaseCase):
         connected = threading.Barrier(2)
 
         class ConcurrentEngine(duckdb_engine.DuckDbEngine):
-            def run_query(self, plugin: ConnectorPlugin, connection: duckdb_engine.DuckDbSession, sql: str, max_rows: int) -> dict[str, Any]:
+            def run_query(self, plugin: ConnectorPlugin, connection: duckdb_engine.DuckDbSession, sql: str, max_rows: int,
+                          token: CancelToken | None = None) -> dict[str, Any]:
                 connected.wait(timeout=10)  # both sessions must be open before either query can finish
-                return super().run_query(plugin, connection, sql, max_rows)
+                return super().run_query(plugin, connection, sql, max_rows, token)
 
         service = McpDatabaseService(ConnectionStore(self.config), plugins=self.plugins, engines={"duckdb": ConcurrentEngine()}, password_source=lambda mcp_id: "")
         with ThreadPoolExecutor(max_workers=2) as pool:

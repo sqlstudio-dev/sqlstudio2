@@ -8,7 +8,7 @@ export function CodeBlock({ text, label, className, children }: { text: string; 
   const [clipped, setClipped] = useState(false);
   useLayoutEffect(() => {
     const element = box.current!;
-    const measure = () => setClipped(element.scrollHeight > element.clientHeight);
+    const measure = () => setClipped(element.scrollHeight > element.clientHeight || element.scrollWidth > element.clientWidth);
     measure();
     if (typeof ResizeObserver === 'undefined') return;
     const observer = new ResizeObserver(measure);

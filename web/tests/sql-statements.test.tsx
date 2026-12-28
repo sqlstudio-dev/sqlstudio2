@@ -79,7 +79,12 @@ describe('Identifier quoting', () => {
   it('recognises USE statements and the schema they select', () => {
     expect(schemaSelectedBy('USE sakila')).toBe('sakila');
     expect(schemaSelectedBy('  use `my``db`; ')).toBe('my`db');
-    expect(schemaSelectedBy('USE a; SELECT 1')).toBeNull();
+    expect(schemaSelectedBy('USE staging /* switch */')).toBe('staging');
+    expect(schemaSelectedBy('USE `a#/*b*/` -- end')).toBe('a#/*b*/');
+    expect(schemaSelectedBy('USE a; SELECT 1')).toBeUndefined();
+    expect(schemaSelectedBy('/*!40101 SET NAMES utf8 */')).toBeNull();
+    expect(schemaSelectedBy('/*!50000 USE staging */')).toBeUndefined();
+    expect(schemaSelectedBy('/*M! SELECT USER() */')).toBeNull();
     expect(schemaSelectedBy('SELECT 1')).toBeNull();
   });
 });

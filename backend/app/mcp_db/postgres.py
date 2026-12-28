@@ -35,6 +35,7 @@ from typing import Any
 from uuid import uuid4
 
 from app.database.connection_store import ConnectionProfile
+from app.mcp_db.cancel import CancelToken
 from app.mcp_db.engine import McpEngine
 from app.mcp_db.errors import McpToolError
 from app.mcp_db.limits import SCHEMA_OBJECTS, TABLE_COLUMNS, QueryLimits
@@ -111,9 +112,12 @@ class PostgresEngine(McpEngine):
             raise
         return connection
 
-    def run_query(self, plugin: ConnectorPlugin, connection: Any, sql: str, max_rows: int) -> dict[str, Any]:
+    def run_query(self, plugin: ConnectorPlugin, connection: Any, sql: str, max_rows: int,
+                  token: CancelToken | None = None) -> dict[str, Any]:
         # A named cursor sends DECLARE through the extended protocol, so a second statement is a syntax error.
         with connection.cursor(name=f"mcp_{uuid4().hex}") as cursor:
+            if token is not None:
+                token.raise_if_cancelled()
             cursor.execute(sql)
             columns = [{"name": column["name"], "type": column["type"]} for column in plugin.describe_columns(cursor.description)]
             result = collect_rows(cursor.fetchmany, max_rows)

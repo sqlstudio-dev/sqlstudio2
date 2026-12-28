@@ -577,28 +577,86 @@ describe('database tools in a conversation', () => {
     } finally { view.unmount(); session.dispose(); }
   });
 
+  async function connect(session: SqlWorkspaceSession) {
+    vi.mocked(sqlApi.createSession).mockResolvedValueOnce({ ...profile, connectionId: profile.id, sessionId: 'live' });
+    vi.mocked(sqlApi.execute).mockResolvedValue({ type: 'resultset', columns: [], rows: [], returnedRows: 0,
+      truncated: false, warningCount: 0, executionTimeMs: 1 });
+    await act(async () => session.start());
+  }
+
+  async function execute(session: SqlWorkspaceSession, statement: string) {
+    await act(async () => {
+      expect((await session.run({ sql: statement, statements: [statement] })).completed).toBe(1);
+    });
+    expect(vi.mocked(sqlApi.execute).mock.calls.at(-1)?.[1]).toBe(statement);
+  }
+
   it('runs in the tab\'s current default schema without asking again, and names it in the prompt and history', async () => {
     const host = new FakeAgentHost().install().script('codex', [[query('one')]]);
     const fetch = vi.fn().mockImplementation(() => Promise.resolve(Response.json(rows)));
     vi.stubGlobal('fetch', fetch);
-    const { session, target, view } = setup();
-    let schema = 'staging';
-    target.defaultSchema = () => schema;
+    const { session, view } = setup();
+    await connect(session);
+    await execute(session, '/* first */ # before\n USE/* switch */ -- db\n żółć /* after */; # end');
+    await execute(session, '/*!40101 SET NAMES utf8 */');
     try {
       await ask('Count');
       const button = await allow();
       const prompt = screen.getByRole('region', { name: 'Database access' }).textContent;
       expect(prompt).toContain('db:3306 as u');
-      expect(prompt).toContain('Unqualified names resolve in staging. max_rows: 2.');
+      expect(prompt).toContain('Unqualified names resolve in żółć. max_rows: 2.');
+      await execute(session, 'USE archive');
       fireEvent.click(button);
-      await waitFor(() => expect(host.calls('toolResult')[0]?.args.result).toMatchObject({ database: 'staging' }));
-      schema = 'archive';
+      await waitFor(() => expect(host.calls('toolResult')[0]?.args.result).toMatchObject({ database: 'żółć' }));
       turn(host, query('two'));
       await waitFor(() => expect(host.calls('toolResult')).toHaveLength(2));
       expect(screen.queryByRole('button', { name: 'Allow' })).toBeNull();
-      expect(fetch.mock.calls.map(call => JSON.parse(call[1].body).default_schema)).toEqual(['staging', 'archive']);
-      expect(screen.getByText('run_query · staging · max_rows 2 · 2 rows · truncated')).toBeTruthy();
+      expect(fetch.mock.calls.map(call => JSON.parse(call[1].body).default_schema)).toEqual(['żółć', 'archive']);
+      expect(screen.getByText('run_query · żółć · max_rows 2 · 2 rows · truncated')).toBeTruthy();
       expect(screen.getByText('run_query · archive · max_rows 2 · 2 rows · truncated')).toBeTruthy();
+    } finally { view.unmount(); session.dispose(); }
+  });
+
+  it.each(['USE "other"', '/*!50000 USE staging */', '/*M! USE other */'])('blocks reads after %s until a known switch', async statement => {
+    const host = new FakeAgentHost().install().script('codex', [[query('one')]]);
+    const { session, view } = setup();
+    try {
+      await connect(session);
+      await execute(session, statement);
+      await ask('Read');
+      await waitFor(() => expect(host.calls('toolResult')[0]?.args.result).toMatchObject({ message: expect.stringContaining('USE name') }));
+      expect(screen.queryByRole('button', { name: 'Allow' })).toBeNull();
+      await act(async () => { expect(await session.useSchema('known')).toBeNull(); });
+      turn(host, inspect('two'));
+      await allow();
+      expect(screen.getByRole('region', { name: 'Database access' }).textContent).toContain('known');
+    } finally { view.unmount(); session.dispose(); }
+  });
+
+  it.each([query, inspect])('refuses a blank PostgreSQL database before consent (%#)', async tool => {
+    const host = new FakeAgentHost().install().script('codex', [[tool('one')]]);
+    const { session, view } = setup({ ...profile, type: 'postgresql', database: ' ' });
+    try {
+      await ask('Read');
+      await waitFor(() => expect(host.calls('toolResult')[0]?.args.result).toMatchObject({ message: expect.stringContaining('Set the database') }));
+      expect(screen.queryByRole('button', { name: 'Allow' })).toBeNull();
+      expect(view.container.textContent).toContain('Set the database');
+    } finally { view.unmount(); session.dispose(); }
+  });
+
+  it.each(['sqlite', 'duckdb'])('does not send a long %s path as a schema', async type => {
+    const host = new FakeAgentHost().install().script('codex', [[query('one')]]);
+    const fetch = vi.fn().mockImplementation(() => Promise.resolve(Response.json(rows)));
+    vi.stubGlobal('fetch', fetch);
+    const { session, view } = setup({ ...profile, type, database: '/folder'.repeat(40) + '/data.db' });
+    try {
+      await ask('Read');
+      fireEvent.click(await allow());
+      await waitFor(() => expect(host.calls('toolResult')).toHaveLength(1));
+      turn(host, inspect('two'));
+      await waitFor(() => expect(host.calls('toolResult')).toHaveLength(2));
+      expect(fetch).toHaveBeenCalledTimes(2);
+      for (const [, request] of fetch.mock.calls) expect(JSON.parse(request.body)).not.toHaveProperty('default_schema');
     } finally { view.unmount(); session.dispose(); }
   });
 
@@ -638,26 +696,40 @@ describe('database tools in a conversation', () => {
     } finally { view.unmount(); session.dispose(); }
   });
 
-  it('shows hidden characters as escapes, says how much a clipped box holds, and sends the SQL unchanged', async () => {
+  it('ends a twice-rejected tool result without retrying again', async () => {
+    const host = new FakeAgentHost().install().script('codex', [[query('one')]]);
+    host.refusedResults.push('bad_result', 'bad_result');
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json(rows)));
+    const { session, view } = setup();
+    try {
+      await ask('Read');
+      fireEvent.click(await allow());
+      await waitFor(() => expect(host.calls('close')).toHaveLength(1));
+      expect(host.calls('toolResult')).toHaveLength(2);
+      expect(host.calls('toolResult')[1].args.result).toMatchObject({ error: 'too_large' });
+    } finally { view.unmount(); session.dispose(); }
+  });
+
+  it.each(['scrollHeight', 'scrollWidth'])('shows escapes and clipping for %s and sends unchanged SQL', async dimension => {
     const hidden = "SELECT '\u202Eb' AS a\u200B\n-- end";
     const host = new FakeAgentHost().install().script('codex', [[{ ...query('one'), input: { sql: hidden } }]]);
     const fetch = vi.fn().mockResolvedValue(Response.json(rows));
     vi.stubGlobal('fetch', fetch);
-    Object.defineProperty(HTMLPreElement.prototype, 'scrollHeight', { configurable: true, get: () => 500 });
+    Object.defineProperty(HTMLPreElement.prototype, dimension, { configurable: true, get: () => 500 });
     const { session, view } = setup();
     try {
       await ask('Read');
       const button = await allow();
       const prompt = screen.getByRole('region', { name: 'Database access' });
-      expect(prompt.querySelector('pre')?.textContent).toBe("SELECT '\\u202Eb' AS a\\u200B\n-- end");
+      expect(prompt.querySelector('pre')?.textContent).toBe("SELECT '⟦U+202E⟧b' AS a⟦U+200B⟧\n-- end");
       expect(prompt.textContent).toContain(`2 lines, ${hidden.length} characters`);
       fireEvent.click(button);
       await waitFor(() => expect(host.calls('toolResult')).toHaveLength(1));
       expect(JSON.parse(fetch.mock.calls[0][1].body).sql).toBe(hidden);
-      expect(view.container.querySelector('.agent-database pre')?.textContent).toContain('\\u202E');
+      expect(view.container.querySelector('.agent-database pre')?.textContent).toContain('⟦U+202E⟧');
       expect(view.container.querySelector('.agent-database')?.textContent).toContain('2 lines');
     } finally {
-      Reflect.deleteProperty(HTMLPreElement.prototype, 'scrollHeight');
+      Reflect.deleteProperty(HTMLPreElement.prototype, dimension);
       view.unmount(); session.dispose();
     }
   });

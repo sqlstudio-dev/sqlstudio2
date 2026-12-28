@@ -77,7 +77,7 @@ export function sqlEditorTarget(session: SqlWorkspaceSession, documentId: string
   return {
     binding, title: `${document.title} · ${facts.label}`,
     connection: () => session.getState().connection,
-    defaultSchema: () => session.getState().defaultSchema,
+    defaultSchema: () => session.getState().schemaUnknown ? undefined : session.getState().defaultSchema,
     shares: 'Shares selected or current SQL, dialect, default schema and cached names. Database reads need your permission.',
     async read(tool) {
       if (tool !== 'read_sql_context') throw new ReadError('unknown_tool', 'This target offers read_sql_context.');
@@ -163,7 +163,7 @@ export function consoleTarget(session: SqlWorkspaceSession, facts: WorkspaceFact
   return {
     binding, title: facts.label,
     connection: () => session.getState().connection,
-    defaultSchema: () => session.getState().defaultSchema,
+    defaultSchema: () => session.getState().schemaUnknown ? undefined : session.getState().defaultSchema,
     shares: 'Shares input, dialect and the last execution summary, with an optional row sample. Database reads need your permission.',
     sample: { get: () => shareSample, set: share => { shareSample = share; } },
     async read(tool) {

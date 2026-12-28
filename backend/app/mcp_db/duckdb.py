@@ -40,6 +40,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from app.database.connection_store import ConnectionProfile
+from app.mcp_db.cancel import CancelToken
 from app.mcp_db.engine import McpEngine
 from app.mcp_db.errors import McpToolError
 from app.mcp_db.files import database_file
@@ -160,7 +161,8 @@ class DuckDbEngine(McpEngine):
 
     # -- run_query -------------------------------------------------------------------------------------------------
 
-    def run_query(self, plugin: ConnectorPlugin, connection: DuckDbSession, sql: str, max_rows: int) -> dict[str, Any]:
+    def run_query(self, plugin: ConnectorPlugin, connection: DuckDbSession, sql: str, max_rows: int,
+                  token: CancelToken | None = None) -> dict[str, Any]:
         # DuckDB runs every statement of a multi-statement string, so count them with the parser before running anything.
         statements = duckdb.extract_statements(sql)
         if len(statements) != 1 or statements[0].type.name not in self.statement_types:
@@ -168,6 +170,8 @@ class DuckDbEngine(McpEngine):
         if statements[0].type.name == "EXPLAIN":
             self.check_explain(sql)
         driver = connection.connection
+        if token is not None:
+            token.raise_if_cancelled()
         driver.execute(sql)
         if driver.description is None:
             return {"columns": [], "rows": [], "row_count": 0, "truncated": False}
