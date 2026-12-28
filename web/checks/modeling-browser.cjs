@@ -169,17 +169,28 @@ async function run() {
   await new Promise(resolve => probe.close(resolve));
   const api = 'http://127.0.0.1:' + port;
   const python = path.join(backend, '.venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python');
-  const server = spawn(python, ['-m', 'uvicorn', 'app.main:app', '--port', String(port), '--log-level', 'warning'], {
-    cwd: backend, windowsHide: true, stdio: 'inherit', env: { ...process.env, ENDLESS_MODELING_FILE: path.join(scratch, 'state.json'),
+  const { readApiCredential } = await import('../devCredential.js');
+  const server = spawn(python, ['-m', 'uvicorn', 'app.main:app', '--port', String(port), '--no-proxy-headers', '--log-level', 'warning'], {
+    cwd: backend, windowsHide: true, stdio: 'inherit', env: { ...process.env, ENDLESS_DATA_DIR: scratch,
+      SQL_API_NO_CREDENTIAL: '0', ENDLESS_MODELING_FILE: path.join(scratch, 'state.json'),
       ENDLESS_MODELS_DIR: path.join(scratch, 'models'), ENDLESS_CONNECTIONS_FILE: path.join(scratch, 'connections.json') },
   });
   let browser, preview;
   try {
+    let headers;
     for (let i = 0; i < 100; i++) {
       if (server.exitCode !== null) throw new Error('Isolated API failed to start.');
-      if (await fetch(api + '/api/health').then(r => r.ok, () => false)) break;
+      const credential = await readApiCredential(scratch);
+      if (credential) {
+        const auth = { 'X-Endless-Credential': credential };
+        if (await fetch(api + '/api/health', { headers: auth, redirect: 'error' }).then(r => r.ok, () => false)) {
+          headers = auth;
+          break;
+        }
+      }
       await delay(100);
     }
+    if (!headers) throw new Error('Isolated API did not become ready.');
     preview = await (await import('vite')).preview({ root: web, preview: { host: '127.0.0.1', port: 0 } });
     browser = await chromium.launch({ executablePath: process.env.MODELING_BROWSER || undefined });
     const page = await browser.newPage({ viewport: { width: 1680, height: 1000 } });
@@ -189,7 +200,9 @@ async function run() {
     await page.route('**/api/**', async route => {
       const { pathname, search } = new URL(route.request().url());
       if (pathname.startsWith('/api/sessions')) { liveRequests.push(pathname); return route.abort(); }
-      const response = await route.fetch({ url: api + pathname + search });
+      // The preview has a random port. Forward the test request to the isolated API as a same-origin request.
+      const response = await route.fetch({ url: api + pathname + search, maxRedirects: 0,
+        headers: { ...route.request().headers(), ...headers, origin: api, host: new URL(api).host } });
       await route.fulfill({ response, headers: { ...response.headers(), 'access-control-allow-origin': '*' } });
     });
     const origin = 'http://127.0.0.1:' + preview.httpServer.address().port;
@@ -201,7 +214,7 @@ async function run() {
     }
     assert.deepEqual(liveRequests, []);
     console.log('Offline modeling workflow passed.');
-    if (process.argv.includes('--benchmark')) await require('./modeling-benchmark.cjs')(page, api, origin, scratch);
+    if (process.argv.includes('--benchmark')) await require('./modeling-benchmark.cjs')(page, api, origin, scratch, headers);
   } finally {
     await browser?.close();
     if (preview) await preview.close();

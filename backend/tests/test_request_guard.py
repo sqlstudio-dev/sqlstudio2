@@ -57,7 +57,7 @@ async def call_asgi(app, headers: list[tuple[str, str]], chunks: list[bytes] = (
         sent.append(message)
 
     await app(scope, receive, send)
-    start = next(message for message in sent if message["type"] == "http.response.start")
+    (start,) = (message for message in sent if message["type"] == "http.response.start")
     body = b"".join(message.get("body", b"") for message in sent if message["type"] == "http.response.body")
     return start["status"], {k.decode(): v.decode() for k, v in start["headers"]}, body
 
@@ -130,10 +130,16 @@ class HostAndOriginTests(unittest.TestCase):
         for origin in ("http://studio.internal:8000", API):
             headers = {"Host": "studio.internal:8000", "Origin": origin}
             self.assert_rejected(client.get("/api/health", headers=headers), 403, origin)
-        with patch.dict("os.environ", {"SQL_API_ALLOWED_HOSTS": " Studio.Internal, ,other "}):
-            self.assertEqual(hosts_from_environment(), {"studio.internal", "other"})
+        with patch.dict("os.environ", {"SQL_API_ALLOWED_HOSTS": " Studio.Internal, ,other, [2001:DB8::1] "}):
+            self.assertEqual(hosts_from_environment(), {"studio.internal", "other", "[2001:db8::1]"})
         with patch.dict("os.environ", {}, clear=True):
             self.assertEqual(hosts_from_environment(), frozenset())
+
+    def test_invalid_allowed_host_stops_startup(self) -> None:
+        for value in ("devbox:8000", "http://x", "::1", "[::1]:80", "[123]", "bad host", "*", "a..b", "a.-b"):
+            with self.subTest(value=value), patch.dict("os.environ", {"SQL_API_ALLOWED_HOSTS": "devbox," + value}):
+                with self.assertRaisesRegex(ValueError, "SQL_API_ALLOWED_HOSTS"):
+                    install_request_guard(FastAPI())
 
     def test_allowed_origins_pass_and_get_cors_headers(self) -> None:
         for origin in ALLOWED_ORIGINS:
@@ -363,6 +369,21 @@ class BodyLimitTests(unittest.TestCase):
         chunks = [b"x" * self.limit, b"y"]
         status, _, body = asyncio.run(call_asgi(self.app, headers, chunks, path=path))
         self.assertEqual((status, json.loads(body)), (200, [self.limit, 1]))
+
+    def test_chunked_path_limit_replaces_the_body_parsers_error_response(self) -> None:
+        app = FastAPI()
+        app.add_middleware(RequestGuard, default_body_limit=4, body_limits=[("/upload", 8)])
+
+        @app.post("/upload")
+        async def upload(payload: dict[str, int]) -> dict[str, int]:
+            return payload
+
+        headers = [("Host", "127.0.0.1:8000"), ("Transfer-Encoding", "chunked"), ("Content-Type", "application/json")]
+        chunks = [b'{"n":', b'123}']
+        status, _, body = asyncio.run(call_asgi(app, headers, chunks, path="/upload"))
+        self.assertEqual((status, json.loads(body)), (413, {"detail": "Request body is too large."}))
+        status, _, body = asyncio.run(call_asgi(app, headers, [chunks[0], b'12}'], path="/upload"))
+        self.assertEqual((status, json.loads(body)), (200, {"n": 12}))
 
     def test_a_larger_limit_applies_to_its_path_only(self) -> None:
         app = FastAPI()

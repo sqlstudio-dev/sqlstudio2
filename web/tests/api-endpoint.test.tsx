@@ -13,7 +13,14 @@ it('uses the backend a desktop host started, with its credential', () => {
     .toEqual({ baseUrl: 'http://127.0.0.1:8002', credential });
 });
 
-it('falls back to VITE_API_URL, then port 8000, for a browser on the development server', () => {
+it('accepts a configured loopback development server with a credential', () => {
+  for (const host of ['localhost', '[::1]']) {
+    const baseUrl = `http://${host}:8100`;
+    expect(resolveApiRuntime({ apiUrl: baseUrl + '/', credential }, undefined)).toEqual({ baseUrl, credential });
+  }
+});
+
+it('falls back to VITE_API_URL, then port 8000, without an injected configuration', () => {
   expect(resolveApiRuntime(undefined, 'http://localhost:8100/')).toEqual({ baseUrl: 'http://localhost:8100', credential: null });
   expect(resolveApiRuntime(undefined, undefined)).toEqual({ baseUrl: 'http://127.0.0.1:8000', credential: null });
 });
@@ -21,6 +28,7 @@ it('falls back to VITE_API_URL, then port 8000, for a browser on the development
 it('ignores a desktop configuration that is not a loopback backend with a proper credential', () => {
   for (const desktop of [
     { apiUrl: 'https://example.com', credential },
+    { apiUrl: 'http://localhost.example.com:8000', credential },
     { apiUrl: 'http://127.0.0.1:8002', credential: 'short' },
     { apiUrl: 'http://127.0.0.1:8002' },
     'http://127.0.0.1:8002',

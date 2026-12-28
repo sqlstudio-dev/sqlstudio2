@@ -6,7 +6,7 @@
       "type": "debugpy",
       "request": "launch",
       "module": "uvicorn",
-      "args": ["app.main:app", "--app-dir", ".", "--host", "127.0.0.1", "--port", "8000"],
+      "args": ["app.main:app", "--app-dir", ".", "--host", "127.0.0.1", "--port", "8000", "--no-proxy-headers"],
       "cwd": "${workspaceFolder}/backend",
       "python": "${workspaceFolder}/backend/.venv/bin/python",
       "windows": { "python": "${workspaceFolder}/backend/.venv/Scripts/python.exe" },

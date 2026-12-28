@@ -25,10 +25,13 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
+import { devCredential } from './devCredential.js';
 
 export default defineConfig({
   base: './',
-  plugins: [react(), tailwindcss()],
+  plugins: [react(), tailwindcss(), devCredential()],
+  // The development HTML can contain a credential. Other localhost origins must not read it via CORS.
+  server: { cors: false },
   build: {
     target: 'es2022',
     // CodeMirror is shared by the SQL editor and the table designer: one vendor chunk, loaded with the first SQL Editor tab.

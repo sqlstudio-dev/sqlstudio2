@@ -346,7 +346,7 @@ def load_app(spec: str) -> Any:
 def run(arguments: argparse.Namespace, reporter: Reporter, log_path: Path | None) -> int:
     import uvicorn
 
-    from app.desktop_credential import CREDENTIAL, require_credential
+    from app.desktop_credential import CREDENTIAL, desktop_launch, require_credential
     from app.user_data import DataDirInUse, previous_config_dir
 
     def fail(reason: str, message: str) -> int:
@@ -380,7 +380,8 @@ def run(arguments: argparse.Namespace, reporter: Reporter, log_path: Path | None
         if arguments.app_dir:
             sys.path.insert(0, str(Path(arguments.app_dir).resolve()))
         try:
-            application = require_credential(load_app(arguments.app), credential)
+            with desktop_launch():
+                application = require_credential(load_app(arguments.app), credential)
         except DataDirInUse as error:
             sock.close()
             raise StartupError("already_running", f"{error} Close the other SQLStudio2 window first.") from error
@@ -391,7 +392,7 @@ def run(arguments: argparse.Namespace, reporter: Reporter, log_path: Path | None
     except StartupError as error:
         return fail(error.reason, str(error))
 
-    server = uvicorn.Server(uvicorn.Config(application, log_config=None, access_log=False, lifespan="on"))
+    server = uvicorn.Server(uvicorn.Config(application, log_config=None, access_log=False, lifespan="on", proxy_headers=False))
     ready = False
 
     def announce() -> None:

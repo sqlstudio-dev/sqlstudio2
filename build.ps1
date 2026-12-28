@@ -188,15 +188,6 @@ function Install-Backend([switch] $Development) {
     Write-Host "Backend environment: $(Join-Path $PSScriptRoot 'backend/.venv')" -ForegroundColor Green
 }
 
-function Test-BackendHealth([string] $Url) {
-    try { $response = Invoke-WebRequest -Uri "$Url/api/health" -TimeoutSec 2 }
-    catch { return $false }
-    if ($response.Content -notmatch '"status"\s*:\s*"ok"') {
-        throw 'Port 8000 is serving an unexpected application. Stop that server before starting this backend.'
-    }
-    return $true
-}
-
 function Start-Backend {
     $apiUrl = 'http://127.0.0.1:8000'
     if (Test-BackendHealth $apiUrl) {
@@ -210,7 +201,7 @@ function Start-Backend {
     New-Item -ItemType Directory -Path $logDirectory -Force | Out-Null
     $processOptions = @{
         FilePath = Join-Path $PSScriptRoot $venvPython
-        ArgumentList = @('-m', 'uvicorn', 'app.main:app', '--app-dir', '.', '--host', '127.0.0.1', '--port', '8000')
+        ArgumentList = @('-m', 'uvicorn', 'app.main:app', '--app-dir', '.', '--host', '127.0.0.1', '--port', '8000', '--no-proxy-headers')
         WorkingDirectory = Join-Path $PSScriptRoot 'backend'
         RedirectStandardOutput = Join-Path $logDirectory 'backend.log'
         RedirectStandardError = Join-Path $logDirectory 'backend-error.log'

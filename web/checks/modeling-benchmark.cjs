@@ -36,11 +36,11 @@ function graph(sample, size) {
   return document;
 }
 
-module.exports = async function benchmark(page, api, origin, scratch) {
+module.exports = async function benchmark(page, api, origin, scratch, headers) {
   const sample = JSON.parse(await fs.readFile(path.join(scratch, 'models', 'Sales.sqlmodel'), 'utf8'));
   const rows = [];
   for (const size of [50, 100, 500, 1000]) {
-    const response = await fetch(api + '/api/models/import', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    const response = await fetch(api + '/api/models/import', { method: 'POST', redirect: 'error', headers: { ...headers, 'Content-Type': 'application/json' },
       body: JSON.stringify({ document: graph(sample, size) }) });
     if (!response.ok) throw new Error(await response.text());
     await page.evaluate(() => localStorage.clear());

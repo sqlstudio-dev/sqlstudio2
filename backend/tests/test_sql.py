@@ -20,6 +20,7 @@
 # along with this program; if not, write to the Free Software Foundation, Inc.,
 # 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
 
+import json
 import runpy
 import tempfile
 import unittest
@@ -132,6 +133,8 @@ class RequestValidationTests(unittest.TestCase):
             module = runpy.run_module("app.main")
         cls.addClassCleanup(module["data_dir_lock"].close)
         cls.client = cls.enterClassContext(TestClient(module["app"], base_url="http://127.0.0.1:8000"))
+        record = json.loads((root / "api-credential.json").read_text(encoding="utf-8"))
+        cls.client.headers["X-Endless-Credential"] = record["credential"]
 
     def test_invalid_sessions_do_not_echo_passwords(self) -> None:
         secret = "private-session-value"
