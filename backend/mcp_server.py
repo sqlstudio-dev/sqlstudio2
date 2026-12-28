@@ -1,0 +1,140 @@
+# Copyright (c) 2026 dev4fun. All rights reserved.
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License, version 2.0,
+# as published by the Free Software Foundation.
+#
+# This program is designed to work with certain software (including
+# but not limited to OpenSSL) that is licensed under separate terms, as
+# designated in a particular file or component or in included license
+# documentation.  The authors of MySQL hereby grant you an additional
+# permission to link the program and your derivative works with the
+# separately licensed software that they have either included with
+# the program or referenced in the documentation.
+# This program is distributed in the hope that it will be useful,  but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See
+# the GNU General Public License, version 2.0, for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software Foundation, Inc.,
+# 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
+
+"""Isolated stdio MCP bridge to a running desktop app. No database or keychain access."""
+
+import asyncio
+import http.client
+import io
+import json
+import logging
+import secrets
+import sys
+from pathlib import Path
+from typing import Annotated, Any
+
+from mcp.server.mcpserver import Context, MCPServer
+from mcp.types import CallToolResult, TextContent
+
+# -I excludes the script directory. These modules depend only on the standard library.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from app.mcp_channel import read_channel
+from app.mcp_db.limits import DEFAULT_ROWS, MAX_ROWS
+
+REQUEST_TIMEOUT_SECONDS = 200
+NOT_RUNNING = "SQL Studio 2 is not running. Open the app and try again."
+
+
+def failure(message: str) -> CallToolResult:
+    return CallToolResult(is_error=True, content=[TextContent(type="text", text=message)])
+
+
+async def request(tool: str, body: dict[str, object]) -> CallToolResult:
+    """One direct loopback connection per call. The API always sends fixed-length JSON."""
+    port, token = await asyncio.to_thread(read_channel)
+    host = f"127.0.0.1:{port}"
+    payload = json.dumps(body).encode()
+    reader, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", port), timeout=3)
+    try:
+        headers = (f"POST /api/mcp/agent/{tool} HTTP/1.1\r\nHost: {host}\r\nX-Endless-Credential: {token}\r\n"
+                   f"Content-Type: application/json\r\nContent-Length: {len(payload)}\r\nConnection: close\r\n\r\n")
+        writer.write(headers.encode("ascii") + payload)
+        await writer.drain()
+        status_line, _, raw = (await reader.readuntil(b"\r\n\r\n")).partition(b"\r\n")
+        protocol, status, _ = status_line.split(b" ", 2)
+        if protocol != b"HTTP/1.1" or status not in (b"200", b"403", b"422", b"500"):
+            return failure(NOT_RUNNING)
+        response = http.client.parse_headers(io.BytesIO(raw))
+        length = int(response.get("Content-Length", "-1"))
+        if not 0 <= length <= 32 * 1024 * 1024 or response.get_content_type() != "application/json":
+            return failure(NOT_RUNNING)
+        text = (await reader.readexactly(length)).decode("utf-8")
+        data = json.loads(text)
+        if not isinstance(data, dict):
+            return failure(NOT_RUNNING)
+        if status != b"200":
+            detail = data.get("detail")
+            return failure(detail if isinstance(detail, str) else "Invalid database tool arguments.")
+        return CallToolResult(content=[TextContent(type="text", text=text)], structured_content=data)
+    finally:
+        # Even cancellation while blocked in readexactly must immediately reach the backend.
+        writer.close()
+        await writer.wait_closed()
+
+
+async def call(tool: str, body: dict[str, object]) -> CallToolResult:
+    # Consent, a queued slot and the statement each have their own shorter deadline.
+    deadline = asyncio.timeout(REQUEST_TIMEOUT_SECONDS)
+    try:
+        async with deadline:
+            return await request(tool, body)
+    except TimeoutError:
+        # A shorter connection timeout means the app was unreachable.
+        return failure("The request took too long. Try again." if deadline.expired() else NOT_RUNNING)
+    except (OSError, ValueError, EOFError, RecursionError, asyncio.LimitOverrunError, http.client.HTTPException):
+        return failure(NOT_RUNNING)
+
+
+READ_ONLY_NOTE = ("PostgreSQL: the database enforces read-only access, but a dedicated read-only database role is strongly recommended. "
+                  "MySQL and MariaDB: the query is refused unless the connection's database user has read privileges only. "
+                  "SQLite and DuckDB: the file is opened read-only and cannot reach other files.")
+
+
+def create_server() -> MCPServer:
+    server = MCPServer("sqlstudio2-mcp")
+    session = secrets.token_hex(16)
+
+    def identity(ctx: Context) -> dict[str, str]:
+        params = ctx.request_context.session.client_params
+        client = params.client_info.name if params else ""
+        return {"session": session, "client": client[:119] + "…" if len(client) > 120 else client}
+
+    @server.tool(description="List the database connections the user has shared with AI agents (id, name, connector type). "
+                             "Pass an id as connection_id to the other tools.")
+    async def list_connections() -> Annotated[CallToolResult, dict[str, list[dict[str, str]]]]:
+        return await call("list_connections", {})
+
+    @server.tool(description="Inspect the schema of a shared connection (PostgreSQL, MySQL, MariaDB, SQLite, DuckDB; SQLite has one schema, main). Without schema and table: "
+                             "the readable tables and views of every non-system schema (at most 500, with a truncated flag). "
+                             "With schema only: that schema's tables. With schema and table: the columns (name, type, nullable, "
+                             "default) and primary key.")
+    async def inspect_schema(ctx: Context, connection_id: str, schema: str | None = None, table: str | None = None) -> Annotated[CallToolResult, dict[str, Any]]:
+        """connection_id: the id from list_connections. schema/table: exact names as stored (case-sensitive)."""
+        return await call("inspect_schema", {**identity(ctx), "connection_id": connection_id, "schema": schema, "table": table})
+
+    @server.tool(description="Run one read-only SQL statement (SELECT, VALUES or WITH ... SELECT) on a shared connection "
+                             "(PostgreSQL, MySQL, MariaDB, SQLite, DuckDB). " + READ_ONLY_NOTE + f" Results are bounded: at most {DEFAULT_ROWS} rows by "
+                             f"default (max_rows up to {MAX_ROWS}), about 256 KB of data, long text cut at 4096 characters, 30 s per query. "
+                             "Returns columns (name, type), rows, row_count and truncated (with truncated_reason 'rows' or 'bytes'); "
+                             "refine the query (WHERE, LIMIT, fewer columns) when truncated; select left(col, 200) (substr in SQLite) or length(col) instead of huge "
+                             "text, json or binary values. Inspect the schema first.")
+    async def run_query(ctx: Context, connection_id: str, sql: str, max_rows: int | None = None) -> Annotated[CallToolResult, dict[str, Any]]:
+        """connection_id: the id from list_connections. sql: a single statement. max_rows: optional row cap."""
+        return await call("run_query", {**identity(ctx), "connection_id": connection_id, "sql": sql, "max_rows": max_rows})
+
+    return server
+
+
+if __name__ == "__main__":
+    # SDK diagnostics can quote invalid input, including a complete SQL statement.
+    logging.disable(logging.CRITICAL)
+    create_server().run("stdio")

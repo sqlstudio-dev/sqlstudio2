@@ -30,11 +30,13 @@ directory outside the package and with per-user state in a folder whose name con
 * the backend starts as a desktop host starts it (desktop_backend.py), moves past an occupied saved port, saves the
   port it chose, answers ``/api/health``, the modeling and migration homes, runs a DuckDB query and stops when its
   lifeline closes;
+* the external MCP program answers list_connections over stdio through that backend;
 * the assistant helper starts on the same interpreter and answers a request.
 
 Connectors that need a separately installed component are reported, not failed (see doc/packaging.md).
 """
 
+import asyncio
 import json
 import os
 import queue
@@ -98,6 +100,20 @@ def check_plugins(backend: Path) -> list[str]:
     return expected
 
 
+async def check_mcp(backend: Path) -> None:
+    """Exercise the packaged bridge against the running desktop backend."""
+    from mcp import Client
+    from mcp.client.stdio import StdioServerParameters
+
+    server = StdioServerParameters(command=sys.executable, args=["-I", str(backend / "mcp_server.py")],
+                                   env={"ENDLESS_DATA_DIR": os.environ["ENDLESS_DATA_DIR"]})
+    async with asyncio.timeout(30), Client(server) as client:
+        result = await client.call_tool("list_connections", {})
+        if result.is_error or result.structured_content != {"connections": []}:
+            fail("the MCP bridge did not return the empty list of shared connections")
+    print("  MCP: list_connections answered over stdio")
+
+
 def check_api(backend: Path, scratch: Path) -> None:
     """Starts the backend the way a desktop host does: desktop_backend.py, a launch identifier on stdin, its saved port
     occupied. Then runs requests against the port it reports and closes its lifeline."""
@@ -137,6 +153,7 @@ def check_api(backend: Path, scratch: Path) -> None:
                 fail(f"a request without the launch credential got {error.code}, not 401")
         if call("GET", "/api/health") != {"status": "ok"}:
             fail("/api/health did not answer ok")
+        asyncio.run(check_mcp(backend))
         call("GET", "/api/models")
         call("GET", "/api/migrations")
         fixture = scratch / "fixture database.duckdb"

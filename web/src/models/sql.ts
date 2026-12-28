@@ -51,12 +51,13 @@ export interface ConnectionProfile {
   id: string; name: string; type: string; host: string; port: number; username: string; database: string;
   default: boolean; lastConnected: number | null; options: Record<string, string | number | boolean>;
   /** Sharing with the assistant defaults to 'none' for older profiles. */
+  assistantAccess?: McpAccess; assistantId?: string;
   mcpAccess?: McpAccess; mcpLabel?: string; mcpId?: string;
 }
 export type McpAccess = 'none' | 'read' | 'write';
 /** The endpoint the dialog showed; the backend refuses a grant (409) if the connection changed since. */
 export interface McpExpectedEndpoint { host: string; port: number; username: string; database: string; tls: { caFile: string } | null; parameters: Record<string, string> }
-export interface McpAccessInput { access: McpAccess; password?: string; expected?: McpExpectedEndpoint }
+export interface McpAccessInput { target: 'assistant' | 'mcp'; label?: string; access: McpAccess; password?: string; expected?: McpExpectedEndpoint }
 export interface ConnectionInput {
   parameters?: Record<string, string>;
   name: string; type: string; host: string; port: number; username: string; database: string;

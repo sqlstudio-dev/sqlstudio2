@@ -97,13 +97,13 @@ class FileDatabaseCase(unittest.TestCase):
 
     def profile(self, database: Path | str | None = None, **profile: Any) -> dict[str, Any]:
         return {"id": PROFILE_ID, "name": "Local file", "type": self.kind, "host": "", "port": 0, "username": "",
-                "database": str(self.db if database is None else database), "mcpAccess": "read", "mcpId": "0123456789abcdef", **profile}
+                "database": str(self.db if database is None else database), "assistantAccess": "read", "assistantId": "0123456789abcdef", **profile}
 
     def service(self, database: Path | str | None = None, limits: QueryLimits | None = None, slots: int = 4,
                 **profile: Any) -> McpDatabaseService:
         entry = self.profile(database, **profile)
         self.config.write_text(json.dumps({"version": 1, "connections": [entry]}), encoding="utf-8")
-        return McpDatabaseService(ConnectionStore(self.config), plugins=self.plugins, limits=limits, password_source=lambda mcp_id: "", max_concurrent_calls=slots)
+        return McpDatabaseService(ConnectionStore(self.config), plugins=self.plugins, limits=limits, password_source=lambda assistant_id: "", max_concurrent_calls=slots)
 
     def snapshot(self) -> dict[str, tuple[str, int, int]]:
         """Content, modification time and size of every file below the database directory and the neighbouring one."""
@@ -587,7 +587,7 @@ class DuckDbTest(CommonBehaviour, FileDatabaseCase):
     def test_saved_options_are_ignored_so_two_profiles_of_one_file_can_run_together(self) -> None:
         default = self.service().run_query(PROFILE_ID, "SELECT current_setting('threads')")["rows"]
         self.assertEqual(self.service(parameters={"threads": "1"}).run_query(PROFILE_ID, "SELECT current_setting('threads')")["rows"], default)
-        profiles = [self.profile(id=f"local-{n}", mcpId=str(n) * 16, parameters={"threads": str(n)}) for n in (1, 2)]
+        profiles = [self.profile(id=f"local-{n}", assistantId=str(n) * 16, parameters={"threads": str(n)}) for n in (1, 2)]
         self.config.write_text(json.dumps({"version": 1, "connections": profiles}), encoding="utf-8")
         connected = threading.Barrier(2)
 
@@ -597,7 +597,7 @@ class DuckDbTest(CommonBehaviour, FileDatabaseCase):
                 connected.wait(timeout=10)  # both sessions must be open before either query can finish
                 return super().run_query(plugin, connection, sql, max_rows, token)
 
-        service = McpDatabaseService(ConnectionStore(self.config), plugins=self.plugins, engines={"duckdb": ConcurrentEngine()}, password_source=lambda mcp_id: "")
+        service = McpDatabaseService(ConnectionStore(self.config), plugins=self.plugins, engines={"duckdb": ConcurrentEngine()}, password_source=lambda assistant_id: "")
         with ThreadPoolExecutor(max_workers=2) as pool:
             results = [pool.submit(service.run_query, profile["id"], "SELECT current_setting('threads')") for profile in profiles]
             for result in results:
@@ -748,7 +748,7 @@ class FileDatabaseServiceTest(unittest.TestCase):
             with closing(duckdb.connect(str(duckdb_path))) as connection:
                 connection.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v VARCHAR); INSERT INTO t VALUES (1, 'x'), (2, 'y')")
             entries = [{"id": f"id-{kind}", "name": kind, "type": kind, "host": "", "port": 0, "username": "", "database": str(path),
-                        "mcpAccess": "read", "mcpId": mcp_id} for kind, path, mcp_id in
+                        "assistantAccess": "read", "assistantId": assistant_id} for kind, path, assistant_id in
                        (("sqlite", sqlite_path, "aaaaaaaaaaaaaaaa"), ("duckdb", duckdb_path, "bbbbbbbbbbbbbbbb"))]
             config = root / "connection.json"
             config.write_text(json.dumps({"version": 1, "connections": entries}), encoding="utf-8")

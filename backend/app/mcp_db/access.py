@@ -25,6 +25,7 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 
 from app.database.connection_store import ConnectionProfile, ConnectionStore
 from app.mcp_db.errors import UnknownConnectionError
@@ -39,15 +40,35 @@ def sharing_problem(profile: ConnectionProfile) -> str | None:
     return None
 
 
-def find_live_shared_profile(store: ConnectionStore, connection_id: str) -> ConnectionProfile:
-    """Resolve the page's saved id and check its grant against one snapshot of the live store."""
+def shared_profiles(store: ConnectionStore, *, external: bool) -> list[ConnectionProfile]:
+    """Fail closed on ambiguous profile or keychain IDs, even across grant types."""
     profiles = store.list()
-    matches = [profile for profile in profiles if profile.id == connection_id]
-    if len(matches) != 1:
-        raise UnknownConnectionError()
-    profile = matches[0]
-    if profile.mcpAccess not in ("read", "write") or not _MCP_ID.fullmatch(profile.mcpId):
-        raise UnknownConnectionError()
-    if sum(other.mcpId == profile.mcpId for other in profiles) != 1:
-        raise UnknownConnectionError()
-    return profile
+    ids = Counter(p.id for p in profiles)
+    grants = Counter(grant for p in profiles for grant in (p.mcpId, p.assistantId))
+    shared = []
+    for profile in profiles:
+        access, grant = ((profile.mcpAccess, profile.mcpId) if external
+                         else (profile.assistantAccess, profile.assistantId))
+        if (access in ("read", "write") and _MCP_ID.fullmatch(grant)
+                and ids[profile.id] == grants[grant] == 1):
+            shared.append(profile)
+    return shared
+
+
+def find_live_shared_profile(store: ConnectionStore, connection_id: str, *, external: bool = False) -> ConnectionProfile:
+    """The page uses its saved profile ID. External clients only know the random grant ID."""
+    for profile in shared_profiles(store, external=external):
+        if (profile.mcpId if external else profile.id) == connection_id:
+            return profile
+    raise UnknownConnectionError()
+
+
+def shared_connections(store: ConnectionStore) -> dict[str, list[dict[str, str]]]:
+    """Only user-approved labels or neutral names may leave the app."""
+    counts: Counter[str] = Counter()
+    rows = []
+    for profile in shared_profiles(store, external=True):
+        counts[profile.type] += 1
+        label = profile.mcpLabel or f"{profile.type} connection {counts[profile.type]}"
+        rows.append({"id": profile.mcpId, "name": label, "type": profile.type})
+    return {"connections": rows}

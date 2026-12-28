@@ -22,7 +22,7 @@
  * 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { setMcpAccess as setMcpAccessAction } from '../src/actions/connectionsActions';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { sqlApi } from '../src/api/sqlApi';
@@ -32,7 +32,7 @@ import { ConnectionsContext, type ConnectionsContextValue } from '../src/context
 import { initialConnectionsState } from '../src/reducers/connectionsReducer';
 import type { ConnectionProfile } from '../src/models/sql';
 
-afterEach(cleanup);
+afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
 const profile: ConnectionProfile = {
   id: 'c1', name: 'prod', type: 'postgresql', host: 'db.internal', port: 5432, username: 'app', database: 'main',
@@ -47,81 +47,90 @@ function renderDialog(connection: ConnectionProfile, setMcpAccess = vi.fn()) {
   return setMcpAccess;
 }
 
+const inside = 'Assistant in this app';
+const external = 'External AI assistants (MCP)';
+const section = (name: string) => within(screen.getByRole('form', { name }));
+const toggle = (name: string) => fireEvent.click(screen.getByRole('switch', { name }));
+const save = (name: string) => section(name).getByRole<HTMLButtonElement>('button', { name: 'Save' });
+
 describe('AI agent access dialog', () => {
-  it('shows an existing write grant and lets the user revoke it', async () => {
-    const setMcpAccess = renderDialog({ ...profile, mcpAccess: 'write', mcpId: 'a'.repeat(16) }, vi.fn().mockResolvedValue(profile));
-    const write = screen.getByRole<HTMLInputElement>('radio', { name: 'Read and write (set outside this dialog)', checked: true });
-    expect(write.disabled).toBe(true);
-    const save = screen.getByRole<HTMLButtonElement>('button', { name: 'Save' });
-    expect(save.disabled).toBe(true);
-    fireEvent.click(screen.getByRole('radio', { name: 'Off' }));
-    expect(save.disabled).toBe(false);
-    fireEvent.click(save);
+  it('lets the user revoke a legacy external grant without changing the app switch', async () => {
+    const update = renderDialog({ ...profile, mcpAccess: 'write', mcpId: 'a'.repeat(16) }, vi.fn().mockResolvedValue(profile));
+    expect(screen.getByRole('switch', { name: external, checked: true })).toBeTruthy();
+    expect(save(external).disabled).toBe(true);
+    toggle(external);
+    fireEvent.click(save(external));
     expect((await screen.findByRole('status')).textContent).toBe('Sharing is off.');
-    expect(setMcpAccess).toHaveBeenCalledWith('c1', { access: 'none' });
-    expect(save.disabled).toBe(true);
+    expect(update).toHaveBeenCalledWith('c1', { target: 'mcp', access: 'none' });
+    expect(screen.getByRole('switch', { name: inside, checked: false })).toBeTruthy();
+    expect(save(external).disabled).toBe(true);
   });
 
-  it('shares read-only with a password, then clears the password field', async () => {
-    const setMcpAccess = renderDialog(profile, vi.fn().mockResolvedValue({ ...profile, mcpAccess: 'read' }));
+  it('keeps passwords and success messages separate and clears each submitted password', async () => {
+    const update = renderDialog(profile, vi.fn().mockResolvedValue({ ...profile, mcpLabel: 'Reports' }));
     expect(screen.getByRole('dialog', { name: 'AI agent access' }).textContent).toContain('SQL Editor and Endless Console');
-    expect(screen.getByText(/before the first database read in each conversation/).textContent).toContain('sent to the model provider');
-    expect((screen.getByRole('radio', { name: /Read and write/ }) as HTMLInputElement).disabled).toBe(true);
-    fireEvent.click(screen.getByRole('radio', { name: 'Read only' }));
-    const password = screen.getByLabelText('Password (optional)') as HTMLInputElement;
-    expect(password.type).toBe('password');
-    fireEvent.change(password, { target: { value: 'pw-1' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
-    await waitFor(() => expect(setMcpAccess).toHaveBeenCalledWith('c1', { access: 'read', password: 'pw-1', expected }));
-    await waitFor(() => expect(password.value).toBe(''));
+    for (const name of [inside, external]) {
+      expect(save(name).disabled).toBe(true);
+      toggle(name);
+      expect(save(name).disabled).toBe(false);
+    }
+    const password = (name: string) => section(name).getByLabelText<HTMLInputElement>('Password (optional)');
+    fireEvent.input(password(inside), { target: { value: 'inside-only' } });
+    fireEvent.input(password(external), { target: { value: 'outside-only' } });
+    fireEvent.change(screen.getByLabelText('Client-visible label'), { target: { value: 'Reports' } });
+    fireEvent.click(save(inside));
+    expect((await section(inside).findByRole('status')).textContent).toContain('Open the Agents panel');
+    expect(update).toHaveBeenCalledWith('c1', { target: 'assistant', access: 'read', password: 'inside-only', expected });
+    expect(password(inside).value).toBe('');
+    expect(password(external).value).toBe('outside-only');
+    fireEvent.click(save(external));
+    expect((await section(external).findByRole('status')).textContent).toContain('Paste the client configuration');
+    expect(update).toHaveBeenLastCalledWith('c1', { target: 'mcp', access: 'read', password: 'outside-only', label: 'Reports', expected });
+    expect(password(external).value).toBe('');
+    expect(save(external).disabled).toBe(true);
+    expect(screen.getAllByRole('status')).toHaveLength(2);
+    expect(screen.queryByRole('note')).toBeNull();
+    fireEvent.click(save(external));
+    expect(update).toHaveBeenCalledTimes(2);
   });
 
-  it('shows a password update error and revokes with only the access level', async () => {
-    const setMcpAccess = renderDialog({ ...profile, mcpAccess: 'read', mcpLabel: 'Analytics', mcpId: 'a'.repeat(16) },
+  it.each(['postgresql', 'sqlite'])('warns only for passwordless server grants (%s)', async type => {
+    renderDialog({ ...profile, type }, vi.fn().mockResolvedValue(profile));
+    toggle(inside);
+    fireEvent.click(save(inside));
+    await screen.findByRole('status');
+    expect(Boolean(screen.queryByText(/Saved without a password/))).toBe(type === 'postgresql');
+  });
+
+  it('copies just the client configuration, independent of the password and label inputs', async () => {
+    const config = { mcpServers: { sqlstudio2: { command: '/bin/python', args: ['-I', '/app/mcp_server.py'],
+      env: { ENDLESS_DATA_DIR: '/data' } } } };
+    vi.spyOn(sqlApi, 'mcpClientConfig').mockResolvedValue(config);
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal('navigator', { clipboard: { writeText } });
+    try {
+      renderDialog(profile);
+      toggle(external);
+      fireEvent.input(section(external).getByLabelText('Password (optional)'), { target: { value: 'private' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Copy client configuration' }));
+      await screen.findByText('Copied');
+      expect(writeText).toHaveBeenCalledWith(JSON.stringify(config, null, 2));
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it('clears a failed password and can still revoke with only the access level', async () => {
+    const update = renderDialog({ ...profile, mcpAccess: 'read', mcpLabel: 'Analytics', mcpId: 'a'.repeat(16) },
       vi.fn().mockRejectedValueOnce(new Error('No usable system keychain was found.')).mockResolvedValue(profile));
-    fireEvent.input(screen.getByLabelText('Password (optional)'), { target: { value: 'pw' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
-    expect((await screen.findByRole('alert')).textContent).toContain('No usable system keychain');
-    expect(setMcpAccess).toHaveBeenLastCalledWith('c1', { access: 'read', password: 'pw', expected });
-    fireEvent.click(screen.getByRole('radio', { name: 'Off' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
-    await waitFor(() => expect(setMcpAccess).toHaveBeenLastCalledWith('c1', { access: 'none' }));
-  });
-
-  it('keeps Save disabled until the form differs from the saved state', async () => {
-    const save = () => screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement;
-    const setMcpAccess = renderDialog({ ...profile, mcpAccess: 'read', mcpLabel: 'Analytics', mcpId: 'a'.repeat(16) }, vi.fn().mockResolvedValue(profile));
-    expect(save().disabled).toBe(true);
-    const password = screen.getByLabelText('Password (optional)') as HTMLInputElement;
+    expect(save(external).disabled).toBe(true);
+    const password = screen.getByLabelText<HTMLInputElement>('Password (optional)');
     fireEvent.input(password, { target: { value: 'pw' } });
-    expect(save().disabled).toBe(false);
-    fireEvent.input(password, { target: { value: '' } });
-    expect(save().disabled).toBe(true);
-    fireEvent.click(screen.getByRole('radio', { name: 'Off' }));
-    expect(save().disabled).toBe(false);
-    fireEvent.click(screen.getByRole('radio', { name: 'Read only' }));
-    expect(save().disabled).toBe(true);
-    expect(setMcpAccess).not.toHaveBeenCalled();
-  });
-
-  it('disables Save on open for an unshared connection and enables it once sharing is chosen', () => {
-    renderDialog(profile);
-    expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(true);
-    fireEvent.click(screen.getByRole('radio', { name: 'Read only' }));
-    expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(false);
-  });
-
-  it('treats the saved state as the new baseline so a second click cannot send a request', async () => {
-    const setMcpAccess = renderDialog(profile, vi.fn().mockResolvedValue({ ...profile, mcpAccess: 'read' }));
-    fireEvent.click(screen.getByRole('radio', { name: 'Read only' }));
-    fireEvent.change(screen.getByLabelText('Password (optional)'), { target: { value: 'pw' } });
-    fireEvent.input(screen.getByLabelText('Password (optional)'), { target: { value: 'pw' } });
-    const save = screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement;
-    fireEvent.click(save);
-    await waitFor(() => expect(save.disabled).toBe(true));
-    expect(screen.getByRole('status').textContent).toContain('Shared with the assistant');
-    fireEvent.click(save);
-    expect(setMcpAccess).toHaveBeenCalledTimes(1);
+    fireEvent.click(save(external));
+    expect((await screen.findByRole('alert')).textContent).toContain('No usable system keychain');
+    expect(password.value).toBe('');
+    expect(update).toHaveBeenLastCalledWith('c1', { target: 'mcp', label: 'Analytics', access: 'read', password: 'pw', expected });
+    toggle(external);
+    fireEvent.click(save(external));
+    await waitFor(() => expect(update).toHaveBeenLastCalledWith('c1', { target: 'mcp', access: 'none' }));
   });
 
   it('shows the endpoint and keeps sending the endpoint it opened with after a 409 and a refresh', async () => {
@@ -132,13 +141,13 @@ describe('AI agent access dialog', () => {
       <McpAccessDialog connectionId="c1" onClose={vi.fn()} /></ConnectionsContext.Provider>;
     const { rerender } = render(tree(profile));
     expect(screen.getByLabelText('Shared endpoint').textContent).toContain('db.internal:5432 as app (database main)');
-    fireEvent.click(screen.getByRole('radio', { name: 'Read only' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    toggle(inside);
+    fireEvent.click(save(inside));
     expect((await screen.findByRole('alert')).textContent).toContain('reopen the dialog');
     rerender(tree({ ...profile, host: 'primary.internal' })); // the refresh after the 409 delivers the changed profile
-    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    fireEvent.click(save(inside));
     await waitFor(() => expect(setMcpAccess).toHaveBeenCalledTimes(2));
-    expect(setMcpAccess).toHaveBeenLastCalledWith('c1', { access: 'read', expected });
+    expect(setMcpAccess).toHaveBeenLastCalledWith('c1', { target: 'assistant', access: 'read', expected });
     expect(screen.getByLabelText('Shared endpoint').textContent).toContain('db.internal:5432');
   });
 
@@ -147,7 +156,7 @@ describe('AI agent access dialog', () => {
     vi.spyOn(sqlApi, 'setMcpAccess').mockRejectedValue(new Error('No usable system keychain'));
     vi.spyOn(sqlApi, 'listConnections').mockResolvedValue([profile]);
     const dispatch = vi.fn();
-    await expect(setMcpAccessAction(shared.id, { access: 'read', expected }, dispatch)).rejects.toThrow('keychain');
+    await expect(setMcpAccessAction(shared.id, { target: 'assistant', access: 'read', expected }, dispatch)).rejects.toThrow('keychain');
     expect(dispatch).toHaveBeenCalledWith({ type: 'CONNECTION_UPDATED', connection: profile });
   });
 
@@ -155,13 +164,15 @@ describe('AI agent access dialog', () => {
     const { rerender } = render(<ConnectionTile connection={profile} onOpen={vi.fn()} onRemove={vi.fn()} />);
     expect(screen.getByRole('button', { name: 'Open prod' }).getAttribute('aria-description')).toBeNull();
     rerender(<ConnectionTile connection={{ ...profile, mcpAccess: 'read' }} onOpen={vi.fn()} onRemove={vi.fn()} />);
-    expect(screen.getByRole('button', { name: 'Open prod' }).getAttribute('aria-description')).toBe('Shared with the assistant');
+    expect(screen.getByRole('button', { name: 'Open prod' }).getAttribute('aria-description')).toBe('Shared with external AI assistants (MCP)');
   });
 
   it('marks only shared connections with the AI badge', () => {
     const { rerender } = render(<ConnectionTile connection={profile} onOpen={vi.fn()} onRemove={vi.fn()} />);
-    expect(screen.queryByLabelText('Shared with the assistant')).toBeNull();
+    expect(screen.queryByLabelText(/Shared with/)).toBeNull();
     rerender(<ConnectionTile connection={{ ...profile, mcpAccess: 'read' }} onOpen={vi.fn()} onRemove={vi.fn()} />);
-    expect(screen.getByLabelText('Shared with the assistant').textContent).toBe('AI');
+    expect(screen.getByLabelText('Shared with external AI assistants (MCP)').textContent).toBe('AI');
+    rerender(<ConnectionTile connection={{ ...profile, assistantAccess: 'read', mcpAccess: 'read' }} onOpen={vi.fn()} onRemove={vi.fn()} />);
+    expect(screen.getByLabelText(/assistant in this app and external AI assistants/)).toBeTruthy();
   });
 });

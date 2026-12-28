@@ -130,7 +130,10 @@ export const sqlApi = {
   listConnections: () => request<ConnectionProfile[]>('/api/connections'),
   createConnection: (input: ConnectionInput) => request<ConnectionProfile>('/api/connections', { method: 'POST', body: JSON.stringify(input) }),
   updateConnection: (id: string, input: ConnectionInput) => request<ConnectionProfile>('/api/connections/' + encodeURIComponent(id), { method: 'PUT', body: JSON.stringify(input) }),
-  setMcpAccess: (id: string, input: McpAccessInput) => request<ConnectionProfile>('/api/connections/' + encodeURIComponent(id) + '/mcp', { method: 'PUT', body: JSON.stringify(input) }),
+  setMcpAccess: (id: string, { target, ...input }: McpAccessInput) => request<ConnectionProfile>(
+    '/api/connections/' + encodeURIComponent(id) + '/' + target, { method: 'PUT', body: JSON.stringify(input) }),
+  mcpClientConfig: () => request<{ mcpServers: { sqlstudio2: { command: string; args: string[]; env?: { ENDLESS_DATA_DIR: string } } } }>(
+    '/api/mcp/client-config'),
   deleteConnection: (id: string) => request<void>('/api/connections/' + encodeURIComponent(id), { method: 'DELETE' }),
   importConnections: (xml: string) => request<ConnectionImportResult>('/api/connections/import', { method: 'POST', body: JSON.stringify({ xml }) }),
   createSession: (connectionId: string, password: string, profile?: ConnectionProfile) => request<SqlSession>('/api/sessions', {

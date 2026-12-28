@@ -157,6 +157,7 @@ function New-ApplicationLayout([string] $Target, [string] $Application) {
     }
     # The hosts start the backend through this launcher (port choice, readiness report, lifeline).
     Copy-Item -LiteralPath (Join-Path $root 'backend/desktop_backend.py') -Destination $backend
+    Copy-Item -LiteralPath (Join-Path $root 'backend/mcp_server.py') -Destination $backend
 
     $python = Install-PythonRuntime $Target (Join-Path $Application 'runtime')
     Invoke-Tool $python @('-I', '-m', 'pip', 'install', '--disable-pip-version-check', '--no-cache-dir', '--require-hashes',

@@ -30,7 +30,7 @@ The host first writes one line to stdin with a fresh random identifier of this l
 
     {"instance": "3f9c...", "credential": "Qm8x..."}
 
-Every API request must then carry the credential in ``X-Endless-Credential`` (app/desktop_credential.py). The host
+Page requests must then carry the credential in ``X-Endless-Credential`` (app/desktop_credential.py). The host
 gives it to its own page only; it never appears in a URL, a log or ``config.json``.
 
 The child's stdout then carries one JSON line for the host, and nothing else::
@@ -60,6 +60,7 @@ import logging
 import logging.handlers
 import os
 import re
+import secrets
 import socket
 import sys
 import tempfile
@@ -347,6 +348,7 @@ def run(arguments: argparse.Namespace, reporter: Reporter, log_path: Path | None
     import uvicorn
 
     from app.desktop_credential import CREDENTIAL, require_credential
+    from app.mcp_channel import publish_channel, remove_channel
     from app.user_data import DataDirInUse, previous_config_dir
 
     def fail(reason: str, message: str) -> int:
@@ -380,7 +382,8 @@ def run(arguments: argparse.Namespace, reporter: Reporter, log_path: Path | None
         if arguments.app_dir:
             sys.path.insert(0, str(Path(arguments.app_dir).resolve()))
         try:
-            application = require_credential(load_app(arguments.app), credential)
+            mcp_token = secrets.token_hex(32)
+            application = require_credential(load_app(arguments.app), credential, mcp_token=mcp_token)
         except DataDirInUse as error:
             sock.close()
             raise StartupError("already_running", f"{error} Close the other SQLStudio2 window first.") from error
@@ -411,6 +414,10 @@ def run(arguments: argparse.Namespace, reporter: Reporter, log_path: Path | None
         except ConfigError as error:
             saved, problem = False, str(error)
             log.error("%s", problem)
+        try:
+            publish_channel(port, mcp_token)
+        except OSError:
+            log.warning("Could not publish the MCP channel. External assistants are unavailable.")
         ready = True
         reporter.send("ready", port=port, configSaved=saved, configError=problem)
 
@@ -431,6 +438,8 @@ def run(arguments: argparse.Namespace, reporter: Reporter, log_path: Path | None
         raise
     finally:
         sock.close()
+        if ready:
+            remove_channel(mcp_token)
     if not ready:
         return fail("startup_failed", "The backend stopped before it accepted connections. See the log for details.")
     return 0

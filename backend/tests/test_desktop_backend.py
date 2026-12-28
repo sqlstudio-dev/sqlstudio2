@@ -541,7 +541,7 @@ class InstalledLayoutTests(LauncherTestCase):
         ignore = shutil.ignore_patterns("__pycache__", "*.pyc")
         shutil.copytree(BACKEND / "app", backend / "app", ignore=ignore)
         shutil.copytree(BACKEND / "plugins", backend / "plugins", ignore=ignore)
-        for file in [*BACKEND.glob("assistant_*"), BACKEND / "desktop_backend.py"]:
+        for file in [*BACKEND.glob("assistant_*"), BACKEND / "desktop_backend.py", BACKEND / "mcp_server.py"]:
             shutil.copy2(file, backend / file.name)
         before = sorted(path.relative_to(install) for path in install.rglob("*"))
         self.cleanups.append(deny_writes(install))
@@ -553,6 +553,11 @@ class InstalledLayoutTests(LauncherTestCase):
 
         self.assertEqual(report["event"], "ready", report)
         port, credential = report["port"], launch.credential
+        channel = self.folder / "user data" / "mcp-channel.json"
+        record = json.loads(channel.read_text(encoding="utf-8"))
+        self.assertEqual((record["version"], record["port"]), (1, port))
+        self.assertNotEqual(record["token"], credential)
+        self.assertEqual(call(port, record["token"], "POST", "/api/mcp/agent/list_connections", {}), {"connections": []})
         plugins = {plugin["id"] for plugin in call(port, credential, "GET", "/api/plugins")}
         self.assertTrue({"duckdb", "sqlite", "postgresql", "mysql"} <= plugins, plugins)
         self.assertIn("42", json.dumps(run_query(port, credential, self.folder / "fixture database.duckdb")))
@@ -566,6 +571,7 @@ class InstalledLayoutTests(LauncherTestCase):
         self.assertIn("events", json.loads(assistant.stdout.splitlines()[0]), assistant.stderr[-500:])
 
         self.assertEqual(launch.close(), 0)
+        self.assertFalse(channel.exists())
         self.assertEqual(sorted(path.relative_to(install) for path in install.rglob("*")), before, "nothing is written into the install")
 
 

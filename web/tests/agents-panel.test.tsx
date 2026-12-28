@@ -411,7 +411,7 @@ describe('Agents panel', () => {
 });
 
 describe('database tools in a conversation', () => {
-  const profile: ConnectionProfile = { ...connection, id: 'private-id', mcpId: '0123456789abcdef', mcpAccess: 'read' };
+  const profile: ConnectionProfile = { ...connection, id: 'private-id', assistantId: '0123456789abcdef', assistantAccess: 'read' };
   const sql = 'SELECT  id, name\nFROM customers WHERE id = 1;';
   const query = (call: string) => ({ ...read('t', call, 0, 'run_query'), input: { sql, max_rows: 2 } });
   const inspect = (call: string) => ({ ...read('t', call, 0, 'inspect_schema'), input: { schema: 'main', table: 'items' } });
@@ -433,7 +433,7 @@ describe('database tools in a conversation', () => {
     vi.stubGlobal('fetch', fetch);
     const { session, current } = workspace();
     const renderPanel = (grant: string) => <ConnectionsContext.Provider value={{
-      state: { status: 'ready', plugins: [], error: null, connections: [{ ...profile, id: connection.id, mcpId: grant }] },
+      state: { status: 'ready', plugins: [], error: null, connections: [{ ...profile, id: connection.id, assistantId: grant }] },
       reload: vi.fn(), add: vi.fn(), update: vi.fn(), remove: vi.fn(), importXml: vi.fn(), setMcpAccess: vi.fn(), markUsed: vi.fn(),
     }}><AgentsPanel open current={current} onHide={() => undefined} /></ConnectionsContext.Provider>;
     const view = render(renderPanel('0123456789abcdef'));
@@ -468,7 +468,7 @@ describe('database tools in a conversation', () => {
       fireEvent.click(button);
       await waitFor(() => expect(host.calls('toolResult')[0]?.args.result).toEqual({ database: 'shop', ...rows }));
       expect(fetch.mock.calls[0][0]).toMatch(/\/api\/agent\/connections\/private-id\/query$/);
-      expect(JSON.parse(fetch.mock.calls[0][1].body)).toEqual({ sql, max_rows: 2, mcp_id: profile.mcpId, default_schema: 'shop' });
+      expect(JSON.parse(fetch.mock.calls[0][1].body)).toEqual({ sql, max_rows: 2, assistant_id: profile.assistantId, default_schema: 'shop' });
       turn(host, done);
       await screen.findByRole('button', { name: 'Send' });
       turn(host, inspect('two'));

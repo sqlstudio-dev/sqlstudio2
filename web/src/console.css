@@ -1105,5 +1105,17 @@ button.editor-tab { padding-right:14px; }
 @media (prefers-reduced-motion:reduce) { .splash, .app-frame { transition:none; } }
 
 .mcp-badge { padding:0 5px; border:1px solid var(--st-accent); border-radius:3px; color:var(--st-accent); font:9px 'IBM Plex Mono',monospace; letter-spacing:.3px; line-height:14px; }
-.mcp-access-options { display:flex; flex-direction:column; gap:8px; margin:0; padding:0; border:0; }
-.mcp-access-options legend { margin-bottom:6px; padding:0; color:var(--c-cccccc); font-size:10px; font-weight:600; letter-spacing:.3px; text-transform:uppercase; }
+.modal-panel.mcp-access, .modal-panel.mcp-consent { width:min(94vw,560px); overflow-wrap:anywhere; }
+.mcp-access .dialog-form { margin-top:14px; padding:14px 0 6px; border-top:1px solid var(--c-3f3f46); }
+.mcp-access .form-note, .mcp-consent .form-note { font:12px/1.5 var(--font-sans); }
+.mcp-access .dialog-actions { align-items:center; flex-wrap:wrap; }
+.mcp-access-options { display:flex; flex-direction:column; gap:10px; min-width:0; margin:0; padding:0; border:0; }
+.mcp-access-options legend { margin-bottom:8px; padding:0; color:var(--c-ffffff); font-size:13px; font-weight:600; }
+.mcp-access-options .connection-tls-toggle input { appearance:none; width:28px; padding:2px; border-radius:10px; cursor:pointer; }
+.mcp-access-options .connection-tls-toggle input::before { content:''; display:block; width:10px; height:10px; border-radius:50%; background:var(--c-cccccc); }
+.mcp-access-options .connection-tls-toggle input:checked { background:var(--st-accent); }
+.mcp-access-options .connection-tls-toggle input:checked::before { transform:translateX(12px); background:var(--c-ffffff); }
+dialog.mcp-consent { max-height:90vh; padding:0; color:var(--c-d4d4d4); }
+.mcp-consent::backdrop { background:rgba(0,0,0,.6); }
+.mcp-consent .connect-summary dd { white-space:pre-wrap; overflow-wrap:anywhere; unicode-bidi:plaintext; }
+.mcp-consent pre { max-height:36vh; overflow:auto; margin:0; padding:10px; white-space:pre-wrap; overflow-wrap:anywhere; background:var(--c-1e1e1e); font:12px/1.5 'IBM Plex Mono',monospace; }

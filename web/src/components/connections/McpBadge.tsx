@@ -24,9 +24,16 @@
 
 import type { ConnectionProfile } from '../../models/sql';
 
-export const isShared = (connection: ConnectionProfile) => (connection.mcpAccess ?? 'none') !== 'none';
+export function sharingDescription(connection: ConnectionProfile): string | undefined {
+  const assistant = (connection.assistantAccess ?? 'none') !== 'none';
+  const external = (connection.mcpAccess ?? 'none') !== 'none';
+  if (assistant && external) return 'Shared with the assistant in this app and external AI assistants (MCP)';
+  if (external) return 'Shared with external AI assistants (MCP)';
+  if (assistant) return 'Shared with the assistant in this app';
+  return undefined;
+}
 
-/** Marks a connection that the assistant can read. */
-export function McpBadge() {
-  return <span className="mcp-badge" title="Shared with the assistant" aria-label="Shared with the assistant">AI</span>;
+export function McpBadge({ connection }: { connection: ConnectionProfile }) {
+  const description = sharingDescription(connection);
+  return description ? <span className="mcp-badge" title={description} aria-label={description}>AI</span> : null;
 }

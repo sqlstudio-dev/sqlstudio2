@@ -28,6 +28,7 @@ import { AgentsPanel, type CurrentTarget } from './components/agents/AgentsPanel
 import { modelTarget } from './assistant/modelTarget';
 import type { AgentTarget } from './assistant/targets';
 import { consoleTarget, sqlEditorTarget } from './assistant/workspaceTargets';
+import { McpConsent } from './components/connections/McpConsent';
 import { ConnectionsHome } from './components/connections/ConnectionsHome';
 import { MenuBar, type Commands, type Menu } from './components/MenuBar';
 import { SettingsDialog } from './components/settings/SettingsDialog';
@@ -193,6 +194,7 @@ export default function App() {
     {agents !== 'never' && <AgentsPanel open={agents === 'shown'} current={current} onHide={() => setAgents('hidden')} />}
     </div>
   </div>
+  <McpConsent />
   <SplashScreen loading={starting} status="Connecting to the backend and loading connections…" />
   </>;
 }

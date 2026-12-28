@@ -62,9 +62,9 @@ RO_MCP_ID = "fedcba9876543210"
 BAD_MCP_ID = "00ff00ff00ff00ff"
 
 
-def shared(connection_id: str, mcp_id: str, **extra: object) -> dict[str, object]:
+def shared(connection_id: str, assistant_id: str, **extra: object) -> dict[str, object]:
     return {"id": connection_id, "name": "Live", "type": "postgresql", "host": SETTINGS["host"], "port": int(SETTINGS["port"] or 0),
-            "username": SETTINGS["user"], "database": SETTINGS["database"], "mcpAccess": "read", "mcpId": mcp_id, **extra}
+            "username": SETTINGS["user"], "database": SETTINGS["database"], "assistantAccess": "read", "assistantId": assistant_id, **extra}
 
 
 @unittest.skipUnless(ENABLED, "Set MCP_PG_LIVE_TEST=1 and MCP_PG_HOST/PORT/USER/PASSWORD/DATABASE to test a PostgreSQL server")
@@ -136,7 +136,7 @@ class McpPostgresLiveTest(unittest.TestCase):
         passwords = {MCP_ID: SETTINGS["password"], RO_MCP_ID: ROLE_PASSWORD, BAD_MCP_ID: "not-the-password"}
         self.service = McpDatabaseService(
             ConnectionStore(self.path), plugins=load_plugins(only={"postgresql_connector.py"}),
-            password_source=lambda mcp_id: passwords.get(mcp_id, ""),
+            password_source=lambda assistant_id: passwords.get(assistant_id, ""),
         )
 
     def query(self, sql: str, max_rows: int | None = None, connection: str = "main") -> dict[str, Any]:

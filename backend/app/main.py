@@ -111,7 +111,7 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(title="SQLStudio2 SQL API", version="2.0.0", lifespan=lifespan)
 install_request_guard(app)
-app.include_router(create_agent_router(McpDatabaseService(store, plugins=plugins)))
+app.include_router(create_agent_router(McpDatabaseService(store, plugins=plugins), store))
 app.include_router(create_connections_router(store, plugins))
 app.include_router(create_sql_router(session_manager, restore_jobs))
 app.include_router(create_models_router(ModelLibrary(default_state_file(), default_models_dir()), plugins))

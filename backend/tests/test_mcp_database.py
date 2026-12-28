@@ -60,7 +60,7 @@ GRANT_ID = "0123456789abcdef"
 
 def profile(connection_id: str = PROFILE_ID, **extra: object) -> dict[str, object]:
     return {"id": connection_id, "name": "Reporting", "type": "postgresql", "host": HOST, "port": 5432,
-            "username": USER, "database": DATABASE, "mcpAccess": "read", "mcpId": GRANT_ID, **extra}
+            "username": USER, "database": DATABASE, "assistantAccess": "read", "assistantId": GRANT_ID, **extra}
 
 
 class StoreCase(unittest.TestCase):
@@ -157,7 +157,7 @@ class ServiceCase(StoreCase):
         self.engine = engine or FakeEngine()
         self.plugin = plugin or FakePlugin()
         return McpDatabaseService(store, limits=limits, engines={"postgresql": self.engine}, plugins=PluginRegistry([self.plugin]),
-                                  password_source=lambda mcp_id: password)
+                                  password_source=lambda assistant_id: password)
 
 
 class AccessTest(ServiceCase):
@@ -170,15 +170,15 @@ class AccessTest(ServiceCase):
         self.assertEqual(self.engine.passwords, [])  # nothing was connected
 
     def test_missing_unshared_and_invalid_ids_all_give_the_same_error(self) -> None:
-        store = self.write(profile("a"), profile("b", mcpAccess="none", mcpId="aaaaaaaaaaaaaaaa"),
-                           profile("c", mcpId="not-a-valid-id"), profile("d", mcpId=""))
+        store = self.write(profile("a"), profile("b", assistantAccess="none", assistantId="aaaaaaaaaaaaaaaa"),
+                           profile("c", assistantId="not-a-valid-id"), profile("d", assistantId=""))
         for connection_id in ("missing", "b", "c", "d", GRANT_ID, 5, None, [GRANT_ID]):
             with self.subTest(connection_id=connection_id):
                 self.assert_unknown(connection_id, store)
 
     def test_an_id_held_by_two_profiles_is_refused(self) -> None:
         self.assert_unknown("a", self.write(profile("a"), profile("b")))
-        self.assert_unknown("a", self.write(profile("a"), profile("a", mcpId="f" * 16)))
+        self.assert_unknown("a", self.write(profile("a"), profile("a", assistantId="f" * 16)))
 
     def test_access_is_checked_before_the_arguments(self) -> None:
         service = self.service(self.write(profile()))
@@ -190,7 +190,7 @@ class AccessTest(ServiceCase):
         store = self.write(profile())
         service = self.service(store)
         self.assertEqual(service.run_query(PROFILE_ID, "select 1")["rows"], [[1]])
-        store.set_mcp_access(PROFILE_ID, "none")
+        store.set_assistant_access(PROFILE_ID, "none")
         with self.assertRaises(McpToolError) as caught:
             service.run_query(PROFILE_ID, "select 1")
         self.assertEqual(str(caught.exception), UNKNOWN_CONNECTION)
@@ -200,7 +200,7 @@ class AccessTest(ServiceCase):
         service = self.service(store)
         service._password_source = lambda grant: grant
         service.run_query(PROFILE_ID, "select 1")
-        store.set_mcp_access(PROFILE_ID, "read", mcp_id="fedcba9876543210")
+        store.set_assistant_access(PROFILE_ID, "read", assistant_id="fedcba9876543210")
         service.run_query(PROFILE_ID, "select 1")
         self.assertEqual(self.engine.passwords, [GRANT_ID, "fedcba9876543210"])
 
@@ -225,7 +225,7 @@ class AccessTest(ServiceCase):
         service = self.service(store)
 
         def revoke() -> None:
-            store.set_mcp_access(PROFILE_ID, "none")
+            store.set_assistant_access(PROFILE_ID, "none")
 
         with self.assertRaises(McpToolError) as caught:
             self.run_queued(service, revoke)
@@ -238,7 +238,7 @@ class AccessTest(ServiceCase):
         service = self.service(self.write(profile()), password="old")
 
         def rotate() -> None:
-            service._password_source = lambda mcp_id: "new"
+            service._password_source = lambda assistant_id: "new"
 
         self.run_queued(service, rotate)
         self.assertEqual(self.engine.passwords, ["new"])
@@ -340,7 +340,7 @@ class ErrorMessageTest(ServiceCase):
                 raise plugin_error
 
         return McpDatabaseService(self.write(profile()), engines={"postgresql": PostgresEngine()}, plugins=PluginRegistry([Plugin()]),
-                                  password_source=lambda mcp_id: password)
+                                  password_source=lambda assistant_id: password)
 
     def fail(self, error: BaseException) -> tuple[str, str]:
         log = io.StringIO()

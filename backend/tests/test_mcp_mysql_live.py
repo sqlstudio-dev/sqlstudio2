@@ -187,9 +187,9 @@ class McpMysqlLiveTest(unittest.TestCase):
         finally:
             cls.admin.close()
 
-    def shared(self, account: str, mcp_id: str) -> dict[str, object]:
+    def shared(self, account: str, assistant_id: str) -> dict[str, object]:
         return {"id": account, "name": account, "type": self.kind, "host": SETTINGS["host"], "port": int(SETTINGS["port"] or 0),
-                "username": account, "database": SCHEMA, "mcpAccess": "read", "mcpId": mcp_id}
+                "username": account, "database": SCHEMA, "assistantAccess": "read", "assistantId": assistant_id}
 
     def setUp(self) -> None:
         # A failed test must not cascade: end whatever it left behind, then start from a clean server.
@@ -202,7 +202,7 @@ class McpMysqlLiveTest(unittest.TestCase):
         profiles = [self.shared(account, grant_ids[account]) for account in ACCOUNTS]
         profiles.append({**self.shared("mcp_live_ro", BAD_MCP_ID), "id": "wrong-password"})
         self.path.write_text(json.dumps({"version": 1, "connections": profiles}), encoding="utf-8")
-        passwords = {mcp_id: PASSWORD for mcp_id in grant_ids.values()}
+        passwords = {assistant_id: PASSWORD for assistant_id in grant_ids.values()}
         passwords[BAD_MCP_ID] = "not-the-password"
         self.passwords = passwords
         self.RO = "mcp_live_ro"
@@ -218,7 +218,7 @@ class McpMysqlLiveTest(unittest.TestCase):
     def make_service(self, **engine_options: Any) -> McpDatabaseService:
         engines = {"mysql": MySqlEngine(**engine_options), "mariadb": MariaDbEngine(**engine_options)}
         return McpDatabaseService(ConnectionStore(self.path), plugins=self.plugins, engines=engines,
-                                  password_source=lambda mcp_id: self.passwords.get(mcp_id, ""))
+                                  password_source=lambda assistant_id: self.passwords.get(assistant_id, ""))
 
     def query(self, sql: str, max_rows: int | None = None, connection: str | None = None) -> dict[str, Any]:
         try:

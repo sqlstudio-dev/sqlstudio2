@@ -69,15 +69,15 @@ class McpDatabaseService:
 
     def inspect_schema(self, connection_id: str, schema: str | None = None, table: str | None = None,
                        token: CancelToken | None = None, *, approved_grant: str | None = None,
-                       default_schema: str | None = None) -> dict[str, Any]:
+                       default_schema: str | None = None, external: bool = False) -> dict[str, Any]:
         def operation(engine: McpEngine, plugin: ConnectorPlugin, connection: Any) -> dict[str, Any]:
             return engine.inspect_schema(connection, schema, table)
 
         return self._execute("inspect_schema", connection_id, token, operation,
-                             lambda: self._check_names(schema, table, default_schema), approved_grant, default_schema)
+                             lambda: self._check_names(schema, table, default_schema), approved_grant, default_schema, external)
 
     def run_query(self, connection_id: str, sql: str, max_rows: int | None = None, token: CancelToken | None = None, *,
-                  approved_grant: str | None = None, default_schema: str | None = None) -> dict[str, Any]:
+                  approved_grant: str | None = None, default_schema: str | None = None, external: bool = False) -> dict[str, Any]:
         token = token or CancelToken()
         limit = 0
 
@@ -93,7 +93,7 @@ class McpDatabaseService:
         def operation(engine: McpEngine, plugin: ConnectorPlugin, connection: Any) -> dict[str, Any]:
             return engine.run_query(plugin, connection, sql, limit, token)
 
-        return self._execute("run_query", connection_id, token, operation, validate, approved_grant, default_schema)
+        return self._execute("run_query", connection_id, token, operation, validate, approved_grant, default_schema, external)
 
     @staticmethod
     def _check_names(*names: str | None) -> None:
@@ -102,9 +102,10 @@ class McpDatabaseService:
                 raise McpToolError("schema and table must be non-empty names.")
 
     def _execute(self, tool: str, connection_id: str, token: CancelToken | None, operation: Callable[[McpEngine, ConnectorPlugin, Any], dict[str, Any]],
-                 validate: Callable[[], None], approved_grant: str | None, default_schema: str | None) -> dict[str, Any]:
+                 validate: Callable[[], None], approved_grant: str | None, default_schema: str | None, external: bool) -> dict[str, Any]:
         # The grant is checked before anything else, so every refusal of an unusable id looks the same.
-        grant_id = find_live_shared_profile(self._store, connection_id).mcpId
+        profile = find_live_shared_profile(self._store, connection_id, external=external)
+        grant_id = profile.mcpId if external else profile.assistantId
         if approved_grant is not None and approved_grant != grant_id:
             raise UnknownConnectionError()  # the user allowed reads for an earlier grant of this connection
         validate()
@@ -113,13 +114,15 @@ class McpDatabaseService:
         try:
             token.raise_if_cancelled()
             # Sharing, connection settings and credentials can all change while a call is queued.
-            profile = find_live_shared_profile(self._store, connection_id)
-            if profile.mcpId != grant_id:
-                raise UnknownConnectionError()
-            if problem := sharing_problem(profile):
-                raise McpToolError(problem)
-            engine, plugin = self._engine_for(profile)
-            password = self._password_source(profile.mcpId)
+            with self._store.mcp_lock:
+                profile = find_live_shared_profile(self._store, connection_id, external=external)
+                if (profile.mcpId if external else profile.assistantId) != grant_id:
+                    raise UnknownConnectionError()
+                if problem := sharing_problem(profile):
+                    raise McpToolError(problem)
+                engine, plugin = self._engine_for(profile)
+                token.raise_if_cancelled()
+                password = self._password_source(grant_id)
             token.raise_if_cancelled()
             return self._run_on_connection(tool, profile, engine, plugin, password, token, operation, default_schema)
         finally:

@@ -65,5 +65,5 @@ async def interrupt_query(app: ASGIApp, path: str, body: dict[str, object], wait
 async def disconnect_query(service: McpDatabaseService, profile_id: str, sql: str, wait_running: Callable[[], None]) -> int:
     app = FastAPI()
     app.include_router(create_agent_router(service))
-    body = {"sql": sql, "mcp_id": service._store.get(profile_id).mcpId}
+    body = {"sql": sql, "assistant_id": service._store.get(profile_id).assistantId}
     return await interrupt_query(app, f"/api/agent/connections/{profile_id}/query", body, wait_running)

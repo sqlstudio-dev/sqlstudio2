@@ -20,7 +20,7 @@
 # along with this program; if not, write to the Free Software Foundation, Inc.,
 # 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
 
-"""System keychain entries for connections shared with the assistant (service ``SQLStudio2``, account = ``mcpId``).
+"""System keychain entries for AI grants (service ``SQLStudio2``, account = ``mcpId`` or ``assistantId``).
 
 Passwords never reach ``connection.json``, logs or API responses; error messages never include them.
 """
@@ -35,7 +35,7 @@ from keyring.backends import chainer, fail, null
 from keyring.errors import KeyringError, PasswordDeleteError
 
 KEYCHAIN_SERVICE = "SQLStudio2"
-#: Fallback for machines without a usable keychain: ``SQLSTUDIO_PASSWORD_<mcpId>`` in the backend environment.
+#: Fallback for machines without a usable keychain: ``SQLSTUDIO_PASSWORD_<grant ID>`` in the backend environment.
 PASSWORD_ENV_PREFIX = "SQLSTUDIO_PASSWORD_"
 
 logger = logging.getLogger(__name__)
@@ -97,7 +97,7 @@ def read_password(mcp_id: str) -> str | None:
 
 
 def resolve_password(mcp_id: str) -> str:
-    """Password for a grant: keychain entry, else ``SQLSTUDIO_PASSWORD_<mcpId>``, else empty (password-less login)."""
+    """Password for a grant: keychain entry, else ``SQLSTUDIO_PASSWORD_<grant ID>``, else empty (password-less login)."""
     stored = read_password(mcp_id)
     if stored is not None:
         return stored

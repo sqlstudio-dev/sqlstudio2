@@ -20,10 +20,10 @@
 # along with this program; if not, write to the Free Software Foundation, Inc.,
 # 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
 
-"""Read-only database tools for the built-in assistant, called by the authenticated page."""
+"""Database tools and cancellation for the desktop page and external MCP clients."""
 
 import logging
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -32,6 +32,8 @@ from fastapi import APIRouter, FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field, StrictInt
 
+from app.api.mcp import create_mcp_router
+from app.database.connection_store import ConnectionStore
 from app.mcp_db.cancel import CancelToken, run_cancellable
 from app.mcp_db.errors import McpToolError, UnknownConnectionError
 from app.mcp_db.service import McpDatabaseService
@@ -43,7 +45,7 @@ class AgentRequest(BaseModel):
     """What the page adds to a tool call; the agent supplies neither."""
 
     #: The grant the user allowed. A call for any other grant of the connection is refused.
-    mcp_id: str
+    assistant_id: str
     #: The tab's default schema, so unqualified names resolve as they do in the tab.
     default_schema: str | None = None
 
@@ -78,7 +80,7 @@ async def _watch_disconnect(request: Request, scope: anyio.CancelScope) -> None:
     scope.cancel()
 
 
-def create_agent_router(database: McpDatabaseService) -> APIRouter:
+def create_agent_router(database: McpDatabaseService, store: ConnectionStore | None = None) -> APIRouter:
     """Share one concurrency limit across the app's agent calls."""
     active: set[anyio.CancelScope] = set()
 
@@ -94,29 +96,34 @@ def create_agent_router(database: McpDatabaseService) -> APIRouter:
         finally:
             cancel_calls()
 
-    router = APIRouter(prefix="/api/agent/connections/{connection_id}", lifespan=lifespan)
+    router = APIRouter(lifespan=lifespan)
 
-    async def run(request: Request, call: Callable[[CancelToken], dict[str, Any]]) -> Response:
+    async def watched(request: Request, operation: Callable[[], Awaitable[Response]]) -> Response:
         async with anyio.create_task_group() as group:
             active.add(group.cancel_scope)
             try:
                 group.start_soon(_watch_disconnect, request, group.cancel_scope)
-                return await run_cancellable(lambda token: _execute(call, token))
+                return await operation()
             finally:
                 active.remove(group.cancel_scope)
                 group.cancel_scope.cancel()
         return Response(status_code=499)  # Disconnected or shutting down.
 
-    @router.post("/schema")
+    async def run(request: Request, call: Callable[[CancelToken], dict[str, Any]]) -> Response:
+        return await watched(request, lambda: run_cancellable(lambda token: _execute(call, token)))
+
+    @router.post("/api/agent/connections/{connection_id}/schema")
     async def inspect_schema(connection_id: str, body: SchemaRequest, request: Request) -> Response:
         return await run(request, lambda token: database.inspect_schema(
-            connection_id, body.schema_name, body.table, token, approved_grant=body.mcp_id,
+            connection_id, body.schema_name, body.table, token, approved_grant=body.assistant_id,
             default_schema=body.default_schema))
 
-    @router.post("/query")
+    @router.post("/api/agent/connections/{connection_id}/query")
     async def run_query(connection_id: str, body: QueryRequest, request: Request) -> Response:
         return await run(request, lambda token: database.run_query(
-            connection_id, body.sql, body.max_rows, token, approved_grant=body.mcp_id,
+            connection_id, body.sql, body.max_rows, token, approved_grant=body.assistant_id,
             default_schema=body.default_schema))
 
+    if store is not None:
+        router.include_router(create_mcp_router(database, store, watched, _execute))
     return router

@@ -38,9 +38,9 @@ export function useDatabaseTools(target: AgentTarget, record: (entry: DatabaseRe
   useLayoutEffect(() => {
     const before = connection.current;
     connection.current = profile;
-    if (before?.id !== profile?.id || before?.mcpId !== profile?.mcpId || before?.mcpAccess !== profile?.mcpAccess) {
+    if (before?.id !== profile?.id || before?.assistantId !== profile?.assistantId || before?.assistantAccess !== profile?.assistantAccess) {
       approved.current = null;
-      active.current?.finish(!profile?.mcpAccess || profile.mcpAccess === 'none' ? notShared : changed);
+      active.current?.finish(!profile?.assistantAccess || profile.assistantAccess === 'none' ? notShared : changed);
     }
   }, [profile]);
 
@@ -103,7 +103,7 @@ export function useDatabaseTools(target: AgentTarget, record: (entry: DatabaseRe
     const issue = callProblem(target.binding.target.kind, tool, input);
     if (issue) return finish({ error: 'invalid_input', message: issue });
     if (refused.current === signal) return finish(declined);
-    if (!source?.mcpAccess || source.mcpAccess === 'none' || !source.mcpId) return finish(notShared);
+    if (!source?.assistantAccess || source.assistantAccess === 'none' || !source.assistantId) return finish(notShared);
     if (outdated()) return finish(reopenTab);
     if (defaultSchema === undefined) return finish({ error: 'database_error',
       message: 'The current database is unknown. Run a plain USE name in this tab before asking again.' });
@@ -112,7 +112,7 @@ export function useDatabaseTools(target: AgentTarget, record: (entry: DatabaseRe
     }
     if (Date.now() >= deadline) return finish(expired);
     const prompt = { ...info, name: source.name, endpoint: endpointText(source) };
-    const scope = { id: source.id, grant: source.mcpId, defaultSchema, database: info.database };
+    const scope = { id: source.id, grant: source.assistantId, defaultSchema, database: info.database };
     const decide = (allow: boolean) => {
       if (active.current?.finish !== finish || running) return;
       if (signal.aborted || !session.pending(call) || target.binding.revision() === null) return abort();

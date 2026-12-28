@@ -87,7 +87,7 @@ export async function databaseRead({ id, grant, defaultSchema, database }: ReadS
   try {
     const response = await apiFetch(`/api/agent/connections/${encodeURIComponent(id)}/${operation}`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, signal,
-      body: JSON.stringify({ ...input, mcp_id: grant, ...(defaultSchema && { default_schema: defaultSchema }) }),
+      body: JSON.stringify({ ...input, assistant_id: grant, ...(defaultSchema && { default_schema: defaultSchema }) }),
     });
     if (response.status === 403) return notShared;
     const data: JsonValue = await response.json();

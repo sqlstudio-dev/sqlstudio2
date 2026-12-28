@@ -91,14 +91,57 @@ class McpSharingTests(unittest.TestCase):
         first = self.share(password=PASSWORD)
         self.assertEqual(first.status_code, 200, first.text)
         profile = first.json()
-        self.assertEqual((profile["mcpAccess"], profile["mcpLabel"]), ("read", ""))
+        self.assertEqual((profile["mcpAccess"], profile["mcpLabel"]), ("read", "sqlite connection 1"))
         self.assertRegex(profile["mcpId"], r"[0-9a-f]{16}")
         self.assertEqual(self.keyring.entries, {("SQLStudio2", profile["mcpId"]): PASSWORD})
         self.assertEqual(self.store.get(self.connection_id).mcpId, profile["mcpId"])
         second = self.share(password=PASSWORD).json()
         self.assertNotEqual(second["mcpId"], profile["mcpId"])
-        self.assertEqual(second["mcpLabel"], "")
+        self.assertEqual(second["mcpLabel"], "sqlite connection 1")
         self.assertEqual(self.accounts(), {second["mcpId"]})
+
+    def test_independent_credentials_and_endpoint_cleanup(self) -> None:
+        url = f"/api/connections/{self.connection_id}"
+        assistant = {"access": "read", "expected": self.expected, "password": "inside"}
+        first = self.client.put(url + "/assistant", json=assistant).json()["assistantId"]
+        external = self.share(label=" Reports ", password=PASSWORD).json()
+        self.assertEqual(external["mcpLabel"], "Reports")
+        self.assertEqual(external["assistantId"], first)
+        other = external["mcpId"]
+        self.assertNotEqual(first, other)
+        self.assertEqual(mcp_secrets.resolve_password(first), "inside")
+        self.assertEqual(mcp_secrets.resolve_password(other), PASSWORD)
+        self.client.put(url + "/assistant", json={"access": "none"})
+        self.assertEqual(self.accounts(), {other})
+        self.assertEqual(self.store.load()[0].mcpId, other)
+        second = self.client.put(url + "/assistant", json=assistant).json()["assistantId"]
+        self.client.put(url + "/mcp", json={"access": "none"})
+        self.assertEqual(self.accounts(), {second})
+        self.assertEqual(self.store.load()[0].assistantId, second)
+        self.share(password=PASSWORD)
+        self.assertEqual(len(self.accounts()), 2)
+        moved = self.client.put(url, json={**self.payload, "database": self.db + ".new"}).json()
+        self.assertEqual((moved["assistantId"], moved["mcpId"], moved["mcpLabel"]), ("", "", ""))
+        self.assertEqual(self.accounts(), set())
+        self.expected["database"] = moved["database"]
+        self.share(password=PASSWORD)
+        self.client.put(url + "/assistant", json=assistant)
+        self.assertEqual(len(self.accounts()), 2)
+        self.assertEqual(self.client.delete(url).status_code, 204)
+        self.assertEqual(self.accounts(), set())
+
+    def test_client_configuration_is_paths_only(self) -> None:
+        import sys
+        script = Path(__file__).resolve().parents[1] / "mcp_server.py"
+        self.share(password=PASSWORD)
+        for folder in ("", str(self.store.path.parent)):
+            with patch.dict("os.environ", {"ENDLESS_DATA_DIR": folder, "ENDLESS_CONNECTIONS_FILE": "secret",
+                                           "SQLSTUDIO_PASSWORD_dummy": PASSWORD}):
+                config = self.client.get("/api/mcp/client-config").json()
+            expected = {"command": sys.executable, "args": ["-I", str(script)]}
+            if folder:
+                expected["env"] = {"ENDLESS_DATA_DIR": str(Path(folder).resolve())}
+            self.assertEqual(config, {"mcpServers": {"sqlstudio2": expected}})
 
     def test_passwordless_grant_stores_nothing(self) -> None:
         self.assertEqual(self.share().json()["mcpAccess"], "read")
