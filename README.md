@@ -296,7 +296,7 @@ Keep the desktop app running with its window open. Under **AI agent access** →
 
 The client starts `python -I backend/mcp_server.py` over stdio in the same environment as the app (inside the same container if applicable). The program contacts the running desktop backend over loopback. The standalone development API does not publish an MCP channel. `list_connections` returns the external grant ID, label and engine. The first `inspect_schema` or `run_query` for each connection asks in the app window. Check the self-reported client name, endpoint and exact request. External reads use the saved database independently of open tabs.
 
-**Allow** covers subsequent reads on that connection until the MCP process ends, the app restarts or the grant changes. **Don't allow** refuses requests for that session and connection for 60 seconds. Unanswered prompts expire after 120 seconds. To revoke access, turn off the external switch and save.
+**Allow** covers subsequent reads on that connection until the MCP process ends, the app restarts or the grant changes. **Don't allow** declines queued requests for that connection and blocks new prompts for 60 seconds across all MCP sessions. Sessions you already allowed can keep reading. Unanswered prompts expire after 120 seconds. To revoke access, turn off the external switch and save. Revoking access stops running reads and discards their results.
 
 #### Credentials and limits for both assistants
 

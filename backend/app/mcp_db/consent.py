@@ -33,7 +33,7 @@ CONSENT_SECONDS = 120
 DENIAL_SECONDS = 60
 MAX_WAITERS = 32
 POLL_SECONDS = 20
-RECONNECT_SECONDS = 2
+RECONNECT_SECONDS = 6  # The page retries a failed poll after two seconds.
 NO_WINDOW = "Open the SQL Studio 2 app window and try again."
 DECLINED = "The user declined access to this connection."
 EXPIRED = "The request for permission expired."
@@ -54,7 +54,7 @@ class Consent:
 
     def __init__(self) -> None:
         self._allowed: set[Key] = set()
-        self._denied: dict[Key, float] = {}
+        self._denied: dict[str, float] = {}
         self._pending: dict[Key, Pending] = {}
         self._changed = anyio.Event()
         self._polls = 0
@@ -71,7 +71,7 @@ class Consent:
         return next(iter(first.requests.items()))
 
     async def poll(self, current: str) -> dict[str, object] | None:
-        """Wait for a new prompt or withdrawal. Allow a brief gap between successful polls."""
+        """Wait for a new prompt or withdrawal. Allow a brief gap even after a dropped poll."""
         self._polls += 1
         self._notify()
         try:
@@ -81,11 +81,12 @@ class Consent:
                     if (prompt[0] if prompt else "") != current:
                         break
                     await self._changed.wait()
-            self._reconnect_until = anyio.current_time() + RECONNECT_SECONDS
             prompt = self._current()
             return {"id": prompt[0], **prompt[1]} if prompt else None
         finally:
             self._polls -= 1
+            if not self._polls:
+                self._reconnect_until = anyio.current_time() + RECONNECT_SECONDS
             self._notify()
 
     def decide(self, request_id: str, allow: bool) -> bool:
@@ -100,8 +101,14 @@ class Consent:
         elif allow:
             self._allowed.add(key)
         else:
-            self._denied[key] = now + DENIAL_SECONDS
+            grant = key[1]
+            self._denied[grant] = now + DENIAL_SECONDS
             pending.error = DECLINED
+            for other in list(self._pending):
+                if other[1] == grant:
+                    queued = self._pending.pop(other)
+                    queued.error = DECLINED
+                    queued.finished.set()
         pending.finished.set()
         self._notify()
         return pending.error != EXPIRED
@@ -110,7 +117,7 @@ class Consent:
         key = session, grant
         now = anyio.current_time()
         self._denied = {k: until for k, until in self._denied.items() if until > now}
-        if key in self._denied:
+        if grant in self._denied and key not in self._allowed:
             raise McpToolError(DECLINED)
         if not self._polls and now >= self._reconnect_until:
             raise McpToolError(NO_WINDOW)

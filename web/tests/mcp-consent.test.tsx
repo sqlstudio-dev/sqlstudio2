@@ -23,14 +23,14 @@
  */
 
 import { StrictMode } from 'react';
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { apiFetch } from '../src/api/apiRuntime';
 import { McpConsent } from '../src/components/connections/McpConsent';
 
 vi.mock('../src/api/apiRuntime', () => ({ apiRuntime: { credential: 'desktop' }, apiFetch: vi.fn() }));
 
-afterEach(() => { cleanup(); vi.resetAllMocks(); });
+afterEach(() => { cleanup(); vi.useRealTimers(); vi.resetAllMocks(); });
 
 const query = { id: 'random-1', client: 'Untrusted\u202eclient', name: 'Prod', type: 'postgresql',
   host: 'db.internal', port: 5432, username: 'reader', database: 'main', tool: 'run_query',
@@ -90,12 +90,38 @@ describe('external consent', () => {
   });
 
   it.each([true, false])('answers only the currently displayed schema request (allow=%s)', async allow => {
+    vi.useFakeTimers();
     const { polls, decisions } = mount();
     await act(async () => polls[1].reply({ ...query, tool: 'inspect_schema', input: { schema: 'sales', table: 'orders' } }));
     expect(JSON.parse(screen.getByLabelText('Schema request').textContent!)).toEqual({ schema: 'sales', table: 'orders' });
+    if (allow) act(() => { vi.advanceTimersByTime(700); });
     fireEvent.click(screen.getByRole('button', { name: allow ? 'Allow' : "Don't allow" }));
-    await waitFor(() => expect(decisions).toEqual([{ id: query.id, allow }]));
+    expect(decisions).toEqual([{ id: query.id, allow }]);
     await act(async () => polls[2].reply({ ...query, id: 'new' }));
     expect(document.activeElement).toBe(screen.getByRole('button', { name: "Don't allow" }));
+  });
+
+  it('ignores a second Allow click for the first 700 ms of each new prompt', async () => {
+    vi.useFakeTimers();
+    const { polls, decisions } = mount();
+    const clickAllow = () => fireEvent.click(screen.getByRole('button', { name: 'Allow' }));
+    await act(async () => polls[1].reply(query));
+    act(() => { vi.advanceTimersByTime(700); });
+    clickAllow();
+    await act(async () => polls[2].reply({ ...query, id: 'next' }));
+    clickAllow();
+    act(() => { vi.advanceTimersByTime(699); });
+    clickAllow();
+    expect(decisions).toEqual([{ id: query.id, allow: true }]);
+    act(() => { vi.advanceTimersByTime(1); });
+    clickAllow();
+    expect(decisions).toEqual([{ id: query.id, allow: true }, { id: 'next', allow: true }]);
+  });
+
+  it('accepts Escape immediately', async () => {
+    const { polls, decisions } = mount();
+    await act(async () => polls[1].reply(query));
+    fireEvent(screen.getByRole('dialog'), new Event('cancel', { cancelable: true }));
+    expect(decisions).toEqual([{ id: query.id, allow: false }]);
   });
 });

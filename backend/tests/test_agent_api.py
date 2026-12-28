@@ -22,6 +22,7 @@
 
 """The built-in assistant's database routes, including real file locks and ASGI cancellation."""
 
+import asyncio
 import json
 import runpy
 import sqlite3
@@ -29,6 +30,7 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
 from functools import partial
@@ -37,13 +39,17 @@ from typing import Any
 from unittest.mock import patch
 
 import duckdb
+import httpx2
 import psycopg
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from app.api.agent import create_agent_router
 from app.database.connection_store import ConnectionProfile
 from app.desktop_credential import HEADER, require_credential
+from app.mcp_channel import PROOF_PATH, channel_proof
 from app.mcp_db.cancel import CancelToken
-from app.mcp_db.limits import MAX_ROWS
+from app.mcp_db.limits import MAX_EXTERNAL_CALLS, MAX_ROWS
 from app.mcp_db.service import McpDatabaseService
 from app.mcp_db.sqlite import SqliteEngine
 from app.plugins.loader import load_plugins
@@ -54,6 +60,9 @@ QUERY = f"{BASE}/saved/query"
 SCHEMA = f"{BASE}/saved/schema"
 CREDENTIAL = "test-credential-" * 3
 GRANT = "0123456789abcdef"
+AGENT = {HEADER: "f" * 64}
+EXTERNAL_QUERY = "/api/mcp/agent/run_query"
+LIST = "/api/mcp/agent/list_connections"
 
 
 class AgentApiTests(unittest.TestCase):
@@ -99,7 +108,149 @@ class AgentApiTests(unittest.TestCase):
             self.assertEqual(self.client.post(path, headers={**external, "Host": "evil.example"}).status_code, 400)
         path = "/api/mcp/agent/list_connections"
         self.assertEqual(self.client.post(path, headers=external).json(), {"connections": []})
-        self.assertEqual(self.client.post(path, headers=[(HEADER, CREDENTIAL), (HEADER, "f" * 64)]).status_code, 401)
+        for pair in ((CREDENTIAL, AGENT[HEADER]), (AGENT[HEADER], CREDENTIAL)):
+            self.assertEqual(self.client.post(path, headers=[(HEADER, value) for value in pair]).status_code, 401)
+
+    def test_standalone_routes_require_the_desktop_guard(self) -> None:
+        app = FastAPI()
+        app.include_router(create_agent_router(McpDatabaseService(self.store, plugins=load_plugins(only=set())), self.store))
+        with TestClient(app) as client:
+            self.assertEqual(client.post(LIST, headers=AGENT).status_code, 401)
+            self.assertEqual(client.get("/api/mcp/consent?current=sync", headers={HEADER: CREDENTIAL}).status_code, 401)
+            self.assertEqual(client.post("/api/mcp/consent", json={"id": "missing", "allow": True}).status_code, 401)
+
+    def test_only_exact_proof_challenges_are_public_and_still_check_host_and_origin(self) -> None:
+        nonce = b"a" * 64
+        del self.client.headers[HEADER]
+        result = self.client.post(PROOF_PATH, content=nonce)
+        self.assertEqual((result.status_code, result.content), (200, channel_proof(AGENT[HEADER].encode(), nonce)))
+        for path in (PROOF_PATH + "/", PROOF_PATH + "?x", "/api/mcp/%70roof", LIST, "/api/connections"):
+            self.assertEqual(self.client.post(path, content=nonce).status_code, 401)
+        for invalid in (b"", b"x" * 64, nonce[:-1], nonce + b"a"):
+            self.assertEqual(self.client.post(PROOF_PATH, content=invalid).status_code, 401)
+        self.assertEqual(self.client.get(PROOF_PATH).status_code, 401)
+        self.assertEqual(self.client.post(PROOF_PATH, content=nonce, headers=AGENT).status_code, 401)
+        self.assertEqual(self.client.post(PROOF_PATH, content=nonce, headers={"Host": "evil.example"}).status_code, 400)
+        self.assertEqual(self.client.post(PROOF_PATH, content=nonce, headers={"Origin": "https://evil.example"}).status_code, 403)
+
+    def external_body(self) -> dict[str, str]:
+        grant = self.store.set_mcp_access("saved", "read").mcpId
+        self.enterContext(patch("app.mcp_db.consent.Consent.request"))
+        self.enterContext(patch("app.database.mcp_secrets.delete_password"))
+        return {"session": "a" * 32, "connection_id": grant, "client": "client", "sql": "SELECT 42"}
+
+    def test_external_overload_leaves_page_and_revoke_responsive_even_during_password_read(self) -> None:
+        body = self.external_body()
+        release = threading.Event()
+        reading = threading.Event()
+
+        def password(grant: str) -> str:
+            reading.set()
+            release.wait(8)
+            return "old password"
+
+        async def burst() -> None:
+            async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=self.app),
+                                         base_url="http://127.0.0.1:8000", headers=AGENT) as client:
+                # One worker holds the sole database slot, the rest wait for it.
+                calls = [asyncio.create_task(client.post(EXTERNAL_QUERY, json=body)) for _ in range(MAX_EXTERNAL_CALLS)]
+                try:
+                    async with asyncio.timeout(3):
+                        while not reading.is_set():
+                            await asyncio.sleep(0.01)
+                        extra = [client.post(EXTERNAL_QUERY, json=body) for _ in range(60)]
+                        *errors, page, revoke = await asyncio.gather(
+                            *extra, client.post(LIST), client.get("/api/connections", headers={HEADER: CREDENTIAL}),
+                            client.put("/api/connections/saved/mcp", json={"access": "none"}, headers={HEADER: CREDENTIAL}))
+                        self.assertEqual((page.status_code, revoke.status_code), (200, 200))
+                        for error in errors:
+                            self.assertIn("Too many database calls", error.json()["detail"])
+                finally:
+                    release.set()
+                    results = await asyncio.gather(*calls)
+                self.assertTrue(all(result.status_code == 403 for result in results))
+
+        self.password.side_effect = password
+        with patch.object(SqliteEngine, "connect") as connect:
+            self.client.portal.call(burst)
+            self.password.assert_called_once_with(body["connection_id"])
+            connect.assert_not_called()
+
+    def test_disconnect_keeps_external_capacity_until_the_worker_exits(self) -> None:
+        body = self.external_body()
+        running = threading.Event()
+        release = threading.Event()
+
+        def block(grant: str) -> str:
+            running.set()
+            release.wait(5)
+            return ""
+
+        self.password.side_effect = block
+        with patch("app.api.mcp.MAX_EXTERNAL_CALLS", 1):
+            try:
+                status = self.client.portal.call(interrupt_query, self.app, EXTERNAL_QUERY, body,
+                                                 lambda: self.assertTrue(running.wait(2)), AGENT[HEADER])
+                self.assertEqual(status, 499)
+                for path in (LIST, EXTERNAL_QUERY):
+                    response = self.client.post(path, headers=AGENT, json=body)
+                    self.assertIn("Too many database calls", response.json()["detail"])
+            finally:
+                release.set()
+            deadline = time.monotonic() + 2
+            while self.client.post(LIST, headers=AGENT).status_code != 200:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.01)
+
+    def test_revoke_and_endpoint_edit_interrupt_running_reads_without_waiting_for_driver(self) -> None:
+        for edit in (False, True):
+            with self.subTest(edit=edit):
+                body = self.external_body()
+                running = threading.Event()
+                cancelled = threading.Event()
+                release = threading.Event()
+
+                def query(*args: object) -> dict[str, object]:
+                    running.set()
+                    cancelled.wait(5)
+                    return {"rows": [["private result"]]}
+
+                def slow_cancel() -> None:
+                    with self.store.mcp_lock:
+                        cancelled.set()
+                    release.wait(5)
+
+                with (patch.object(SqliteEngine, "run_query", side_effect=query),
+                      patch.object(SqliteEngine, "cancel_action", return_value=slow_cancel),
+                      ThreadPoolExecutor(max_workers=2) as pool):
+                    result = pool.submit(self.client.post, EXTERNAL_QUERY, headers=AGENT, json=body)
+                    try:
+                        self.assertTrue(running.wait(2))
+                        if edit:
+                            change = pool.submit(self.client.put, "/api/connections/saved", json={
+                                "name": "Private", "type": "sqlite", "host": "localhost", "port": 0, "database": "other.sqlite"})
+                        else:
+                            change = pool.submit(self.client.put, "/api/connections/saved/mcp", json={"access": "none"})
+                        self.assertEqual(change.result(timeout=2).status_code, 200)
+                        self.assertTrue(cancelled.wait(2))
+                    finally:
+                        release.set()
+                    response = result.result(timeout=2)
+                    self.assertIn(response.status_code, (403, 422))
+                    self.assertNotIn("private result", response.text)
+
+    def test_grant_replaced_during_cleanup_discards_successful_result(self) -> None:
+        body = self.external_body()
+        finish = SqliteEngine.finish
+
+        def regrant(engine: SqliteEngine, plugin: Any, connection: sqlite3.Connection) -> None:
+            finish(engine, plugin, connection)
+            self.store.set_mcp_access("saved", "read")
+
+        with patch.object(SqliteEngine, "finish", regrant):
+            result = self.client.post(EXTERNAL_QUERY, headers=AGENT, json=body)
+        self.assertEqual(result.status_code, 403)
+        self.assertNotIn("rows", result.json())
 
     def test_grant_ids_cannot_be_exchanged(self) -> None:
         external = self.store.set_mcp_access("saved", "read").mcpId

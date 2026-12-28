@@ -108,6 +108,13 @@ class McpDatabaseService:
         grant_id = profile.mcpId if external else profile.assistantId
         if approved_grant is not None and approved_grant != grant_id:
             raise UnknownConnectionError()  # the user allowed reads for an earlier grant of this connection
+
+        def check_grant() -> None:
+            current = find_live_shared_profile(self._store, connection_id, external=external)
+            current_grant = current.mcpId if external else current.assistantId
+            if current_grant != grant_id or current.id != profile.id or not current.same_endpoint(profile):
+                raise UnknownConnectionError()
+
         validate()
         token = token or CancelToken()
         self._acquire_slot(token)
@@ -115,16 +122,19 @@ class McpDatabaseService:
             token.raise_if_cancelled()
             # Sharing, connection settings and credentials can all change while a call is queued.
             with self._store.mcp_lock:
-                profile = find_live_shared_profile(self._store, connection_id, external=external)
-                if (profile.mcpId if external else profile.assistantId) != grant_id:
-                    raise UnknownConnectionError()
-                if problem := sharing_problem(profile):
-                    raise McpToolError(problem)
-                engine, plugin = self._engine_for(profile)
-                token.raise_if_cancelled()
-                password = self._password_source(grant_id)
+                check_grant()
+            if problem := sharing_problem(profile):
+                raise McpToolError(problem)
+            engine, plugin = self._engine_for(profile)
             token.raise_if_cancelled()
-            return self._run_on_connection(tool, profile, engine, plugin, password, token, operation, default_schema)
+            password = self._password_source(grant_id)
+            with self._store.mcp_lock:
+                check_grant()
+            token.raise_if_cancelled()
+            result = self._run_on_connection(tool, profile, engine, plugin, password, token, operation, default_schema, grant_id)
+            # A revoke can race even successful completion, including connection cleanup.
+            check_grant()
+            return result
         finally:
             self._slots.release()
 
@@ -139,9 +149,25 @@ class McpDatabaseService:
 
     def _run_on_connection(self, tool: str, profile: ConnectionProfile, engine: McpEngine, plugin: ConnectorPlugin, password: str,
                            token: CancelToken, operation: Callable[[McpEngine, ConnectorPlugin, Any], dict[str, Any]],
-                           default_schema: str | None) -> dict[str, Any]:
-        watchdog = threading.Timer(self.limits.watchdog_seconds, token.request, args=("timeout",))
-        watchdog.daemon = True
+                           default_schema: str | None, grant_id: str) -> dict[str, Any]:
+        changed = self._store.grants_changed
+        finished = False
+
+        def stopped() -> bool:
+            if finished:
+                return True
+            current = self._store.get(profile.id)
+            return current is None or grant_id not in (current.mcpId, current.assistantId)
+
+        def watch() -> None:
+            with changed:
+                revoked = changed.wait_for(stopped, self.limits.watchdog_seconds)
+                if finished:
+                    return
+            # The driver may block. Only the watchdog runs it, outside either store lock.
+            token.request("client" if revoked else "timeout")
+
+        watchdog = threading.Thread(target=watch, daemon=True)
         connection: Any = None
         try:
             watchdog.start()
@@ -163,7 +189,9 @@ class McpDatabaseService:
             logger.warning("Assistant %s failed (%s).", tool, engine.log_label(error))
             raise engine.translate_error(error, token.reason, self.limits) from None
         finally:
-            watchdog.cancel()
+            with changed:
+                finished = True
+                changed.notify_all()
             token.detach()
             if connection is not None:
                 engine.finish(plugin, connection)

@@ -41,6 +41,10 @@ from typing import Any
 
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
+from starlette.requests import Request
+from starlette.responses import Response
+
+from app.mcp_channel import PROOF_PATH, channel_proof
 
 HEADER = "X-Endless-Credential"
 #: What hosts generate: 32 or more URL-safe characters.
@@ -79,6 +83,18 @@ class CredentialGuard:
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         kind = scope["type"]
+        if kind == "http" and scope.get("path") == PROOF_PATH and self._mcp_token is not None:
+            # Answer here, never dispatch an unauthenticated request to the app.
+            request = Request(scope, receive)
+            response = Response(status_code=401)
+            if (request.method == "POST" and scope.get("raw_path") == PROOF_PATH.encode("ascii")
+                    and not scope.get("query_string") and HEADER not in request.headers
+                    and request.headers.getlist("content-length") == ["64"] and "transfer-encoding" not in request.headers):
+                nonce = await request.body()
+                if re.fullmatch(rb"[0-9a-f]{64}", nonce):
+                    response = Response(channel_proof(self._mcp_token, nonce), media_type="application/octet-stream")
+            await response(scope, receive, send)
+            return
         if kind == "http" and scope.get("method") != "OPTIONS" and not self._allowed(scope):
             await send({"type": "http.response.start", "status": 401,
                         "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(_REFUSED)).encode())]})

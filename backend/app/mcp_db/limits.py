@@ -44,6 +44,8 @@ FIRST_FETCH = 1
 FETCH_BYTES = 64 * 1024
 #: At most this many database calls run at the same time in one server process.
 MAX_CONCURRENT_CALLS = 4
+#: External workers, including calls waiting for a database slot. Consent has its own queue.
+MAX_EXTERNAL_CALLS = 8
 
 
 @dataclass(frozen=True)

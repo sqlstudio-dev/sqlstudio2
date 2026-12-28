@@ -46,9 +46,9 @@ import uvicorn
 
 from app.database.connection_store import ConnectionProfile, ConnectionStore
 from app.desktop_credential import HEADER, require_credential
-from app.mcp_channel import channel_file, publish_channel, read_channel, remove_channel
+from app.mcp_channel import PROOF_PATH, channel_file, publish_channel, read_channel, remove_channel
 from app.mcp_db.access import shared_connections
-from app.mcp_db.consent import Consent, DECLINED, EXPIRED, NO_WINDOW
+from app.mcp_db.consent import Consent, DECLINED, EXPIRED, NO_WINDOW, RECONNECT_SECONDS
 from app.mcp_db.errors import McpToolError
 from app.mcp_db.service import McpDatabaseService
 from app.mcp_db.sqlite import SqliteEngine
@@ -94,6 +94,35 @@ class ChannelTests(unittest.TestCase):
 
 
 class TransportTests(unittest.IsolatedAsyncioTestCase):
+    async def test_stale_channel_sends_only_a_challenge_to_the_new_listener(self) -> None:
+        received = bytearray()
+        closed = asyncio.Event()
+
+        async def impostor(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            try:
+                received.extend(await reader.readuntil(b"\r\n\r\n"))
+                writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 32\r\n\r\n"
+                             + b"untrusted response".ljust(32))
+                await writer.drain()
+                received.extend(await reader.read())
+            finally:
+                writer.close()
+                await writer.wait_closed()
+                closed.set()
+
+        token = secrets.token_hex(32)
+        async with asyncio.timeout(5), await asyncio.start_server(impostor, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            with patch("mcp_server.read_channel", return_value=(port, token)):
+                result = await call("run_query", {"connection_id": GRANT, "sql": SQL})
+            await closed.wait()
+        self.assertTrue(result.is_error)
+        self.assertEqual(result.content[0].text, NOT_RUNNING)
+        self.assertTrue(received.startswith(f"POST {PROOF_PATH} HTTP/1.1\r\n".encode()))
+        self.assertRegex(bytes(received).partition(b"\r\n\r\n")[2], rb"^[0-9a-f]{64}$")
+        for secret in (token, SQL, GRANT, "run_query"):
+            self.assertNotIn(secret.encode(), received)
+
     async def test_overall_deadline_is_distinct_from_an_unreachable_app(self) -> None:
         with patch("mcp_server.REQUEST_TIMEOUT_SECONDS", 0), patch("mcp_server.read_channel", return_value=(8123, "a" * 64)):
             result = await call("list_connections", {})
@@ -123,6 +152,71 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ConsentTests(unittest.IsolatedAsyncioTestCase):
+    async def test_decision_after_deadline_cannot_approve_before_waiter_resumes(self) -> None:
+        consent = Consent()
+        await consent.poll("sync")
+        async with asyncio.timeout(2):
+            waiting = asyncio.create_task(consent.request("a", GRANT, {}))
+            prompt = await consent.poll("")
+            with patch("app.mcp_db.consent.anyio.current_time", return_value=float("inf")):
+                self.assertFalse(consent.decide(prompt["id"], True))
+            with self.assertRaisesRegex(McpToolError, EXPIRED):
+                await waiting
+
+    async def test_window_loss_while_waiting_and_reconnect_after_an_old_poll_drops(self) -> None:
+        self.assertGreater(RECONNECT_SECONDS, 2)
+        for reconnect in (True, False):
+            with self.subTest(reconnect=reconnect), patch("app.mcp_db.consent.RECONNECT_SECONDS", 0.1):
+                consent = Consent()
+                async with asyncio.timeout(2):
+                    await consent.poll("sync")
+                    waiting = asyncio.create_task(consent.request("a", GRANT, {}))
+                    prompt = await consent.poll("")
+                    poll = asyncio.create_task(consent.poll(prompt["id"]))
+                    await asyncio.sleep(0.15)
+                    poll.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await poll
+                    if reconnect:
+                        await asyncio.sleep(0.02)
+                        self.assertEqual(await consent.poll(""), prompt)
+                        self.assertTrue(consent.decide(prompt["id"], True))
+                        await waiting
+                    else:
+                        with self.assertRaisesRegex(McpToolError, NO_WINDOW):
+                            await waiting
+
+    async def test_decline_covers_queued_and_new_sessions_but_only_for_that_grant(self) -> None:
+        consent = Consent()
+        await consent.poll("sync")
+        async with asyncio.timeout(2):
+            allowed = asyncio.create_task(consent.request("allowed", GRANT, {}))
+            self.assertTrue(consent.decide((await consent.poll(""))["id"], True))
+            await allowed
+            first = asyncio.create_task(consent.request("first", GRANT, {}))
+            prompt = await consent.poll("")
+            other = asyncio.create_task(consent.request("other", "different", {"name": "other"}))
+            queued = asyncio.create_task(consent.request("queued", GRANT, {}))
+            await asyncio.sleep(0)
+            self.assertTrue(consent.decide(prompt["id"], False))
+            for attempt in (first, queued):
+                with self.assertRaisesRegex(McpToolError, DECLINED):
+                    await attempt
+            now = asyncio.get_running_loop().time()
+            with patch("app.mcp_db.consent.anyio.current_time", return_value=now + 59):
+                with self.assertRaisesRegex(McpToolError, DECLINED):
+                    await consent.request("new", GRANT, {})
+            await consent.request("allowed", GRANT, {})
+            remaining = await consent.poll("")
+            self.assertEqual(remaining["name"], "other")
+            self.assertTrue(consent.decide(remaining["id"], True))
+            await other
+            with patch("app.mcp_db.consent.anyio.current_time", return_value=now + 61):
+                await consent.poll("sync")
+                retry = asyncio.create_task(consent.request("new", GRANT, {}))
+                self.assertTrue(consent.decide((await consent.poll(""))["id"], True))
+                await retry
+
     async def test_grouping_fifo_cancellation_and_queue_bound(self) -> None:
         consent = Consent()
         with self.assertRaisesRegex(McpToolError, NO_WINDOW):

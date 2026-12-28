@@ -78,11 +78,14 @@ function ConsentDialog({ prompt }: { prompt: Prompt }) {
   const decline = useRef<HTMLButtonElement>(null);
   const pending = useRef<AbortController | null>(null);
   const [status, setStatus] = useState<'ready' | 'sending' | 'failed'>('ready');
+  const [canAllow, setCanAllow] = useState(false);
   useLayoutEffect(() => {
     const element = dialog.current!;
     element.showModal();
     decline.current?.focus();
+    const timer = window.setTimeout(() => setCanAllow(true), 700);
     return () => {
+      window.clearTimeout(timer);
       pending.current?.abort();
       element.close();
     };
@@ -130,7 +133,7 @@ function ConsentDialog({ prompt }: { prompt: Prompt }) {
       {status === 'failed' && <p className="form-error" role="alert">Could not send your decision. Try again.</p>}
       <div className="dialog-actions">
         <button ref={decline} className="secondary-button" disabled={status === 'sending'} onClick={() => void answer(false)}>Don't allow</button>
-        <button className="run-button" disabled={status === 'sending'} onClick={() => void answer(true)}>Allow</button>
+        <button className="run-button" disabled={!canAllow || status === 'sending'} onClick={() => void answer(true)}>Allow</button>
       </div>
     </div>
   </dialog>;

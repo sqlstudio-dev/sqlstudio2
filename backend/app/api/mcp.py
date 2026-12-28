@@ -22,6 +22,7 @@
 
 """Desktop-only external tools and the window's consent long poll."""
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -32,10 +33,10 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
 
 from app.database.connection_store import ConnectionStore
 from app.mcp_db.access import find_live_shared_profile, shared_connections, sharing_problem
-from app.mcp_db.cancel import CancelToken, run_cancellable
+from app.mcp_db.cancel import CancelToken
 from app.mcp_db.consent import Consent
 from app.mcp_db.errors import McpToolError
-from app.mcp_db.limits import MAX_SQL_CHARS
+from app.mcp_db.limits import MAX_EXTERNAL_CALLS, MAX_SQL_CHARS
 from app.mcp_db.service import McpDatabaseService
 
 Watched = Callable[[Request, Callable[[], Awaitable[Response]]], Awaitable[Response]]
@@ -78,6 +79,33 @@ def create_mcp_router(database: McpDatabaseService, store: ConnectionStore, watc
     router = APIRouter(prefix="/api/mcp")
     agent = APIRouter(prefix="/agent", dependencies=[Depends(require_agent)])
     consent = Consent()
+    workers: set[asyncio.Future[Any]] = set()
+
+    def finished(worker: asyncio.Future[Any]) -> None:
+        workers.discard(worker)
+        if not worker.cancelled():
+            worker.exception()  # A disconnected caller may no longer be awaiting this result.
+
+    async def external_work[T](work: Callable[[], T], token: CancelToken | None = None) -> T:
+        # All admission runs on the desktop event loop. Shield the executor future so even
+        # after a disconnect it counts until the worker has actually finished.
+        if len(workers) >= MAX_EXTERNAL_CALLS:
+            raise McpToolError("Too many database calls are running at once. Please try again.")
+        worker = asyncio.get_running_loop().run_in_executor(None, work)
+        workers.add(worker)
+        try:
+            return await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            if token is not None:
+                with anyio.CancelScope(shield=True):
+                    await anyio.to_thread.run_sync(token.request, "client")
+            raise
+        finally:
+            # Either the query or the driver's cancellation can be the last to finish.
+            if worker.done():
+                finished(worker)
+            else:
+                worker.add_done_callback(finished)
 
     @router.get("/consent", dependencies=[Depends(require_page)])
     async def poll(request: Request, current: str = "") -> Response:
@@ -91,13 +119,22 @@ def create_mcp_router(database: McpDatabaseService, store: ConnectionStore, watc
         return Response(status_code=204 if consent.decide(body.id, body.allow) else 409)
 
     @agent.post("/list_connections")
-    def list_connections() -> dict[str, list[dict[str, str]]]:
-        return shared_connections(store)
+    async def list_connections() -> JSONResponse:
+        try:
+            return await external_work(lambda: JSONResponse(shared_connections(store)))
+        except McpToolError as error:
+            return JSONResponse({"detail": str(error)}, status_code=403)
 
     async def run(body: Inspect | Query) -> Response:
         grant = body.connection_id
+
+        def call(token: CancelToken) -> dict[str, Any]:
+            if isinstance(body, Query):
+                return database.run_query(grant, body.sql, body.max_rows, token, external=True)
+            return database.inspect_schema(grant, body.schema_name, body.table, token, external=True)
+
         try:
-            profile = await anyio.to_thread.run_sync(lambda: find_live_shared_profile(store, grant, external=True))
+            profile = await external_work(lambda: find_live_shared_profile(store, grant, external=True))
             if problem := sharing_problem(profile):
                 raise McpToolError(problem)
             await consent.request(body.session, grant, {
@@ -106,15 +143,10 @@ def create_mcp_router(database: McpDatabaseService, store: ConnectionStore, watc
                 "tool": "run_query" if isinstance(body, Query) else "inspect_schema",
                 "input": body.model_dump(by_alias=True, exclude={"session", "client", "connection_id"}),
             })
+            token = CancelToken()
+            return await external_work(lambda: execute(call, token), token)
         except McpToolError as error:
             return JSONResponse({"detail": str(error)}, status_code=403)
-
-        def call(token: CancelToken) -> dict[str, Any]:
-            if isinstance(body, Query):
-                return database.run_query(grant, body.sql, body.max_rows, token, external=True)
-            return database.inspect_schema(grant, body.schema_name, body.table, token, external=True)
-
-        return await run_cancellable(lambda token: execute(call, token))
 
     @agent.post("/inspect_schema")
     async def inspect_schema(body: Inspect, request: Request) -> Response:

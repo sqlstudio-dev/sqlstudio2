@@ -31,7 +31,7 @@ import time
 from dataclasses import asdict, dataclass, field, replace
 from itertools import count
 from pathlib import Path
-from threading import RLock
+from threading import Condition, RLock
 from typing import Any
 from uuid import uuid4
 
@@ -69,6 +69,10 @@ class ConnectionProfile:
     mcpId: str = ""
     assistantAccess: str = "none"
     assistantId: str = ""
+
+    def same_endpoint(self, other: ConnectionProfile) -> bool:
+        return (self.type, self.host, self.port, self.username, self.database, self.tls, self.parameters) == (
+            other.type, other.host, other.port, other.username, other.database, other.tls, other.parameters)
 
     def transport_kwargs(self, plugin: ConnectorPlugin) -> dict[str, Any]:
         kwargs: dict[str, Any] = plugin.driver_options(self.parameters) if self.parameters else {}
@@ -133,6 +137,7 @@ class ConnectionStore:
         #: Serializes every operation that changes an assistant grant together with its keychain entry (grant, revoke,
         #: endpoint edit, delete). Held across keychain calls, so it is separate from the short-lived ``_lock``.
         self.mcp_lock = RLock()
+        self.grants_changed = Condition(self._lock)
         self._connections: list[ConnectionProfile] = []
         self._loaded = False
 
@@ -202,8 +207,7 @@ class ConnectionStore:
                                       parameters=profile.parameters if update_parameters else current.parameters)
                     # mcpAccess is deliberately not editable here: sharing is changed by its own explicit action.
                     # A grant never follows a connection to a different endpoint or identity.
-                    if (updated.host, updated.port, updated.username, updated.database, updated.tls, updated.parameters) != \
-                            (current.host, current.port, current.username, current.database, current.tls, current.parameters):
+                    if not updated.same_endpoint(current):
                         updated = replace(updated, mcpAccess="none", mcpLabel="", mcpId="", assistantAccess="none", assistantId="")
                     if current.type != profile.type:
                         raise ValueError("The engine of an existing profile cannot be changed.")
@@ -213,6 +217,7 @@ class ConnectionStore:
                     except OSError:
                         self._connections[index] = current
                         raise
+                    self.grants_changed.notify_all()
                     return updated
             return None
 
@@ -246,6 +251,7 @@ class ConnectionStore:
                 except OSError:
                     self._connections[index] = current
                     raise
+                self.grants_changed.notify_all()
                 return updated
             return None
 
@@ -255,6 +261,7 @@ class ConnectionStore:
             self._connections = [c for c in self._connections if c.id != connection_id]
             if len(self._connections) != before:
                 self.save()
+                self.grants_changed.notify_all()
                 return True
             return False
 

@@ -22,6 +22,7 @@
 
 """Per-launch rendezvous for the desktop backend and the isolated stdio process."""
 
+import hmac
 import json
 import logging
 import os
@@ -32,6 +33,12 @@ from pathlib import Path
 from app.user_data import user_data_dir
 
 logger = logging.getLogger(__name__)
+PROOF_PATH = "/api/mcp/proof"
+
+
+def channel_proof(token: bytes, nonce: bytes) -> bytes:
+    """Bind the desktop's proof to this bridge challenge and protocol."""
+    return hmac.digest(token, b"SQLStudio2 MCP backend v1\0" + nonce, "sha256")
 
 
 def channel_file() -> Path:

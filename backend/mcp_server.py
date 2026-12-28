@@ -23,6 +23,7 @@
 """Isolated stdio MCP bridge to a running desktop app. No database or keychain access."""
 
 import asyncio
+import hmac
 import http.client
 import io
 import json
@@ -37,7 +38,7 @@ from mcp.types import CallToolResult, TextContent
 
 # -I excludes the script directory. These modules depend only on the standard library.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from app.mcp_channel import read_channel
+from app.mcp_channel import PROOF_PATH, channel_proof, read_channel
 from app.mcp_db.limits import DEFAULT_ROWS, MAX_ROWS
 
 REQUEST_TIMEOUT_SECONDS = 200
@@ -48,26 +49,46 @@ def failure(message: str) -> CallToolResult:
     return CallToolResult(is_error=True, content=[TextContent(type="text", text=message)])
 
 
+async def read_response(reader: asyncio.StreamReader, media_type: str, limit: int) -> tuple[bytes, bytes]:
+    """Both replies are fixed-length HTTP/1.1 messages."""
+    status_line, _, raw = (await reader.readuntil(b"\r\n\r\n")).partition(b"\r\n")
+    protocol, status, _ = status_line.split(b" ", 2)
+    if not raw.isascii():
+        raise ValueError("Invalid response headers.")
+    headers = http.client.parse_headers(io.BytesIO(raw))
+    if (protocol != b"HTTP/1.1" or headers.get_content_type() != media_type or "Transfer-Encoding" in headers
+            or len(headers.get_all("Content-Length", [])) != 1):
+        raise ValueError("Invalid response headers.")
+    length = int(headers["Content-Length"])
+    if not 0 <= length <= limit:
+        raise ValueError("Invalid response length.")
+    return status, await reader.readexactly(length)
+
+
 async def request(tool: str, body: dict[str, object]) -> CallToolResult:
-    """One direct loopback connection per call. The API always sends fixed-length JSON."""
+    """Prove the app owns the channel before sending any credentials or arguments on this socket."""
     port, token = await asyncio.to_thread(read_channel)
     host = f"127.0.0.1:{port}"
     payload = json.dumps(body).encode()
     reader, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", port), timeout=3)
     try:
+        async with asyncio.timeout(3):
+            nonce = secrets.token_hex(32).encode("ascii")
+            challenge = f"POST {PROOF_PATH} HTTP/1.1\r\nHost: {host}\r\nContent-Length: {len(nonce)}\r\n\r\n"
+            writer.write(challenge.encode("ascii") + nonce)
+            await writer.drain()
+            status, proof = await read_response(reader, "application/octet-stream", 32)
+            if status != b"200" or not hmac.compare_digest(proof, channel_proof(token.encode("ascii"), nonce)):
+                return failure(NOT_RUNNING)
+
         headers = (f"POST /api/mcp/agent/{tool} HTTP/1.1\r\nHost: {host}\r\nX-Endless-Credential: {token}\r\n"
                    f"Content-Type: application/json\r\nContent-Length: {len(payload)}\r\nConnection: close\r\n\r\n")
         writer.write(headers.encode("ascii") + payload)
         await writer.drain()
-        status_line, _, raw = (await reader.readuntil(b"\r\n\r\n")).partition(b"\r\n")
-        protocol, status, _ = status_line.split(b" ", 2)
-        if protocol != b"HTTP/1.1" or status not in (b"200", b"403", b"422", b"500"):
+        status, content = await read_response(reader, "application/json", 32 * 1024 * 1024)
+        if status not in (b"200", b"403", b"422", b"500"):
             return failure(NOT_RUNNING)
-        response = http.client.parse_headers(io.BytesIO(raw))
-        length = int(response.get("Content-Length", "-1"))
-        if not 0 <= length <= 32 * 1024 * 1024 or response.get_content_type() != "application/json":
-            return failure(NOT_RUNNING)
-        text = (await reader.readexactly(length)).decode("utf-8")
+        text = content.decode("utf-8")
         data = json.loads(text)
         if not isinstance(data, dict):
             return failure(NOT_RUNNING)
