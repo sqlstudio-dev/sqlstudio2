@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { RotateCw } from 'lucide-react';
 import type { AgentStatus } from '../../assistant/agentTabs';
 import { assistantClient, type BoundSession } from '../../assistant/client';
 import { providerLabels, type ModelChoice, type Provider } from '../../assistant/contract';
@@ -181,7 +182,8 @@ export function ChatConversation({ provider, target, first, choice, autoApprove,
   const tooLong = [...text].length > MESSAGE_CHARS;
   const ready = composer.props.ready && !closed;
   const running = phase === 'running' || phase === 'stopping';
-  const canSend = ready && phase === 'idle' && !elsewhere && !!text.trim() && !tooLong;
+  const canStart = ready && phase === 'idle' && !elsewhere;
+  const canSend = canStart && !!text.trim() && !tooLong;
   const submit = () => {
     if (!canSend) return;
     void send(text.trim());
@@ -211,6 +213,9 @@ export function ChatConversation({ provider, target, first, choice, autoApprove,
         {turn.status === 'running' && !turn.answer && !activity && !database && <p className="agent-note" role="status">Thinking…</p>}
         {turn.status === 'cancelled' && <p className="agent-note">Stopped.</p>}
         {turn.status === 'failed' && <p className="agent-error" role="alert">{turn.error ?? 'The answer failed.'}</p>}
+        {turn === last && turn.status !== 'running' && canStart &&
+          <button type="button" className="icon-button" aria-label="Send again" title="Send again"
+            onClick={() => void send(turn.prompt)}><RotateCw size={15} aria-hidden="true" /></button>}
       </div>)}
       {activity && <p role="status" className="agent-activity">… {activity}</p>}
       {database && <section className="agent-proposal" aria-label="Database access">

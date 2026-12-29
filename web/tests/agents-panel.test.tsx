@@ -127,6 +127,7 @@ describe('Agents panel', () => {
       expect(inPanel(/Codex/).getByRole('note').textContent).toMatch(/^This conversation is about “Orders.*”\. Switch back to it, or start a new conversation about “Customers”\.$/);
       fireEvent.change(inPanel(/Codex/).getByLabelText('Message Codex'), { target: { value: 'More' } });
       await waitFor(() => expect(inPanel(/Codex/).getByRole('button', { name: 'Send' })).toHaveProperty('disabled', true));
+      expect(inPanel(/Codex/).queryByRole('button', { name: 'Send again' })).toBeNull();
       fireEvent.click(await waitFor(() => { const button = inPanel(/Codex/).getByRole('button', { name: 'New conversation' }); expect(button).toHaveProperty('disabled', false); return button; }));
       await waitFor(() => expect(host.calls('close', 'codex')).toHaveLength(1));
       expect(inPanel(/Codex/).getByLabelText('Message Codex')).toHaveProperty('value', 'More');
@@ -285,6 +286,32 @@ describe('Agents panel', () => {
     } finally { view.unmount(); }
   });
 
+  it('repeats only the latest finished prompt once with the current model and keeps the draft', async () => {
+    const { current } = workspace();
+    const done = { type: 'turn.completed', turn: 't', status: 'completed' };
+    const host = new FakeAgentHost().install().script('codex', [[done], [done]]);
+    const view = panel(current);
+    try {
+      await ask('First');
+      await screen.findByRole('button', { name: 'Send again' });
+      await ask('Latest');
+      const repeat = await screen.findByRole('button', { name: 'Send again' });
+      expect(repeat.title).toBe('Send again');
+      expect(repeat.closest('.agent-turn')?.textContent).toContain('Latest');
+      fireEvent.change(screen.getByLabelText('Message Codex'), { target: { value: 'Unfinished draft' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Model and reasoning effort' }));
+      fireEvent.click(screen.getByRole('menuitemradio', { name: 'GPT B' }));
+      fireEvent.click(repeat);
+      fireEvent.click(repeat);
+      await waitFor(() => expect(host.calls('start')).toHaveLength(3));
+      expect(host.calls('start')[2].args).toMatchObject({ prompt: 'Latest', model: 'gpt-b' });
+      expect(host.calls('open')).toHaveLength(1);
+      expect(screen.queryByRole('button', { name: 'Send again' })).toBeNull();
+      expect(screen.getByLabelText('Message Codex')).toHaveProperty('value', 'Unfinished draft');
+      expect(screen.getAllByText('Latest')).toHaveLength(2);
+    } finally { view.unmount(); }
+  });
+
   it('lists each provider’s models, sends the chosen model and effort, and remembers them', async () => {
     const { current } = workspace();
     const host = new FakeAgentHost().install().script('codex', []).script('claude', []);
@@ -356,10 +383,16 @@ describe('Agents panel', () => {
       await waitFor(() => expect(inPanel(/Claude Code/).getByRole('button', { name: 'Stop' })).toBeTruthy());
       fireEvent.keyDown(inPanel(/Claude Code/).getByLabelText('Message Claude Code'), { key: 'Escape' });
       expect(await inPanel(/Claude Code/).findByText('Stopped.')).toBeTruthy();
+      expect(inPanel(/Claude Code/).getByRole('button', { name: 'Send again' })).toBeTruthy();
       expect(host.calls('cancel').map(call => call.provider)).toEqual(['claude']);
       await ask('Again', 'Claude Code');
       expect(await inPanel(/Claude Code/).findByText('Claude Code is not signed in. Sign in with your Claude account and send again.')).toBeTruthy();
       expect(host.calls('open', 'claude')).toHaveLength(1);
+      fireEvent.click(inPanel(/Claude Code/).getByRole('button', { name: 'Send again' }));
+      await waitFor(() => expect(host.calls('start', 'claude')).toHaveLength(4));
+      expect(host.calls('open', 'claude')).toHaveLength(1);
+      expect(inPanel(/Claude Code/).getByText('Hello from Claude')).toBeTruthy();
+      expect(host.calls('start', 'claude')[3].args.prompt).toBe('Again');
     } finally { view.unmount(); }
   });
 
@@ -696,8 +729,28 @@ describe('database tools in a conversation', () => {
     } finally { view.unmount(); session.dispose(); }
   });
 
-  it('ends a twice-rejected tool result without retrying again', async () => {
+  it('keeps the session and database consent when repeating a provider-reported failure', async () => {
     const host = new FakeAgentHost().install().script('codex', [[query('one')]]);
+    vi.stubGlobal('fetch', vi.fn().mockImplementation(() => Promise.resolve(Response.json(rows))));
+    const { session, view } = setup();
+    try {
+      await ask('Read');
+      fireEvent.click(await allow());
+      await waitFor(() => expect(host.calls('toolResult')).toHaveLength(1));
+      turn(host, { ...done, status: 'failed', reason: 'provider_failed' });
+      const repeat = await screen.findByRole('button', { name: 'Send again' });
+      turn(host, query('two'));
+      fireEvent.click(repeat);
+      await waitFor(() => expect(host.calls('toolResult')).toHaveLength(2));
+      expect(host.calls('open')).toHaveLength(1);
+      expect(host.calls('close')).toHaveLength(0);
+      expect(host.calls('start').map(call => call.args.prompt)).toEqual(['Read', 'Read']);
+      expect(fetch).toHaveBeenCalledTimes(2);
+    } finally { view.unmount(); session.dispose(); }
+  });
+
+  it('ends a twice-rejected tool result and asks for consent again on explicit repeat', async () => {
+    const host = new FakeAgentHost().install().script('codex', [[query('one')]]).script('codex', [[query('two')]]);
     host.refusedResults.push('bad_result', 'bad_result');
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json(rows)));
     const { session, view } = setup();
@@ -707,6 +760,12 @@ describe('database tools in a conversation', () => {
       await waitFor(() => expect(host.calls('close')).toHaveLength(1));
       expect(host.calls('toolResult')).toHaveLength(2);
       expect(host.calls('toolResult')[1].args.result).toMatchObject({ error: 'too_large' });
+      fireEvent.click(await screen.findByRole('button', { name: 'Send again' }));
+      await allow();
+      expect(host.calls('open')).toHaveLength(2);
+      expect(host.calls('start')[1].session).not.toBe(host.calls('start')[0].session);
+      expect(host.calls('start').map(call => call.args.prompt)).toEqual(['Read', 'Read']);
+      expect(fetch).toHaveBeenCalledTimes(1);
     } finally { view.unmount(); session.dispose(); }
   });
 
