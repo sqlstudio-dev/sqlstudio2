@@ -19,24 +19,24 @@ const sqlLanguages = new Set([
 ]);
 export const isSqlFence = (info: string) => sqlLanguages.has(info.split(/[ \t]/, 1)[0].toLowerCase());
 
-const common = 'select|insert|update|delete|with|create|alter|drop|truncate|grant|revoke|explain|merge|commit|rollback';
-const openingWords: Record<SqlDialect['id'], string> = {
-  // Also the fallback for engines without a dialect of their own, such as PostgreSQL and SQLite.
-  mysql: `${common}|show|describe|desc|use|set|call|replace|rename|analyze|optimize|start\\s+transaction|begin|values|pragma|vacuum|reindex|refresh|comment\\s+on`,
-  tsql: `${common}|exec|execute|use|set|declare|begin\\s+tran(?:saction)?`,
-  oracle: `${common}|call|rename|analyze|comment\\s+on`,
-  influxsql: 'select|show|create|alter|drop|delete|grant|revoke|explain|kill',
-};
 const leadingComments = /^(?:\s|--[^\n]*|#[^\n]*|\/\*[\s\S]*?\*\/)*/;
+const planLine = /\((?:cost|actual time)=|^[ \t]*->/im;
+// Only unmistakable starts, because an English sentence often opens with the same word.
+const sqlStart = new RegExp('^(?:' + [
+  "SELECT(?:\\s*[\\d*'@(]|\\s+\\w+\\(|\\b[\\s\\S]*?\\bFROM\\b)", // a value, a call or FROM, not "Select a row"
+  'WITH\\s+\\w+\\s+AS\\s*\\(', 'INSERT\\s+INTO\\b', 'UPDATE\\s+\\S+\\s+SET\\b',
+  'DELETE\\s+FROM\\s+\\S+\\s*(?:WHERE\\b|;|$)', // not "Delete from the table"
+  '(?:CREATE|ALTER|DROP)\\s+(?:TABLE|VIEW|INDEX|DATABASE|SCHEMA|USER)\\b',
+  'SHOW\\s+(?:TABLES|DATABASES|COLUMNS|CREATE|INDEX)\\b', 'DESC(?:RIBE)?\\s+\\S+$', 'EXPLAIN\\s+SELECT\\b',
+].join('|') + ')', 'i');
 
-/** Whether an unlabelled block is clearly SQL: it splits without problems and every statement starts with a keyword. */
+/** Whether an unlabelled block is clearly SQL: it splits without problems and every statement starts like one. When unsure, it is not. */
 export function looksLikeSql(text: string, dialect: SqlDialect['id']): boolean {
+  if (planLine.test(text)) return false;
   const { problems, ...script } = dialect === 'tsql' ? splitBatches(text) : parseScript(text);
   const statements = 'batches' in script ? script.batches : script.statements;
-  // Query plans print lines such as "Update on orders", and shell scripts "set -e".
-  const opening = new RegExp(`^\\(*(?:${openingWords[dialect]})(?=$|[\\s(*;"'\`\\[])(?!\\s+(?:on\\b|-[a-z]))`, 'i');
   return !problems.length && statements.length > 0 &&
-    statements.every(statement => opening.test(statement.text.replace(leadingComments, '')));
+    statements.every(statement => sqlStart.test(statement.text.replace(leadingComments, '')));
 }
 
 // String.trim would also remove invisible characters that must be shown for review.

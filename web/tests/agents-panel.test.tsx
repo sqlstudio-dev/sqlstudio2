@@ -842,6 +842,14 @@ describe('actions on completed replies', () => {
       const again = await screen.findByRole('button', { name: 'Send outcome again' });
       expect(screen.getByRole('alert').textContent).toContain('Could not tell the agent the outcome.');
       expect(screen.queryByRole('button', { name: 'Reject' })).toBeNull();
+      // SQL that was not applied can be inserted before the agent heard the outcome.
+      const insert = within(screen.getByRole('region', { name: 'Agent proposal' })).queryByRole('button', { name: /^Put in console input/ });
+      if (decision === 'accept') expect(insert).toBeNull();
+      else {
+        fireEvent.click(insert!);
+        expect(input()).toBe('SELECT 1');
+        expect(host.calls('resolve')).toHaveLength(0);
+      }
       // An edit made in the meantime shows whether anything is applied a second time.
       fireEvent.change(screen.getByLabelText('SQL command'), { target: { value: 'my own edit' } });
       fireEvent.click(again);
@@ -924,7 +932,9 @@ describe('actions on completed replies', () => {
         return;
       }
       const before = sql(orders);
-      fireEvent.click(within(card()).getByRole('button', { name: 'Add to Orders — SELECT 9' }));
+      const add = within(card()).getByRole('button', { name: 'Add the proposed SQL to Orders — SELECT 9' });
+      expect(add.title).toBe('Add the proposed SQL to Orders');
+      fireEvent.click(add);
       expect(sql(orders)).toBe(`${before}\n\nSELECT 9`);
       expect(host.calls('resolve')).toHaveLength(1);
       expect(sqlApi.execute).not.toHaveBeenCalled();
@@ -1400,6 +1410,24 @@ describe('database tools in a conversation', () => {
     } finally { view.unmount(); session.dispose(); }
   });
 
+  it('does not carry an insert check mark over to the next permission prompt', async () => {
+    const host = new FakeAgentHost().install().script('codex', [[query('one')]]);
+    const { session, view } = setup();
+    const prompt = () => within(screen.getByRole('region', { name: 'Database access' }));
+    try {
+      await ask('Read');
+      await allow();
+      fireEvent.click(prompt().getByRole('button', { name: /^Put in console input/ }));
+      expect(prompt().getByText('Added to console.')).toBeTruthy();
+      // Both arrive in one poll, so the next prompt replaces this one directly.
+      host.push(host.sessionIds('codex')[0], [{ type: 'tool.expired', turn: 't', call: 'one' },
+        { ...query('two'), input: { sql: 'SELECT 2' } }]);
+      await screen.findByRole('button', { name: 'Put in console input — SELECT 2' });
+      expect(prompt().queryByText('Added to console.')).toBeNull();
+      expect(prompt().getByRole('button', { name: /^Put in console input/ }).querySelector('.lucide-check')).toBeNull();
+    } finally { view.unmount(); session.dispose(); }
+  });
+
   it.each(['scrollHeight', 'scrollWidth'])('shows escapes and clipping for %s and sends unchanged SQL', async dimension => {
     const hidden = "SELECT '\u202Eb' AS a\u200B\n-- end";
     const host = new FakeAgentHost().install().script('codex', [[{ ...query('one'), input: { sql: hidden } }]]);
@@ -1413,11 +1441,13 @@ describe('database tools in a conversation', () => {
       const prompt = screen.getByRole('region', { name: 'Database access' });
       expect(prompt.querySelector('pre')?.textContent).toBe("SELECT '⟦U+202E⟧b' AS a⟦U+200B⟧\n-- end");
       expect(prompt.textContent).toContain(`2 lines, ${hidden.length} characters`);
+      expect(within(prompt).getByText(/Hidden characters are shown as escapes/)).toBeTruthy();
       fireEvent.click(button);
       await waitFor(() => expect(host.calls('toolResult')).toHaveLength(1));
       expect(JSON.parse(fetch.mock.calls[0][1].body).sql).toBe(hidden);
       expect(view.container.querySelector('.agent-database pre')?.textContent).toContain('⟦U+202E⟧');
       expect(view.container.querySelector('.agent-database')?.textContent).toContain('2 lines');
+      expect(view.container.querySelector('.agent-database')?.textContent).toContain('Hidden characters are shown as escapes');
     } finally {
       Reflect.deleteProperty(HTMLPreElement.prototype, dimension);
       view.unmount(); session.dispose();

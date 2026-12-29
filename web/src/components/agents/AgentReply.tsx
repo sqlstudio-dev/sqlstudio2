@@ -29,8 +29,11 @@ export interface InsertProps {
   disabled: boolean;
 }
 
-/** SQL with its insert control. `children` replaces the plain rendering of the SQL (a diff). */
-export function Statement({ sql, action, destination, disabled, children }: InsertProps & { sql: string; children?: ReactNode }) {
+/** SQL with its insert control. `children` replaces the plain rendering of the SQL (a diff). `proposedEdit` marks SQL that
+ *  was meant to replace a part of the query: the label says that it is added instead. */
+export function Statement({ sql, action, destination, disabled, proposedEdit = false, children }: InsertProps & {
+  sql: string; proposedEdit?: boolean; children?: ReactNode;
+}) {
   const [outcome, setOutcome] = useState<{ ok: boolean; text: string } | null>(null);
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
   const more = useRef<HTMLButtonElement>(null);
@@ -42,7 +45,7 @@ export function Statement({ sql, action, destination, disabled, children }: Inse
   if (menu && disabled) setMenu(null);
 
   const title = visibleText(destination ?? 'query');
-  const label = action.kind === 'console-input' ? 'Put in console input' : `Add to ${title}`;
+  const label = action.kind === 'console-input' ? 'Put in console input' : proposedEdit ? `Add the proposed SQL to ${title}` : `Add to ${title}`;
   const run = (insert: (sql: string) => boolean | 'unfinished', success: string) => {
     let applied: boolean | 'unfinished' = false;
     try { applied = insert(sql); } catch { /* reported below */ }

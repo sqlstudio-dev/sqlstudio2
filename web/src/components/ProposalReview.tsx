@@ -49,7 +49,8 @@ export function ProposalReview({ view, insert, onDecide, onResend, onDismiss }: 
   view: ProposalView; insert?: InsertProps; onDecide: (decision: 'accept' | 'reject') => void; onResend?: () => void; onDismiss: () => void;
 }) {
   const unused = (view.state === 'settled' || view.state === 'unsent') && view.outcome !== 'accept' && view.sql?.trim() ? view.sql : null;
-  const statement = (box?: ReactNode) => unused && insert ? <Statement sql={unused} {...insert}>{box}</Statement> : box;
+  const proposedEdit = view.state !== 'ready' && view.tool === 'propose_sql_edit';
+  const statement = (box?: ReactNode) => unused && insert ? <Statement sql={unused} proposedEdit={proposedEdit} {...insert}>{box}</Statement> : box;
   return <section className="agent-proposal" aria-label="Agent proposal">
     <h3>{headings[view.state === 'ready' ? view.review.kind : kinds[view.tool]]}</h3>
     <p>{visibleText(view.summary)}</p>

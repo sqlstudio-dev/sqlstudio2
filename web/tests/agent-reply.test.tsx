@@ -213,13 +213,22 @@ describe('SQL in replies', () => {
     }
   });
 
-  it('recognizes unlabelled SQL by the dialect\'s keywords and by clean statement boundaries', () => {
-    for (const text of ['SELECT 1;', '-- note\n/* x */ with a as (select 1) select * from a', '(SELECT 1) UNION (SELECT 2)', 'SHOW TABLES;\nSELECT 2;',
-      'DELIMITER $$\nCREATE PROCEDURE p() BEGIN SELECT 1; END$$\nDELIMITER ;']) expect(looksLikeSql(text, 'mysql'), text).toBe(true);
+  it('recognizes unlabelled SQL by unmistakable statement starts and clean boundaries', () => {
+    for (const text of ['SELECT 1;', '-- note\n/* x */ with a as (select 1) select * from a', 'SHOW TABLES;\nSELECT 2;',
+      'SELECT count(*)\nFROM t', 'SELECT name FROM users', 'SELECT 1 -- the first', "SELECT 'it\\'s the end'", 'INSERT INTO t (a) VALUES (1)',
+      "UPDATE t SET a = 'the end' WHERE id = ?", 'DELETE FROM `orders`;', 'DELETE FROM t WHERE id = 1', 'CREATE TABLE t (a int)', 'ALTER VIEW v AS SELECT 1',
+      'DROP INDEX i ON t', 'SHOW CREATE TABLE t', 'DESCRIBE orders', 'desc shop.orders;', 'EXPLAIN SELECT 1'])
+      expect(looksLikeSql(text, 'mysql'), text).toBe(true);
     for (const text of ['', '-- only a comment', 'id | name', 'npm install', 'SELECT 1;\nnpm install;', "SELECT 'open", 'SELECT (1',
       'Update on orders  (cost=0.00..1.00)', 'set -e', 'select: 1', 'EXEC sp_who;']) expect(looksLikeSql(text, 'mysql'), text).toBe(false);
-    expect(looksLikeSql('EXEC sp_who;\nGO\nSELECT [a] FROM t', 'tsql')).toBe(true);
-    expect(looksLikeSql('SHOW TABLES', 'tsql')).toBe(false);
+    // Query plans, code and plain sentences that start with a SQL keyword.
+    for (const text of ['Merge Join  (cost=0.56..1.23 rows=1 width=4)\n  ->  Index Scan using a on b', 'Merge Append  (cost=0.1..2 rows=1 width=4)',
+      'Merge Join\n  Merge Cond: (a.id = b.id)', 'Values Scan on "*VALUES*"  (cost=0.00..0.03 rows=2 width=4)', 'Delete on orders', 'Insert on orders',
+      "with open('x') as f:\n    print(f.read())", 'use std::io;', 'set FOO=bar', 'set NODE_ENV=production', 'call build.bat',
+      'Update the config file and restart', 'Show me the orders', 'Show orders', 'Select a row and press Enter', 'Select File then Open',
+      'Delete from the table', 'Create a new table', 'Merge branches using git', 'Explain why', 'commit changes'])
+      for (const dialect of ['mysql', 'tsql', 'oracle', 'influxsql'] as const) expect(looksLikeSql(text, dialect), `${dialect}: ${text}`).toBe(false);
+    expect(looksLikeSql('SELECT [the order] FROM t\nGO\nSELECT 2', 'tsql')).toBe(true);
   });
 
   it('offers unlabelled SQL per statement, but not a block whose opening was cut off', () => {

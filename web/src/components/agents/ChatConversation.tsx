@@ -235,7 +235,7 @@ export function ChatConversation({ provider, target, first, choice, autoApprove,
             <h3>Expired proposal</h3>
             <p>{visibleText(change.summary)}</p>
             <p>The assistant stopped waiting for your answer.{usable && insert && ' You can still use the SQL below.'}</p>
-            {usable && insert && <Statement sql={usable} {...insert} />}
+            {usable && insert && <Statement sql={usable} proposedEdit={change.tool === 'propose_sql_edit'} {...insert} />}
           </section>;
         })}
         {turn.status === 'running' && !turn.answer.text && !activity && !database && <p className="agent-note" role="status">Thinking…</p>}
