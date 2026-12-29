@@ -41,6 +41,9 @@ interface RowSplitterProps {
   onReset: () => void;
 }
 
+/** Movement, in pixels, below which a press is still a click. */
+const DRAG_THRESHOLD = 3;
+
 const clamp = (value: number, { min, max }: SplitBounds) => Math.max(min, Math.min(max, Math.round(value)));
 
 /**
@@ -48,7 +51,7 @@ const clamp = (value: number, { min, max }: SplitBounds) => Math.max(min, Math.m
  * double-click it for the default. It takes its own strip of the layout, so its hit area never covers either part.
  */
 export function RowSplitter({ label, bounds, measure, onDrag, onCommit, onReset }: RowSplitterProps) {
-  const drag = useRef<{ pointerId: number; y: number; from: SplitBounds; height: number } | null>(null);
+  const drag = useRef<{ pointerId: number; y: number; from: SplitBounds; height: number; moved: boolean } | null>(null);
   const element = useRef<HTMLDivElement>(null);
   const [dragging, setDragging] = useState(false);
 
@@ -58,7 +61,7 @@ export function RowSplitter({ label, bounds, measure, onDrag, onCommit, onReset 
     drag.current = null;
     setDragging(false);
     if (element.current?.hasPointerCapture?.(current.pointerId)) element.current.releasePointerCapture(current.pointerId);
-    // A click without movement keeps the stored size, which may be larger than a small window can show.
+    // A click keeps the stored size, which may be larger than a small window can show.
     if (commit && current.height !== current.from.value) onCommit(current.height);
     onDrag(null);
   };
@@ -86,15 +89,20 @@ export function RowSplitter({ label, bounds, measure, onDrag, onCommit, onReset 
     aria-label={label} aria-valuemin={bounds.min} aria-valuemax={bounds.max} aria-valuenow={bounds.value} tabIndex={0}
     onMouseDown={(event) => event.preventDefault()}
     onPointerDown={(event) => {
-      if (event.button !== 0 || drag.current) return;
+      // Ctrl+click opens the context menu on macOS, which may swallow the release.
+      if (event.button !== 0 || event.ctrlKey || drag.current) return;
       const from = measure();
-      drag.current = { pointerId: event.pointerId, y: event.clientY, from, height: from.value };
+      drag.current = { pointerId: event.pointerId, y: event.clientY, from, height: from.value, moved: false };
       event.currentTarget.setPointerCapture?.(event.pointerId);
       setDragging(true);
     }}
     onPointerMove={(event) => {
       const current = drag.current;
       if (current?.pointerId !== event.pointerId) return;
+      // The release was lost: do not follow a pointer with no button held.
+      if (!(event.buttons & 1)) { finish(false); return; }
+      if (!current.moved && Math.abs(event.clientY - current.y) < DRAG_THRESHOLD) return;
+      current.moved = true;
       const height = clamp(current.from.value + event.clientY - current.y, current.from);
       if (height === current.height) return;
       current.height = height;

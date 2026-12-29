@@ -40,9 +40,10 @@ const paneHeight = () => {
 const splitter = () => screen.getByRole('separator', { name: 'Query and results height' });
 const now = () => Number(splitter().getAttribute('aria-valuenow'));
 // jsdom has no PointerEvent, so the fields the splitter reads are set on the plain event.
-const pointer = (type: 'pointerDown' | 'pointerMove' | 'pointerUp' | 'pointerCancel', clientY: number, button = 0) => {
+const pointer = (type: 'pointerDown' | 'pointerMove' | 'pointerUp' | 'pointerCancel' | 'lostPointerCapture', clientY: number,
+  { button = 0, buttons = type === 'pointerDown' || type === 'pointerMove' ? 1 : 0, ctrlKey = false } = {}) => {
   const event = createEvent[type](splitter());
-  Object.defineProperties(event, { clientY: { value: clientY }, pointerId: { value: 1 }, button: { value: button } });
+  Object.defineProperties(event, { clientY: { value: clientY }, pointerId: { value: 1 }, button: { value: button }, buttons: { value: buttons }, ctrlKey: { value: ctrlKey } });
   fireEvent(splitter(), event);
 };
 const drag = (from: number, to: number) => { pointer('pointerDown', from); pointer('pointerMove', to); pointer('pointerUp', to); };
@@ -87,7 +88,7 @@ describe('Border between the query and its results', () => {
 
   it('ignores other mouse buttons, and a click without movement stores nothing', () => {
     mount();
-    pointer('pointerDown', 300, 2);
+    pointer('pointerDown', 300, { button: 2, buttons: 2 });
     pointer('pointerMove', 400);
     expect(now()).toBe(DEFAULT);
     drag(300, 300);
@@ -127,6 +128,49 @@ describe('Border between the query and its results', () => {
     expect(localStorage.getItem(KEY)).toBeNull();
   });
 
+  it('returns to the earlier size when the capture or the release is lost', () => {
+    mount();
+    pointer('pointerDown', 300);
+    pointer('pointerMove', 400);
+    pointer('lostPointerCapture', 400);
+    expect(now()).toBe(DEFAULT);
+    pointer('pointerDown', 300);
+    pointer('pointerMove', 400);
+    pointer('pointerMove', 420, { buttons: 0 });
+    expect(now()).toBe(DEFAULT);
+    pointer('pointerMove', 440);
+    expect(now()).toBe(DEFAULT);
+    expect(localStorage.getItem(KEY)).toBeNull();
+  });
+
+  it('does not start a drag on Ctrl+click, the context menu gesture of macOS', () => {
+    mount();
+    pointer('pointerDown', 300, { ctrlKey: true });
+    pointer('pointerMove', 400);
+    expect(now()).toBe(DEFAULT);
+    expect(document.documentElement.classList.contains('resizing-rows')).toBe(false);
+  });
+
+  it('captures the pointer, so the drag continues over the other parts', () => {
+    mount();
+    const capture = vi.fn();
+    splitter().setPointerCapture = capture;
+    pointer('pointerDown', 300);
+    expect(capture).toHaveBeenCalledWith(1);
+  });
+
+  it('cleans up when it is removed during a drag', () => {
+    const { unmount } = mount();
+    pointer('pointerDown', 300);
+    pointer('pointerMove', 400);
+    unmount();
+    expect(document.documentElement.classList.contains('resizing-rows')).toBe(false);
+    const seen = vi.fn();
+    document.body.addEventListener('keydown', seen, { once: true });
+    fireEvent.keyDown(document.body, { key: 'Escape' });
+    expect(seen).toHaveBeenCalledTimes(1);
+  });
+
   it('moves with the arrow keys, in larger steps with Shift, and to its ends', () => {
     mount();
     const press = (key: string, shiftKey = false) => { fireEvent.keyDown(splitter(), { key, shiftKey }); return now(); };
@@ -158,6 +202,7 @@ describe('Border between the query and its results', () => {
     expect([now(), splitter().getAttribute('aria-valuemax')]).toEqual([280, '280']);
     fireEvent.keyDown(splitter(), { key: 'ArrowDown' });
     drag(300, 300);
+    drag(300, 298);
     expect(localStorage.getItem(KEY)).toBe('400');
     resizeWindow(600);
     expect(now()).toBe(400);
