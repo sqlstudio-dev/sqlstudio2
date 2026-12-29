@@ -73,9 +73,16 @@ export function sqlEditorTarget(session: SqlWorkspaceSession, documentId: string
   };
   // The SQL shared by the last read: proposals replace exactly this range, and only at this revision.
   let shared: { revision: number; from: number; to: number; text: string } | null = null;
+  const openQuery = (sql: string, title?: string) => {
+    if (binding.revision() === null) return false;
+    session.openDocument(sql, title);
+    return true;
+  };
 
   return {
     binding, title: `${document.title} · ${facts.label}`,
+    replySql: { kind: 'new-query', dialect: facts.dialect.id,
+      apply: sql => session.getState().activeDocumentId === documentId && openQuery(sql) },
     connection: () => session.getState().connection,
     defaultSchema: () => session.getState().schemaUnknown ? undefined : session.getState().defaultSchema,
     shares: 'Shares selected or current SQL, dialect, default schema and cached names. Database reads need your permission.',
@@ -99,8 +106,7 @@ export function sqlEditorTarget(session: SqlWorkspaceSession, documentId: string
     async prepare(change, revision) {
       if (change.tool === 'propose_new_query') {
         return { status: 'ready', review: { kind: 'new-query', title: change.title, sql: change.sql }, apply: () => {
-          if (session.disposed) return { ok: false, decision: 'invalid', detail: 'The SQL Editor workspace was closed.' };
-          session.openDocument(change.sql, change.title.trim());
+          if (!openQuery(change.sql, change.title.trim())) return { ok: false, decision: 'invalid', detail: 'The query document was closed.' };
           return { ok: true, message: `Opened ${change.title.trim()}.` };
         } };
       }
@@ -160,8 +166,13 @@ export function consoleTarget(session: SqlWorkspaceSession, facts: WorkspaceFact
     if (found?.kind !== 'query' || session.disposed) throw new ReadError('document_closed', 'The console was closed.');
     return found;
   };
+  const replaceInput = (sql: string) => {
+    const input = activeQueryDocument(session.getState());
+    return input?.id === document.id && session.replaceText(document.id, 0, input.sql.length, sql);
+  };
   return {
     binding, title: facts.label,
+    replySql: { kind: 'console-input', dialect: facts.dialect.id, apply: replaceInput },
     connection: () => session.getState().connection,
     defaultSchema: () => session.getState().schemaUnknown ? undefined : session.getState().defaultSchema,
     shares: 'Shares input, dialect and the last execution summary, with an optional row sample. Database reads need your permission.',
@@ -183,7 +194,7 @@ export function consoleTarget(session: SqlWorkspaceSession, facts: WorkspaceFact
       const before = current().sql;
       return { status: 'ready', review: { kind: 'console-input', before, after: change.sql }, apply: () => {
         if (binding.revision() !== revision) return { ok: false, decision: 'stale', detail: 'The console input changed after it was shared.' };
-        if (!session.replaceText(document.id, 0, before.length, change.sql)) return { ok: false, decision: 'invalid', detail: 'The console was closed.' };
+        if (!replaceInput(change.sql)) return { ok: false, decision: 'invalid', detail: 'The console was closed.' };
         return { ok: true, message: 'Placed in the console input. Run it with the console when ready.' };
       } };
     },

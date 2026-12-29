@@ -10,6 +10,7 @@ import { useDatabaseTools, type DatabaseRecord } from '../../assistant/useDataba
 import { visibleText } from '../../assistant/visibleText';
 import { CodeBlock } from '../CodeBlock';
 import { ProposalReview } from '../ProposalReview';
+import { AgentReply } from './AgentReply';
 import { Composer, type ComposerProps } from './Composer';
 import { MESSAGE_CHARS, type SharedComposer } from './composerShared';
 
@@ -56,6 +57,7 @@ interface Props {
   autoApprove: boolean;
   /** The conversation is about another document than the one shown: sending waits until the user switches back. */
   elsewhere: boolean;
+  replyActive: boolean;
   composer: SharedComposer;
   onStatus: (status: AgentStatus) => void;
 }
@@ -65,7 +67,7 @@ interface Props {
  * (a Codex app-server thread, or one Claude Code process in its stream-json mode) lives as long as the conversation, so
  * later turns keep the provider-side history. Each message is sent with the composer's model and effort.
  */
-export function ChatConversation({ provider, target, first, choice, autoApprove, elsewhere, composer, onStatus }: Props) {
+export function ChatConversation({ provider, target, first, choice, autoApprove, elsewhere, replyActive, composer, onStatus }: Props) {
   const name = names[provider];
   const messages = messagesFor(name);
   const explain = (error: unknown) => messages[error instanceof Error ? error.message : ''] ?? `Could not reach ${name}. Check the desktop runtime and send again.`;
@@ -208,7 +210,8 @@ export function ChatConversation({ provider, target, first, choice, autoApprove,
           <CodeBlock text={read.statement} />
           <p className={read.failed ? 'agent-error' : 'agent-note'}>{read.tool}{scope(read)} · {visibleText(read.outcome)}</p>
         </div>)}
-        {turn.answer && <div className="agent-answer" aria-label={index === turns.length - 1 ? `${name} reply` : undefined}>{turn.answer}
+        {turn.answer && <div className="agent-answer" aria-label={index === turns.length - 1 ? `${name} reply` : undefined}>
+          <AgentReply text={turn.answer} streaming={turn.status === 'running'} action={target.replySql} disabled={closed || !replyActive} />
           {turn.status === 'running' && <span aria-hidden="true" className="agent-caret">▍</span>}</div>}
         {turn.status === 'running' && !turn.answer && !activity && !database && <p className="agent-note" role="status">Thinking…</p>}
         {turn.status === 'cancelled' && <p className="agent-note">Stopped.</p>}

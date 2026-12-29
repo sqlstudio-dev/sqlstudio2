@@ -1,0 +1,98 @@
+import { memo, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { ArrowLeft } from 'lucide-react';
+import { isSqlFence, parseReply, replyStatements } from '../../assistant/reply';
+import type { AgentTarget } from '../../assistant/targets';
+import { visibleText } from '../../assistant/visibleText';
+import { CodeBlock } from '../CodeBlock';
+
+type ReplySql = NonNullable<AgentTarget['replySql']>;
+
+/** Only paired inline delimiters have meaning. All content, including HTML and links, stays in text nodes. */
+function inline(text: string): ReactNode {
+  const safe = visibleText(text);
+  const nodes: ReactNode[] = [];
+  let start = 0;
+  for (const match of safe.matchAll(/`([^`\n]+)`|\*\*([^*\n]+)\*\*/g)) {
+    if (match.index > start) nodes.push(safe.slice(start, match.index));
+    nodes.push(match[1] ? <code key={match.index}>{match[1]}</code> : <strong key={match.index}>{match[2]}</strong>);
+    start = match.index + match[0].length;
+  }
+  if (!start) return safe;
+  if (start < safe.length) nodes.push(safe.slice(start));
+  return nodes;
+}
+
+function Statement({ sql, action, disabled }: { sql: string; action: ReplySql; disabled: boolean }) {
+  const [result, setResult] = useState<'idle' | 'added' | 'failed'>('idle');
+  useEffect(() => {
+    if (result !== 'added') return;
+    const timer = setTimeout(() => setResult('idle'), 1800);
+    return () => clearTimeout(timer);
+  }, [result]);
+  const insert = () => {
+    try {
+      setResult(action.apply(sql) ? 'added' : 'failed');
+    } catch {
+      setResult('failed');
+    }
+  };
+  const consoleInput = action.kind === 'console-input';
+  const label = consoleInput ? 'Put in console input' : 'Open as new query';
+  const success = consoleInput ? 'Added to console' : 'Opened';
+  const shown = visibleText(sql);
+  return <div className="agent-statement">
+    <CodeBlock text={sql}>{shown}</CodeBlock>
+    {shown !== sql && <p className="agent-warning">Hidden characters are shown as escapes. Inserting this SQL keeps the original characters.</p>}
+    <button type="button" className="run-button" disabled={disabled} aria-live="off"
+      aria-label={(result === 'added' ? success : label) + ' — ' + shown}
+      onKeyDown={event => { if (event.key === 'Enter') event.stopPropagation(); }}
+      onClick={insert}>
+      <ArrowLeft size={15} aria-hidden="true" />
+      {result === 'added' ? success : label}
+    </button>
+    <span role="status" className="sr-only">{result === 'added' ? success + '.' : ''}</span>
+    {result === 'failed' && <p className="agent-error" role="alert">Could not insert SQL. Check the active document.</p>}
+  </div>;
+}
+
+function SqlBlock({ text, action, disabled }: { text: string; action: ReplySql; disabled: boolean }) {
+  const statements = useMemo(() => replyStatements(text, action.dialect), [text, action.dialect]);
+  return <>{statements.map((sql, index) => <Statement key={index} sql={sql} action={action} disabled={disabled} />)}</>;
+}
+
+interface Props {
+  text: string;
+  streaming: boolean;
+  action?: ReplySql;
+  disabled: boolean;
+}
+
+/** The conversation re-renders on every delta. Keep earlier replies and their controls mounted and untouched. */
+export const AgentReply = memo(function AgentReply({ text, streaming, action, disabled }: Props) {
+  const blocks = useMemo(() => parseReply(text), [text]);
+  return <>{blocks.map((block, index) => {
+    switch (block.kind) {
+      case 'paragraph': return <p key={index}>{inline(block.text)}</p>;
+      case 'heading': {
+        const Heading = block.tag;
+        return <Heading key={index} className="agent-reply-heading">{inline(block.text)}</Heading>;
+      }
+      case 'list': {
+        const items = block.items.map((item, i) => <li key={i}>{inline(item)}</li>);
+        return block.start === undefined ? <ul key={index}>{items}</ul> : <ol key={index} start={block.start}>{items}</ol>;
+      }
+      case 'table': return <div className="agent-table" key={index} tabIndex={0} role="region" aria-label="Reply table">
+        <table>
+          <thead><tr>{block.header.map((cell, i) => <th key={i} scope="col">{inline(cell)}</th>)}</tr></thead>
+          <tbody>{block.rows.map((row, i) => <tr key={i}>{row.map((cell, j) => <td key={j}>{inline(cell)}</td>)}</tr>)}</tbody>
+        </table>
+      </div>;
+      case 'code': return <div className="agent-code" key={index}>
+        {block.info && <div className="agent-note">{visibleText(block.info)}</div>}
+        {!streaming && action && isSqlFence(block.info) && block.text.trim()
+          ? <SqlBlock text={block.text} action={action} disabled={disabled} />
+          : <CodeBlock text={block.text} />}
+      </div>;
+    }
+  })}</>;
+});

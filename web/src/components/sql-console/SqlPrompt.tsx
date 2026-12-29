@@ -26,7 +26,7 @@ import { useEffect, useImperativeHandle, useRef, type Ref } from 'react';
 import { useSqlHistory } from '../../hooks/useSqlHistory';
 import { SqlSyntax } from './SqlSyntax';
 
-export interface SqlPromptHandle { focus: () => void }
+export interface SqlPromptHandle { focus: () => void; replace: (from: number, to: number, text: string) => void }
 interface SqlPromptProps { ref?: Ref<SqlPromptHandle>; value: string; history: string[]; disabled: boolean; onChange: (value: string) => void }
 
 export function SqlPrompt({ value, history, disabled, onChange, ref }: SqlPromptProps) {
@@ -39,7 +39,23 @@ export function SqlPrompt({ value, history, disabled, onChange, ref }: SqlPrompt
       highlightRef.current.scrollLeft = textareaRef.current.scrollLeft;
     }
   };
-  useImperativeHandle(ref, () => ({ focus: () => textareaRef.current?.focus() }), []);
+  // Assigning a controlled textarea's value bypasses native undo. Record external replacements only,
+  // leaving ordinary typing to the browser until its undo returns to a replacement boundary.
+  const replacements = useRef<{ before: string; after: string }[]>([]);
+  const cursor = useRef(0);
+  useEffect(() => { replacements.current = []; cursor.current = 0; }, [history.length]);
+  useImperativeHandle(ref, () => ({
+    focus: () => textareaRef.current?.focus(),
+    replace(from, to, text) {
+      const after = value.slice(0, from) + text + value.slice(to);
+      if (after === value) return;
+      const past = replacements.current.slice(0, cursor.current);
+      if (past.at(-1)?.after !== value) past.length = 0;
+      replacements.current = [...past, { before: value, after }].slice(-50);
+      cursor.current = replacements.current.length;
+      edit(after);
+    },
+  }), [edit, value]);
   useEffect(() => {
     const textarea = textareaRef.current;
     if (textarea) { textarea.style.height = 'auto'; textarea.style.height = `${Math.max(42, Math.min(textarea.scrollHeight, 220))}px`; }
@@ -54,6 +70,17 @@ export function SqlPrompt({ value, history, disabled, onChange, ref }: SqlPrompt
       disabled={disabled} placeholder={disabled ? 'Waiting for query to finish…' : 'Enter a SQL statement'} rows={1}
       spellCheck={false} value={value} onChange={(event) => edit(event.target.value)}
       onKeyDown={(event) => {
+        if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.nativeEvent.isComposing) {
+          const key = event.key.toLowerCase();
+          const redo = key === 'y' || (key === 'z' && event.shiftKey);
+          const change = replacements.current[cursor.current - (redo ? 0 : 1)];
+          if ((key === 'z' || redo) && change && value === (redo ? change.before : change.after)) {
+            event.preventDefault();
+            cursor.current += redo ? 1 : -1;
+            edit(redo ? change.after : change.before);
+            return;
+          }
+        }
         navigate(event);
         if (event.key === 'Tab') {
           event.preventDefault(); const target = event.currentTarget; const start = target.selectionStart;

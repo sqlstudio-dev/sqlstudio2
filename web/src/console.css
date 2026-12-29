@@ -367,7 +367,30 @@ button.editor-tab { padding-right:14px; }
 .agent-database pre { margin:0 0 4px; max-height:6rem; font-size:12px; }
 .agent-user { align-self:flex-end; max-width:85%; margin:0 0 0 24px; padding:6px 10px; border-radius:8px; white-space:pre-wrap; overflow-wrap:anywhere;
   background:color-mix(in srgb, var(--st-accent) 22%, transparent); }
-.agent-answer { margin-right:8px; line-height:1.55; white-space:pre-wrap; overflow-wrap:anywhere; }
+.agent-answer { min-width:0; margin-right:8px; line-height:1.55; overflow-wrap:anywhere; }
+.agent-answer > * + * { margin-top:8px; }
+.agent-reply-heading { margin-bottom:0; color:var(--st-text); font-size:12px; font-weight:600; line-height:1.4; }
+h3.agent-reply-heading { font-size:14px; }
+h4.agent-reply-heading { font-size:13px; }
+h6.agent-reply-heading { color:var(--st-muted); }
+.agent-answer p, .agent-answer pre, .agent-answer ul, .agent-answer ol { margin-bottom:0; white-space:pre-wrap; }
+.agent-answer > :first-child, .agent-code p, .agent-code pre { margin-top:0; }
+.agent-answer ul, .agent-answer ol { padding-left:20px; }
+.agent-answer ul { list-style:disc; }
+.agent-answer ol { list-style:decimal; }
+.agent-answer code, .agent-code { border-radius:4px; background:var(--st-surface); }
+.agent-answer code { padding:1px 4px; }
+.agent-code { padding:8px; border:1px solid var(--st-border); }
+.agent-code pre { font-size:12px; }
+.agent-statement + .agent-statement { margin-top:8px; padding-top:8px; border-top:1px solid var(--st-border); }
+.agent-statement .run-button { margin:6px 0 0; font-size:11px; }
+.agent-statement .run-button:not(:disabled) { color:var(--st-on-accent); border-color:var(--c-89d185); background:var(--c-89d185); }
+.agent-statement .run-button:hover:not(:disabled) { background:var(--c-8acb8a); }
+.agent-table { max-width:100%; overflow-x:auto; }
+.agent-table table { width:max-content; min-width:100%; border-collapse:collapse; text-align:left; font-variant-numeric:tabular-nums; }
+.agent-table th, .agent-table td { padding:4px 8px; border:1px solid var(--st-border); white-space:pre; }
+.agent-table th { background:var(--st-surface); }
+.agent-table:focus-visible, .agent-statement button:focus-visible { outline:2px solid var(--st-accent); outline-offset:1px; }
 .agent-caret { margin-left:2px; animation:agent-pulse 1s steps(2) infinite; }
 .agent-elsewhere { padding:6px 12px; border-top:1px solid var(--st-border); font-size:11px; background:color-mix(in srgb, var(--st-warning) 12%, transparent); }
 .agent-problem { padding:6px 12px; border-top:1px solid var(--st-border); color:var(--st-error); font-size:11px; }

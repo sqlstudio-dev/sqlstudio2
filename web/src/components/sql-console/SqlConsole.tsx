@@ -34,10 +34,15 @@ import { WorkspaceToolbar } from '../workspace/WorkspaceToolbar';
 
 /** Endless Console: a notebook of statements and results on the workspace's own session. */
 export function SqlConsole() {
-  const { state, execute, setSql, clearExecutions } = useSqlWorkspace();
+  const { state, execute, setSql, clearExecutions, attachEditor } = useSqlWorkspace();
   // The console has a single query document: its prompt and history.
   const { sql: currentSql, executions } = activeQueryDocument(state) ?? { sql: '', executions: [] };
   const promptRef = useRef<SqlPromptHandle>(null);
+  useEffect(() => attachEditor((id, from, to, text) => {
+    if (id !== state.activeDocumentId || !promptRef.current) return false;
+    promptRef.current.replace(from, to, text);
+    return true;
+  }), [attachEditor, state.activeDocumentId]);
   const bottomRef = useRef<HTMLDivElement>(null);
   const pending = executions.some((execution) => execution.status === 'pending');
   const canExecute = Boolean(currentSql.trim() && state.session && !pending);

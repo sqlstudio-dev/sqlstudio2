@@ -104,6 +104,8 @@ The composer works the same in both tabs. Enter sends (Shift+Enter adds a line).
 
 Both tabs are chats: your messages and the agent's streamed replies stay in the transcript, with any proposal below them. Each message is sent with the chosen model and effort. The send button turns into **Stop** while the agent answers (Esc does the same); the next message continues the conversation. You can keep editing while either works.
 
+Replies show formatted text, code and scrollable tables. When a turn ends, SQL in a labeled code block offers **Put in console input** or **Open as new query** for each statement or batch. Switch back to the conversation's document to use these buttons. Neither button runs SQL. In the console, Ctrl/Cmd+Z restores the previous input. Hidden characters appear as escapes in the reply and are preserved when inserted.
+
 Agents read and propose through a fixed set of editor tools defined in `backend/assistant_tools.json`, with schemas, limits, error codes and examples. Codex and Claude Code use the same tools:
 
 - **SQL Editor.** `read_sql_context` shares the selection, else the statement or T-SQL batch at the caret, up to 8,192 characters. It also shares the dialect, the default schema and schema names the editor has already loaded. It never runs catalog queries or shares result rows. `propose_sql_edit` replaces exactly the SQL that was shared; review the diff, then choose **Apply to query**. The change joins the editor's undo history. `propose_new_query` opens a new query document.

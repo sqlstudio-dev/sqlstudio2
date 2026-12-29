@@ -151,7 +151,7 @@ function ProviderPanel({ provider, hidden, panelId, info, providers, ready, curr
     {!ready && <ProviderSetup provider={provider} info={info} providers={providers} />}
     {conversation
       ? <ChatConversation key={conversation.id} provider={provider} target={conversation.target} first={conversation.first} choice={choice.send}
-        autoApprove={prefs.autoApprove} elsewhere={elsewhere} composer={shared} onStatus={report} />
+        autoApprove={prefs.autoApprove} elsewhere={elsewhere} replyActive={shownKey === conversation.key} composer={shared} onStatus={report} />
       : <EmptyConversation provider={provider} title={shownTitle} ready={ready} shared={shared} onStart={begin} />}
   </div>;
 }
