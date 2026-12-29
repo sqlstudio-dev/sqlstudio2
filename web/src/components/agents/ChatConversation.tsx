@@ -85,7 +85,7 @@ export function ChatConversation({ provider, target, first, choice, autoApprove,
       return last ? [...previous.slice(0, -1), { ...last, expired: [...last.expired, { id, change }] }] : previous;
     });
   }, []);
-  const { view, error, activity, closed, handle, decide, dismiss } = useAgentTarget(target, recordExpiry);
+  const { view, error, activity, closed, handle, decide, resend, withdraw, dismiss } = useAgentTarget(target, recordExpiry);
   const record = useCallback((read: DatabaseRecord) => {
     setTurns(previous => {
       const last = previous.at(-1);
@@ -113,7 +113,7 @@ export function ChatConversation({ provider, target, first, choice, autoApprove,
   const insertDisabled = !replyActive || (replySql?.kind === 'append-query' ? destination === null : closed);
   const last = turns.at(-1);
   const status: AgentStatus = closed ? 'closed' : database ? database.decide ? 'permission' : 'reading'
-    : view?.state === 'ready' || view?.state === 'checking' ? 'review'
+    : view?.state === 'ready' || view?.state === 'checking' || view?.state === 'unsent' ? 'review'
     : phase === 'starting' ? 'starting' : phase !== 'idle' ? 'running' : last?.status === 'failed' ? 'failed' : last?.status === 'cancelled' ? 'stopped' : 'idle';
   useEffect(() => { onStatus(status); }, [onStatus, status]);
 
@@ -184,6 +184,7 @@ export function ChatConversation({ provider, target, first, choice, autoApprove,
     const current = session.current;
     if (!current || phase !== 'running') return;
     cancelRead();
+    withdraw();
     setPhase('stopping');
     try {
       for (const e of await current.cancel()) await handle(current, e, new AbortController().signal);
@@ -257,7 +258,7 @@ export function ChatConversation({ provider, target, first, choice, autoApprove,
           </div>
         </> : <p role="status">Reading database…</p>}
       </section>}
-      {view && <ProposalReview key={view.id} view={view} onDecide={decision => void decide(view.id, decision)} onDismiss={dismiss} />}
+      {view && <ProposalReview key={view.id} view={view} onDecide={decision => void decide(view.id, decision)} onResend={resend} onDismiss={dismiss} />}
       {error && <p role="alert" className="agent-error">{error}</p>}
       {message && <p role="status" className="agent-note">{message}</p>}
       {closed && <p role="status" className="agent-note">{target.title} was closed. Start a new conversation to continue.</p>}

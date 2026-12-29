@@ -797,6 +797,87 @@ describe('actions on completed replies', () => {
     } finally { view.close(); }
   });
 
+  const proposed = { type: 'proposal', turn: 't', proposal: 'p', tool: 'propose_console_input', revision: 0,
+    change: { summary: 'Example', sql: 'SELECT 1' } };
+
+  it.each(['click', 'Auto'])('applies nothing when Stop comes before the claim of a proposal returns (%s)', async how => {
+    if (how === 'Auto') localStorage.setItem('endless.agents.tabs', JSON.stringify({ version: 1, ...DEFAULT_AGENT_PREFS, autoApprove: true }));
+    const session = new SqlWorkspaceSession('notebook', connection, 'p', () => undefined);
+    const host = new FakeAgentHost().install().script('claude', [[proposed]]);
+    const claim = Promise.withResolvers<void>();
+    host.duringClaim = () => claim.promise;
+    const view = showConsole(session);
+    try {
+      await ask('SQL', 'Claude Code');
+      if (how === 'click') fireEvent.click(await screen.findByRole('button', { name: 'Put in console input' }));
+      await waitFor(() => expect(host.calls('claimProposal')).toHaveLength(1));
+      fireEvent.click(screen.getByRole('button', { name: /^Stop/ }));
+      expect(screen.queryByRole('region', { name: 'Agent proposal' })).toBeNull();
+      claim.resolve();
+      await screen.findByText('Stopped.');
+      expect(screen.getByLabelText('SQL command')).toHaveProperty('value', '');
+      expect(host.calls('cancel')).toHaveLength(1);
+      expect(host.calls('resolve')).toHaveLength(0);
+      expect(screen.queryByRole('alert')).toBeNull();
+      // The conversation goes on, and its next proposal works as usual.
+      host.push(host.sessionIds('claude')[0], [{ ...proposed, proposal: 'next', change: { summary: 'Next', sql: 'SELECT 2' } }]);
+      await ask('Again', 'Claude Code');
+      if (how === 'click') fireEvent.click(await screen.findByRole('button', { name: 'Put in console input' }));
+      await waitFor(() => expect(screen.getByLabelText('SQL command')).toHaveProperty('value', 'SELECT 2'));
+      expect(host.calls('open')).toHaveLength(1);
+    } finally { view.close(); }
+  });
+
+  it.each(['accept', 'reject', 'stale'] as const)('sends a lost %s again without applying the edit twice', async decision => {
+    const session = new SqlWorkspaceSession('notebook', connection, 'p', () => undefined);
+    const host = new FakeAgentHost().install().script('claude', [[proposed]]);
+    host.lostOutcomes = 2;
+    const view = showConsole(session);
+    const input = () => screen.getByLabelText<HTMLTextAreaElement>('SQL command').value;
+    try {
+      await ask('SQL', 'Claude Code');
+      const apply = await screen.findByRole('button', { name: 'Put in console input' });
+      if (decision === 'stale') fireEvent.change(screen.getByLabelText('SQL command'), { target: { value: 'typed' } });
+      else fireEvent.click(decision === 'accept' ? apply : screen.getByRole('button', { name: 'Reject' }));
+      const again = await screen.findByRole('button', { name: 'Send outcome again' });
+      expect(screen.getByRole('alert').textContent).toContain('Could not tell the agent the outcome.');
+      expect(screen.queryByRole('button', { name: 'Reject' })).toBeNull();
+      // An edit made in the meantime shows whether anything is applied a second time.
+      fireEvent.change(screen.getByLabelText('SQL command'), { target: { value: 'my own edit' } });
+      fireEvent.click(again);
+      await waitFor(() => expect(host.lostOutcomes).toBe(0));
+      expect(host.calls('resolve')).toHaveLength(0);
+      await waitFor(() => {
+        const button = screen.queryByRole('button', { name: 'Send outcome again' });
+        if (button) fireEvent.click(button);
+        expect(host.calls('resolve')).toHaveLength(1);
+      });
+      expect(host.calls('resolve')[0].args).toMatchObject({ decision, proposal: 'p', ...(decision === 'accept' && { revision: 0 }) });
+      await screen.findByRole('button', { name: 'Dismiss' });
+      expect(screen.queryByRole('alert')).toBeNull();
+      expect(input()).toBe('my own edit');
+      expect(host.calls('claimProposal')).toHaveLength(decision === 'accept' ? 1 : 0);
+      expect(host.calls('close')).toHaveLength(0);
+    } finally { view.close(); }
+  });
+
+  it('shows an applied edit as applied when the agent stopped waiting before it heard so', async () => {
+    const session = new SqlWorkspaceSession('notebook', connection, 'p', () => undefined);
+    const host = new FakeAgentHost().install().script('claude', [[proposed]]);
+    host.lostOutcomes = 1;
+    const view = showConsole(session);
+    try {
+      await ask('SQL', 'Claude Code');
+      fireEvent.click(await screen.findByRole('button', { name: 'Put in console input' }));
+      await screen.findByRole('button', { name: 'Send outcome again' });
+      host.push(host.sessionIds('claude')[0], [{ type: 'proposal.expired', turn: 't', proposal: 'p' }]);
+      await screen.findByText(/The change was applied, but the agent stopped waiting/);
+      expect(screen.queryByRole('region', { name: 'Expired proposal' })).toBeNull();
+      expect(screen.queryByRole('button', { name: 'Send outcome again' })).toBeNull();
+      expect(screen.getByLabelText('SQL command')).toHaveProperty('value', 'SELECT 1');
+    } finally { view.close(); }
+  });
+
   it('never applies an expired model proposal or offers it as SQL, even with Auto on', async () => {
     localStorage.setItem('endless.agents.tabs', JSON.stringify({ version: 1, ...DEFAULT_AGENT_PREFS, autoApprove: true }));
     const apply = vi.fn();

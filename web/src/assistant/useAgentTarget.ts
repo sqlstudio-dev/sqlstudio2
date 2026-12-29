@@ -4,13 +4,23 @@ import type { AgentEvent, Decision } from './contract';
 import { readContext, type AgentTarget, type Prepared, type Review } from './targets';
 import { isDatabaseTool, type ProposalChange, type ReadTool } from './tools';
 
-/** A proposal on screen: being checked, waiting for the user, or settled (with how, for the user to see why). */
+/** A proposal on screen: being checked, waiting for the user, decided but not yet
+ *  heard by the agent, or settled (with how, for the user to see why). */
 export type ProposalView =
   | { id: string; summary: string; tool: ProposalChange['tool']; state: 'checking' }
   | { id: string; summary: string; state: 'ready'; review: Review }
-  | { id: string; summary: string; tool: ProposalChange['tool']; state: 'settled'; outcome: Decision; detail: string; review?: Review };
+  | { id: string; summary: string; tool: ProposalChange['tool']; state: 'unsent' | 'settled'; outcome: Decision; detail: string; review?: Review };
 
-interface Pending { id: string; revision: number; change: ProposalChange; session: BoundSession; prepared: Prepared | null }
+interface Outcome { decision: Decision; detail: string; review?: Review }
+interface Pending {
+  id: string; revision: number; change: ProposalChange; session: BoundSession; prepared: Prepared | null;
+  /** How it was settled. From here on it is only reported, never applied again. */
+  outcome?: Outcome;
+  sending?: boolean;
+}
+
+const settledView = ({ id, change }: Pending, { decision, detail, review }: Outcome, state: 'unsent' | 'settled' = 'settled'): ProposalView =>
+  ({ id, summary: change.summary, tool: change.tool, state, outcome: decision, detail, review });
 
 const outcomeText: Record<Decision, string> = {
   accept: 'Applied.', reject: 'Rejected. The document is unchanged.',
@@ -52,25 +62,65 @@ export function useAgentTarget(target: AgentTarget, onExpired: (id: string, chan
     pending.current = null;
     settled.current.add(entry.id);
     setError('');
+    if (entry.outcome?.decision === 'accept') {
+      // Applied, but the agent stopped waiting before it heard so. Offering the change again would be wrong.
+      setView(settledView(entry, entry.outcome));
+      setError('The change was applied, but the agent stopped waiting before it heard that.');
+      return;
+    }
     setView(current => current?.id === entry.id ? null : current);
     onExpired(entry.id, entry.change);
   }, [onExpired]);
 
-  const report = useCallback(async (entry: Pending, decision: Decision, detail: string, review?: Review) => {
-    if (!entry.session.hasProposal(entry.id)) return;
+  /** Tells the agent how a proposal was settled. When that fails the user can send the same outcome again. */
+  const deliver = useCallback(async (entry: Pending) => {
+    const { outcome } = entry;
+    if (!outcome || entry.sending) return;
+    const ended = () => {
+      pending.current = null;
+      setView(settledView(entry, outcome));
+      setError('The agent session ended before it heard the outcome.');
+    };
+    if (!entry.session.hasProposal(entry.id)) {
+      if (pending.current === entry && mounted.current) ended();
+      return;
+    }
+    entry.sending = true;
     try {
       // An accepted proposal was applied at the revision it was made against; report that one.
-      const events = await entry.session.resolve(entry.id, decision, decision === 'accept' ? entry.revision : target.binding.revision() ?? entry.revision, detail);
+      const events = await entry.session.resolve(entry.id, outcome.decision,
+        outcome.decision === 'accept' ? entry.revision : target.binding.revision() ?? entry.revision, outcome.detail);
       if (events.some(event => event.type === 'proposal.expired')) { expire(entry); return; }
       if (pending.current !== entry || !mounted.current || !events.some(event => event.type === 'proposal.resolved')) return;
       pending.current = null;
-      setView({ id: entry.id, summary: entry.change.summary, tool: entry.change.tool, state: 'settled', outcome: decision, detail, review });
+      setError('');
+      setView(settledView(entry, outcome));
     } catch {
-      if (mounted.current) setError('The agent session ended before it heard the outcome.');
-    }
+      if (pending.current !== entry || !mounted.current) return;
+      if (!entry.session.hasProposal(entry.id)) { ended(); return; }
+      setView(settledView(entry, outcome, 'unsent'));
+      setError('Could not tell the agent the outcome. Send it again.');
+    } finally { entry.sending = false; }
   }, [target, expire]);
+  const report = useCallback((entry: Pending, decision: Decision, detail: string, review?: Review) => {
+    entry.outcome = { decision, detail, review };
+    return deliver(entry);
+  }, [deliver]);
   const settle = useCallback((entry: Pending, decision: Decision, detail: string, review?: Review) =>
     claim(entry) ? report(entry, decision, detail, review) : Promise.resolve(), [claim, report]);
+
+  /** Takes the pending proposal off the screen. A claim that is still on its way finds it gone and applies nothing. */
+  const drop = useCallback(() => {
+    const entry = pending.current;
+    if (!entry) return;
+    pending.current = null;
+    settled.current.add(entry.id);
+    setError('');
+    setView(current => current?.id === entry.id ? null : current);
+  }, []);
+  /** Stop: withdraws a proposal that is not decided yet. A decided one is still being reported. */
+  const withdraw = useCallback(() => { if (!pending.current?.outcome) drop(); }, [drop]);
+  const resend = useCallback(() => { if (pending.current) void deliver(pending.current); }, [deliver]);
 
   /** Handles one event from a poll; resolves once any read was answered or proposal checked. */
   const handle = useCallback(async (session: BoundSession, event: AgentEvent, signal: AbortSignal) => {
@@ -96,14 +146,9 @@ export function useAgentTarget(target: AgentTarget, onExpired: (id: string, chan
       else await settle(entry, prepared.status, prepared.detail, 'review' in prepared ? prepared.review : undefined);
     } else if (event.type === 'turn.completed' || event.type === 'session.closed') {
       // The provider gave up on its call (interrupt, timeout, closed conversation): nothing is left to apply.
-      const entry = pending.current;
-      if (entry) {
-        pending.current = null;
-        settled.current.add(entry.id);
-        setView(current => current?.id === entry.id ? null : current);
-      }
+      drop();
     }
-  }, [target, settle, expire]);
+  }, [target, settle, expire, drop]);
 
   // A proposal waiting for review goes stale as soon as its document changes, and is dropped when it closes. The
   // session closes with its document (BoundSession), so a dropped proposal is not reported to the provider.
@@ -114,7 +159,7 @@ export function useAgentTarget(target: AgentTarget, onExpired: (id: string, chan
       if (entry) {
         settled.current.add(entry.id);
         pending.current = null;
-        setView({ id: entry.id, summary: entry.change.summary, tool: entry.change.tool, state: 'settled', outcome: 'invalid', detail: 'The document was closed; nothing was applied.' });
+        setView(settledView(entry, entry.outcome ?? { decision: 'invalid', detail: 'The document was closed; nothing was applied.' }));
       }
       return;
     }
@@ -154,5 +199,5 @@ export function useAgentTarget(target: AgentTarget, onExpired: (id: string, chan
   }, [target, claim, report, expire]);
 
   const dismiss = useCallback(() => setView(current => current?.state === 'settled' ? null : current), []);
-  return { view, error, activity, closed, handle, decide, dismiss };
+  return { view, error, activity, closed, handle, decide, resend, withdraw, dismiss };
 }

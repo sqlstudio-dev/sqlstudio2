@@ -92,6 +92,8 @@ class Session:
     wrote: bool = False
     interrupted: bool = False
     failure: str | None = None
+    # The model's tool calls in this turn. One of them can still reach the MCP endpoint after the turn ended.
+    tool_uses: set[str] = field(default_factory=set)
     pending_text: deque[str] = field(default_factory=deque)
 
     def event(self, kind: str, **data: object) -> Message:
@@ -108,6 +110,9 @@ class Session:
         return self.event("proposal.expired", turn=self.turn, proposal=self.expired_proposal[1])
 
     def finish(self, status: str) -> Message:
+        if self.claude:
+            self.claude.tools.release("The answer ended.", self.tool_uses)
+            self.tool_uses.clear()
         event = self.event("turn.completed", turn=self.turn, status=status)
         self.turn = self.call = self.proposal = None
         self.database_call = False
@@ -248,6 +253,7 @@ class Session:
             return None
         if message.get("parent_tool_use_id") or not self.turn:
             return None
+        self.note_tool_uses(message)
         if kind == "stream_event" and not self.interrupted:
             event = message.get("event") or {}
             delta = event.get("delta") or {}
@@ -273,6 +279,19 @@ class Session:
             reason = "claude_max_turns" if message.get("subtype") == "error_max_turns" else CLAUDE_FAILURES.get(self.failure or "", "provider_failed")
             return {**self.finish("failed"), "reason": reason}
         return None
+
+    def note_tool_uses(self, message: Message) -> None:
+        """Remember the model's tool calls, whether announced by a stream event or by the complete message."""
+        kind = message.get("type")
+        if kind == "stream_event":
+            blocks = [(message.get("event") or {}).get("content_block")]
+        elif kind == "assistant":
+            blocks = (message.get("message") or {}).get("content") or []
+        else:
+            return  # Other messages use the same field names for plain text.
+        for block in blocks:
+            if isinstance(block, dict) and block.get("type") == "tool_use" and isinstance(block.get("id"), str):
+                self.tool_uses.add(block["id"])
 
     def request(self, tool: str, arguments: Message, ident: str | None = None) -> Message:
         """The editor event for a validated tool call: a context read to answer, or a proposal to review."""
@@ -315,11 +334,11 @@ class Session:
         """Claude Code's own interrupt; the turn stays owned until it reports the end."""
         self.interrupted = True
         chat.interrupt()
-        if (pending := chat.tools.current()) is not None:
-            chat.tools.answer(pending.id, "The user stopped this answer.", False)
         self.pending_text.clear()
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
+            # A call can still arrive after the interrupt was sent.
+            chat.tools.release("The user stopped this answer.")
             message = chat.next()
             if message is None:
                 time.sleep(0.01)
@@ -446,6 +465,7 @@ class Service:
             session.base = revision(args["revision"])
             if session.claude:
                 model, effort = model_choice(args)
+                session.claude.tools.release("No answer is running.")
                 session.claude.send(args["prompt"], model, effort)
                 session.turn = uuid4().hex
                 return [session.event("turn.started", turn=session.turn)]

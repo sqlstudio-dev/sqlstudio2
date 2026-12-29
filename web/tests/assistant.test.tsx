@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import frames from '../../tests/fixtures/assistant-session.json';
 import { AssistantClient } from '../src/assistant/client';
-import { parseReply, SessionStream, type TargetBinding } from '../src/assistant/contract';
+import { parseReply, SessionStream, type Commands, type TargetBinding } from '../src/assistant/contract';
 import { emptyDocument, initialSqlWorkspaceState, sqlWorkspaceReducer } from '../src/reducers/sqlWorkspaceReducer';
 import { initialModelingState, modelingReducer } from '../src/modeling/modelingReducer';
 import type { OpenedModel } from '../src/models/modeling';
@@ -33,6 +33,43 @@ describe('assistant contract', () => {
       status.resolve();
       await check;
       expect(await poll).toMatchObject([{ type: 'text.delta', text: 'continued' }]);
+    } finally { clock.mockRestore(); }
+  });
+
+  it('never ends an open conversation because a request waited 6.3 seconds behind a status check', async () => {
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
+    const target = { kind: 'sql', workspace: 'w', document: 'doc' } as const;
+    const call = { session: 's', target, turn: 't' };
+    const requests: { [K in keyof Commands]: Commands[K] } = {
+      providers: {}, models: { provider: 'claude' }, signIn: { provider: 'claude' }, open: { provider: 'claude', target, revision: 0 },
+      start: { session: 's', target, revision: 0, prompt: 'Hello' }, poll: { session: 's', target }, close: { session: 's', target }, cancel: call,
+      toolResult: { ...call, call: 'c', revision: 0, result: {} }, claimProposal: { ...call, proposal: 'p' },
+      resolve: { ...call, proposal: 'p', decision: 'accept', revision: 0, detail: '' },
+    };
+    try {
+      const expired: string[] = [];
+      for (const op of Object.keys(requests) as (keyof Commands)[]) {
+        clock.mockReturnValue(0);
+        const status = Promise.withResolvers<void>();
+        const reached: string[] = [];
+        const client = new AssistantClient(() => async frame => {
+          const { id, op } = JSON.parse(frame);
+          reached.push(op);
+          if (reached.length === 1) await status.promise;
+          return JSON.stringify({ id, events: [], providers: [] });
+        });
+        const check = client.availability();
+        await Promise.resolve();
+        const waiting = client.request(op, requests[op]).then(() => true, () => false);
+        clock.mockReturnValue(6300);
+        status.resolve();
+        await check;
+        const answered = await waiting;
+        expect(reached).toEqual(answered ? ['providers', op] : ['providers']);
+        if (!answered) expired.push(op);
+      }
+      // None of these is sent for a conversation that is already open.
+      expect(expired).toEqual(['providers', 'models', 'signIn', 'open']);
     } finally { clock.mockRestore(); }
   });
 

@@ -9,6 +9,8 @@ interface Desktop extends Window {
   endlessAssistantRequest?: Exchange;
 }
 const channel = 'endless.assistant:';
+/** Requests that give up after waiting 6 s in the queue. None belongs to an open conversation: one that failed there would end it. */
+const expiring: ReadonlySet<keyof Commands> = new Set(['providers', 'models', 'signIn', 'open']);
 const desktopRequired = 'Local agents require the desktop app.';
 
 async function desktopRequest(frame: string): Promise<string> {
@@ -64,7 +66,7 @@ export class AssistantClient {
     this.pending++;
     const queued = performance.now();
     const run = this.tail.then(async () => {
-      if (!control && op !== 'poll' && op !== 'claimProposal' && op !== 'resolve' && performance.now() - queued > 6000) throw new Error('Assistant request expired in queue.');
+      if (expiring.has(op) && performance.now() - queued > 6000) throw new Error('Assistant request expired in queue.');
       return parseReply(await exchange(frame), id);
     });
     this.tail = run.then(() => undefined, () => undefined);

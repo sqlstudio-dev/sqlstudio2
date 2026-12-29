@@ -7,7 +7,7 @@ import sys
 import tempfile
 import time
 import unittest
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any
 from unittest.mock import Mock, patch
 
@@ -22,11 +22,12 @@ FIXTURE = Path(__file__).parent / "fixtures/claude_stream.py"
 CHANGE = {"summary": "Describe products", "operations": [{"op": "rename_table", "table": "t1", "name": "products"}]}
 
 
-def rpc(server: EditorTools, method: str, params: dict[str, Any], token: str | None = None) -> tuple[int, dict]:
+def rpc(server: EditorTools, method: str, params: dict[str, Any], token: str | None = None, ident: object = 8) -> tuple[int, dict]:
+    """One MCP request, or a notification when `ident` is None."""
     config = server.config["mcpServers"]["endless_editor"]
     conn = http.client.HTTPConnection(server.address, timeout=4)
     try:
-        body = json.dumps({"jsonrpc": "2.0", "id": 8, "method": method, "params": params})
+        body = json.dumps({"jsonrpc": "2.0", "method": method, "params": params, **({} if ident is None else {"id": ident})})
         conn.request("POST", "/mcp", body, {"Authorization": token or config["headers"]["Authorization"],
                                            "Content-Type": "application/json"})
         response = conn.getresponse()
@@ -38,6 +39,148 @@ def rpc(server: EditorTools, method: str, params: dict[str, Any], token: str | N
 def delta(text: str) -> dict[str, Any]:
     return {"type": "stream_event", "event": {"type": "content_block_delta",
                                              "delta": {"type": "text_delta", "text": text}}}
+
+
+def pending_call(server: EditorTools) -> ToolCall:
+    """Wait until a call has reached the endpoint."""
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        if call := server.current():
+            return call
+        time.sleep(0.005)
+    raise AssertionError("No call arrived")
+
+
+class CancelledCallTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.server = EditorTools("model")
+        self.addCleanup(self.server.close)
+        self.pool = ThreadPoolExecutor(max_workers=2)
+        self.addCleanup(self.pool.shutdown)
+
+    def propose(self, ident: object = 8, tool_use: str | None = None) -> Future[tuple[int, dict]]:
+        params = {"name": "propose_model_changes", "arguments": CHANGE,
+                  **({"_meta": {"claudecode/toolUseId": tool_use}} if tool_use else {})}
+        return self.pool.submit(rpc, self.server, "tools/call", params, None, ident)
+
+    def cancel(self, params: dict[str, Any]) -> None:
+        self.assertEqual(rpc(self.server, "notifications/cancelled", params, ident=None)[0], 202)
+
+    def test_cancel_releases_only_the_call_with_the_same_id(self) -> None:
+        for ident, others in ((8, ("8", 9, 8.5, None)), ("a", ("b", "A", 0)), ("8", (8,)), (1, (True, "1"))):
+            with self.subTest(ident=ident):
+                waiting = self.propose(ident)
+                call = pending_call(self.server)
+                for other in others:
+                    self.cancel({"requestId": other})
+                self.cancel({})
+                self.assertIs(self.server.current(), call)
+                self.assertFalse(waiting.done())
+                self.cancel({"requestId": ident, "reason": "AbortError"})
+                self.assertTrue(waiting.result(timeout=1)[1]["result"]["isError"])
+                self.assertIsNone(self.server.current())
+                rpc(self.server, "initialize", {})
+
+    def test_cancel_that_overtakes_its_call_refuses_it_until_a_new_client_session(self) -> None:
+        self.cancel({"requestId": 8})
+        self.assertIn("error", self.propose(8).result(timeout=1)[1])
+        self.assertIsNone(self.server.current())
+        rpc(self.server, "initialize", {})
+        waiting = self.propose(8)
+        self.server.answer(pending_call(self.server).id, "ok", True)
+        self.assertFalse(waiting.result(timeout=1)[1]["result"]["isError"])
+
+    def test_a_call_of_a_stopped_answer_never_reaches_the_next_turn(self) -> None:
+        target = {"kind": "model", "workspace": "w", "document": "d"}
+        args = {"session": "s", "target": target}
+        for arrives in ("while stopping", "with the end", "between turns", "in the next turn"):
+            with self.subTest(arrives=arrives):
+                chat = Mock(tools=self.server, allowed={"mcp__endless_editor__propose_model_changes"})
+                session = Session(Target.parse(target), "s", claude=chat)
+                service = Service()
+                service.sessions["s"] = session
+                calls: list[Future[tuple[int, dict]]] = []
+
+                def late() -> None:
+                    calls.append(self.propose(8, arrives))
+                    if arrives != "in the next turn":
+                        pending_call(self.server)
+
+                turn = service.session_command("start", {**args, "prompt": "one", "revision": 0})[0]["turn"]
+                use = {"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "id": arrives, "name": "mcp__endless_editor__propose_model_changes"}]}}
+                script = [{"type": "system", "subtype": "status", "event": "text", "message": "text"}, use, None, {"type": "result"}]
+
+                def following() -> dict | None:
+                    message = script.pop(0) if script else None
+                    if arrives == "while stopping" and message is None and not calls:
+                        late()
+                    if arrives == "with the end" and message == {"type": "result"}:
+                        late()
+                    return message
+
+                chat.next.side_effect = following
+                stopped = service.session_command("cancel", {**args, "turn": turn})
+                self.assertEqual([event["type"] for event in stopped], ["turn.completed"])
+                if arrives == "between turns":
+                    # Only a call without the model's id can still wait here.
+                    calls.append(self.propose(8))
+                    pending_call(self.server)
+                service.session_command("start", {**args, "prompt": "two", "revision": 0})
+                self.assertIsNone(self.server.current())
+                if arrives == "in the next turn":
+                    late()
+                reply = calls[0].result(timeout=1)[1]
+                self.assertTrue("error" in reply or reply["result"]["isError"])
+                self.assertEqual(service.session_command("poll", args), [])
+                # The new turn's own proposal is shown and answered as usual.
+                own = self.propose(9, "own " + arrives)
+                pending_call(self.server)
+                proposal = service.session_command("poll", args)[0]
+                self.assertEqual(proposal["type"], "proposal")
+                service.session_command("resolve", {**args, "turn": proposal["turn"], "proposal": proposal["proposal"],
+                                                    "decision": "accept", "revision": 0, "detail": ""})
+                self.assertFalse(own.result(timeout=1)[1]["result"]["isError"])
+
+    def test_a_cancelled_proposal_expires_and_the_turn_goes_on(self) -> None:
+        chat = Mock(tools=self.server)
+        chat.next.return_value = None
+        session = Session(Target("model", "w", "d"), "s", turn="t", claude=chat)
+        waiting = self.propose(8)
+        pending_call(self.server)
+        self.assertEqual([event["type"] for event in session.poll()], ["proposal"])
+        self.cancel({"requestId": 8})
+        waiting.result(timeout=1)
+        self.propose(9)
+        pending_call(self.server)
+        self.assertEqual([event["type"] for event in session.poll()], ["proposal.expired", "proposal"])
+        self.server.release("done")
+
+    def test_the_endpoint_waits_until_the_deadline_of_the_latest_claim(self) -> None:
+        with patch("assistant_claude_mcp.PROPOSAL_SECONDS", 0.2), patch("assistant_claude_mcp.REPORT_SECONDS", 0.6):
+            waiting = self.propose()
+            call = pending_call(self.server)
+            self.assertIsNotNone(self.server.claim(call.id))
+            time.sleep(0.5)  # In the reporting time: a retried claim promises, and gets, the full time again.
+            deadline = self.server.claim(call.id)
+            assert deadline is not None
+            self.assertGreater(deadline, (time.time() + 0.5) * 1000)
+            time.sleep(0.45)
+            self.assertFalse(waiting.done())
+            self.assertTrue(self.server.answer(call.id, "applied", True))
+            self.assertFalse(waiting.result(timeout=1)[1]["result"]["isError"])
+
+    def test_repeated_claims_never_outlast_claudes_own_deadline(self) -> None:
+        with (patch("assistant_claude_mcp.PROPOSAL_SECONDS", 0.1), patch("assistant_claude_mcp.REPORT_SECONDS", 0.4),
+              patch("assistant_claude_mcp.LAST_REPORT_SECONDS", 0.6)):
+            waiting = self.propose()
+            call = pending_call(self.server)
+            started = time.monotonic()
+            while (deadline := self.server.claim(call.id)) is not None and time.monotonic() - started < 3:
+                self.assertLess(deadline, (time.time() + 0.41) * 1000)
+                time.sleep(0.02)
+            self.assertLess(time.monotonic() - started, 1.5)
+            self.assertTrue(waiting.result(timeout=1)[1]["result"]["isError"])
 
 
 class ClaudeFrameTests(unittest.TestCase):
@@ -184,7 +327,7 @@ class ClaudeIntegrationTests(unittest.TestCase):
         self.assertEqual(env["CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS"], "0")
         self.assertNotIn("MCP_TOOL_TIMEOUT", env)
         config = server.config["mcpServers"]["endless_editor"]
-        self.assertGreater(config["timeout"], (1800 + 30) * 1000)
+        self.assertGreater(config["timeout"], (1800 + 60) * 1000)
         self.assertLessEqual(config["timeout"], 32 * 60 * 1000)
         with patch("assistant_claude_mcp.time.time", return_value=100):
             for name in ("run_query", "inspect_schema", "read_sql_context", "read_console_context", "read_model"):

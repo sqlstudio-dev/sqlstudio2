@@ -282,7 +282,61 @@ describe('SQL Editor workflow', () => {
     expect(session.getState().documents[0]).toMatchObject({ sql: before });
   });
 
-  it.each(['SELECT 1;', 'SELECT 1;\nGO', 'SELECT 1;\nGO\n-- next'])('separates SQL Server batches once after %s', before => {
+  // Complete SQL in each engine's own quoting: the insert goes after it, on its own.
+  it.each([
+    ['timescaledb', "SELECT $$it's$$"], ['timescaledb', "SELECT E'a\\'b'"], ['timescaledb', "SELECT 1 WHERE a LIKE'\\'"],
+    ['postgresql', 'SELECT $tag$ $$ it\'s $tag$'], ['duckdb', '/* a /* b */ c */ SELECT 1'],
+    ['mysql', "SELECT 'a\\'b'"], ['mysql', 'SELECT `a\\`'],
+    ['clickhouse', "SELECT 'a\\'b'"], ['clickhouse', "SELECT $x$it's$x$"], ['databricks', "SELECT 'a\\'b'"], ['databricks', "SELECT r'C:\\'"],
+    ['snowflake', "SELECT 'a\\'b'"], ['snowflake', "SELECT $$it's$$"], ['snowflake', 'SELECT "a\\"'], ['h2', "SELECT $$it's$$"], ['h2', "SELECT 'C:\\'"],
+    ['access', "SELECT [it's] FROM t"], ['sqlite', "SELECT [it's] FROM t"], ['oracle', "SELECT q'[it's]' FROM dual"],
+    ['questdb', "SELECT 'C:\\'"], ['influxdb', "SELECT 'it''s'"], ['unknown', "SELECT 'C:\\'"],
+  ])('ends a complete query on %s: %s', (engine, before) => {
+    for (const comment of ['', ' -- it\'s done']) {
+      const { session, id } = editor(before + comment, 0);
+      expect(sqlEditorTarget(session, id, { ...facts, engine })!.replySql!.apply('SELECT 2')).toBe(true);
+      expect(session.getState().documents[0]).toMatchObject({ sql: `${before};${comment}\n\nSELECT 2` });
+    }
+  });
+
+  it.each([
+    ['timescaledb', 'SELECT $$open'], ['timescaledb', 'SELECT 1 /* a /* b */'], ['timescaledb', "SELECT E'a\\'"], ['mysql', "SELECT 'a\\'"],
+    ['clickhouse', "SELECT 'a\\'"], ['databricks', "SELECT 'a\\'"], ['snowflake', "SELECT 'a\\'"], ['snowflake', 'SELECT $$open'], ['h2', 'SELECT $$open'],
+    ['access', 'SELECT [open'], ['oracle', "SELECT q'[it's'"], ['unknown', 'SELECT 1 /* a /* b */'],
+  ])('never inserts into an open literal or comment on %s: %s', (engine, before) => {
+    const { session, id } = editor(before, 0);
+    expect(sqlEditorTarget(session, id, { ...facts, engine })!.replySql!.apply('SELECT 2')).toBe('unfinished');
+    expect(session.getState().documents[0]).toMatchObject({ sql: before });
+  });
+
+  it.each([
+    ['snowflake', 'SELECT 1 // it\'s', 'SELECT 1; // it\'s\n\nSELECT 2'], ['clickhouse', 'SELECT 1 # it\'s', 'SELECT 1; # it\'s\n\nSELECT 2'],
+    ['oracle', 'BEGIN\n  NULL;\nEND;\n/', 'BEGIN\n  NULL;\nEND;\n/\n\nSELECT 2'],
+    ['oracle', 'BEGIN\n  NULL;\nEND;\n/\n-- done\n', 'BEGIN\n  NULL;\nEND;\n/\n-- done\n\nSELECT 2'],
+    ['oracle', 'SELECT 4 / 2 FROM dual', 'SELECT 4 / 2 FROM dual;\n\nSELECT 2'],
+  ])('keeps the comments and block ends of %s: %s', (engine, before, expected) => {
+    const { session, id } = editor(before, 0);
+    expect(sqlEditorTarget(session, id, { ...facts, engine })!.replySql!.apply('SELECT 2')).toBe(true);
+    expect(session.getState().documents[0]).toMatchObject({ sql: expected });
+  });
+
+  it.each(['mysql', 'mariadb'])('ends an active custom delimiter before the insert on %s', engine => {
+    const routine = 'CREATE PROCEDURE p() BEGIN SELECT 1; END';
+    for (const [before, statements] of [[`DELIMITER $$\n${routine}$$`, [routine]], [`DELIMITER $$\n${routine}\n`, [routine]],
+      [`DELIMITER $$\n${routine}$$ -- done\n`, [routine]], ['DELIMITER $$', []], [`DELIMITER $$\n${routine}$$\nDELIMITER ;\nSELECT 1`, [routine, 'SELECT 1']]] as const) {
+      const { session, id } = editor(before, 0);
+      const target = sqlEditorTarget(session, id, { ...facts, engine })!;
+      expect(target.replySql!.apply('SELECT 2; SELECT 3;')).toBe(true);
+      const document = session.getState().documents[0];
+      if (document.kind !== 'query') throw new Error('Expected query');
+      const run = mysqlDialect.runTarget(document.sql, { from: 0, to: 0 }, 'all');
+      const sent = run && 'statements' in run ? run.statements.map(text => text.replace(/^-- done\s*/, '')) : run;
+      expect(sent).toEqual([...statements, 'SELECT 2', 'SELECT 3']);
+      expect(mysqlDialect.runTarget(document.sql, session.selectionOf(id), 'current')).toMatchObject({ statements: ['SELECT 2', 'SELECT 3'] });
+    }
+  });
+
+  it.each(['SELECT 1;', "SELECT [it's] FROM t", 'SELECT [a/*b] FROM t', 'SELECT 1;\nGO', 'SELECT 1;\nGO\n-- next'])('separates SQL Server batches once after %s', before => {
     const { session, id } = editor(before, 0);
     const target = sqlEditorTarget(session, id, { ...facts, dialect: tsqlDialect, engine: 'mssql' })!;
     expect(target.replySql!.apply('SELECT 2')).toBe(true);

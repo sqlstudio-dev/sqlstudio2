@@ -6,6 +6,8 @@ import json
 import secrets
 import threading
 import time
+from collections import deque
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from socket import socket
@@ -18,21 +20,28 @@ CALL_SECONDS = 120
 # Human review can take longer than a database or context read.
 PROPOSAL_SECONDS = 30 * 60
 REPORT_SECONDS = 30
+# A claim made while the endpoint waits for a report extends that wait, up to this long after the proposal's time ran out.
+LAST_REPORT_SECONDS = 2 * REPORT_SECONDS
 # Give the endpoint time to return the outcome before Claude's HTTP deadline.
-SERVER_TIMEOUT_MS = (PROPOSAL_SECONDS + REPORT_SECONDS + 30) * 1000
+SERVER_TIMEOUT_MS = (PROPOSAL_SECONDS + LAST_REPORT_SECONDS + 30) * 1000
+# Names the model's tool call behind an MCP call, as Claude Code also reports it in its output stream.
+TOOL_USE_ID = "claudecode/toolUseId"
 
 
 @dataclass
 class ToolCall:
     name: str
     arguments: dict[str, Any]
+    request_id: str = ""
     id: str = field(default_factory=lambda: uuid4().hex)
     wait_seconds: int = field(init=False)
     expires_at: int = field(init=False)
     done: threading.Event = field(default_factory=threading.Event)
     text: str = "The editor session closed or the request expired."
     success: bool = False
-    claimed: bool = False
+    # Monotonic times: until when the latest claim may report, and the limit for claims made after the time ran out.
+    report_until: float = 0
+    report_limit: float = float("inf")
 
     def __post_init__(self) -> None:
         self.wait_seconds = PROPOSAL_SECONDS if TOOLS[self.name].kind == "proposal" else CALL_SECONDS
@@ -44,6 +53,9 @@ class EditorTools:
         self.lock = threading.Lock()
         self.pending: ToolCall | None = None
         self.closed = False
+        # Requests cancelled before they were seen: each arrives on its own connection, so the order is not guaranteed.
+        self.cancelled: deque[str] = deque(maxlen=16)
+        self.retired: set[str] = set()
         secret = secrets.token_urlsafe(32)
         endpoint = self
         self.kind = kind
@@ -123,11 +135,15 @@ class EditorTools:
             raise ValueError("Invalid MCP request")
         method, params = request.get("method"), request.get("params", {})
         if "id" not in request:
+            if method == "notifications/cancelled" and isinstance(params, dict) and "requestId" in params:
+                self.cancel(json.dumps(params["requestId"]))
             return None
         envelope = {"jsonrpc": "2.0", "id": request["id"]}
         if not isinstance(params, dict):
             return {**envelope, "error": {"code": -32602, "message": "Invalid parameters"}}
         if method == "initialize":
+            with self.lock:
+                self.cancelled.clear()  # A new client session numbers its requests from the start again.
             versions = ("2025-03-26", "2025-06-18", "2025-11-25")
             version = params.get("protocolVersion")
             result = {"protocolVersion": version if version in versions else versions[-1], "capabilities": {"tools": {}},
@@ -139,22 +155,19 @@ class EditorTools:
         elif method == "tools/call":
             name, args = params.get("name"), params.get("arguments", {})
             try:
-                call = ToolCall(check_call(self.kind, name, args).name, args)
+                call = ToolCall(check_call(self.kind, name, args).name, args, json.dumps(request["id"]))
             except ToolError as error:
                 # A tool execution error, not a protocol error, so the model sees why and can correct the call.
                 return {**envelope, "result": {"content": [{"type": "text", "text": str(error)}], "isError": True}}
+            meta = params.get("_meta")
+            tool_use = meta.get(TOOL_USE_ID) if isinstance(meta, dict) else None
             with self.lock:
-                if self.closed or self.pending:
+                if (self.closed or self.pending or call.request_id in self.cancelled
+                        or isinstance(tool_use, str) and tool_use in self.retired):
                     return {**envelope, "error": {"code": -32000, "message": "Editor unavailable"}}
                 self.pending = call
             if not call.done.wait(call.wait_seconds):
-                with self.lock:
-                    if self.pending is call and not call.claimed:
-                        self.pending = None
-                # A click won the lock before expiry. Allow the page to report the actual edit
-                # result, bounded even if the webview disappears between claim and resolve.
-                if call.claimed:
-                    call.done.wait(REPORT_SECONDS)
+                self.await_report(call)
             with self.lock:
                 if self.pending is call:
                     self.pending = None
@@ -162,6 +175,35 @@ class EditorTools:
         else:
             return {**envelope, "error": {"code": -32601, "message": "Method not available"}}
         return {**envelope, "result": result}
+
+    def await_report(self, call: ToolCall) -> None:
+        """The call's time ran out. A click may have claimed the edit before that: let the page report the actual result
+        until the claim's deadline, bounded even if the webview disappears in between."""
+        with self.lock:
+            call.report_limit = time.monotonic() + LAST_REPORT_SECONDS
+        while not call.done.is_set():
+            with self.lock:
+                remaining = call.report_until - time.monotonic()
+                if remaining <= 0:
+                    if self.pending is call:
+                        self.pending = None
+                    return
+            call.done.wait(remaining)
+
+    def cancel(self, request_id: str) -> None:
+        """Claude Code dropped a request: release its call, or refuse it if it arrives later."""
+        with self.lock:
+            if self.pending and self.pending.request_id == request_id:
+                self._answer("The request was cancelled.", False)
+            else:
+                self.cancelled.append(request_id)
+
+    def release(self, text: str, tool_uses: Iterable[str] = ()) -> None:
+        """Refuse the waiting call, if any, and every later call the model made as one of `tool_uses`."""
+        with self.lock:
+            self.retired.update(tool_uses)
+            if self.pending:
+                self._answer(text, False)
 
     def current(self) -> ToolCall | None:
         with self.lock:
@@ -173,20 +215,27 @@ class EditorTools:
             call = self.pending
             if call is None or call.id != call_id:
                 return None
-            call.claimed = True
-            # The endpoint waits at least this long after any claim. Counting from now also holds after the computer
-            # slept, when the wall clock is past expires_at but the wait is not over.
-            return int((time.time() + REPORT_SECONDS) * 1000)
+            # The endpoint waits until this deadline. Counting from now also holds after the computer slept, when the
+            # wall clock is past expires_at but the wait is not over.
+            now = time.monotonic()
+            seconds = min(REPORT_SECONDS, call.report_limit - now)
+            call.report_until = now + seconds
+            return int((time.time() + seconds) * 1000)
 
     def answer(self, call_id: str, text: str, success: bool) -> bool:
         with self.lock:
             call = self.pending
             if call is None or call.id != call_id:
                 return False
-            self.pending = None
-            call.text, call.success = text, success
-            call.done.set()
+            self._answer(text, success)
             return True
+
+    def _answer(self, text: str, success: bool) -> None:
+        """Hand the pending call its result. The caller holds the lock."""
+        call, self.pending = self.pending, None
+        assert call is not None
+        call.text, call.success = text, success
+        call.done.set()
 
     def close(self) -> None:
         with self.lock:

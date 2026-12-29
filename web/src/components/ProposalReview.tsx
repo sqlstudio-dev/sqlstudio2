@@ -41,8 +41,10 @@ function ReviewBody({ review }: { review: Review }) {
   }
 }
 
-/** A proposal under review: what it changes, and Apply or Reject; once settled, how it ended. */
-export function ProposalReview({ view, onDecide, onDismiss }: { view: ProposalView; onDecide: (decision: 'accept' | 'reject') => void; onDismiss: () => void }) {
+/** A proposal under review: what it changes, and Apply or Reject; once decided, how it ended. */
+export function ProposalReview({ view, onDecide, onResend, onDismiss }: {
+  view: ProposalView; onDecide: (decision: 'accept' | 'reject') => void; onResend?: () => void; onDismiss: () => void;
+}) {
   return <section className="agent-proposal" aria-label="Agent proposal">
     <h3>{headings[view.state === 'ready' ? view.review.kind : kinds[view.tool]]}</h3>
     <p>{visibleText(view.summary)}</p>
@@ -57,11 +59,13 @@ export function ProposalReview({ view, onDecide, onDismiss }: { view: ProposalVi
         </button>
       </div>
     </>}
-    {view.state === 'settled' && <>
+    {(view.state === 'settled' || view.state === 'unsent') && <>
       {view.review && <ReviewBody review={view.review} />}
       <p role="status">{view.outcome === 'accept' ? view.detail : describeOutcome(view.outcome)}</p>
       {view.outcome === 'invalid' && <pre className="agent-detail">{visibleText(view.detail)}</pre>}
-      <button type="button" className="secondary-button" onClick={onDismiss}>Dismiss</button>
+      {view.state === 'unsent'
+        ? <button type="button" className="run-button" onClick={onResend}>Send outcome again</button>
+        : <button type="button" className="secondary-button" onClick={onDismiss}>Dismiss</button>}
     </>}
   </section>;
 }

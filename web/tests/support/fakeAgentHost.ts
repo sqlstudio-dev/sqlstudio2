@@ -18,6 +18,10 @@ export class FakeAgentHost {
   readonly refusedResults: string[] = [];
   expireOn?: 'claimProposal' | 'resolve';
   claimDeadline?: number;
+  /** Runs while the next claim is on its way back, before its reply is delivered. */
+  duringClaim?: () => Promise<void>;
+  /** How many of the next `resolve` requests are lost before they reach the helper. */
+  lostOutcomes = 0;
   providers = [{ id: 'codex', state: 'ready' }, { id: 'claude', state: 'ready' }];
   /** What `models` answers per provider; a missing entry fails the request, as a provider that lists nothing. */
   models: Record<string, Body[]> = {
@@ -33,7 +37,13 @@ export class FakeAgentHost {
   calls(op: string, provider?: string) { return this.requests.filter(item => item.op === op && (!provider || item.provider === provider)); }
 
   install() {
-    vi.stubGlobal('endlessAssistantRequest', async (frame: string) => this.exchange(frame));
+    vi.stubGlobal('endlessAssistantRequest', async (frame: string) => {
+      const { op } = JSON.parse(frame);
+      if (op === 'resolve' && this.lostOutcomes > 0) { this.lostOutcomes--; throw new Error('Assistant host timed out.'); }
+      const reply = this.exchange(frame);
+      if (op === 'claimProposal' && this.duringClaim) { const wait = this.duringClaim; this.duringClaim = undefined; await wait(); }
+      return reply;
+    });
     return this;
   }
 
