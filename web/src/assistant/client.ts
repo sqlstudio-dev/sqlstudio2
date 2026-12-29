@@ -1,4 +1,4 @@
-import { parseReply, sameTarget, SessionStream, type AgentEvent, type Commands, type Decision, type ModelChoice, type Provider, type TargetBinding } from './contract';
+import { parseReply, sameTarget, SessionStream, type AgentEvent, type Commands, type Decision, type ModelChoice, type Provider, type Reply, type TargetBinding } from './contract';
 import { toolLimits, type JsonObject } from './tools';
 
 type Exchange = (frame: string) => Promise<string>;
@@ -72,22 +72,30 @@ export class AssistantClient {
 
   /**
    * Sends one request when its turn comes. A session nobody waits for any more (`wanted`, or a late answer) is closed
-   * before the next request goes out, so it never takes a place from a session opened after it.
+   * before the next request goes out, so it never takes a place from a session opened after it. A function gives the
+   * arguments at that moment, for what may not be sent later just because it could be when it was queued; null sends nothing.
    */
-  async request<K extends keyof Commands>(op: K, args: Commands[K], wanted: () => boolean = () => true) {
+  async request<K extends keyof Commands>(op: K, args: Commands[K] | (() => Commands[K] | null), wanted: () => boolean = () => true): Promise<Reply> {
     const exchange = this.exchange();
     if (!exchange) throw new Error(desktopRequired);
     const control = op === 'close' || op === 'cancel';
     // Every open conversation (the helper allows 16) can poll and answer at once, beside the status requests.
     if (this.pending >= (control ? 80 : 48)) throw new Error('Assistant queue is full.');
     const id = crypto.randomUUID();
-    const frame = JSON.stringify({ id, op, args });
-    if (new TextEncoder().encode(frame).length > 65535) throw new Error('Assistant request too large.');
+    const framed = (body: Commands[K]) => {
+      const text = JSON.stringify({ id, op, args: body });
+      if (new TextEncoder().encode(text).length > 65535) throw new Error('Assistant request too large.');
+      return text;
+    };
+    const ready = typeof args === 'function' ? null : framed(args);
     this.pending++;
     const queued = performance.now();
     const run = this.tail.then(async () => {
       if (expiring.has(op) && performance.now() - queued > 6000) throw new Error('Assistant request expired in queue.');
       if (!wanted()) throw new Error('Assistant request withdrawn.');
+      const now = typeof args === 'function' ? args() : null;
+      const frame = now ? framed(now) : ready;
+      if (frame === null) return { id, events: [] };
       const answer = await exchange(frame);
       if (!wanted()) { await closeUnowned(exchange, answer, id); throw new Error('Assistant request withdrawn.'); }
       return parseReply(answer, id);
@@ -181,11 +189,19 @@ export class BoundSession {
   pending(call: string) {
     return !this.closing && !!this.stream.turn && this.stream.call === call;
   }
-  /** Answers a read. Database responses preserve the last document revision. */
-  async answer(call: string, revision: number, result: JsonObject) {
+  /**
+   * Answers a read. Database responses preserve the last document revision. A function gives the result when it is about to
+   * be sent, which can be long after this call; null withdraws the answer, and there are no events then.
+   */
+  async answer(call: string, revision: number, result: JsonObject | (() => JsonObject | null)) {
     this.revision();
-    if (call !== this.stream.call || !this.stream.turn) throw new Error('Unknown assistant call.');
-    return this.replay((await this.client.request('toolResult', { ...this.args, turn: this.stream.turn, call, revision, result })).events);
+    const { turn } = this.stream;
+    if (call !== this.stream.call || !turn) throw new Error('Unknown assistant call.');
+    const args = (body: JsonObject) => ({ ...this.args, turn, call, revision, result: body });
+    return this.replay((await this.client.request('toolResult', typeof result !== 'function' ? args(result) : () => {
+      const body = result();
+      return body && args(body);
+    })).events);
   }
   hasProposal(proposal: string) {
     return !this.closing && !!this.stream.turn && this.stream.proposal === proposal;

@@ -63,8 +63,8 @@ export function schemaSelectedBy(statement: string): string | null | undefined {
 }
 
 export interface TextRange { from: number; to: number }
-/** The changed text becomes the selection, from `selectFrom` if given, unless `keepSelection` leaves the selection where it was. */
-export interface EditorChangeOptions { focus?: boolean; selectFrom?: number; keepSelection?: boolean }
+/** The changed text becomes the selection, from `selectFrom` if given, unless `selection` says what is selected afterwards. */
+export interface EditorChangeOptions { focus?: boolean; selectFrom?: number; selection?: TextRange }
 type EditorChange = (documentId: string, from: number, to: number, text: string, options: EditorChangeOptions) => boolean;
 /** What an editor needs to show a document as it was left, with everything that happened to it since. */
 export interface EditorMemory {
@@ -144,9 +144,7 @@ export class SqlWorkspaceSession {
   };
 
   /** The selection of a query document; a caret has `from === to`. */
-  selectionOf(id: string): TextRange {
-    return this.#selections.get(id) ?? { from: 0, to: 0 };
-  }
+  readonly selectionOf = (id: string): TextRange => this.#selections.get(id) ?? { from: 0, to: 0 };
 
   // Editors showing this workspace's documents. A change made through one joins that document's undo history.
   readonly #editors = new Set<EditorChange>();
@@ -212,8 +210,7 @@ export class SqlWorkspaceSession {
     if (this.#state.kind === 'editor' && after !== document.sql) {
       this.#missedEdits.set(documentId, [...this.#missedEdits.get(documentId) ?? [], document.sql].slice(-50));
     }
-    this.setSelection(documentId, options.keepSelection ? movedRange(this.selectionOf(documentId), document.sql, after)
-      : { from: options.selectFrom ?? from, to: from + text.length });
+    this.setSelection(documentId, options.selection ?? { from: options.selectFrom ?? from, to: from + text.length });
     this.#dispatch({ type: 'SQL_INPUT_CHANGED', documentId, sql: after });
     return true;
   };
@@ -354,11 +351,11 @@ export class SqlWorkspaceSession {
   };
   readonly clearExecutions = (documentId = this.#state.activeDocumentId): void => this.#dispatch({ type: 'CLEAR_EXECUTIONS', documentId });
 
-  /** Opens a new query document with `sql` and shows it; returns its id. */
-  readonly openDocument = (sql = '', title?: string): string => {
+  /** Opens a new query document with `sql`, and shows it unless told not to; returns its id. */
+  readonly openDocument = (sql = '', title?: string, { activate = true }: { activate?: boolean } = {}): string => {
     this.#documentNumber += 1;
     const document: SqlDocument = emptyDocument(crypto.randomUUID(), title ?? `Query ${this.#documentNumber}`, lines(sql));
-    this.#dispatch({ type: 'DOCUMENT_OPENED', document });
+    this.#dispatch({ type: 'DOCUMENT_OPENED', document, activate });
     return document.id;
   };
   /** Opens a Create Table design bound to this workspace's connection and `schema`; returns its document id. */

@@ -347,7 +347,8 @@ describe('the query a message is about', () => {
     await waitFor(() => expect(host.calls('toolResult')[1]?.args.result).toMatchObject({ error: 'document_closed' }));
     host.push('claude1', [sqlEdit('t', 'q', host.calls('toolResult')[1].args.revision as number, 'SELECT 9')]);
     await waitFor(() => expect(host.calls('resolve')).toHaveLength(2));
-    expect(host.calls('resolve')[1].args.decision).toBe('invalid');
+    // Not to read first: no read can bring the closed query back.
+    expect(host.calls('resolve')[1].args).toMatchObject({ decision: 'invalid', detail: 'The query this message is about was closed. Nothing was changed.' });
     host.push('claude1', [{ type: 'proposal', turn: 't', proposal: 'n', tool: 'propose_new_query', revision: 1, change: { summary: 'New', title: 'Totals', sql: 'SELECT 3' } }]);
     fireEvent.click(await screen.findByRole('button', { name: 'Open as new query' }));
     await waitFor(() => expect(a.session.getState().documents.map(document => document.title)).toEqual(['Query 2', 'Totals']));

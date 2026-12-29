@@ -6,6 +6,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { sqlApi } from '../src/api/sqlApi';
 import { readContext } from '../src/assistant/targets';
 import { sqlEditorTarget } from '../src/assistant/workspaceTargets';
+import { formattedRange, withoutLayout } from '../src/editor/formattedRange';
+import { formatSql } from '../src/editor/sqlEditorExtensions';
 import { WorkspaceView } from '../src/components/workspace/WorkspaceView';
 import { ConnectionsContext } from '../src/context/ConnectionsContext';
 import type { ConnectionProfile } from '../src/models/sql';
@@ -288,6 +290,77 @@ describe('Format', () => {
     expect(sql(a)).toBe('select 1;\nSELECT\n  2;');
     expect(view().state.selection.main).toMatchObject({ from: 0, to: 0 });
     expect(session.selectionOf(a)).toEqual({ from: 0, to: 0 });
+  });
+
+  const select = (view: () => EditorView, from: number, to = from) => act(() => { view().dispatch({ selection: { anchor: from, head: to } }); });
+  /** What Run would send for the query on screen, and what the assistant would be shown, without their layout. */
+  const target = async (view: () => EditorView) => {
+    const { from, to } = view().state.selection.main;
+    const run = mysqlDialect.runTarget(view().state.doc.toString(), { from, to }, 'current');
+    const agent = sqlEditorTarget(session, { workspace: 'w', engine: 'mysql', dialect: mysqlDialect })!;
+    agent.pin!();
+    const { shared } = (await readContext(agent, 'read_sql_context', new AbortController().signal)).result as { shared: { scope: string; sql: string } };
+    expect(session.selectionOf(session.getState().activeDocumentId)).toEqual({ from, to });
+    return [run && 'sql' in run ? withoutLayout(run.sql) : run, shared.scope, withoutLayout(shared.sql)];
+  };
+
+  it.each(['selection', 'caret'])('keeps a %s made while it was formatting on the same statement', async kind => {
+    const { a, sql, view, text, step } = await open('delete from x;\nselect 2;');
+    await formatDuring(() => (kind === 'caret' ? select(view, 18) : select(view, 15, 23)));
+    expect(sql(a)).toBe('DELETE FROM x;\n\nSELECT\n  2;');
+    expect(await target(view)).toEqual(['select2', kind === 'caret' ? 'statement' : 'selection', 'select2']);
+    step(undo);
+    expect([text(), undoDepth(view().state)]).toEqual(['delete from x;\nselect 2;', 0]);
+  });
+
+  it.each(['caret', 'selection'])('keeps a %s inside a statement when it is done behind another query', async kind => {
+    const { a, b, sql, view, activate, step } = await open('delete from y; insert into x select 2;');
+    // Format takes a selection as what to format, so it is made afterwards.
+    await formatDuring(() => { select(view, 29, kind === 'caret' ? 29 : 37); activate(b); });
+    expect(sql(a)).toBe('DELETE FROM y;\n\nINSERT INTO\n  x\nSELECT\n  2;');
+    activate(a);
+    expect(await target(view)).toEqual(kind === 'caret' ? ['insertintoxselect2', 'statement', 'insertintoxselect2'] : ['select2', 'selection', 'select2']);
+    step(undo);
+    expect([sql(a), undoDepth(view().state)]).toEqual(['delete from y; insert into x select 2;', 0]);
+  });
+
+  it('keeps a selection that was formatted itself, and the spaces that keep it apart', async () => {
+    const { a, sql, view } = await open('insert into x select 2 , 3 ;');
+    select(view, 14, 27);
+    await formatDuring(() => undefined);
+    expect(sql(a)).toBe('insert into x SELECT\n  2,\n  3 ;');
+    expect(await target(view)).toEqual(['select2,3', 'selection', 'select2,3']);
+    select(view, 13, 14);
+    await formatDuring(() => undefined);
+    expect(sql(a)).toBe('insert into x SELECT\n  2,\n  3 ;');
+  });
+
+  it('does not format when Run would then send more than before', async () => {
+    const { a, sql, view } = await open('select 1 ;');
+    // The selected space goes away, which would leave a caret in the statement.
+    await formatDuring(() => select(view, 8, 9));
+    expect(sql(a)).toBe('select 1 ;');
+    expect(screen.getByRole('alert').textContent).toMatch(/^Not formatted/);
+    expect(view().state.selection.main).toMatchObject({ from: 8, to: 9 });
+  });
+
+  it('means the same SQL afterwards wherever the caret or selection is', async () => {
+    const script = '  -- c\nselect 1;select 2 ;\n\n/* a\n b */ select \'x  y\', b from t;; select 3 -- end\n';
+    const formatted = await formatSql(script);
+    if ('error' in formatted) throw new Error(formatted.error);
+    const runs = (sql: string, range: { from: number; to: number }) => {
+      const found = mysqlDialect.runTarget(sql, range, 'current');
+      return found && 'sql' in found ? withoutLayout(found.sql) : null;
+    };
+    const wrong: string[] = [];
+    for (let from = 0; from <= script.length; from += 1) for (let to = from; to <= script.length; to += 1) {
+      const kept = formattedRange({ from, to }, 0, script, formatted.text)!;
+      const same = withoutLayout(formatted.text.slice(kept.from, kept.to)) === withoutLayout(script.slice(from, to));
+      const vanished = from !== to && kept.from === kept.to && !script.slice(from, to).trim();
+      if (!same || (!vanished && runs(script, { from, to }) !== runs(formatted.text, kept))) wrong.push(`${from}-${to}`);
+    }
+    expect(wrong).toEqual([]);
+    expect(formattedRange({ from: 0, to: 6 }, 0, 'select 1', 'SELECT 2')).toBeNull();
   });
 
   it('says nothing about a query that has changed since', async () => {

@@ -10,12 +10,12 @@ import signal
 import subprocess
 import tempfile
 import threading
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from pathlib import Path
 from typing import Any
 
 from assistant_claude_mcp import EditorTools
-from assistant_codex import profile_dir
+from assistant_codex import Launch, end_process, launch_unowned, profile_dir, run
 from assistant_tools import instructions, tools_for
 
 Message = dict[str, Any]
@@ -42,44 +42,43 @@ def executable() -> str:
     return str(path)
 
 
-def runtime() -> str:
+def runtime(launch: Launch = launch_unowned) -> str:
     path = executable()
-    result = subprocess.run([path, "--version"], capture_output=True, timeout=3, creationflags=FLAGS, env=environment(), check=False)
+    result = run(launch, [path, "--version"], 3, creationflags=FLAGS, env=environment())
     version = re.fullmatch(rb"(\d+)\.(\d+)\.(\d+) \(Claude Code\)", result.stdout.strip())
     if result.returncode or not version or tuple(map(int, version.groups())) < (2, 1, 334):
         raise ClaudeError("claude_incompatible")
     return path
 
 
-def command() -> list[str]:
+def command(launch: Launch = launch_unowned) -> list[str]:
     """The argv prefix that starts Claude Code; tests replace it with a scripted peer."""
-    return [runtime()]
+    return [runtime(launch)]
 
 
-def signed_in(binary: str) -> bool:
+def signed_in(binary: str, launch: Launch = launch_unowned) -> bool:
     """Whether Claude Code has an account signed in, from its own status command. Only the flag is read."""
-    result = subprocess.run([binary, "auth", "status", "--json"], capture_output=True, timeout=10, creationflags=FLAGS,
-                            env=environment(), check=False)
+    result = run(launch, [binary, "auth", "status", "--json"], 10, creationflags=FLAGS, env=environment())
     try:
         return json.loads(result.stdout.decode("utf-8")).get("loggedIn") is True
     except (UnicodeDecodeError, ValueError, RecursionError, AttributeError):
         return False
 
 
-def availability() -> str:
+def availability(launch: Launch = launch_unowned) -> str:
     try:
-        binary = runtime()
-        return "ready" if signed_in(binary) else "claude_signed_out"
+        binary = runtime(launch)
+        return "ready" if signed_in(binary, launch) else "claude_signed_out"
     except ClaudeError as error:
         return str(error)
     except (OSError, subprocess.SubprocessError):
         return "unavailable"
 
 
-def sign_in() -> subprocess.Popen[bytes]:
+def sign_in(launch: Launch = launch_unowned) -> subprocess.Popen[bytes]:
     """Claude Code's own sign-in: it opens the browser and stores the login itself; the editor never sees credentials."""
-    return subprocess.Popen([runtime(), "auth", "login", "--claudeai"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL, env=environment(), creationflags=FLAGS)
+    return launch([runtime(launch), "auth", "login", "--claudeai"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL, env=environment(), creationflags=FLAGS)
 
 
 def workspace(private: Path) -> Path:
@@ -104,16 +103,15 @@ def environment() -> dict[str, str]:
     return {**inherited, "ENABLE_CLAUDEAI_MCP_SERVERS": "false"}
 
 
-def models() -> list[dict[str, object]]:
+def models(launch: Launch = launch_unowned) -> list[dict[str, object]]:
     """The models Claude Code offers the signed-in account, from its own initialize control request. Nothing is sent
     to a model: the CLI starts in its stream-json mode, answers initialize, and exits at the end of its input."""
-    argv = command()
+    argv = command(launch)
     request = json.dumps({"type": "control_request", "request_id": "models", "request": {"subtype": "initialize"}}) + "\n"
     with tempfile.TemporaryDirectory(prefix="endless-claude-models-") as directory:
         args = [*argv, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
                 "--restricted", "--tools", "", "--strict-mcp-config"]
-        result = subprocess.run(args, input=request.encode(), cwd=workspace(Path(directory)), capture_output=True, timeout=30,
-                                env=environment(), creationflags=FLAGS, check=False)
+        result = run(launch, args, 30, stdin=request.encode(), cwd=workspace(Path(directory)), env=environment(), creationflags=FLAGS)
     for line in result.stdout.splitlines():
         try:
             message = json.loads(line.decode("utf-8"))
@@ -135,8 +133,10 @@ class ClaudeChat:
     settings, hooks or MCP servers, keeps no session on disk, and may call only this target's editor tools, which a
     session-scoped loopback MCP endpoint serves. The process lives as long as the conversation, so it keeps the history."""
 
-    def __init__(self, kind: str, model: str | None = None, effort: str | None = None) -> None:
-        argv = command()
+    killed = False
+
+    def __init__(self, kind: str, model: str | None = None, effort: str | None = None, launch: Launch = launch_unowned) -> None:
+        argv = command(launch)
         self.allowed = {PREFIX + tool.name for tool in tools_for(kind)}
         self.model, self.effort = model, effort
         self.closed = False
@@ -158,9 +158,9 @@ class ClaudeChat:
             # The deadline itself is the server's `timeout` in the MCP configuration, not the user's setting.
             env = {**environment(), "CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS": "0"}
             env.pop("MCP_TOOL_TIMEOUT", None)
-            self.child = subprocess.Popen(args, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                          stderr=subprocess.DEVNULL, start_new_session=os.name != "nt", creationflags=FLAGS)
-            stack.callback(self._kill)
+            self.child = launch(args, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, start_new_session=os.name != "nt", creationflags=FLAGS)
+            stack.callback(self._end)
             if os.name == "nt":
                 from assistant_windows_job import ProcessJob
                 self.job = ProcessJob(self.child.pid)
@@ -223,7 +223,14 @@ class ClaudeChat:
     def interrupt(self) -> None:
         self._control({"subtype": "interrupt"})
 
-    def _kill(self) -> None:
+    def kill(self) -> None:
+        """End the process without waiting. Whatever is blocked on it then fails; `close` still tidies up."""
+        self.killed = True
+        if self.job:
+            self.job.close()
+        end_process(self.child)
+
+    def _end(self) -> None:
         if self.job:
             self.job.close()
         elif os.name != "nt":
@@ -232,8 +239,8 @@ class ClaudeChat:
             except ProcessLookupError:
                 pass
             except PermissionError:
-                # macOS can return EPERM when the process group has already exited.
-                if self.child.poll() is None:
+                # macOS can return EPERM when the process group has already exited, or was killed and is just exiting.
+                if not self.killed and self.child.poll() is None:
                     raise
         self.child.kill()
         self.child.wait(timeout=3)
@@ -241,7 +248,8 @@ class ClaudeChat:
             self.reader.join(timeout=2)
         for pipe in (self.child.stdin, self.child.stdout):
             if pipe:
-                pipe.close()
+                with suppress(OSError):  # A write that never got through is still in the buffer.
+                    pipe.close()
 
     def close(self) -> None:
         if self.closed:

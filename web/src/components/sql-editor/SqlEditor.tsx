@@ -26,6 +26,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } 
 import { AArrowDown, AArrowUp, AlignLeft, FastForward, Map as MapIcon, Pilcrow, Play, Square, WrapText } from 'lucide-react';
 import { FONT_SIZES, updateEditorSettings, useEditorSettings } from '../../editor/persistence';
 import { focusIsFree } from '../../editor/focus';
+import { formattedRange, withoutLayout } from '../../editor/formattedRange';
 import { formatSql, schemaCompletionSource } from '../../editor/sqlEditorExtensions';
 import { useConnections } from '../../hooks/useConnections';
 import { useSqlWorkspace } from '../../hooks/useWorkspaces';
@@ -95,16 +96,35 @@ function QueryEditor({ editorRef, document }: { editorRef: RefObject<CodeEditorH
     setNotice(null);
     void workspace.run({ documentId: document.id, statements: target.statements, sql: target.sql });
   };
-  /** Formats the selection, or everything. By the time it is done another query may be shown, or this one edited: the result is for what it started from only. */
+  /** What Run would send for `range`, whatever its layout. */
+  const runs = (sql: string, range: { from: number; to: number }) => {
+    const target = dialect.runTarget(sql, range, 'current');
+    return target && 'sql' in target ? withoutLayout(target.sql) : null;
+  };
+  /**
+   * Formats the selection, or everything. By the time it is done another query may be shown, or this one edited: the result
+   * is for what it started from only. What is selected then, or the statement at the caret, stays the same SQL.
+   */
   const format = async () => {
     const selection = editorRef.current?.selection();
     if (!selection) return;
     const { id, sql, editRevision } = document;
-    const { from, to } = selection.from === selection.to ? { from: 0, to: sql.length } : selection;
-    const result = await formatSql(sql.slice(from, to));
+    const selected = sql.slice(selection.from, selection.to);
+    // The spaces at the ends of a selection stay: they keep it apart from the SQL around it.
+    const [from, to] = selected ? [selection.to - selected.trimStart().length, selection.from + selected.trimEnd().length] : [0, sql.length];
+    if (from >= to) return;
+    const text = sql.slice(from, to);
+    const result = await formatSql(text);
     if (workspace.revisionOf(id) !== editRevision) return;
-    if ('error' in result) say(result.error);
-    else { setNotice(null); workspace.replaceText(id, from, to, result.text, { keepSelection: true }); }
+    if ('error' in result) { say(result.error); return; }
+    const now = workspace.selectionOf(id);
+    const kept = formattedRange(now, from, text, result.text);
+    if (!kept || runs(sql, now) !== runs(sql.slice(0, from) + result.text + sql.slice(to), kept)) {
+      say('Not formatted, because Run would then send other SQL than now. Select a single statement to format it.');
+      return;
+    }
+    setNotice(null);
+    workspace.replaceText(id, from, to, result.text, { selection: kept });
   };
 
   const status = pending ? 'Executing statement' : ready ? 'Ready' : state.sessionStatus === 'connecting' ? 'Opening database session' : 'Connection unavailable';

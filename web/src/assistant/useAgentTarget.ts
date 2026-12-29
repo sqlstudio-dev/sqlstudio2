@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import type { BoundSession } from './client';
 import type { AgentEvent, Decision } from './contract';
 import { DocumentGrant, readContext, type AgentTarget, type Prepared, type Review } from './targets';
+import { untouchedSince } from '../editor/focus';
 import { isDatabaseTool, proposalSql, type ProposalChange, type ReadTool } from './tools';
 
 /** A proposal on screen: being checked, waiting for the user, decided but not yet
@@ -40,7 +41,8 @@ const readLabels: Record<ReadTool, string> = {
  * Answers an agent session's context reads from its target and walks its proposals through review. A proposal is
  * applied at most once, by Apply or Auto, and only while its target says it still applies: an edit by the user or
  * another agent makes it stale, and closing its query makes it invalid, which the agent hears about at once.
- * `shown` tells whether the conversation is on screen; one that is not never takes focus.
+ * `shown` tells whether the conversation is on screen. Applying takes the user to the change only when they pressed Apply
+ * there and have done nothing else since.
  */
 export function useAgentTarget(target: AgentTarget, shown: boolean, onExpired: (id: string, change: ProposalChange) => void) {
   const [view, setView] = useState<ProposalView | null>(null);
@@ -132,6 +134,9 @@ export function useAgentTarget(target: AgentTarget, shown: boolean, onExpired: (
 
   const resend = useCallback(() => { if (pending.current) void deliver(pending.current); }, [deliver]);
 
+  const refusal = useCallback(({ session, change, revision }: Pending) =>
+    target.closed?.(change) ?? grant.refusal(session, change, revision), [target, grant]);
+
   /** Handles one event from a poll of the turn about `query`; resolves once any read was answered or proposal checked. */
   const handle = useCallback(async (session: BoundSession, event: AgentEvent, signal: AbortSignal, query: string | null) => {
     if (event.type === 'tool.request' && !isDatabaseTool(event.tool)) {
@@ -151,7 +156,7 @@ export function useAgentTarget(target: AgentTarget, shown: boolean, onExpired: (
       setError('');
       if (!session.hasProposal(entry.id)) return;
       setView({ id: entry.id, summary: entry.change.summary, query, tool: entry.change.tool, state: 'checking' });
-      const refused = grant.refusal(session, event.change, event.revision);
+      const refused = refusal(entry);
       if (refused) { await settle(entry, refused.decision, refused.detail); return; }
       const prepared = await target.prepare(event.change, event.revision, signal);
       if (pending.current !== entry) return;
@@ -162,7 +167,7 @@ export function useAgentTarget(target: AgentTarget, shown: boolean, onExpired: (
       // The provider gave up on its call (interrupt, timeout, closed conversation): nothing is left to apply.
       finish();
     }
-  }, [target, grant, settle, expire, finish]);
+  }, [target, grant, refusal, settle, expire, finish]);
 
   // A proposal waiting for review is settled as soon as it no longer applies, and dropped when its workspace closes. The
   // session closes with the workspace (BoundSession), so a dropped proposal is not reported to the provider.
@@ -180,6 +185,7 @@ export function useAgentTarget(target: AgentTarget, shown: boolean, onExpired: (
     const { review, apply } = entry.prepared;
     // Claimed before applying: a repeated click, a retried call or the edit the apply itself makes cannot settle it again.
     if (!claim(entry)) return;
+    const untouched = decision === 'accept' && untouchedSince();
     if (decision === 'reject') { void report(entry, 'reject', 'The user rejected the proposal.', review); return; }
     if (entry.session.requiresProposalClaim) {
       const claimed = await entry.session.claimProposal(entry.id).catch(() => false);
@@ -196,12 +202,12 @@ export function useAgentTarget(target: AgentTarget, shown: boolean, onExpired: (
     }
     if (!mounted.current || pending.current !== entry || !entry.session.hasProposal(entry.id)) return;
     // Another read may have withdrawn the permission since the review started.
-    const refused = grant.refusal(entry.session, entry.change, entry.revision);
+    const refused = refusal(entry);
     if (refused) { void report(entry, refused.decision, refused.detail, review); return; }
-    const applied = apply({ focus: decision === 'accept' && onScreen.current });
+    const applied = apply({ focus: untouched && untouched() && onScreen.current });
     if (applied.ok) void report(entry, 'accept', applied.message, review);
     else void report(entry, applied.decision, applied.detail, review);
-  }, [grant, claim, report, expire]);
+  }, [refusal, claim, report, expire]);
 
   /** Takes a settled proposal off the screen, with what was said about it. */
   const dismiss = useCallback(() => {

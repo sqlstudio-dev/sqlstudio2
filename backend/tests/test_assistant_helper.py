@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from types import SimpleNamespace
@@ -11,7 +12,7 @@ import unittest
 from unittest.mock import patch
 
 from assistant_codex import CodexError
-from assistant_helper import MAX_BYTES, MAX_SESSIONS, ProtocolError, Service, Session, Target, serve
+from assistant_helper import MAX_BYTES, MAX_SESSIONS, Operation, ProtocolError, Service, Session, Target, serve
 from assistant_tools import TOOLS, problem
 
 BACKEND = Path(__file__).resolve().parents[1]
@@ -131,7 +132,7 @@ class StuckProvider:
     """A provider process that stopped reading: a call blocks until the process is closed, or for good if that fails too."""
 
     def __init__(self, unkillable: bool = False) -> None:
-        self.entered, self.released, self.closed = threading.Event(), threading.Event(), threading.Event()
+        self.entered, self.released, self.closed, self.killed = (threading.Event() for _ in range(4))
         self.unkillable = unkillable
 
     def _block(self) -> None:
@@ -148,6 +149,11 @@ class StuckProvider:
     def next_event(self) -> None:
         return None
 
+    def kill(self) -> None:
+        self.killed.set()
+        if not self.unkillable:
+            self.released.set()
+
     def close(self) -> None:
         self.closed.set()
         if self.unkillable:
@@ -163,7 +169,7 @@ class HealthyProvider(StuckProvider):
         return {"turn": {"id": "turn1"}}
 
 
-class StuckOperationTests(unittest.TestCase):
+class RequestLoop(unittest.TestCase):
     """The real request loop over pipes, with an operation limit of 0.2 s."""
 
     def setUp(self) -> None:
@@ -214,6 +220,8 @@ class StuckOperationTests(unittest.TestCase):
             time.sleep(0.02)
         self.fail("The operation never ended.")
 
+
+class StuckOperationTests(RequestLoop):
     def test_a_stuck_start_ends_its_own_session_and_no_other(self) -> None:
         self.check_stuck_start(StuckProvider())
 
@@ -252,7 +260,7 @@ class StuckOperationTests(unittest.TestCase):
     def test_a_session_that_opens_after_the_limit_is_closed_and_takes_no_place(self) -> None:
         opening, opened = threading.Event(), HealthyProvider()
 
-        def slow_process() -> HealthyProvider:
+        def slow_process(launch: object) -> HealthyProvider:
             opening.wait()
             opened.open_thread = lambda kind: "thread"
             return opened
@@ -265,6 +273,7 @@ class StuckOperationTests(unittest.TestCase):
             self.assertEqual(self.collect("a"), {"id": "a", "error": "provider_timeout"})
             opening.set()
             self.assertTrue(opened.closed.wait(2))
+            self.assertFalse(self.service.sessions)
             self.exchange("b", "defer", args)
             self.assertEqual(self.collect("b")["events"][0]["type"], "session.opened")
 
@@ -275,6 +284,183 @@ class StuckOperationTests(unittest.TestCase):
         self.assertEqual(self.collect("a"), {"id": "a", "error": "provider_timeout"})
         self.assertTrue(account.closed.wait(2))
         self.assertEqual(self.exchange("b", "poll", other), {"id": "b", "events": []})
+
+
+    def test_a_stuck_operation_keeps_only_what_it_uses(self) -> None:
+        for op, provider, own in (("providers", None, {"account"}), ("models", "codex", {"account"}), ("models", "claude", set()),
+                                  ("signIn", "codex", {"account"}), ("signIn", "claude", {"claude_login"}), ("open", "codex", set()),
+                                  ("open", "claude", set())):
+            with self.subTest(op=op, provider=provider), patch.object(Service, "handle", lambda service, request: threading.Event().wait()):
+                service = Service()
+                kept = {name: StuckProvider() for name in ("account", "claude_login")}
+                service.account, service.claude_login = kept["account"], Login()
+                kept["claude_login"] = service.claude_login
+                heir, thread = Operation(service, {"id": "a", "op": op, "args": {"provider": provider} if provider else {}}).detach()
+                thread.join(2)
+                for name, resource in kept.items():
+                    self.assertIs(getattr(heir, name), None if name in own else resource)
+                    self.assertEqual(resource.killed.is_set(), name in own)
+
+    def test_shutdown_is_bounded_and_ends_every_provider_when_closing_one_blocks(self) -> None:
+        blocking, other = StuckProvider(unkillable=True), StuckProvider()
+        self.session("blocking", blocking)
+        self.session("other", other)
+        account = self.service.account = StuckProvider()
+        started = time.monotonic()
+        self.finish()
+        self.assertLess(time.monotonic() - started, 1)
+        self.assertTrue(blocking.closed.is_set() and other.killed.is_set() and account.killed.is_set())
+
+    def test_an_opening_that_completes_after_shutdown_is_not_published(self) -> None:
+        opening, opened = threading.Event(), HealthyProvider()
+
+        def slow_process(launch: object) -> HealthyProvider:
+            opening.wait()
+            opened.open_thread = lambda kind: "thread"
+            return opened
+
+        with patch("assistant_helper.CodexProcess", side_effect=slow_process):
+            self.exchange("a", "defer", {"op": "open", "args": {"provider": "codex", "target": self.target}})
+            self.finish()
+            opening.set()
+            self.assertTrue(opened.closed.wait(2))
+        self.assertFalse(self.service.sessions)
+
+
+class Login(StuckProvider):
+    """A sign-in process, which has no `close`."""
+
+    def wait(self, timeout: float) -> int:
+        return 0
+
+
+@unittest.skipUnless(os.name == "posix", "starts scripted provider executables")
+class ProviderProcessTests(RequestLoop):
+    """Real child processes of both providers that stop answering at one point, each with a child of its own."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        root = Path(folder.name)
+        self.started = root / "pids"
+        self.started.mkdir()
+        program = root / "provider"
+        script = BACKEND / "tests/fixtures/stuck_provider.py"
+        program.write_text(f'#!/bin/sh\nexec "{sys.executable}" -I "{script}" "$@"\n', encoding="utf-8")
+        program.chmod(0o700)
+        self.overdue = threading.Event()
+        environment = {"ENDLESS_CODEX_EXECUTABLE": str(program), "ENDLESS_CLAUDE_EXECUTABLE": str(program),
+                       "TMPDIR": str(self.started)}
+        for mock in (patch.dict(os.environ, environment), patch("tempfile.tempdir", str(self.started)),
+                     patch("assistant_helper.EXIT_SECONDS", 3),
+                     patch("assistant_codex.profile_dir", return_value=root / "codex"),
+                     patch("assistant_claude.profile_dir", return_value=root / "codex"),
+                     # The limit passes when the test says so, once the processes are there.
+                     patch.object(Operation, "overdue", lambda operation: self.overdue.is_set())):
+            mock.start()
+            self.addCleanup(mock.stop)
+
+    def pids(self) -> list[int]:
+        return [int(path.name) for path in self.started.iterdir() if path.name.isdigit()]
+
+    def alive(self, pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        return True
+
+    def stick(self, point: str, op: str, args: dict) -> list[int]:
+        """Start an operation whose provider stops at `point`; returns the processes that then wait."""
+        before = set(self.pids())
+        (self.started / "stop-at").write_text(point, encoding="utf-8")
+        self.exchange("a", "defer", {"op": op, "args": args})
+        deadline = time.monotonic() + 5
+        while not (self.started / "stopped").exists():
+            self.assertLess(time.monotonic(), deadline, "the provider never got there")
+            time.sleep(0.01)
+        (self.started / "stopped").replace(self.started / "was-stopped")
+        stuck = [pid for pid in self.pids() if pid not in before and self.alive(pid)]
+        self.assertGreaterEqual(len(stuck), 2)
+        return stuck
+
+    def assert_gone(self, pids: list[int]) -> None:
+        deadline = time.monotonic() + 3
+        while left := [pid for pid in pids if self.alive(pid)]:
+            self.assertLess(time.monotonic(), deadline, f"still running: {left}")
+            time.sleep(0.01)
+
+    POINTS = (("codex", "version", "open"), ("codex", "initialize", "open"), ("codex", "thread/start", "open"),
+              ("codex", "initialize", "models"), ("codex", "account/login/start", "signIn"),
+              ("claude", "version", "open"), ("claude", "version", "signIn"), ("claude", "models", "models"))
+
+    def arguments(self, provider: str, op: str) -> dict:
+        return {"provider": provider, **({"target": self.target} if op == "open" else {}),
+                **({"revision": 0} if op == "open" and provider == "claude" else {})}
+
+    def test_detaching_ends_the_processes_of_the_operation_wherever_it_is_stuck(self) -> None:
+        other = self.session("other", HealthyProvider())
+        for provider, point, op in self.POINTS:
+            with self.subTest(provider=provider, point=point, op=op):
+                self.overdue.clear()
+                stuck = self.stick(point, op, self.arguments(provider, op))
+                self.overdue.set()
+                self.assertEqual(self.collect("a"), {"id": "a", "error": "provider_timeout"})
+                self.assert_gone(stuck)
+                self.assertEqual(self.exchange("b", "poll", other), {"id": "b", "events": []})
+
+    def test_shutdown_ends_the_processes_of_the_operation_wherever_it_is_stuck(self) -> None:
+        for index, (provider, point, op) in enumerate(self.POINTS):
+            with self.subTest(provider=provider, point=point, op=op):
+                if index:
+                    self.doCleanups()
+                    self.setUp()
+                stuck = self.stick(point, op, self.arguments(provider, op))
+                started = time.monotonic()
+                self.finish()
+                self.assertLess(time.monotonic() - started, 2)
+                self.assert_gone(stuck)
+                self.assertFalse([path for path in self.started.iterdir() if path.name.startswith("endless-")])
+
+    def test_a_killed_process_that_is_still_exiting_is_collected(self) -> None:
+        """macOS then refuses to signal its group, which must not end the tidying up."""
+        (self.started / "stop-at").write_text("nowhere", encoding="utf-8")
+        for provider in ("codex", "claude"):
+            self.exchange("o", "defer", {"op": "open", "args": self.arguments(provider, "open")})
+            self.assertEqual(self.collect("o")["events"][0]["type"], "session.opened")
+        children = [(session.process or session.claude).child for session in self.service.sessions.values()]
+        with patch("os.killpg", side_effect=PermissionError), patch.object(subprocess.Popen, "poll", return_value=None):
+            self.service.close()
+        self.assertEqual([child.returncode for child in children], [-9, -9])
+        self.assertTrue(all(pipe.closed for child in children for pipe in (child.stdin, child.stdout)))
+
+    def test_open_conversations_and_a_sign_in_go_on_when_another_opening_is_stuck(self) -> None:
+        (self.started / "stop-at").write_text("nowhere", encoding="utf-8")
+        opened = {}
+        for provider in ("codex", "claude"):
+            self.exchange("o", "defer", {"op": "open", "args": self.arguments(provider, "open")})
+            opened[provider] = self.collect("o")["events"][0]["session"]
+        self.exchange("s", "defer", {"op": "signIn", "args": {"provider": "claude"}})
+        self.assertEqual(self.collect("s")["events"], [])
+        children = [(session.process or session.claude).child for session in self.service.sessions.values()]
+        children.append(self.service.claude_login)
+        healthy = [child.pid for child in children]
+        while not set(healthy) <= set(self.pids()):
+            time.sleep(0.01)
+        self.assertEqual(len(healthy), 3)
+        stuck = self.stick("initialize", "open", self.arguments("codex", "open"))
+        self.overdue.set()
+        self.assertEqual(self.collect("a")["error"], "provider_timeout")
+        self.assert_gone(stuck)
+        self.assertTrue(all(self.alive(pid) for pid in healthy))
+        for session in opened.values():
+            self.assertEqual(self.exchange("p", "poll", {"session": session, "target": self.target}), {"id": "p", "events": []})
+        self.finish()
+        self.assert_gone(healthy)
+        # Collected by their owner as well, with their pipes closed.
+        self.assertNotIn(None, [child.returncode for child in children])
+        self.assertTrue(all(pipe.closed for child in children[:2] for pipe in (child.stdin, child.stdout)))
 
 
 class DeliveredReadTests(unittest.TestCase):

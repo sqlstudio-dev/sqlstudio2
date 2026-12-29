@@ -107,7 +107,8 @@ const queryClosed = 'The query this message is about was closed.';
  * The agent target of one SQL Editor. Each message pins the query shown when it is sent. Reads share that query's
  * selected SQL (or the statement at the caret), the dialect, the default schema and cached schema metadata. Edits replace
  * exactly the SQL last shared, in the document and at the revision it was shared from, as one undoable editor change; a
- * new query opens as its own document and depends on neither. Applying a proposal never runs SQL.
+ * new query opens as its own document and depends on neither; it is shown at once only when the user may be taken there, for
+ * the next Run is for the query that is shown. Applying a proposal never runs SQL.
  */
 export function sqlEditorTarget(session: SqlWorkspaceSession, facts: WorkspaceFacts): AgentTarget | null {
   if (session.getState().kind !== 'editor') return null;
@@ -119,9 +120,11 @@ export function sqlEditorTarget(session: SqlWorkspaceSession, facts: WorkspaceFa
   interface Shared { document: string; revision: number; from: number; to: number; text: string }
   // The SQL of the last read: edits replace exactly this range, only in this document and at this revision.
   let shared: Shared | null = null;
+  const closed: Outdated = { decision: 'invalid', detail: `${queryClosed} Nothing was changed.` };
 
   return {
     binding,
+    closed: change => change.tool === 'propose_sql_edit' && !query.pinned() ? closed : null,
     pin() {
       const pinned = query.move();
       if (pinned?.moved) shared = null;
@@ -167,15 +170,16 @@ export function sqlEditorTarget(session: SqlWorkspaceSession, facts: WorkspaceFa
     async prepare(change, revision) {
       if (change.tool === 'propose_new_query') {
         const outdated = (): Outdated | null => session.disposed ? { decision: 'invalid', detail: 'The SQL Editor was closed.' } : null;
-        return { status: 'ready', review: { kind: 'new-query', title: change.title, sql: change.sql }, outdated, apply: () => {
+        return { status: 'ready', review: { kind: 'new-query', title: change.title, sql: change.sql }, outdated, apply: (options) => {
           const reason = outdated();
           if (reason) return { ok: false, ...reason };
-          session.openDocument(change.sql, change.title.trim());
-          return { ok: true, message: `Opened ${change.title.trim()}.` };
+          const title = change.title.trim();
+          const activate = options?.focus ?? false;
+          session.openDocument(change.sql, title, { activate });
+          return { ok: true, message: activate ? `Opened ${title}.` : `Opened ${title} in a new tab.` };
         } };
       }
       if (change.tool !== 'propose_sql_edit') return { status: 'invalid', detail: 'This target accepts SQL edits and new queries only.' };
-      const closed: Outdated = { decision: 'invalid', detail: `${queryClosed} Nothing was changed.` };
       if (!query.pinned()) return { status: closed.decision, detail: closed.detail };
       const snapshot = shared;
       if (!snapshot) return { status: 'invalid', detail: 'Call read_sql_context first; an edit replaces the SQL it shared.' };

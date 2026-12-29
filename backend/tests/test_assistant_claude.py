@@ -495,13 +495,13 @@ class ClaudeIntegrationTests(unittest.TestCase):
             inherited = environment()
             self.assertNotIn("SECRET", inherited.values())
             self.assertEqual(inherited["KEPT"], "yes")
-            with patch("assistant_claude.executable", return_value="claude"), patch("assistant_claude.subprocess.run") as run:
+            with patch("assistant_claude.executable", return_value="claude"), patch("assistant_claude.run") as run:
                 run.return_value = subprocess.CompletedProcess([], 0, stdout=b"2.1.334 (Claude Code)")
                 self.assertEqual(runtime(), "claude")
-                self.assertEqual(run.call_args.args[0], ["claude", "--version"])
+                self.assertEqual(run.call_args.args[1], ["claude", "--version"])
                 self.assertNotIn("SECRET", run.call_args.kwargs["env"].values())
             for start in (signed_in, sign_in):
-                with patch("assistant_claude.subprocess.run") as run, patch("assistant_claude.subprocess.Popen") as popen, \
+                with patch("assistant_claude.run") as run, patch("assistant_claude.subprocess.Popen") as popen, \
                         patch("assistant_claude.runtime", return_value="claude"):
                     run.return_value.stdout = b"{}"
                     start(*(["claude"] if start is signed_in else []))
@@ -592,15 +592,15 @@ class ClaudeIntegrationTests(unittest.TestCase):
                 {"value": "haiku", "displayName": "Haiku", "supportsEffort": False}]}}}]
         stdout = b"\n".join(line.encode() if isinstance(line, str) else json.dumps(line).encode() for line in lines)
         done = subprocess.CompletedProcess([], 0, stdout=stdout, stderr=b"")
-        with patch("assistant_claude.command", return_value=[sys.executable]), patch("assistant_claude.subprocess.run", return_value=done) as run:
+        with patch("assistant_claude.command", return_value=[sys.executable]), patch("assistant_claude.run", return_value=done) as run:
             models = self.service.handle({"id": "m", "op": "models", "args": {"provider": "claude"}})["models"]
-        sent = json.loads(run.call_args.kwargs["input"])
+        sent = json.loads(run.call_args.kwargs["stdin"])
         self.assertEqual(sent["request"], {"subtype": "initialize"})
-        self.assertIn("--tools", run.call_args.args[0])
+        self.assertIn("--tools", run.call_args.args[1])
         self.assertEqual(models, [{"id": "default", "name": "Default (recommended)", "description": "Opus · Best", "efforts": ["low", "high"],
                                    "isDefault": True}, {"id": "haiku", "name": "Haiku"}])
         failed = subprocess.CompletedProcess([], 1, stdout=b"", stderr=b"")
-        with patch("assistant_claude.command", return_value=[sys.executable]), patch("assistant_claude.subprocess.run", return_value=failed):
+        with patch("assistant_claude.command", return_value=[sys.executable]), patch("assistant_claude.run", return_value=failed):
             with self.assertRaises(ClaudeError):
                 self.service.handle({"id": "m", "op": "models", "args": {"provider": "claude"}})
 
@@ -612,9 +612,9 @@ class ClaudeIntegrationTests(unittest.TestCase):
         for output, state in ((b'{"loggedIn": false}', "claude_signed_out"), (b"not json", "claude_signed_out"),
                               (b'{"loggedIn": true, "authMethod": "claude.ai"}', "ready")):
             status = subprocess.CompletedProcess([], 0, stdout=output, stderr=b"")
-            with patch("assistant_claude.runtime", return_value="claude"), patch("assistant_claude.subprocess.run", return_value=status) as run:
+            with patch("assistant_claude.runtime", return_value="claude"), patch("assistant_claude.run", return_value=status) as run:
                 self.assertEqual(availability(), state)
-            self.assertEqual(run.call_args.args[0], ["claude", "auth", "status", "--json"])
+            self.assertEqual(run.call_args.args[1], ["claude", "auth", "status", "--json"])
 
     def test_sign_in_runs_claude_codes_own_login_once(self) -> None:
         with patch("assistant_claude.runtime", return_value="claude"), patch("assistant_claude.subprocess.Popen") as popen:
@@ -624,7 +624,7 @@ class ClaudeIntegrationTests(unittest.TestCase):
             popen.assert_called_once()
             self.assertEqual(popen.call_args.args[0], ["claude", "auth", "login", "--claudeai"])
             self.service.close()
-            popen.return_value.kill.assert_called_once()
+            popen.return_value.kill.assert_called()
 
     def test_conversations_share_one_workspace_only_while_it_is_empty(self) -> None:
         with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as private:

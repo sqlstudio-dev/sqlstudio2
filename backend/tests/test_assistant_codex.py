@@ -30,7 +30,7 @@ class CodexAdapterTests(unittest.TestCase):
         version = subprocess.CompletedProcess([], 0, stdout=b"codex-cli 0.173.0")
         for mock in (patch("assistant_codex.executable", return_value=sys.executable),
                      patch("assistant_codex.profile_dir", return_value=self.profile),
-                     patch("assistant_codex.subprocess.run", return_value=version),
+                     patch("assistant_codex.run", return_value=version),
                      patch("assistant_codex.subprocess.Popen", side_effect=fake_server)):
             mock.start()
             self.addCleanup(mock.stop)

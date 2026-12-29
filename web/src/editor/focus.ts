@@ -6,3 +6,20 @@ export function focusIsFree(...own: (Element | null | undefined)[]): boolean {
   const focused = document.activeElement;
   return !focused || focused === document.body || own.some(element => element?.contains(focused));
 }
+
+/**
+ * For a change the user asks for that can take a while: call it at the press, and the returned function once when the change
+ * is made. True when the user has done nothing else in between, so the keyboard may be taken to the change. Focus alone does
+ * not tell: WebKit leaves it where it is when a button is clicked.
+ */
+export function untouchedSince(): () => boolean {
+  const moved = new AbortController();
+  for (const type of ['focusin', 'pointerdown', 'keydown', 'input']) {
+    document.addEventListener(type, () => moved.abort(), { capture: true, signal: moved.signal });
+  }
+  return () => {
+    const untouched = !moved.signal.aborted;
+    moved.abort();
+    return untouched;
+  };
+}

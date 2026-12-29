@@ -255,8 +255,11 @@ describe('SQL Editor workflow', () => {
     const prepared = await target.prepare({ tool: 'propose_new_query', summary: 's', title: 'Totals', sql: 'SELECT SUM(x) FROM t;' }, 0, signal());
     expect(session.getState().documents).toHaveLength(1);
     if (prepared.status !== 'ready') throw new Error(prepared.status);
-    expect(prepared.apply()).toMatchObject({ ok: true });
-    expect(session.getState().documents.map(document => document.title)).toEqual(['Query 1', 'Totals']);
+    const active = () => session.getState().documents.find(document => document.id === session.getState().activeDocumentId)?.title;
+    expect(prepared.apply()).toEqual({ ok: true, message: 'Opened Totals in a new tab.' });
+    expect([session.getState().documents.map(document => document.title), active()]).toEqual([['Query 1', 'Totals'], 'Query 1']);
+    expect(prepared.apply({ focus: true })).toEqual({ ok: true, message: 'Opened Totals.' });
+    expect(active()).toBe('Totals');
     expect(sqlApi.execute).not.toHaveBeenCalled();
   });
 

@@ -23,6 +23,8 @@ function outcome(result: JsonObject): string {
 }
 
 const noConnection = () => null;
+/** Whether an answer has something from the database in it: rows, names, or an error text, which can quote a value. */
+const fromDatabase = (result: JsonObject) => !result.error || result.error === 'database_error';
 
 /** One instance per conversation. Auto applies only to proposals and never grants database access. */
 export function useDatabaseTools(target: AgentTarget, record: (entry: DatabaseRecord) => void) {
@@ -69,29 +71,63 @@ export function useDatabaseTools(target: AgentTarget, record: (entry: DatabaseRe
       const tab = target.connection?.();
       return !!tab && !!connection.current && !sameEndpoint(tab, connection.current);
     };
+    /** Why what the user shared when this was asked is not shared any more, or null. */
+    const revoked = () => {
+      const now = connection.current;
+      if (!now?.assistantAccess || now.assistantAccess === 'none') return notShared;
+      if (now.id !== source?.id || now.assistantId !== source.assistantId || now.assistantAccess !== source.assistantAccess
+        || target.connection?.()?.id !== source.id) return changed;
+      return outdated() ? reopenTab : null;
+    };
     const controller = new AbortController();
     // Reserve time for the bridge to deliver the answer before Claude's 120 s MCP deadline.
     const deadline = Math.min(Date.now() + 105_000, (event.expiresAt ?? Infinity) - 10_000);
     const consentUntil = Math.min(deadline, Date.now() + 60_000);
     let timer: ReturnType<typeof setTimeout>;
     let running = false;
+    /** The answer while it waits for its turn in the bridge queue. Until it is sent, it can still be refused or withdrawn. */
+    let waiting: JsonObject | null = null;
+    const note = (result: JsonObject) => record({ ...info, outcome: outcome(result), failed: !!result.error });
     const abort = () => finish(stopped, false);
+    /** Nothing can change the answer from here on: it is sent now, or never. */
+    const release = () => {
+      active.current = null;
+      signal.removeEventListener('abort', abort);
+    };
+    const outgoing = (): JsonObject | null => {
+      if (active.current?.finish !== finish || !waiting) return null;
+      if (signal.aborted || !session.pending(call) || target.binding.revision() === null) { finish(stopped, false); return null; }
+      if (fromDatabase(waiting)) {
+        const reason = Date.now() >= deadline ? expired : revoked();
+        if (reason) finish(reason);
+      }
+      release();
+      return waiting;
+    };
     const finish = (result: JsonObject, reply = true) => {
       if (active.current?.finish !== finish) return;
-      active.current = null;
+      if (result.error === 'not_shared') approved.current = null;
+      if (waiting) {
+        // Only what came from the database gives way to a refusal. Another refusal goes out, and stays recorded, as it is.
+        const replaced = fromDatabase(waiting);
+        if (!reply) { release(); waiting = null; }
+        else if (replaced) waiting = result;
+        if (replaced) note(result);
+        return;
+      }
       clearTimeout(timer);
-      signal.removeEventListener('abort', abort);
       controller.abort();
       setView(null);
-      if (result.error === 'not_shared') approved.current = null;
-      if (running || reply || result === expired) record({ ...info, outcome: outcome(result), failed: !!result.error });
-      if (reply && !signal.aborted && session.pending(call)) {
+      if (running || reply || result === expired) note(result);
+      if (!reply || signal.aborted || !session.pending(call)) release();
+      else {
+        waiting = result;
         const answer = async () => {
-          try { await session.answer(call, revision, result); }
+          try { await session.answer(call, revision, outgoing); }
           catch (error) {
             // The helper has the last word on size. Its refusal leaves the call open, so answer it instead of closing.
             if (!(error instanceof Error) || error.message !== 'bad_result' || signal.aborted || !session.pending(call)) throw error;
-            record({ ...info, outcome: rejectedAsTooLarge.message, failed: true });
+            note(rejectedAsTooLarge);
             await session.answer(call, revision, rejectedAsTooLarge);
           }
         };
@@ -118,8 +154,8 @@ export function useDatabaseTools(target: AgentTarget, record: (entry: DatabaseRe
       if (signal.aborted || !session.pending(call) || target.binding.revision() === null) return abort();
       if (Date.now() >= consentUntil) return finish(expired);
       if (!allow) { refused.current = signal; return finish(declined); }
-      if (target.connection?.()?.id !== source.id) return finish(changed);
-      if (outdated()) return finish(reopenTab);
+      const reason = revoked();
+      if (reason) return finish(reason);
       approved.current = session;
       running = true;
       setView(prompt);

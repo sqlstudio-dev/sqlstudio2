@@ -20,6 +20,7 @@ export type Applied = { ok: true; message: string } | ({ ok: false } & Outdated)
 /** A proposal checked against the bound target: ready to apply after review, outdated, or impossible to apply. */
 export type Prepared =
   | { status: 'ready'; review: Review; /** Null while the proposal still applies; `apply` checks it again. */ outdated: () => Outdated | null;
+      /** `focus`: the user may be taken to the change. Otherwise what they see, and where they type, stays as it is. */
       apply: (options?: { focus: boolean }) => Applied }
   | { status: 'stale'; detail: string }
   | { status: 'invalid'; detail: string; review?: Review };
@@ -55,6 +56,8 @@ export interface AgentTarget {
   defaultSchema?(): string | null | undefined;
   read(tool: ReadTool, signal: AbortSignal): Promise<JsonObject>;
   prepare(change: ProposalChange, revision: number, signal: AbortSignal): Promise<Prepared>;
+  /** Why no read could make this change possible any more, or null. It is the reason to give before a missing read. */
+  closed?(change: ProposalChange): Outdated | null;
   /** Console only: whether reads include a bounded sample of the last result's rows. Off unless the user turns it on. */
   sample?: { get(): boolean; set(share: boolean): void };
 }

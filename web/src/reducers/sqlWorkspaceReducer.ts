@@ -56,7 +56,8 @@ export type SqlWorkspaceAction =
   | { type: 'SESSION_CREATE_REQUEST' }
   | { type: 'SESSION_CREATE_SUCCESS'; session: SqlSession }
   | { type: 'SESSION_CREATE_FAILURE'; message: string }
-  | { type: 'DOCUMENT_OPENED'; document: SqlDocument }
+  /** `activate: false` adds it without showing it. */
+  | { type: 'DOCUMENT_OPENED'; document: SqlDocument; activate?: boolean }
   | { type: 'DOCUMENT_ACTIVATED'; documentId: string }
   /** `replacement` becomes the only document when the last one closes, so an editor always has one. */
   | { type: 'DOCUMENT_CLOSED'; documentId: string; replacement: SqlDocument }
@@ -119,7 +120,8 @@ export function sqlWorkspaceReducer(state: SqlWorkspaceState, action: SqlWorkspa
       return state.connection ? { ...state, sessionStatus: 'error', sessionError: action.message } : state;
     case 'DOCUMENT_OPENED':
       if (state.documents.some((document) => document.id === action.document.id)) return state;
-      return { ...state, documents: [...state.documents, action.document], activeDocumentId: action.document.id };
+      return { ...state, documents: [...state.documents, action.document],
+        activeDocumentId: action.activate === false ? state.activeDocumentId : action.document.id };
     case 'DOCUMENT_ACTIVATED':
       return state.activeDocumentId === action.documentId || !state.documents.some((document) => document.id === action.documentId)
         ? state : { ...state, activeDocumentId: action.documentId };

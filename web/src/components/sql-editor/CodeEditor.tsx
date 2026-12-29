@@ -196,11 +196,12 @@ export function CodeEditor({ ref, documentId, documentIds, value, label, setting
       return main ? { from: main.from, to: main.to } : { from: 0, to: 0 };
     },
     hasFocus: () => view.current?.hasFocus ?? false,
-    applyChange: (id, from, to, text, { focus, selectFrom = from, keepSelection } = {}) => {
+    applyChange: (id, from, to, text, { focus, selectFrom = from, selection } = {}) => {
       const editor = view.current;
       if (!editor || shownDocument.current !== id || to > editor.state.doc.length) return false;
       const insert = editor.state.toText(text);
-      editor.dispatch({ changes: { from, to, insert }, ...(!keepSelection && { selection: { anchor: selectFrom, head: from + insert.length } }),
+      editor.dispatch({ changes: { from, to, insert },
+        selection: selection ? { anchor: selection.from, head: selection.to } : { anchor: selectFrom, head: from + insert.length },
         annotations: isolateHistory.of('full'), scrollIntoView: true, userEvent: 'input.replace' });
       if (focus) editor.focus();
       return true;

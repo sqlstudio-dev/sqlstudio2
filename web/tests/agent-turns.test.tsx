@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { sqlApi } from '../src/api/sqlApi';
 import { DEFAULT_AGENT_PREFS } from '../src/assistant/agentTabs';
+import { assistantClient } from '../src/assistant/client';
 import type { AgentTarget } from '../src/assistant/targets';
 import type { AgentWorkspace } from '../src/assistant/agentWorkspaces';
 import { AgentsPanel } from '../src/components/agents/AgentsPanel';
@@ -14,7 +15,7 @@ import { SqlWorkspaceSession } from '../src/workspaces/SqlWorkspaceSession';
 import { agentWorkspace, fixedWorkspace } from './support/agentWorkspace';
 import { consoleRead, FakeAgentHost, read, sqlEdit } from './support/fakeAgentHost';
 
-vi.mock('../src/api/sqlApi', () => ({ sqlApi: { createSession: vi.fn(), execute: vi.fn(), closeSession: vi.fn(), cancel: vi.fn(), metadata: vi.fn() } }));
+vi.mock('../src/api/sqlApi', () => ({ sqlApi: { createSession: vi.fn(), execute: vi.fn(), closeSession: vi.fn(), cancel: vi.fn(), metadata: vi.fn(), administrationCatalog: vi.fn() } }));
 
 const connection: ConnectionProfile = { id: 'c', name: 'Demo', type: 'mysql', host: 'db', port: 3306, username: 'u', database: 'shop',
   default: false, lastConnected: null, options: {}, assistantId: 'grant', assistantAccess: 'read' };
@@ -552,24 +553,197 @@ describe('beside the console', () => {
     expect(errors.mock.calls.filter(call => String(call[0]).includes('same key'))).toEqual([]);
   });
 
-  it.each(['shown', 'panel hidden', 'other provider'])('applies an accepted edit after a slow confirmation, taking focus only when still on screen (%s)', async where => {
+  /** What the user does between pressing Apply and the end of the confirmation, and whether they are then still taken to the console. */
+  const meanwhile: Record<string, { taken: boolean; act: (show: (open: boolean) => void) => void }> = {
+    'nothing': { taken: true, act: () => undefined },
+    'writes the next message': { taken: false, act: () => { box('Claude Code').focus(); fireEvent.change(box('Claude Code'), { target: { value: 'And then' } }); } },
+    // The keyboard may have stayed in the composer: WebKit does not move it to a button that is clicked.
+    'types on where the keyboard already was': { taken: false, act: () => { fireEvent.keyDown(document.activeElement!, { key: 'a' }); } },
+    'goes to another control': { taken: false, act: () => screen.getByLabelText('Elsewhere').focus() },
+    'clicks something that takes no focus': { taken: false, act: () => { fireEvent.pointerDown(screen.getByRole('main')); } },
+    'hides the panel': { taken: false, act: show => show(false) },
+    'shows the other provider': { taken: false, act: () => { fireEvent.click(screen.getByRole('tab', { name: /Codex/ })); } },
+  };
+  it.each(Object.keys(meanwhile))('applies an accepted edit after a slow confirmation, and Ctrl+Enter then runs nothing unless the user still waited for it (%s)', async what => {
+    const { taken, act: action } = meanwhile[what];
     const { session, workspace } = notebook();
+    vi.mocked(sqlApi.createSession).mockResolvedValue({ ...connection, sessionId: 'live', connectionId: connection.id });
+    vi.mocked(sqlApi.execute).mockResolvedValue({ type: 'resultset', columns: [], rows: [], returnedRows: 0, truncated: false, warningCount: 0, executionTimeMs: 1 });
+    await act(async () => session.start());
     const host = new FakeAgentHost().install().script('claude', [[consoleRead()], [consoleEdit]]);
     const claim = Promise.withResolvers<void>();
     host.duringClaim = () => claim.promise;
     const tree = withConsole(session, workspace);
     const view = render(tree(true));
     await ask('SQL', 'Claude Code');
-    fireEvent.click(await screen.findByRole('button', { name: 'Put in console input' }));
+    const apply = await screen.findByRole('button', { name: 'Put in console input' });
+    if (what.startsWith('types on')) box('Claude Code').focus(); else apply.focus();
+    fireEvent.click(apply);
     await waitFor(() => expect(host.calls('claimProposal')).toHaveLength(1));
-    if (where === 'panel hidden') view.rerender(tree(false));
-    if (where === 'other provider') fireEvent.click(screen.getByRole('tab', { name: /Codex/ }));
-    const elsewhere = screen.getByLabelText('Elsewhere');
-    elsewhere.focus();
+    action(open => view.rerender(tree(open)));
+    const keyboard = document.activeElement;
     claim.resolve();
     const input = screen.getByLabelText('SQL command');
     await waitFor(() => expect(input).toHaveProperty('value', 'SELECT 2'));
     await waitFor(() => expect(host.calls('resolve').map(call => call.args.decision)).toEqual(['accept']));
-    expect(document.activeElement).toBe(where === 'shown' ? input : elsewhere);
+    if (taken) { expect(document.activeElement).toBe(input); return; }
+    // A card that is settled has no Apply button any more; the keyboard is then nowhere.
+    expect(document.activeElement).toBe(keyboard?.isConnected ? keyboard : document.body);
+    fireEvent.keyDown(document.activeElement!, { key: 'Enter', ctrlKey: true });
+    expect(sqlApi.execute).not.toHaveBeenCalled();
+  });
+});
+
+describe('a proposed new query', () => {
+  const fresh = { type: 'proposal', turn: 't', proposal: 'p', tool: 'propose_new_query', revision: 0, change: { summary: 'New', title: 'Fresh', sql: 'SELECT 999;' } };
+  const result = { type: 'resultset' as const, columns: [], rows: [], returnedRows: 0, truncated: false, warningCount: 0, executionTimeMs: 1 };
+  /** The connected SQL Editor itself beside the panel. */
+  const withEditor = async () => {
+    vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+    vi.mocked(sqlApi.createSession).mockResolvedValue({ ...connection, sessionId: 'live', connectionId: connection.id });
+    vi.mocked(sqlApi.execute).mockResolvedValue(result);
+    vi.mocked(sqlApi.metadata).mockReturnValue(new Promise(() => undefined));
+    const opened = editor();
+    await act(async () => opened.session.start());
+    const id = newWorkspaceId();
+    const tree = (open: boolean) => <ConnectionsContext.Provider value={saved}>
+      <WorkspaceView session={opened.session} labelledBy="editor" tab={{ id, tool: 'sql-editor', connection, connectionId: connection.id, profileRemoved: false }} />
+      {panel(opened.workspace, open)}
+    </ConnectionsContext.Provider>;
+    const view = render(tree(true));
+    await screen.findByTestId('sql-code-editor');
+    const content = () => screen.getByTestId('sql-code-editor').querySelector<HTMLElement>('.cm-content')!;
+    const { session } = opened;
+    return { ...opened, content, show: (open: boolean) => view.rerender(tree(open)),
+      active: () => session.getState().documents.find(item => item.id === session.getState().activeDocumentId)!.title,
+      titles: () => session.getState().documents.map(item => item.title),
+      runs: async () => {
+        fireEvent.keyDown(document.activeElement!, { key: 'Enter', ctrlKey: true });
+        await waitFor(() => expect(sqlApi.execute).toHaveBeenCalled());
+        return vi.mocked(sqlApi.execute).mock.calls.map(call => call[1]);
+      } };
+  };
+
+  it.each(['hidden', 'shown'])('applied by Auto in a %s conversation leaves the query, the keyboard and what Run executes alone', async where => {
+    autoApprove();
+    const host = new FakeAgentHost().install().script('codex', []);
+    const { session, two, content, show, active, titles, runs } = await withEditor();
+    await ask('Write one');
+    await waitFor(() => expect(host.calls('poll').length).toBeGreaterThan(0));
+    if (where === 'hidden') show(false);
+    act(() => session.activateDocument(two));
+    content().focus();
+    expect(document.activeElement).toBe(content());
+    host.push('codex1', [fresh]);
+    await waitFor(() => expect(host.calls('resolve').map(call => call.args)).toEqual([
+      expect.objectContaining({ decision: 'accept', detail: 'Opened Fresh in a new tab.' })]));
+    expect(titles()).toEqual(['Query 1', 'Query 2', 'Fresh']);
+    expect([active(), content().textContent]).toEqual(['Query 2', 'select 2;']);
+    expect(document.activeElement).toBe(content());
+    expect(await runs()).toEqual(['select 2']);
+    show(true);
+    expect(within(card()).getByText('Opened Fresh in a new tab.')).toBeTruthy();
+  });
+
+  it('is shown when the user opened it, but not once they went on to another query during the confirmation', async () => {
+    const host = new FakeAgentHost().install().script('claude', [[fresh]]);
+    const { session, one, two, content, active, titles, runs } = await withEditor();
+    const open = async () => { fireEvent.click(await screen.findByRole('button', { name: 'Open as new query' })); };
+    await ask('Write one', 'Claude Code');
+    await open();
+    await waitFor(() => expect(active()).toBe('Fresh'));
+    expect(await within(card()).findByText('Opened Fresh.')).toBeTruthy();
+
+    act(() => session.activateDocument(one));
+    const claim = Promise.withResolvers<void>();
+    host.duringClaim = () => claim.promise;
+    host.push('claude1', [{ ...fresh, proposal: 'p2', change: { ...fresh.change, title: 'Later' } }]);
+    await open();
+    await waitFor(() => expect(host.calls('claimProposal')).toHaveLength(2));
+    act(() => session.activateDocument(two));
+    content().focus();
+    claim.resolve();
+    expect(await within(card()).findByText('Opened Later in a new tab.')).toBeTruthy();
+    expect(titles()).toEqual(['Query 1', 'Query 2', 'Fresh', 'Later']);
+    expect(active()).toBe('Query 2');
+    expect(await runs()).toEqual(['select 2']);
+  });
+});
+
+describe('a database answer that waits in the queue', () => {
+  const rows = { columns: [{ name: 'id' }], rows: [[987654]], row_count: 1, truncated: false };
+  /** Reads the database for Codex while a request for the models holds the queue; `release` lets the queue go on. */
+  const queued = async (response: () => Response = () => Response.json(rows)) => {
+    vi.stubGlobal('fetch', vi.fn(async () => response()));
+    const { workspace } = editor();
+    const host = new FakeAgentHost().install().script('codex', [[query]]);
+    const tree = (change: Partial<ConnectionProfile>) => <ConnectionsContext.Provider
+      value={{ ...saved, state: { ...saved.state, connections: [{ ...connection, ...change }] } }}>{panel(workspace)}</ConnectionsContext.Provider>;
+    const view = render(tree({}));
+    await ask('Check');
+    const allow = await screen.findByRole('button', { name: 'Allow' });
+    host.held.add('models');
+    const models = assistantClient.models('claude');
+    await waitFor(() => expect(host.working).toBe('models'));
+    fireEvent.click(allow);
+    await screen.findByText(/^run_query .*(1 rows|database_error|quoted)/);
+    expect(host.calls('toolResult')).toHaveLength(0);
+    return { host, save: (change: Partial<ConnectionProfile>) => view.rerender(tree(change)),
+      release: async () => { host.held.clear(); await models; } };
+  };
+  const answers = (host: FakeAgentHost) => host.calls('toolResult').map(call => call.args.result);
+
+  it('is delivered when nothing changed', async () => {
+    const { host, release } = await queued();
+    await release();
+    await waitFor(() => expect(answers(host)).toEqual([{ database: 'shop', ...rows }]));
+  });
+
+  it.each([
+    ['sharing was turned off', { assistantAccess: 'none' as const }, 'not_shared'],
+    ['sharing was granted anew', { assistantId: 'other' }, 'connection_changed'],
+    ['the connection was edited', { host: 'elsewhere' }, 'connection_changed'],
+  ])('is replaced by a refusal when %s', async (_, change, error) => {
+    const { host, save, release } = await queued();
+    save(change);
+    await release();
+    await waitFor(() => expect(answers(host)).toEqual([expect.objectContaining({ error })]));
+    expect(JSON.stringify(host.requests)).not.toContain('987654');
+    // The history says what the assistant got, not what was read.
+    expect(screen.queryByText(/1 rows/)).toBeNull();
+    // The call was answered, so the conversation goes on.
+    host.push('codex1', [done]);
+    await screen.findByRole('button', { name: 'Send again' });
+    expect(host.calls('close')).toHaveLength(0);
+  });
+
+  it('is replaced as well when it is an error text of the database, which can quote a value', async () => {
+    const { host, save, release } = await queued(() => Response.json({ detail: 'Invalid value quoted 987654.' }, { status: 422 }));
+    save({ assistantAccess: 'none' });
+    await release();
+    await waitFor(() => expect(answers(host)).toEqual([expect.objectContaining({ error: 'not_shared' })]));
+    expect(JSON.stringify(host.requests)).not.toContain('987654');
+  });
+
+  it('is refused once its time is over', async () => {
+    const { host, release } = await queued();
+    const now = Date.now();
+    vi.spyOn(Date, 'now').mockReturnValue(now + 106_000);
+    await release();
+    await waitFor(() => expect(answers(host)).toEqual([expect.objectContaining({ error: 'expired' })]));
+  });
+
+  it.each(['Stop', 'closing the conversation'])('is withdrawn by %s', async how => {
+    const { host, release } = await queued();
+    if (how === 'Stop') fireEvent.click(screen.getByRole('button', { name: 'Stop' }));
+    else cleanup();
+    await release();
+    await waitFor(() => expect(host.calls(how === 'Stop' ? 'cancel' : 'close')).toHaveLength(1));
+    expect(answers(host)).toEqual([]);
+    if (how !== 'Stop') return;
+    await screen.findByText('Stopped.');
+    expect(screen.getByText(/Database request cancelled\./)).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(host.calls('close')).toHaveLength(0);
   });
 });

@@ -10,8 +10,9 @@ import sys
 import threading
 import time
 from collections import deque
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future, wait
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -20,7 +21,7 @@ from uuid import uuid4
 # Native hosts use python -I. Import siblings only from the installed helper directory.
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-from assistant_codex import CodexError, CodexProcess
+from assistant_codex import CodexError, CodexProcess, end_process
 from assistant_claude import (FAILURES as CLAUDE_FAILURES, SERVER as CLAUDE_SERVER, ClaudeChat, ClaudeError,
                               availability as claude_availability, models as claude_models, sign_in as claude_sign_in)
 from assistant_models import ModelError, clean_models, model_choice
@@ -315,6 +316,12 @@ class Session:
                                "contentItems": [{"type": "inputText", "text": text}]}})
             self.rpc_id = None
 
+    def close(self) -> None:
+        if self.process:
+            self.process.close()
+        if self.claude:
+            self.claude.close()
+
     def interrupt(self) -> list[Message]:
         if self.claude:
             return self.interrupt_claude(self.claude)
@@ -355,33 +362,83 @@ class Session:
 
 
 class Service:
-    """A private pipe is the window identity. The page cannot supply or select it."""
+    """
+    A private pipe is the window identity. The page cannot supply or select it.
+
+    The service owns every provider process from the moment it exists: first as one that is starting, then as part of the
+    session, account or login that was published for it. Closing ends them all, and what is still under way in another
+    thread can then neither start a process nor publish one.
+    """
 
     def __init__(self, test_provider: bool = False) -> None:
         self.sessions: dict[str, Session] = {}
         self.providers = ["codex", "claude"] + (["fixture"] if test_provider else [])
         self.account: CodexProcess | None = None
         self.claude_login: subprocess.Popen[bytes] | None = None
+        # Held while a process is started or published, so that closing misses none.
+        self.lock = threading.Lock()
+        self.starting: list[subprocess.Popen[bytes]] = []
+        self.closed = False
+
+    def launch(self, args: list[str], **options: Any) -> subprocess.Popen[bytes]:
+        """Start a provider process that this service can end, whatever the caller waits for next."""
+        with self.lock:
+            if self.closed:
+                raise ProtocolError("service_closed")
+            child = subprocess.Popen(args, **options)
+            self.starting = [*(process for process in self.starting if process.returncode is None), child]
+            return child
+
+    @contextmanager
+    def publishing(self, discard: Callable[[], None]) -> Iterator[None]:
+        """Store what an operation has started. In a closed service nothing is stored, and `discard` tidies it up."""
+        with self.lock:
+            if not self.closed:
+                yield
+                self.starting.clear()  # One operation runs at a time: whatever still runs belongs to what was stored.
+                return
+        discard()
+        raise ProtocolError("service_closed")
 
     def account_process(self) -> CodexProcess:
         if self.account is None:
-            self.account = CodexProcess()
+            account = CodexProcess(self.launch)
+            with self.publishing(account.close):
+                self.account = account
         return self.account
 
+    def kill(self) -> None:
+        """End every provider process, without waiting for any, and let nothing start or be published any more."""
+        self.closed = True
+        self._kill_published()  # Before the lock, which a process that is only just starting may hold.
+        with self.lock:
+            for child in self.starting:
+                if child.returncode is None:
+                    end_process(child)
+        self._kill_published()
+
+    def _kill_published(self) -> None:
+        for session in list(self.sessions.values()):
+            for provider in (session.process, session.claude):
+                if provider:
+                    provider.kill()
+        for process in (self.account, self.claude_login):
+            if process:
+                process.kill()
+
     def close(self) -> None:
-        for session in self.sessions.values():
-            if session.process:
-                session.process.close()
-            if session.claude:
-                session.claude.close()
+        """End everything the service owns. The processes go first, so one that is slow to tidy up keeps no other alive."""
+        self.kill()
+        sessions = list(self.sessions.values())
         self.sessions.clear()
-        if self.account:
-            self.account.close()
-            self.account = None
-        if self.claude_login and self.claude_login.poll() is None:
-            self.claude_login.kill()
-            self.claude_login.wait(timeout=2)
-        self.claude_login = None
+        account, self.account = self.account, None
+        login, self.claude_login = self.claude_login, None
+        for tidy in (*(session.close for session in sessions), *([account.close] if account else [])):
+            with suppress(OSError, subprocess.SubprocessError):
+                tidy()
+        if login:
+            with suppress(subprocess.SubprocessError):
+                login.wait(timeout=2)
 
     def handle(self, request: object) -> Message:
         request = fields(request, "id", "op", "args")
@@ -399,14 +456,14 @@ class Service:
                 if self.account:
                     self.account.close()
                     self.account = None
-            response["providers"] = [{"id": "codex", "state": state}, {"id": "claude", "state": claude_availability()}]
+            response["providers"] = [{"id": "codex", "state": state}, {"id": "claude", "state": claude_availability(self.launch)}]
             if "fixture" in self.providers:
                 response["providers"].append({"id": "fixture", "state": "ready"})
         elif op == "models":
             provider = fields(args, "provider")["provider"]
             if provider not in self.providers:
                 raise ProtocolError("provider_unavailable")
-            listed = (self.account_process().models() if provider == "codex" else claude_models() if provider == "claude"
+            listed = (self.account_process().models() if provider == "codex" else claude_models(self.launch) if provider == "claude"
                       else [{"id": "fixture-large", "name": "Fixture Large", "efforts": ["low", "high"], "defaultEffort": "low",
                              "isDefault": True}, {"id": "fixture-small", "name": "Fixture Small"}])
             response["models"] = clean_models(listed)
@@ -421,7 +478,9 @@ class Service:
             if op == "signIn" and provider == "codex":
                 self.account_process().login()
             if op == "signIn" and provider == "claude" and (self.claude_login is None or self.claude_login.poll() is not None):
-                self.claude_login = claude_sign_in()
+                login = claude_sign_in(self.launch)
+                with self.publishing(login.kill):
+                    self.claude_login = login
             if op == "open":
                 target = Target.parse(args["target"])
                 if len(self.sessions) >= MAX_SESSIONS:
@@ -429,15 +488,16 @@ class Service:
                 session = Session(target, uuid4().hex)
                 if provider == "claude":
                     session.base = revision(args["revision"])
-                    session.claude = ClaudeChat(target.kind, model, effort)
+                    session.claude = ClaudeChat(target.kind, model, effort, self.launch)
                 if provider == "codex":
-                    session.process = CodexProcess()
+                    session.process = CodexProcess(self.launch)
                     try:
                         session.thread = identifier(session.process.open_thread(target.kind))
                     except BaseException:
                         session.process.close()
                         raise
-                self.sessions[session.id] = session
+                with self.publishing(session.close):
+                    self.sessions[session.id] = session
                 response["events"] = [session.event("session.opened", target=args["target"], provider=provider)]
         else:
             response["events"] = self.session_command(op, args)
@@ -456,11 +516,10 @@ class Service:
             raise ProtocolError("unknown_session")
         if op == "close":
             events = [session.finish("cancelled")] if session.turn else []
-            del self.sessions[session.id]
-            if session.process:
-                session.process.close()
-            if session.claude:
-                session.claude.close()
+            try:
+                session.close()
+            finally:
+                self.sessions.pop(session.id, None)
             return events + [session.event("session.closed")]
         if op == "poll":
             return session.poll()
@@ -577,34 +636,36 @@ class Operation:
     def overdue(self) -> bool:
         return time.monotonic() > self.deadline
 
-    def detach(self) -> Service:
+    def detach(self) -> tuple[Service, threading.Thread]:
         """
         A service with everything this operation does not work on. The old one stays with the operation, so nothing it
-        still does, or opens, can reach the page or another session, and it is closed: that ends its provider process.
+        still does, or opens, can reach the page or another session, and it is closed in the returned thread: that ends
+        the operation's provider processes, also those it has only just started, and so the wait for them.
         """
-        old, args = self.service, self.request.get("args")
+        old, op, args = self.service, self.request.get("op"), self.request.get("args")
         heir = Service()
         heir.providers = old.providers
-        own = args.get("session") if isinstance(args, dict) else None
+        own, provider = (args.get("session"), args.get("provider")) if isinstance(args, dict) else (None, None)
         for name in self.sessions:
             if name != own and (session := old.sessions.pop(name, None)):
                 heir.sessions[name] = session
-        if self.request.get("op") not in ("providers", "models", "signIn"):
+        if op != "providers" and (op not in ("models", "signIn") or provider != "codex"):
             heir.account, old.account = old.account, None
-        heir.claude_login, old.claude_login = old.claude_login, None
+        if op != "signIn" or provider != "claude":
+            heir.claude_login, old.claude_login = old.claude_login, None
+        return heir, close_aside(old)
 
-        def reap() -> None:
-            for _ in range(2):  # Once to end what it waits for, and once for what it opened until then.
-                with suppress(Exception):
-                    old.close()
-                wait([self.answer])
 
-        threading.Thread(target=reap, name="assistant-reaper", daemon=True).start()
-        return heir
+def close_aside(service: Service) -> threading.Thread:
+    """Close a service in its own thread, because a provider can also be stuck while it is closed."""
+    thread = threading.Thread(target=service.close, name="assistant-closing", daemon=True)
+    thread.start()
+    return thread
 
 
 def serve(source: BinaryIO, sink: BinaryIO, service: Service) -> None:
     active: Operation | None = None
+    detached: list[threading.Thread] = []
     try:
         while line := source.readline(MAX_BYTES + 1):
             if len(line) > MAX_BYTES or not line.endswith(b"\n"):
@@ -617,7 +678,8 @@ def serve(source: BinaryIO, sink: BinaryIO, service: Service) -> None:
                 collecting = active is not None and request == {"id": active.id, "op": "collect", "args": {}}
                 if active and active.overdue() and not (collecting and active.answer.done()):
                     # Stuck, or its answer is no longer wanted.
-                    service, active = active.detach(), None
+                    (service, thread), active = active.detach(), None
+                    detached = [*(other for other in detached if other.is_alive()), thread]
                     if collecting:
                         raise CodexError("provider_timeout")
                 if active:
@@ -644,9 +706,12 @@ def serve(source: BinaryIO, sink: BinaryIO, service: Service) -> None:
             sink.write(json.dumps(reply, separators=(",", ":")).encode() + b"\n")
             sink.flush()
     finally:
+        # All of it within one limit: the processes are killed first, the rest is only tidying up.
+        deadline = time.monotonic() + EXIT_SECONDS
+        for thread in (close_aside(service), *detached):
+            thread.join(max(0, deadline - time.monotonic()))
         if active:
-            wait([active.answer], timeout=EXIT_SECONDS)  # A session it is opening is closed with the others.
-        service.close()
+            wait([active.answer], timeout=max(0, deadline - time.monotonic()))
 
 
 if __name__ == "__main__":
