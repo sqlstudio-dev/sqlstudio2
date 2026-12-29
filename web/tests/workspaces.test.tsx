@@ -299,12 +299,26 @@ describe('Connection tile double click', () => {
     expect(document.activeElement).toBe(screen.getByRole('menuitem', { name: 'Open in Endless Console' }));
   });
 
-  it('chooses the menu item on a quick tap', async () => {
+  /** A tap of a touch screen on an element, with the click count of the tap chain. */
+  const tap = (target: HTMLElement, detail: number) => {
+    const event = createEvent.click(target, { detail });
+    Object.defineProperty(event, 'pointerType', { value: 'touch' });
+    fireEvent(target, event);
+  };
+
+  it('opens SQL Editor on a double tap that lands on a menu item', async () => {
     mount();
-    click(await tile('test'), 1);
-    const tap = createEvent.click(screen.getByRole('menuitem', { name: 'Edit connection' }), { detail: 2 });
-    Object.defineProperty(tap, 'pointerType', { value: 'touch' });
-    fireEvent(screen.getByRole('menuitem', { name: 'Edit connection' }), tap);
+    tap(await tile('test'), 1);
+    tap(screen.getByRole('menuitem', { name: 'Edit connection' }), 2);
+    expect(screen.queryByRole('dialog', { name: 'Edit connection' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Connect' }));
+    expect(await screen.findByRole('tab', { name: 'SQL: test' })).toBeTruthy();
+  });
+
+  it('chooses the menu item on a single tap', async () => {
+    mount();
+    tap(await tile('test'), 1);
+    tap(screen.getByRole('menuitem', { name: 'Edit connection' }), 1);
     expect(screen.getByRole('dialog', { name: 'Edit connection' })).toBeTruthy();
   });
 

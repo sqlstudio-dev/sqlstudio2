@@ -80,9 +80,7 @@ export function TreeActionsMenu({ connection, tools, x, y, trigger, onDoubleClic
   };
 
   const onClickCapture = (event: MouseEvent<HTMLUListElement>) => {
-    // A finger aims at the item it sees, so a tap always chooses.
-    const touch = 'pointerType' in event.nativeEvent && event.nativeEvent.pointerType === 'touch';
-    if (!onDoubleClick || event.detail < 2 || touch) return;
+    if (!onDoubleClick || event.detail < 2) return;
     event.stopPropagation();
     onDoubleClick();
   };
