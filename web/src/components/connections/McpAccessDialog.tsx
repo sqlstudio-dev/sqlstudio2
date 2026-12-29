@@ -22,7 +22,7 @@
  * 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
-import { useId, useRef, useState, type FormEvent } from 'react';
+import { useRef, useState, type FormEvent } from 'react';
 import { sqlApi } from '../../api/sqlApi';
 import { endpointText } from '../../assistant/databaseTools';
 import { visibleText } from '../../assistant/visibleText';
@@ -39,36 +39,52 @@ export function McpAccessDialog({ connectionId, onClose }: McpAccessDialogProps)
   const connection = state.connections.find(item => item.id === connectionId);
   // A refresh after a conflict must never silently change the target of an open dialog.
   const [opened] = useState(connection);
-  const [saving, setSaving] = useState(false);
   if (!connection || !opened) return null;
+  return <AccessForm opened={opened} onClose={onClose} />;
+}
+
+function AccessForm({ opened, onClose }: { opened: ConnectionProfile; onClose: () => void }) {
+  const [saving, setSaving] = useState(false);
   const { host, port, username, database, tls, parameters } = opened;
   const expected = { host, port, username, database, tls: tls ?? null, parameters: parameters ?? {} };
-  const shared = { connection: opened, expected, saving, setSaving };
+  const assistant = useAccessSection(opened, expected, 'assistant');
+  const external = useAccessSection(opened, expected, 'mcp');
+  const changed = [assistant, external].filter(section => section.changed);
+
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
+    if (saving || !changed.length) return;
+    setSaving(true);
+    try {
+      // Capture both inputs before awaiting a request, in case the dialog closes.
+      const pending = changed.sort((a, b) => Number(a.enabled) - Number(b.enabled))
+        .map(section => ({ section, password: section.passwordInput.current?.value ?? '' }));
+      for (const { section, password } of pending) await section.save(password);
+    } finally {
+      setSaving(false);
+    }
+  };
+
   return <Modal title="AI agent access" onClose={onClose} panelClassName="mcp-access"
     description="Grant read-only access separately. Schema details and query results go to the selected assistant.">
     <p className="form-note" aria-label="Shared endpoint">
       {visibleText(opened.name)} · {visibleText(endpointText(opened))}
       {isFileEngine(opened.type) || !database ? '' : ` (database ${visibleText(database)})`}
     </p>
-    <AccessSection {...shared} target="assistant" />
-    <AccessSection {...shared} target="mcp" />
-    <div className="dialog-actions"><button type="button" className="secondary-button" onClick={onClose}>Close</button></div>
+    <form className="dialog-form" onSubmit={submit}>
+      <AccessSection section={assistant} saving={saving} />
+      <AccessSection section={external} saving={saving} />
+      <div className="dialog-actions">
+        <button type="button" className="secondary-button" onClick={onClose}>Close</button>
+        <button type="submit" className="run-button" disabled={saving || !changed.length}>Save</button>
+      </div>
+    </form>
   </Modal>;
 }
 
-interface SectionProps {
-  connection: ConnectionProfile;
-  expected: McpExpectedEndpoint;
-  target: McpAccessInput['target'];
-  saving: boolean;
-  setSaving: (saving: boolean) => void;
-}
-
-function AccessSection({ connection, expected, target, saving, setSaving }: SectionProps) {
+function useAccessSection(connection: ConnectionProfile, expected: McpExpectedEndpoint, target: McpAccessInput['target']) {
   const { setMcpAccess } = useConnections();
   const external = target === 'mcp';
-  const title = external ? 'External AI assistants (MCP)' : 'Assistant in this app';
-  const heading = useId();
   const [saved, setSaved] = useState({
     enabled: ((external ? connection.mcpAccess : connection.assistantAccess) ?? 'none') !== 'none',
     label: external ? connection.mcpLabel ?? '' : '',
@@ -78,19 +94,15 @@ function AccessSection({ connection, expected, target, saving, setSaving }: Sect
   // Passwords live only in their individual inputs and are cleared after every save attempt.
   const passwordInput = useRef<HTMLInputElement>(null);
   const [hasPassword, setHasPassword] = useState(false);
-  const [error, setError] = useState('');
+  const [error, setError] = useState<{ message: string; passwordCleared: boolean } | null>(null);
   const [message, setMessage] = useState('');
   const [warn, setWarn] = useState(false);
   const changed = enabled !== saved.enabled || (enabled && (hasPassword || label !== saved.label));
 
-  const submit = async (event: FormEvent) => {
-    event.preventDefault();
-    if (saving || !changed) return;
-    setSaving(true);
-    setError('');
+  const save = async (password: string) => {
+    setError(null);
     setMessage('');
     setWarn(false);
-    const password = passwordInput.current?.value ?? '';
     try {
       const updated = await setMcpAccess(connection.id, enabled
         ? { target, access: 'read', expected, ...(external && { label }), ...(password && { password }) }
@@ -103,23 +115,33 @@ function AccessSection({ connection, expected, target, saving, setSaving }: Sect
         ? 'External access saved. Paste the client configuration into your MCP client and keep this app open.'
         : 'Assistant access saved. Open the Agents panel in SQL Editor or Endless Console.');
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'Could not change sharing.');
+      setError({
+        message: cause instanceof Error ? cause.message : 'Could not change sharing.',
+        passwordCleared: !!password,
+      });
     } finally {
       if (passwordInput.current) passwordInput.current.value = '';
       setHasPassword(false);
-      setSaving(false);
     }
   };
 
-  return <form className="dialog-form" aria-labelledby={heading} onSubmit={submit}>
+  const toggle = (checked: boolean) => {
+    setEnabled(checked);
+    setHasPassword(false);
+    setError(null);
+  };
+  return { external, enabled, toggle, label, setLabel, passwordInput, setHasPassword, changed, save, message, warn, error };
+}
+
+function AccessSection({ section, saving }: { section: ReturnType<typeof useAccessSection>; saving: boolean }) {
+  const { external, enabled, toggle, label, setLabel, passwordInput, setHasPassword, changed, message, warn, error } = section;
+  const title = external ? 'External AI assistants (MCP)' : 'Assistant in this app';
+  return (
     <fieldset className="mcp-access-options" disabled={saving}>
-      <legend id={heading}>{title}</legend>
+      <legend>{title}</legend>
       <label className="connection-tls-toggle">
-        <input type="checkbox" role="switch" aria-label={title} checked={enabled} onChange={event => {
-          setEnabled(event.currentTarget.checked);
-          setHasPassword(false);
-          setError('');
-        }} />Read only
+        <input type="checkbox" role="switch" aria-label={title} checked={enabled}
+          onChange={event => toggle(event.currentTarget.checked)} />Read only
       </label>
       <p className="form-note">{external
         ? 'The app asks before the first read in each MCP session. Clients can list shared labels and engine types immediately.'
@@ -131,17 +153,16 @@ function AccessSection({ connection, expected, target, saving, setSaving }: Sect
         <label>Password (optional)
           <input ref={passwordInput} type="password" autoComplete="off" onInput={event => setHasPassword(event.currentTarget.value !== '')} />
         </label>
-        <p className="form-note">Enter the password again on every save. Each grant uses a separate system keychain entry.</p>
+        <p className="form-note">Enter the password again whenever you change this section. Each grant uses a separate system keychain entry.</p>
       </>}
-      <div className="dialog-actions">
-        {external && <CopyConfiguration />}
-        <button type="submit" className="run-button" disabled={!changed}>Save</button>
-      </div>
+      {external && <div className="dialog-actions"><CopyConfiguration /></div>}
+      {message && !changed && <p className="form-note" role="status">{message}</p>}
+      {warn && !changed && <p className="form-note warning-text" role="note">Saved without a password. Reads may fail if the server requires one.</p>}
+      {error && <p className="form-error" role="alert">
+        {error.message}{error.passwordCleared && ' Password cleared. Re-enter it before saving again.'}
+      </p>}
     </fieldset>
-    {message && !changed && <p className="form-note" role="status">{message}</p>}
-    {warn && !changed && <p className="form-note warning-text" role="note">Saved without a password. Reads may fail if the server requires one.</p>}
-    {error && <p className="form-error" role="alert">{error}</p>}
-  </form>;
+  );
 }
 
 function CopyConfiguration() {
