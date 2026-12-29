@@ -8,8 +8,14 @@ export type AgentStatus = 'idle' | 'starting' | 'running' | 'review' | 'permissi
 /** The statuses a provider tab sums up, the most urgent first. */
 const URGENCY: readonly AgentStatus[] = ['permission', 'review', 'failed', 'reading', 'running', 'starting', 'stopped', 'idle'];
 export const mostUrgent = (statuses: readonly AgentStatus[]): AgentStatus => URGENCY.find(status => statuses.includes(status)) ?? 'idle';
-/** A conversation in one of these is waiting for its provider: it cannot be dropped, nor its provider tab closed. */
-export const isBusy = (status: AgentStatus) => status === 'starting' || status === 'running';
+/** The provider is working on an answer; its dot pulses. */
+export const isWorking = (status: AgentStatus) => status === 'starting' || status === 'running';
+
+/**
+ * What a conversation reports about itself. `active` is not about the display: from sending a message until its turn has
+ * ended, whatever it waits for, the conversation cannot be dropped nor its provider tab closed. The user stops it first.
+ */
+export interface AgentActivity { status: AgentStatus; active: boolean }
 
 /**
  * The Agents panel's provider tabs, as in mStitch: which ones the user closed and which one was last chosen, each

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent } from 'react';
 import { RotateCw } from 'lucide-react';
-import type { AgentProvider, AgentStatus } from '../../assistant/agentTabs';
+import type { AgentActivity, AgentProvider, AgentStatus } from '../../assistant/agentTabs';
 import type { AgentWorkspace } from '../../assistant/agentWorkspaces';
 import { assistantClient, type BoundSession } from '../../assistant/client';
 import { providerLabels, type ModelChoice } from '../../assistant/contract';
@@ -39,7 +39,10 @@ const messagesFor = (name: string): Record<string, string> => ({
 const scope = (read: Pick<DatabaseRecord, 'database' | 'maxRows'>) =>
   `${read.database ? ` · ${visibleText(read.database)}` : ''}${read.maxRows === null ? '' : ` · max_rows ${read.maxRows}`}`;
 
+/** Anything but idle is an active turn: the user can stop it, and until it ends the conversation stays. */
 type Phase = 'idle' | 'starting' | 'running' | 'stopping';
+/** A message and the query it is about: the one shown when it was sent (SQL Editor only). */
+export interface Message { text: string; query: string | null }
 /** One exchange as shown: what the user asked, the agent's streamed reply, and how the turn ended. */
 interface Turn {
   id: number; prompt: string;
@@ -57,13 +60,13 @@ interface Props {
   workspace: AgentWorkspace;
   target: AgentTarget;
   /** The message that started the conversation, sent once when it opens. */
-  first: string;
+  first: Message;
   choice: ModelChoice;
   autoApprove: boolean;
   /** On screen now. A hidden conversation keeps running, but announces nothing and offers no inserts. */
   active: boolean;
   composer: SharedComposer;
-  onStatus: (status: AgentStatus) => void;
+  onActivity: (activity: AgentActivity) => void;
 }
 
 /**
@@ -72,7 +75,7 @@ interface Props {
  * later turns keep the provider-side history. Each message is sent with the composer's model and effort, and in an SQL
  * Editor it pins the query shown then: the turn reads and edits only that one.
  */
-export function ChatConversation({ provider, workspace, target, first, choice, autoApprove, active, composer, onStatus }: Props) {
+export function ChatConversation({ provider, workspace, target, first, choice, autoApprove, active, composer, onActivity }: Props) {
   const name = names[provider];
   const messages = messagesFor(name);
   const explain = (error: unknown) => messages[error instanceof Error ? error.message : ''] ?? `Could not reach ${name}. Check the desktop runtime and send again.`;
@@ -87,7 +90,11 @@ export function ChatConversation({ provider, workspace, target, first, choice, a
       return last ? [...previous.slice(0, -1), { ...last, expired: [...last.expired, { id, change }] }] : previous;
     });
   }, []);
-  const { view, error, activity, handle, decide, resend, withdraw, dismiss } = useAgentTarget(target, recordExpiry);
+  const { view, error, activity, handle, decide, resend, withdraw, finish, dismiss } = useAgentTarget(target, active, recordExpiry);
+  /** The query of the running turn. */
+  const pinned = useRef<string | null>(null);
+  /** Counts messages and stops, so that an answer to a message the user has stopped is recognised. */
+  const attempt = useRef(0);
   const record = useCallback((read: DatabaseRecord) => {
     setTurns(previous => {
       const last = previous.at(-1);
@@ -123,8 +130,9 @@ export function ChatConversation({ provider, workspace, target, first, choice, a
   const status: AgentStatus = database ? database.decide ? 'permission' : 'reading'
     : view?.state === 'ready' || view?.state === 'checking' || view?.state === 'unsent' ? 'review'
     : phase === 'starting' ? 'starting' : phase !== 'idle' ? 'running' : last?.status === 'failed' ? 'failed' : last?.status === 'cancelled' ? 'stopped' : 'idle';
-  useEffect(() => { onStatus(status); }, [onStatus, status]);
-  useEffect(() => () => onStatus('idle'), [onStatus]);
+  const turnActive = phase !== 'idle';
+  useEffect(() => { onActivity({ status, active: turnActive }); }, [onActivity, status, turnActive]);
+  useEffect(() => () => onActivity({ status: 'idle', active: false }), [onActivity]);
 
   // Auto: a proposal ready for review applies at once, as if Apply were pressed; each is tried once.
   const autoApplied = useRef(new Set<string>());
@@ -135,28 +143,50 @@ export function ChatConversation({ provider, workspace, target, first, choice, a
     }
   }, [autoApprove, view, decide]);
 
-  const endTurn = (status: Turn['status'], error?: string) =>
+  /** Every way a turn ends comes through here, so nothing of it is left open. */
+  const endTurn = (status: Turn['status'], error?: string) => {
+    finish();
     setTurns(previous => previous.length ? [...previous.slice(0, -1), { ...previous.at(-1)!, status, ...(error && { error }) }] : previous);
+    setPhase('idle');
+  };
   const fail = (e: unknown) => {
     void session.current?.close().catch(() => undefined);
     session.current = null;
-    withdraw();
-    endTurn('failed', explain(e)); setPhase('idle');
+    endTurn('failed', explain(e));
   };
-  const send = async (text: string) => {
-    // Before the session opens or starts: its revision is the pinned query's.
-    const query = target.pin?.() ?? null;
-    if (target.pin && query === null) { setPhase('idle'); return; }
+  const cancelTurn = async (current: BoundSession) => {
+    try {
+      for (const e of await current.cancel()) await handle(current, e, new AbortController().signal, pinned.current);
+      if (mounted.current) endTurn('cancelled');
+    } catch (e) { if (mounted.current) fail(e); }
+  };
+  const send = async ({ text, query }: Message) => {
+    const own = ++attempt.current;
+    pinned.current = query;
     setPhase('starting'); dismiss();
     follow.current = true;
     setTurns(previous => [...previous, { id: (previous.at(-1)?.id ?? 0) + 1, prompt: text, query, answer: { text: '' }, reads: [], expired: [], status: 'running' as const }].slice(-MAX_TURNS));
+    let current = session.current;
     try {
-      const current = session.current ?? await assistantClient.open(provider, target.binding, choice);
-      if (!mounted.current) { await current.close(); return; }
+      current ??= await assistantClient.open(provider, target.binding, choice);
+      // Stopped while it opened: nobody waits for this session.
+      if (!mounted.current || attempt.current !== own) { await current.close(); return; }
       session.current = current;
       await current.start(text, choice);
-      if (mounted.current) setPhase('running');
-    } catch (e) { if (mounted.current) fail(e); }
+      if (!mounted.current) return;
+      if (attempt.current === own) setPhase('running');
+      else await cancelTurn(current);
+    } catch (e) {
+      // A message stopped while its session opened has already ended.
+      if (mounted.current && (attempt.current === own || (current && session.current === current))) fail(e);
+    }
+  };
+  /** Pins the query shown now, before the session opens or starts: its revision is the pinned query's. */
+  const sendNow = (text: string) => {
+    const query = target.pin?.() ?? null;
+    if (target.pin && query === null) return false;
+    void send({ text, query });
+    return true;
   };
   // The first message is sent once, when the conversation opens.
   const sendFirst = useEffectEvent(() => { if (!sentFirst.current) { sentFirst.current = true; void send(first); } });
@@ -180,9 +210,8 @@ export function ChatConversation({ provider, workspace, target, first, choice, a
           if (e.type === 'turn.completed' || e.type === 'session.closed') cancelRead();
           if (e.type === 'text.delta') setTurns(previous => previous.length ? [...previous.slice(0, -1),
             { ...previous.at(-1)!, answer: appendReply(previous.at(-1)!.answer, e.text) }] : previous);
-          await handle(current, e, controller.signal);
+          await handle(current, e, controller.signal, pinned.current);
           if (e.type === 'turn.completed') {
-            setPhase('idle');
             endTurn(e.reason ? 'failed' : e.status === 'cancelled' ? 'cancelled' : e.status, e.reason && messagesFor(name)[e.reason]);
             return;
           }
@@ -193,37 +222,34 @@ export function ChatConversation({ provider, workspace, target, first, choice, a
     void poll();
     return () => { controller.abort(); clearTimeout(timer); };
   }, [phase, handle, name, startRead, cancelRead]);
-  const stop = async () => {
-    const current = session.current;
-    if (!current || phase !== 'running') return;
+  const stop = () => {
+    if (phase === 'idle' || phase === 'stopping') return;
+    attempt.current += 1;
     cancelRead();
     withdraw();
+    const current = session.current;
+    // Still opening: nothing was sent. A start on its way is cancelled as soon as it has a turn to cancel.
+    if (!current) { endTurn('cancelled'); return; }
     setPhase('stopping');
-    try {
-      for (const e of await current.cancel()) await handle(current, e, new AbortController().signal);
-      if (mounted.current) { setPhase('idle'); endTurn('cancelled'); }
-    } catch (e) { if (mounted.current) fail(e); }
+    if (phase === 'running') void cancelTurn(current);
   };
 
   const { text, setText } = composer;
   const tooLong = [...text].length > MESSAGE_CHARS;
   const { ready, blocked } = composer.props;
-  const running = phase === 'running' || phase === 'stopping';
-  const canStart = ready && phase === 'idle' && !blocked;
+  const canStart = ready && !turnActive && !blocked;
   const canSend = canStart && !!text.trim() && !tooLong;
   const submit = () => {
-    if (!canSend) return;
-    void send(text.trim());
-    setText('');
+    if (canSend && sendNow(text.trim())) setText('');
   };
   const keys = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); submit(); }
-    else if (event.key === 'Escape' && running) { event.preventDefault(); void stop(); }
+    else if (event.key === 'Escape' && turnActive) { event.preventDefault(); stop(); }
   };
   const props: ComposerProps = {
-    ...composer.props, text, onText: setText, onKeyDown: keys, onSubmit: submit, onStop: () => void stop(), running,
+    ...composer.props, text, onText: setText, onKeyDown: keys, onSubmit: submit, onStop: stop, running: turnActive,
     stopping: phase === 'stopping', canSend, tooLong,
-    status: phase === 'starting' ? `Starting ${name}…` : phase === 'stopping' ? 'Stopping…' : running ? 'Answering… (Esc stops)' : '',
+    status: phase === 'starting' ? `Starting ${name}…` : phase === 'stopping' ? 'Stopping…' : turnActive ? 'Answering… (Esc stops)' : '',
   };
 
   /** What a proposal card is about: the connection, and for an edit the query it changes. */
@@ -232,7 +258,7 @@ export function ChatConversation({ provider, workspace, target, first, choice, a
   const viewTool = view && (view.state !== 'ready' ? view.tool : view.review.kind === 'sql-edit' ? 'propose_sql_edit' : null);
 
   return <>
-    <div ref={list} className="agent-transcript" aria-live={active ? 'polite' : 'off'} aria-busy={running} aria-label={`${name} conversation about ${workspace.label}`}
+    <div ref={list} className="agent-transcript" aria-live={active ? 'polite' : 'off'} aria-busy={turnActive} aria-label={`${name} conversation about ${workspace.label}`}
       onScroll={event => {
         if (!active) return;
         const element = event.currentTarget;
@@ -267,7 +293,7 @@ export function ChatConversation({ provider, workspace, target, first, choice, a
         {turn.status === 'failed' && <p className="agent-error" role="alert">{turn.error ?? 'The answer failed.'}</p>}
         {turn === last && turn.status !== 'running' && canStart &&
           <button type="button" className="icon-button" aria-label="Send again" title="Send again"
-            onClick={() => void send(turn.prompt)}><RotateCw size={15} aria-hidden="true" /></button>}
+            onClick={() => sendNow(turn.prompt)}><RotateCw size={15} aria-hidden="true" /></button>}
       </div>)}
       {activity && <p role="status" className="agent-activity">… {activity}</p>}
       {database && <section key={database.call} className="agent-proposal" aria-label="Database access">
@@ -287,7 +313,7 @@ export function ChatConversation({ provider, workspace, target, first, choice, a
           </div>
         </> : <p role="status">Reading database…</p>}
       </section>}
-      {view && <ProposalReview key={view.id} view={view} source={sourceOf(viewTool, last?.query)} insert={insert} onDecide={decision => void decide(view.id, decision)} onResend={resend} onDismiss={dismiss} />}
+      {view && <ProposalReview key={view.id} view={view} source={sourceOf(viewTool, view.query)} insert={insert} onDecide={decision => void decide(view.id, decision)} onResend={resend} onDismiss={dismiss} />}
       {error && <p role="alert" className="agent-error">{error}</p>}
     </div>
     <Composer {...props} />

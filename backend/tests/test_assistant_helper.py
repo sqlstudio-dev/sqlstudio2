@@ -81,6 +81,23 @@ class AssistantContractTests(unittest.TestCase):
         events = self.service.handle({**request, "args": {**request["args"], "revision": 9}})["events"]
         self.assertEqual(events[1]["revision"], 9)
 
+    def test_only_a_delivered_document_read_moves_the_proposal_revision(self) -> None:
+        self.enter_patch.stop()
+        service = Service(test_provider=True)
+        for kind, tool in (("sql", "read_sql_context"), ("console", "read_console_context"), ("model", "read_model")):
+            target = {"kind": kind, "workspace": "w", "document": "d"}
+            session = service.handle({"id": "o", "op": "open", "args": {"provider": "fixture", "target": target}})
+            args = {"session": session["events"][0]["session"], "target": target}
+            for result, base in (({"error": "too_large", "message": "Too large."}, 3), ({}, 9)):
+                with self.subTest(tool=tool, result=result):
+                    call = service.handle({"id": "s", "op": "start", "args": {**args, "revision": 3, "prompt": "Help"}})["events"][1]
+                    self.assertEqual(call["tool"], tool)
+                    proposal = service.handle({"id": "r", "op": "toolResult", "args": {
+                        **args, "turn": call["turn"], "call": call["call"], "revision": 9, "result": result}})["events"][1]
+                    self.assertEqual(proposal["revision"], base)
+                    service.handle({"id": "x", "op": "cancel", "args": {**args, "turn": call["turn"]}})
+        self.enter_patch.start()
+
     def test_each_target_reads_its_context_and_proposes_its_own_change(self) -> None:
         self.enter_patch.stop()
         service = Service(test_provider=True)

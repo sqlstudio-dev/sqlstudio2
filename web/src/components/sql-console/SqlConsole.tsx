@@ -48,7 +48,8 @@ export function SqlConsole() {
   const pending = executions.some((execution) => execution.status === 'pending');
   const canExecute = Boolean(currentSql.trim() && state.session && !pending);
   const runQuery = useCallback(() => { if (canExecute) void execute(); }, [canExecute, execute]);
-  useSqlKeyboardShortcuts(runQuery);
+  const consoleRef = useRef<HTMLElement>(null);
+  useSqlKeyboardShortcuts(consoleRef, runQuery);
   useEffect(() => { bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' }); }, [executions]);
   // Focus the prompt when the session becomes ready or a run finishes here, not merely because this tab was shown:
   // that would pull keyboard focus out of the tab strip.
@@ -59,7 +60,7 @@ export function SqlConsole() {
     if (changed && state.sessionStatus === 'ready') promptRef.current?.focus();
   }, [executions, state.sessionStatus]);
 
-  return <main className="console-main sql-console">
+  return <main ref={consoleRef} className="console-main sql-console">
     <WorkspaceToolbar>
       <button type="button" className="icon-button" aria-label="Clear console" title="Clear history (keeps database session)" disabled={pending} onClick={() => clearExecutions()}><Eraser size={15} /></button>
       <button type="button" className="run-button" disabled={!canExecute} onClick={runQuery} title="Run SQL (Ctrl+Enter)"><Play size={13} fill="currentColor" /> Run <kbd>Ctrl ↵</kbd></button>

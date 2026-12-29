@@ -20,6 +20,14 @@ export class FakeAgentHost {
   claimDeadline?: number;
   /** Runs while the next claim is on its way back, before its reply is delivered. */
   duringClaim?: () => Promise<void>;
+  /** Runs while the next outcome is on its way to the helper. */
+  duringResolve?: () => Promise<void>;
+  /** Deferred operations (such as `open`) that stay pending until they are removed from here. */
+  readonly held = new Set<string>();
+  /** How many of the next `poll` requests fail, as when the helper is gone. */
+  lostPolls = 0;
+  /** The next read results reach the helper after it gave up on their calls. */
+  lateResults = 0;
   /** How many of the next `resolve` requests are lost before they reach the helper. */
   lostOutcomes = 0;
   providers = [{ id: 'codex', state: 'ready' }, { id: 'claude', state: 'ready' }];
@@ -40,6 +48,8 @@ export class FakeAgentHost {
     vi.stubGlobal('endlessAssistantRequest', async (frame: string) => {
       const { op } = JSON.parse(frame);
       if (op === 'resolve' && this.lostOutcomes > 0) { this.lostOutcomes--; throw new Error('Assistant host timed out.'); }
+      if (op === 'poll' && this.lostPolls > 0) { this.lostPolls--; throw new Error('Assistant host timed out.'); }
+      if (op === 'resolve' && this.duringResolve) { const wait = this.duringResolve; this.duringResolve = undefined; await wait(); }
       const reply = this.exchange(frame);
       if (op === 'claimProposal' && this.duringClaim) { const wait = this.duringClaim; this.duringClaim = undefined; await wait(); }
       return reply;
@@ -50,6 +60,7 @@ export class FakeAgentHost {
   private exchange(frame: string): string {
     let request = JSON.parse(frame);
     if (request.op === 'defer') { this.deferred = { ...request.args, id: request.id }; return JSON.stringify({ id: request.id, pending: true }); }
+    if (request.op === 'collect' && this.held.has(this.deferred!.op)) return JSON.stringify({ id: request.id, pending: true });
     if (request.op === 'collect') { request = this.deferred; this.deferred = undefined; }
     const { id, op, args } = request as { id: string; op: string; args: Record<string, unknown> };
     if (op === 'signIn') { this.requests.push({ op, args, provider: String(args.provider) }); return JSON.stringify({ id, events: [] }); }
@@ -79,7 +90,9 @@ export class FakeAgentHost {
       case 'claimProposal': return this.reply(id, session, [{ type: 'proposal.claimed', turn: args.turn, proposal: args.proposal, expiresAt: this.claimDeadline ?? Date.now() + 30000 }]);
       case 'start': return this.reply(id, session, [{ type: 'turn.started', turn: 't' }]);
       case 'poll': return this.reply(id, session, session.steps.shift() ?? []);
-      case 'toolResult': return this.reply(id, session, [{ type: 'tool.answered', turn: args.turn, call: args.call }]);
+      case 'toolResult':
+        if (this.lateResults > 0) { this.lateResults--; return this.reply(id, session, [{ type: 'tool.expired', turn: args.turn, call: args.call }]); }
+        return this.reply(id, session, [{ type: 'tool.answered', turn: args.turn, call: args.call }]);
       case 'resolve': return this.reply(id, session, [{ type: 'proposal.resolved', turn: args.turn, proposal: args.proposal, outcome: args.decision }]);
       case 'cancel': return this.reply(id, session, [{ type: 'turn.completed', turn: args.turn, status: 'cancelled' }]);
       case 'close': session.closed = true; return this.reply(id, session, [{ type: 'session.closed' }]);

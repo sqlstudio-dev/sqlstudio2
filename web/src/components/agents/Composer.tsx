@@ -93,6 +93,7 @@ export function Composer(p: ComposerProps) {
             disabled={!p.ready} onClick={() => { p.onSnippet(snippet); close(); }}>{label}</button>)}
           <div role="separator" className="menu-separator" />
           <button type="button" role="menuitem" className="composer-item" aria-disabled={!p.onNewConversation}
+            title={p.running ? 'Stop the answer, or let it finish, before starting a new conversation.' : undefined}
             onClick={() => { if (p.onNewConversation) { p.onNewConversation(); close(); } }}>New conversation</button>
         </>}
       </MenuButton>

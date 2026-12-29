@@ -15,6 +15,8 @@ CATALOG: Message = json.loads((Path(__file__).resolve().parent / "assistant_tool
 LIMITS: Mapping[str, int] = CATALOG["limits"]
 KINDS = ("sql", "console", "model")
 DATABASE_TOOLS = frozenset({"run_query", "inspect_schema"})
+# The reads that share the document itself, so a proposal may build on the revision they were answered at.
+DOCUMENT_READS = frozenset({"read_sql_context", "read_console_context", "read_model"})
 MAX_DEPTH = 12
 
 

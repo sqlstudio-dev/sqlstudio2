@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useId, useRef, useState, type KeyboardEvent } from 'react';
 import { X } from 'lucide-react';
 import {
-  AGENT_PROVIDERS, chooseTab, closeTab, isBusy, mostUrgent, openTabs, reopenTab, useAgentPrefs,
-  type AgentPrefs, type AgentProvider, type AgentStatus, type ModelList,
+  AGENT_PROVIDERS, chooseTab, closeTab, isWorking, mostUrgent, openTabs, reopenTab, useAgentPrefs,
+  type AgentActivity, type AgentPrefs, type AgentProvider, type AgentStatus, type ModelList,
 } from '../../assistant/agentTabs';
 import type { AgentWorkspace } from '../../assistant/agentWorkspaces';
 import { assistantClient } from '../../assistant/client';
@@ -31,8 +31,8 @@ const MAX_WIDTH = 900;
 const clampWidth = (width: number) => Math.max(MIN_WIDTH, Math.min(MAX_WIDTH, Math.round(width)));
 const storedWidth = () => { try { return clampWidth(Number(localStorage.getItem(WIDTH_KEY)) || 440); } catch { return 440; } };
 
-/** The statuses of one provider's conversations by workspace key; an idle one, or a workspace without one, has no entry. */
-type Statuses = Readonly<Record<string, AgentStatus>>;
+/** What one provider's conversations do, by workspace key; an idle one, or a workspace without one, has no entry. */
+type Activities = Readonly<Record<string, AgentActivity>>;
 
 /**
  * The Agents panel beside the editor or model canvas, laid out like mStitch's Assistant: one tab per provider, and in it
@@ -49,41 +49,41 @@ export function AgentsPanel({ open, workspaces, shown, onHide }: {
   const tabs = openTabs(prefs);
   const current = prefs.active && tabs.includes(prefs.active) ? prefs.active : tabs[0];
   const panelId = useId();
-  const [statuses, setStatuses] = useState<Record<AgentProvider, Statuses>>({ codex: {}, claude: {} });
-  const report = useCallback((id: AgentProvider, workspace: string, status: AgentStatus) => setStatuses(previous => {
-    if ((previous[id][workspace] ?? 'idle') === status) return previous;
-    const { [workspace]: _, ...others } = previous[id];
-    return { ...previous, [id]: status === 'idle' ? others : { ...others, [workspace]: status } };
+  const [activities, setActivities] = useState<Record<AgentProvider, Activities>>({ codex: {}, claude: {} });
+  const report = useCallback((id: AgentProvider, workspace: string, { status, active }: AgentActivity) => setActivities(previous => {
+    const { [workspace]: before, ...others } = previous[id];
+    if ((before?.status ?? 'idle') === status && (before?.active ?? false) === active) return previous;
+    return { ...previous, [id]: status === 'idle' && !active ? others : { ...others, [workspace]: { status, active } } };
   }), []);
   const models = useModels(providers.list);
 
   return <aside id="agents-panel" className="agents-panel" aria-label="Agents" hidden={!open} style={{ width }}>
     <PanelResizer width={width} onChange={setWidth} />
     <div className="agents-body">
-      <ProviderTabs shown={tabs} current={current} statuses={statuses} panelId={panelId} onHide={onHide}
+      <ProviderTabs shown={tabs} current={current} activities={activities} panelId={panelId} onHide={onHide}
         onChoose={id => updatePrefs(p => chooseTab(p, id))} onClose={id => updatePrefs(p => closeTab(p, id))} onReopen={id => updatePrefs(p => reopenTab(p, id))} />
       {providers.desktop === false ? <div className="agents-empty" data-agent-state="no-host">
         <p className="agent-strong">Local agents require the desktop app.</p>
         <p>They run Codex and Claude Code on your computer, which the browser version cannot start. Everything else in the editor works here as usual.</p>
       </div> : AGENT_PROVIDERS.filter(id => tabs.includes(id)).map(id => <ProviderPanel key={id} provider={id} open={open} hidden={id !== current} panelId={panelId}
-        info={providers.list.find(item => item.id === id) ?? null} providers={providers} workspaces={workspaces} shown={shown} statuses={statuses[id]}
-        prefs={prefs} updatePrefs={updatePrefs} models={models.lists[id]} loadModels={models.load} onStatus={report} />)}
+        info={providers.list.find(item => item.id === id) ?? null} providers={providers} workspaces={workspaces} shown={shown} activities={activities[id]}
+        prefs={prefs} updatePrefs={updatePrefs} models={models.lists[id]} loadModels={models.load} onActivity={report} />)}
     </div>
   </aside>;
 }
 
 interface PanelProps {
   provider: AgentProvider; open: boolean; hidden: boolean; panelId: string; info: ProviderInfo | null; providers: Providers;
-  workspaces: readonly AgentWorkspace[]; shown: string | null; statuses: Statuses;
+  workspaces: readonly AgentWorkspace[]; shown: string | null; activities: Activities;
   prefs: AgentPrefs; updatePrefs: (change: (prefs: AgentPrefs) => AgentPrefs) => void;
   models: ModelList | undefined; loadModels: (id: AgentProvider) => void;
-  onStatus: (id: AgentProvider, workspace: string, status: AgentStatus) => void;
+  onActivity: (id: AgentProvider, workspace: string, activity: AgentActivity) => void;
 }
 
 /** One provider's tab: header, setup while it is not ready, its busy conversations elsewhere, and the shown workspace's. */
-function ProviderPanel({ provider, open, hidden, panelId, info, providers, workspaces, shown, statuses, prefs, updatePrefs, models, loadModels, onStatus }: PanelProps) {
+function ProviderPanel({ provider, open, hidden, panelId, info, providers, workspaces, shown, activities, prefs, updatePrefs, models, loadModels, onActivity }: PanelProps) {
   const ready = info?.state === 'ready';
-  const status = (shown !== null && statuses[shown]) || 'idle';
+  const status = (shown !== null && activities[shown]?.status) || 'idle';
   return <div id={`${panelId}-${provider}-panel`} role="tabpanel" aria-labelledby={`${panelId}-${provider}`} className="agent-tab-panel" hidden={hidden}
     tabIndex={-1} data-agent-provider={provider}>
     <header className="agent-header">
@@ -92,10 +92,10 @@ function ProviderPanel({ provider, open, hidden, panelId, info, providers, works
         {!info ? 'Checking…' : !ready ? stateLabels[info.state] ?? 'Unavailable' : statusLabels[status]}</span>
     </header>
     {!ready && <ProviderSetup provider={provider} info={info} providers={providers} />}
-    <OtherConversations workspaces={workspaces.filter(workspace => workspace.key !== shown)} statuses={statuses} />
+    <OtherConversations workspaces={workspaces.filter(workspace => workspace.key !== shown)} activities={activities} />
     {workspaces.map(workspace => <WorkspaceConversation key={workspace.key} provider={provider} workspace={workspace}
-      active={open && !hidden && workspace.key === shown} status={statuses[workspace.key] ?? 'idle'} ready={ready}
-      prefs={prefs} updatePrefs={updatePrefs} models={models} loadModels={loadModels} onStatus={onStatus} />)}
+      active={open && !hidden && workspace.key === shown} turnActive={activities[workspace.key]?.active ?? false} ready={ready}
+      prefs={prefs} updatePrefs={updatePrefs} models={models} loadModels={loadModels} onActivity={onActivity} />)}
     {!workspaces.some(workspace => workspace.key === shown) && <div className="agent-transcript agent-intro">
       <p>{`Open a query, a console or a model to work on it with ${names[provider]}.`}</p>
     </div>}
@@ -103,9 +103,9 @@ function ProviderPanel({ provider, open, hidden, panelId, info, providers, works
 }
 
 /** This provider's conversations in other workspaces that run or wait for the user; a row shows its workspace. */
-function OtherConversations({ workspaces, statuses }: { workspaces: readonly AgentWorkspace[]; statuses: Statuses }) {
+function OtherConversations({ workspaces, activities }: { workspaces: readonly AgentWorkspace[]; activities: Activities }) {
   const rows = workspaces.flatMap(workspace => {
-    const status = statuses[workspace.key];
+    const status = activities[workspace.key]?.status;
     const label = status && elsewhereLabels[status];
     return label ? [{ workspace, status, label }] : [];
   });
@@ -126,21 +126,21 @@ function OtherConversations({ workspaces, statuses }: { workspaces: readonly Age
 }
 
 interface TabProps {
-  shown: readonly AgentProvider[]; current: AgentProvider; statuses: Record<AgentProvider, Statuses>; panelId: string;
+  shown: readonly AgentProvider[]; current: AgentProvider; activities: Record<AgentProvider, Activities>; panelId: string;
   onChoose: (id: AgentProvider) => void; onClose: (id: AgentProvider) => void; onReopen: (id: AgentProvider) => void; onHide: () => void;
 }
 
 /**
  * One tab per provider, like the editor tabs of VS Code: click or arrow keys switch, × or a middle click or Delete closes
- * (not the last one, nor one with a working conversation), + reopens a closed one. A dot sums up the tab's conversations:
+ * (not the last one, nor one with a turn that has not ended), + reopens a closed one. A dot sums up the tab's conversations:
  * it shows the most urgent status.
  */
-function ProviderTabs({ shown, current, statuses, panelId, onChoose, onClose, onReopen, onHide }: TabProps) {
+function ProviderTabs({ shown, current, activities, panelId, onChoose, onClose, onReopen, onHide }: TabProps) {
   const [menu, setMenu] = useState(false);
   const closed = AGENT_PROVIDERS.filter(id => !shown.includes(id));
   const strip = useRef<HTMLDivElement>(null);
   const closable = shown.length > 1;
-  const canClose = (id: AgentProvider) => closable && !Object.values(statuses[id]).some(isBusy);
+  const canClose = (id: AgentProvider) => closable && !Object.values(activities[id]).some(activity => activity.active);
   const move = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
     const step = ({ ArrowLeft: -1, ArrowRight: 1, Home: -index, End: shown.length - 1 - index } as Record<string, number>)[event.key];
     if (step !== undefined) {
@@ -157,18 +157,18 @@ function ProviderTabs({ shown, current, statuses, panelId, onChoose, onClose, on
     <div role="tablist" aria-label="Agent provider" className="agent-tabs">
       {shown.map((id, index) => {
         const selected = id === current;
-        const status = mostUrgent(Object.values(statuses[id]));
+        const status = mostUrgent(Object.values(activities[id]).map(activity => activity.status));
         return <div key={id} className={`agent-tab${selected ? ' active' : ''}`}
           onAuxClick={event => { if (event.button === 1 && canClose(id)) { event.preventDefault(); onClose(id); } }}>
           <button type="button" role="tab" id={`${panelId}-${id}`} aria-selected={selected} aria-controls={`${panelId}-${id}-panel`}
             tabIndex={selected ? 0 : -1} data-agent-tab={id} title={`${names[id]} — ${statusLabels[status]}`}
             onClick={() => onChoose(id)} onKeyDown={event => move(event, index)}>
             <span className="agent-tab-label">{names[id]}</span>
-            {status !== 'idle' && <span className="agent-dot" data-status={status} data-busy={isBusy(status) || undefined} aria-hidden="true" />}
+            {status !== 'idle' && <span className="agent-dot" data-status={status} data-busy={isWorking(status) || undefined} aria-hidden="true" />}
             <span className="sr-only">{statusLabels[status]}</span>
           </button>
           {closable && <button type="button" className="agent-tab-close" tabIndex={-1} aria-label={`Close the ${names[id]} tab`} aria-disabled={!canClose(id)}
-            title={canClose(id) ? `Close the ${names[id]} tab and end its conversations (reopen it with +)` : `Wait for ${names[id]} to finish, or stop it, before closing its tab.`}
+            title={canClose(id) ? `Close the ${names[id]} tab and end its conversations (reopen it with +)` : `Stop ${names[id]} in every conversation, or let it finish, before closing its tab.`}
             onClick={() => { if (canClose(id)) onClose(id); }}><X size={13} /></button>}
         </div>;
       })}

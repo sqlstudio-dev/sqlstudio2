@@ -52,6 +52,11 @@ export interface AgentTarget {
   /** Page only. The tab's current default schema. Null means none selected, undefined means unknown after a switch. */
   defaultSchema?(): string | null | undefined;
   read(tool: ReadTool, signal: AbortSignal): Promise<JsonObject>;
+  /**
+   * SQL Editor only: the agent received the result of the last read. Edits may replace only SQL it was shown, so a read
+   * that failed, was refused or came too late leaves nothing to edit.
+   */
+  delivered?(): void;
   prepare(change: ProposalChange, revision: number, signal: AbortSignal): Promise<Prepared>;
   /** Console only: whether reads include a bounded sample of the last result's rows. Off unless the user turns it on. */
   sample?: { get(): boolean; set(share: boolean): void };

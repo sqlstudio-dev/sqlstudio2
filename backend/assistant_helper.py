@@ -22,7 +22,7 @@ from assistant_codex import CodexError, CodexProcess
 from assistant_claude import (FAILURES as CLAUDE_FAILURES, SERVER as CLAUDE_SERVER, ClaudeChat, ClaudeError,
                               availability as claude_availability, models as claude_models, sign_in as claude_sign_in)
 from assistant_models import ModelError, clean_models, model_choice
-from assistant_tools import CATALOG, DATABASE_TOOLS, LIMITS, TOOLS, ToolError, check_call, encoded_size, tools_for
+from assistant_tools import CATALOG, DATABASE_TOOLS, DOCUMENT_READS, LIMITS, TOOLS, ToolError, check_call, encoded_size, tools_for
 
 
 MAX_BYTES = 65536
@@ -80,6 +80,7 @@ class Session:
     turn: str | None = None
     call: str | None = None
     database_call: bool = False
+    document_read: bool = False
     proposal: str | None = None
     expired_proposal: tuple[str, str] | None = None
     base: int = 0
@@ -298,6 +299,7 @@ class Session:
         if TOOLS[tool].kind == "read":
             self.call = ident or uuid4().hex
             self.database_call = tool in DATABASE_TOOLS
+            self.document_read = tool in DOCUMENT_READS
             return self.event("tool.request", turn=self.turn, call=self.call, tool=tool, revision=self.base, input=arguments)
         self.proposal = ident or uuid4().hex
         return self.event("proposal", turn=self.turn, proposal=self.proposal, tool=tool, revision=self.base, change=arguments)
@@ -496,16 +498,17 @@ class Service:
             result = args["result"]
             if not isinstance(result, dict) or encoded_size(result) > LIMITS["resultBytes"]:
                 raise ProtocolError("bad_result")
-            # Only a context read observes the document. Database results cannot make a stale proposal current.
             current = revision(args["revision"])
-            if not session.database_call:
-                session.base = current
             session.database_call = False
             session.call = None
             text, success = json.dumps(result, separators=(",", ":")), "error" not in result
+            # A call that expired was already refused to Claude, which carries on with its turn.
+            answered = session.claude is None or session.claude.tools.answer(args["call"], text, success)
+            # Only a document read that reached the provider moves the revision proposals are made against. Database results,
+            # errors and late answers cannot make a stale proposal current.
+            if session.document_read and success and answered:
+                session.base = current
             if session.claude:
-                # A call that expired was already refused to Claude, which carries on with its turn.
-                answered = session.claude.tools.answer(args["call"], text, success)
                 return [session.event("tool.answered" if answered else "tool.expired", turn=session.turn, call=args["call"])]
             if session.process:
                 session.respond(text, success)

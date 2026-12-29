@@ -144,6 +144,15 @@ export class SqlWorkspaceSession {
     return this.#promptEdits[index];
   };
 
+  // For each query document: its text before every replacement made while no editor showed it, oldest first.
+  readonly #missedEdits = new Map<string, string[]>();
+  /** Hands these texts to the editor that shows the document now, so that Undo reverts each replacement. Once only. */
+  readonly takeMissedEdits = (documentId: string): readonly string[] => {
+    const texts = this.#missedEdits.get(documentId) ?? [];
+    this.#missedEdits.delete(documentId);
+    return texts;
+  };
+
   /**
    * Replaces `from`–`to` of a query document as one undoable edit: through its editor when it is shown, else through the
    * document state (the editor records it in that document's history when it is shown again). Never runs anything.
@@ -164,6 +173,9 @@ export class SqlWorkspaceSession {
       }
       // The mounted prompt may still show an earlier render. Give it the complete new value.
       for (const apply of this.#editors) if (apply(documentId, 0, document.sql.length, after, options)) return true;
+    }
+    if (this.#state.kind === 'editor' && after !== document.sql) {
+      this.#missedEdits.set(documentId, [...this.#missedEdits.get(documentId) ?? [], document.sql].slice(-50));
     }
     if (options.selectFrom !== undefined) this.setSelection(documentId, { from: options.selectFrom, to: from + text.length });
     this.setSql(after, documentId);
@@ -319,7 +331,10 @@ export class SqlWorkspaceSession {
     const replacement = emptyDocument(crypto.randomUUID(), `Query ${this.#documentNumber + 1}`);
     const before = this.#state;
     this.#dispatch({ type: 'DOCUMENT_CLOSED', documentId, replacement });
-    if (this.#state !== before) this.#selections.delete(documentId);
+    if (this.#state !== before) {
+      this.#selections.delete(documentId);
+      this.#missedEdits.delete(documentId);
+    }
     if (this.#state !== before && this.#state.documents[0]?.id === replacement.id) this.#documentNumber += 1;
   };
 

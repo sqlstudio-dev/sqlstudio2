@@ -1,10 +1,10 @@
-import { memo, useCallback, useId, useState, useSyncExternalStore, type KeyboardEvent } from 'react';
-import { chooseModel, effectiveChoice, isBusy, type AgentPrefs, type AgentProvider, type AgentStatus, type ModelList } from '../../assistant/agentTabs';
+import { Fragment, memo, useCallback, useId, useState, useSyncExternalStore, type KeyboardEvent } from 'react';
+import { chooseModel, effectiveChoice, type AgentActivity, type AgentPrefs, type AgentProvider, type ModelList } from '../../assistant/agentTabs';
 import type { AgentWorkspace } from '../../assistant/agentWorkspaces';
 import type { AgentTarget } from '../../assistant/targets';
 import { visibleText } from '../../assistant/visibleText';
 import { engineLogo } from '../connections/Watermark';
-import { ChatConversation } from './ChatConversation';
+import { ChatConversation, type Message } from './ChatConversation';
 import { Composer } from './Composer';
 import { MESSAGE_CHARS, type SharedComposer } from './composerShared';
 import { accounts, names } from './providers';
@@ -14,13 +14,14 @@ interface Props {
   workspace: AgentWorkspace;
   /** On screen now: the panel is open and shows this provider and this workspace. */
   active: boolean;
-  status: AgentStatus;
+  /** Its conversation has a turn that has not ended: the user must stop it before starting a new one. */
+  turnActive: boolean;
   ready: boolean;
   prefs: AgentPrefs;
   updatePrefs: (change: (prefs: AgentPrefs) => AgentPrefs) => void;
   models: ModelList | undefined;
   loadModels: (provider: AgentProvider) => void;
-  onStatus: (provider: AgentProvider, workspace: string, status: AgentStatus) => void;
+  onActivity: (provider: AgentProvider, workspace: string, activity: AgentActivity) => void;
 }
 
 /**
@@ -28,23 +29,27 @@ interface Props {
  * both survive showing another one; closing the workspace unmounts it, which ends the session. Memoized: a streamed event
  * or a status of one conversation does not render the others.
  */
-export const WorkspaceConversation = memo(function WorkspaceConversation({ provider, workspace, active, status, ready, prefs, updatePrefs, models,
-  loadModels, onStatus }: Props) {
-  const [conversation, setConversation] = useState<{ id: string; target: AgentTarget; first: string } | null>(null);
+export const WorkspaceConversation = memo(function WorkspaceConversation({ provider, workspace, active, turnActive, ready, prefs, updatePrefs,
+  models, loadModels, onActivity }: Props) {
+  const [conversation, setConversation] = useState<{ id: string; target: AgentTarget; first: Message } | null>(null);
   const [text, setText] = useState('');
   const inputId = useId();
   const subject = useSyncExternalStore(workspace.subscribe, workspace.subject);
   const { key } = workspace;
-  const report = useCallback((next: AgentStatus) => onStatus(provider, key, next), [onStatus, provider, key]);
+  const report = useCallback((next: AgentActivity) => onActivity(provider, key, next), [onActivity, provider, key]);
   if (!conversation && !active) return null;
 
   const choice = effectiveChoice(models, prefs.choices[provider]);
-  const begin = (first: string) => {
+  const begin = (text: string) => {
     const target = workspace.resolve();
-    if (target) setConversation({ id: crypto.randomUUID(), target, first });
-    return !!target;
+    if (!target) return false;
+    // Pinned here, as the message is sent: another query may be shown by the time the conversation mounts.
+    const query = target.pin?.() ?? null;
+    if (target.pin && query === null) return false;
+    setConversation({ id: crypto.randomUUID(), target, first: { text, query } });
+    return true;
   };
-  const newConversation = conversation && !isBusy(status) ? () => setConversation(null) : null;
+  const newConversation = conversation && !turnActive ? () => setConversation(null) : null;
   const shared: SharedComposer = {
     text, setText,
     props: {
@@ -61,18 +66,20 @@ export const WorkspaceConversation = memo(function WorkspaceConversation({ provi
   };
 
   return <div className="agent-conversation" hidden={!active} data-agent-workspace={key}>
-    <ConnectionBar workspace={workspace} onNewConversation={newConversation} />
-    {conversation && <p className="agent-target" title={conversation.target.shares}>{conversation.target.shares}</p>}
-    {conversation?.target.sample && <SampleToggle key={conversation.id} sample={conversation.target.sample} />}
+    <ConnectionBar workspace={workspace} turnActive={turnActive} onNewConversation={newConversation} />
     {conversation
-      ? <ChatConversation key={conversation.id} provider={provider} workspace={workspace} target={conversation.target} first={conversation.first}
-        choice={choice.send} autoApprove={prefs.autoApprove} active={active} composer={shared} onStatus={report} />
+      ? <Fragment key={conversation.id}>
+        <p className="agent-target" title={conversation.target.shares}>{conversation.target.shares}</p>
+        {conversation.target.sample && <SampleToggle sample={conversation.target.sample} />}
+        <ChatConversation provider={provider} workspace={workspace} target={conversation.target} first={conversation.first}
+          choice={choice.send} autoApprove={prefs.autoApprove} active={active} composer={shared} onActivity={report} />
+      </Fragment>
       : <EmptyConversation provider={provider} subject={subject} shared={shared} onStart={begin} />}
   </div>;
 });
 
 /** Which connection or model this conversation is about: always on top, also before the first message. */
-function ConnectionBar({ workspace, onNewConversation }: { workspace: AgentWorkspace; onNewConversation: (() => void) | null }) {
+function ConnectionBar({ workspace, turnActive, onNewConversation }: { workspace: AgentWorkspace; turnActive: boolean; onNewConversation: (() => void) | null }) {
   const database = useSyncExternalStore(workspace.subscribe, workspace.database);
   const details = visibleText(database ? `${workspace.engine} · ${database}` : workspace.engine);
   const name = visibleText(workspace.name);
@@ -82,7 +89,8 @@ function ConnectionBar({ workspace, onNewConversation }: { workspace: AgentWorks
       <strong title={name}>{name}</strong>
       <span title={details}>{details}</span>
     </div>
-    <button type="button" className="secondary-button agent-new" disabled={!onNewConversation} onClick={() => onNewConversation?.()}>New conversation</button>
+    <button type="button" className="secondary-button agent-new" disabled={!onNewConversation}
+      title={turnActive ? 'Stop the answer, or let it finish, before starting a new conversation.' : undefined} onClick={() => onNewConversation?.()}>New conversation</button>
   </div>;
 }
 

@@ -116,14 +116,17 @@ export function sqlEditorTarget(session: SqlWorkspaceSession, facts: WorkspaceFa
     target: { kind: 'sql', workspace: facts.workspace, document: 'shown-query' },
     revision: query.revision, subscribe: session.subscribe,
   };
-  // The SQL shared by the last read: edits replace exactly this range, only in this document and at this revision.
-  let shared: { document: string; revision: number; from: number; to: number; text: string } | null = null;
+  interface Shared { document: string; revision: number; from: number; to: number; text: string }
+  // The SQL the agent received with its last read: edits replace exactly this range, only in this document and at this revision.
+  let shared: Shared | null = null;
+  // The SQL of a read whose result is still on its way.
+  let offered: Shared | null = null;
 
   return {
     binding,
     pin() {
       const pinned = query.move();
-      if (pinned?.moved) shared = null;
+      if (pinned?.moved) shared = offered = null;
       return pinned?.title ?? null;
     },
     replySql: { kind: 'append-query', dialect: facts.dialect.id, engine: facts.engine,
@@ -144,6 +147,7 @@ export function sqlEditorTarget(session: SqlWorkspaceSession, facts: WorkspaceFa
     defaultSchema: () => session.getState().schemaUnknown ? undefined : session.getState().defaultSchema,
     shares: 'Shares selected or current SQL, dialect, default schema and cached names. Database reads need your permission.',
     async read(tool) {
+      shared = offered = null;
       if (tool !== 'read_sql_context') throw new ReadError('unknown_tool', 'This target offers read_sql_context.');
       const doc = query.pinned();
       const revision = query.revision();
@@ -153,7 +157,7 @@ export function sqlEditorTarget(session: SqlWorkspaceSession, facts: WorkspaceFa
       if (text.length > toolLimits.sqlChars) {
         throw new ReadError('selection_too_large', `The shared SQL is ${text.length} characters; ask the user to select at most ${toolLimits.sqlChars}.`);
       }
-      shared = { document: doc.id, revision, from: range.from, to: range.to, text };
+      offered = { document: doc.id, revision, from: range.from, to: range.to, text };
       const line = doc.sql.slice(0, range.from).split('\n').length;
       return {
         document: { title: doc.title, lines: doc.sql.split('\n').length, characters: doc.sql.length },
@@ -161,6 +165,10 @@ export function sqlEditorTarget(session: SqlWorkspaceSession, facts: WorkspaceFa
         shared: { scope: range.scope, line, sql: text },
         schema: cachedSchema(session),
       };
+    },
+    delivered() {
+      shared = offered;
+      offered = null;
     },
     async prepare(change, revision) {
       if (change.tool === 'propose_new_query') {

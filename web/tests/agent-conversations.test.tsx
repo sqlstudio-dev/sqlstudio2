@@ -410,6 +410,7 @@ describe('the query a message is about', () => {
     const bound = target(session);
     bound.pin!();
     const { revision } = await readContext(bound, 'read_sql_context', signal());
+    bound.delivered!();
     const prepared = await bound.prepare(edit, revision, signal());
     if (prepared.status !== 'ready') throw new Error(prepared.status);
     session.activateDocument(second);
@@ -423,6 +424,7 @@ describe('the query a message is about', () => {
     expect([sql(first), sql(second)]).toEqual(['select 1;', 'select 2;']);
     // Read again, it applies once.
     const again = await readContext(bound, 'read_sql_context', signal());
+    bound.delivered!();
     const next = await bound.prepare(edit, again.revision, signal());
     if (next.status !== 'ready') throw new Error(next.status);
     expect([next.apply().ok, next.apply().ok]).toEqual([true, false]);

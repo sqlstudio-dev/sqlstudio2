@@ -1179,7 +1179,7 @@ describe('database tools in a conversation', () => {
     } finally { view.unmount(); session.dispose(); }
   });
 
-  it.each(['stop', 'workspace', 'conversation', 'tab', 'turn', 'expiry'])('aborts on %s and never reruns a query after an edit', async reason => {
+  it.each(['stop', 'workspace', 'turn', 'expiry'])('aborts on %s and never reruns a query after an edit', async reason => {
     const host = new FakeAgentHost().install().script('codex', [[query('one')]]);
     const fetch = vi.fn((_url: string, options: RequestInit) => new Promise<Response>((_, reject) => {
       options.signal!.addEventListener('abort', () => reject(new Error('cancelled')));
@@ -1194,8 +1194,6 @@ describe('database tools in a conversation', () => {
       expect(signal.aborted).toBe(false);
       if (reason === 'stop') fireEvent.click(screen.getByRole('button', { name: 'Stop' }));
       if (reason === 'workspace') act(() => session.dispose());
-      if (reason === 'conversation') fireEvent.click(screen.getByRole('button', { name: 'New conversation' }));
-      if (reason === 'tab') fireEvent.click(screen.getByRole('button', { name: 'Close the Codex tab' }));
       if (reason === 'turn') turn(host, done);
       if (reason === 'expiry') turn(host, { type: 'tool.expired', turn: 't', call: 'one' });
       await waitFor(() => expect(signal.aborted).toBe(true));

@@ -13,20 +13,31 @@ const channel = 'endless.assistant:';
 const expiring: ReadonlySet<keyof Commands> = new Set(['providers', 'models', 'signIn', 'open']);
 const desktopRequired = 'Local agents require the desktop app.';
 
+/** The request was given up, but the helper still works on it and serves nobody else until its `answer` is collected. */
+export class LateAnswer extends Error {
+  constructor(readonly answer: Promise<string>) { super('Codex request timed out.'); }
+}
+
 async function desktopRequest(frame: string): Promise<string> {
   const exchange = nativeExchange(window);
   if (!exchange) throw new Error(desktopRequired);
   const { id, op, args } = JSON.parse(frame);
   if (!['providers', 'models', 'signIn', 'open', 'start', 'close', 'cancel'].includes(op)) return exchange(frame);
-  let reply = await exchange(JSON.stringify({ id, op: 'defer', args: { op, args } }));
-  const deadline = performance.now() + 30000;
-  for (;;) {
-    const body = JSON.parse(reply);
-    if (body.id !== id || body.pending !== true) return reply;
-    if (performance.now() > deadline) throw new Error('Codex request timed out.');
-    await new Promise(resolve => setTimeout(resolve, 100));
-    reply = await exchange(JSON.stringify({ id, op: 'collect', args: {} }));
-  }
+  const first = await exchange(JSON.stringify({ id, op: 'defer', args: { op, args } }));
+  /** The answer, or null when it is still pending at `deadline`. */
+  const collect = async (reply: string, deadline: number): Promise<string | null> => {
+    for (;;) {
+      const body = JSON.parse(reply);
+      if (body.id !== id || body.pending !== true) return reply;
+      if (performance.now() > deadline) return null;
+      await new Promise(resolve => setTimeout(resolve, 100));
+      reply = await exchange(JSON.stringify({ id, op: 'collect', args: {} }));
+    }
+  };
+  const answer = await collect(first, performance.now() + 30000);
+  // Every helper operation has its own time limit, so the late answer does come, or the exchange fails.
+  if (answer === null) throw new LateAnswer(collect(JSON.stringify({ id, pending: true }), Infinity) as Promise<string>);
+  return answer;
 }
 
 function nativeExchange(host: Desktop): Exchange | undefined {
@@ -70,8 +81,16 @@ export class AssistantClient {
       if (expiring.has(op) && performance.now() - queued > 6000) throw new Error('Assistant request expired in queue.');
       return parseReply(await exchange(frame), id);
     });
-    this.tail = run.then(() => undefined, () => undefined);
+    this.tail = run.then(() => undefined, error => error instanceof LateAnswer ? this.drain(error, id) : undefined);
     try { return await run; } finally { this.pending--; }
+  }
+
+  /** Waits for an answer nobody expects any more before the next request goes out. A session it opened has no owner, so it is closed. */
+  private async drain(late: LateAnswer, id: string) {
+    try {
+      const opened = parseReply(await late.answer, id).events[0];
+      if (opened?.type === 'session.opened') void this.request('close', { session: opened.session, target: opened.target }).catch(() => undefined);
+    } catch { /* The request failed in the end, or the helper is gone: nothing is left to collect. */ }
   }
 
   async availability() {
@@ -165,8 +184,14 @@ export class BoundSession {
       detail: detail.slice(0, toolLimits.detailChars) })).events);
   }
   async cancel() {
-    if (!this.stream.turn || this.closing) return [];
-    return this.replay((await this.client.request('cancel', { ...this.args, turn: this.stream.turn })).events);
+    const { turn } = this.stream;
+    if (!turn || this.closing) return [];
+    try { return this.replay((await this.client.request('cancel', { ...this.args, turn })).events); }
+    catch (error) {
+      // The turn ended by itself while the request waited in the queue.
+      if (this.stream.turn !== turn) return [];
+      throw error;
+    }
   }
   close() {
     if (!this.closing) {

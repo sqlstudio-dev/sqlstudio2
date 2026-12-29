@@ -466,6 +466,29 @@ class ClaudeIntegrationTests(unittest.TestCase):
             self.assertTrue(proposal.result(timeout=3)[1]["result"]["isError"])
             self.assertEqual(edit["revision"], 3)
 
+    def test_types_errors_and_late_reads_keep_the_revision_of_the_last_delivered_model(self) -> None:
+        args, server = self.open()
+        turn = self.send("start", **args, prompt="hold", revision=3)[0]["turn"]
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            def read(tool: str, revision: int, result: dict[str, Any], late: bool = False) -> str:
+                waiting = pool.submit(rpc, server, "tools/call", {"name": tool, "arguments": {}})
+                request = self.until(args, "tool.request")
+                if late:
+                    server.release("Too late.")
+                event = self.send("toolResult", **args, turn=turn, call=request["call"], revision=revision, result=result)[0]
+                waiting.result(timeout=3)
+                return event["type"]
+
+            self.assertEqual(read("read_model", 4, {"tables": []}), "tool.answered")
+            self.assertEqual(read("read_model_types", 5, {"types": []}), "tool.answered")
+            self.assertEqual(read("read_model", 6, {"error": "too_large"}), "tool.answered")
+            self.assertEqual(read("read_model", 7, {"tables": []}, late=True), "tool.expired")
+            waiting = pool.submit(rpc, server, "tools/call", {"name": "propose_model_changes", "arguments": CHANGE})
+            proposal = self.until(args, "proposal")
+            self.assertEqual(proposal["revision"], 4)
+            self.send("resolve", **args, turn=turn, proposal=proposal["proposal"], revision=7, decision="stale", detail="")
+            waiting.result(timeout=3)
+
     def test_database_passwords_stay_out_of_claude_codes_environment(self) -> None:
         secrets = {PASSWORD_ENV_PREFIX + "0123456789abcdef": "SECRET", "sqlstudio_password_x": "SECRET", "KEPT": "yes"}
         with patch.dict(os.environ, secrets):

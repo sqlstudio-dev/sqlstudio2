@@ -63,8 +63,7 @@ export function Statement({ sql, action, destination, disabled, proposedEdit = f
     <div className="agent-insert">
       <button type="button" className="icon-button" disabled={disabled} aria-live="off"
         title={label} aria-label={label + ' — ' + preview}
-        // Ctrl/Cmd+Enter here must not reach the console's Run shortcut.
-        onKeyDown={event => { if (event.key === 'Enter') event.stopPropagation(); }} onClick={insert}>
+        onClick={insert}>
         <Icon size={15} aria-hidden="true" />
       </button>
       {action.kind === 'append-query' && <button ref={more} type="button" className="icon-button agent-insert-more" disabled={disabled}
