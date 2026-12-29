@@ -21,6 +21,15 @@ export type Prepared =
   | { status: 'invalid'; detail: string; review?: Review };
 
 /**
+ * What the user can do with SQL from a reply. These local edits never go through the agent tool protocol and never run
+ * SQL. A query conversation adds to the query its workspace shows, which may be another one than the conversation's.
+ */
+export type ReplySql = { dialect: SqlDialect['id']; engine: string; apply(sql: string): boolean | 'unfinished' } & (
+  | { kind: 'console-input' }
+  | { kind: 'append-query'; /** The title of the query `apply` adds to, or null when none is shown. */ destination(): string | null; openNew(sql: string): boolean }
+);
+
+/**
  * One editor target an agent session is bound to. Reads share only context relevant to the target; proposals are
  * prepared (checked, previewed, validated) without side effects, and `apply` commits one through the editor's own
  * commands as a single undoable change. Database calls are handled separately from context reads.
@@ -29,8 +38,7 @@ export interface AgentTarget {
   binding: TargetBinding;
   title: string;
   goTo?: { title: string; activate(): void };
-  /** Local user edit from a reply. This never goes through the agent tool protocol. */
-  replySql?: { kind: 'append-query' | 'console-input'; dialect: SqlDialect['id']; engine: string; apply(sql: string): boolean | 'unfinished' };
+  replySql?: ReplySql;
   /** What reads share automatically, for the user to see. */
   shares: string;
   /** Page only. Never include the connection in the helper binding or a tool response. */

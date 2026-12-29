@@ -87,13 +87,20 @@ export function sqlEditorTarget(session: SqlWorkspaceSession, documentId: string
       facts.activate?.();
       session.activateDocument(documentId);
     } },
-    replySql: { kind: 'append-query', dialect: facts.dialect.id, engine: facts.engine, apply(sql) {
-      if (session.getState().activeDocumentId !== documentId || binding.revision() === null) return false;
-      const before = current().sql;
-      const edit = appendQuery(before, sql, facts.dialect.id, facts.engine);
-      if (!edit) return 'unfinished';
-      return session.replaceText(documentId, edit.from, before.length, edit.text, { focus: true, selectFrom: edit.selectFrom });
-    } },
+    replySql: { kind: 'append-query', dialect: facts.dialect.id, engine: facts.engine,
+      destination: () => session.shownQuery()?.title ?? null,
+      apply(sql) {
+        const shown = session.shownQuery();
+        if (!shown) return false;
+        const edit = appendQuery(shown.sql, sql, facts.dialect.id, facts.engine);
+        if (!edit) return 'unfinished';
+        return session.replaceText(shown.id, edit.from, shown.sql.length, edit.text, { focus: true, selectFrom: edit.selectFrom });
+      },
+      openNew(sql) {
+        if (!session.shownQuery()) return false;
+        session.openDocument(sql);
+        return true;
+      } },
     connection: () => session.getState().connection,
     defaultSchema: () => session.getState().schemaUnknown ? undefined : session.getState().defaultSchema,
     shares: 'Shares selected or current SQL, dialect, default schema and cached names. Database reads need your permission.',

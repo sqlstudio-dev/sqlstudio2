@@ -64,6 +64,7 @@ export interface SqlWorkspace {
   setSelection: SqlWorkspaceSession['setSelection'];
   attachEditor: SqlWorkspaceSession['attachEditor'];
   stepPromptEdit: SqlWorkspaceSession['stepPromptEdit'];
+  setDocumentsHidden: SqlWorkspaceSession['setDocumentsHidden'];
   clearExecutions: (documentId?: string) => void;
   openDocument: (sql?: string, title?: string) => string;
   activateDocument: (documentId: string) => void;

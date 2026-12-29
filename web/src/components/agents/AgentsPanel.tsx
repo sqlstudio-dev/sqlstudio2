@@ -103,6 +103,10 @@ function ProviderPanel({ provider, hidden, panelId, info, providers, ready, curr
   useEffect(() => { onStatus(provider, shownStatus); }, [onStatus, provider, shownStatus]);
 
   const choice = effectiveChoice(models, prefs.choices[provider]);
+  // Reply SQL goes to the query its SQL Editor shows, whichever that is; the console takes only its own.
+  const replySql = conversation?.target.replySql;
+  const replyActive = !!conversation && (replySql?.kind === 'append-query'
+    ? !!shownKey?.startsWith(`sql:${conversation.target.binding.target.workspace}:`) : shownKey === conversation.key);
   const elsewhere = !!conversation && status !== 'closed' && shownKey !== null && shownKey !== conversation.key;
   const begin = (first?: string) => {
     const target = current.resolve();
@@ -155,7 +159,7 @@ function ProviderPanel({ provider, hidden, panelId, info, providers, ready, curr
     {!ready && <ProviderSetup provider={provider} info={info} providers={providers} />}
     {conversation
       ? <ChatConversation key={conversation.id} provider={provider} target={conversation.target} first={conversation.first} choice={choice.send}
-        autoApprove={prefs.autoApprove} elsewhere={elsewhere} replyActive={shownKey === conversation.key} composer={shared} onStatus={report} />
+        autoApprove={prefs.autoApprove} elsewhere={elsewhere} replyActive={replyActive} composer={shared} onStatus={report} />
       : <EmptyConversation provider={provider} title={shownTitle} ready={ready} shared={shared} onStart={begin} />}
   </div>;
 }

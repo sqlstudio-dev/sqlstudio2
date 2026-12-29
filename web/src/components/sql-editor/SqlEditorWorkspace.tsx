@@ -22,7 +22,7 @@
  * 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
-import { lazy, Suspense, useId, useReducer, useRef, useState, type KeyboardEvent } from 'react';
+import { lazy, Suspense, useEffect, useId, useReducer, useRef, useState, type KeyboardEvent } from 'react';
 import { Database, FileCode2, Plus, Table2, X } from 'lucide-react';
 import { AdministrationIcon } from './AdministrationIcon';
 import { useConnections } from '../../hooks/useConnections';
@@ -166,6 +166,12 @@ export function SqlEditorWorkspace() {
   const pages = catalog.data?.filter(page => page.id !== 'startup-shutdown') ?? [];
   const selectedPage = pages.find(page => page.id === layout.administration);
   const viewingAdministration = layout.view === 'administration' && !!selectedPage;
+  const documentsHidden = viewingAdministration && !!sessionId;
+  const { setDocumentsHidden } = workspace;
+  useEffect(() => {
+    setDocumentsHidden(documentsHidden);
+    return () => setDocumentsHidden(false);
+  }, [documentsHidden, setDocumentsHidden]);
 
   return <div className="sql-editor-workspace" ref={containerRef}>
     <aside className="editor-navigator" style={{ width: layout.width }} aria-label="SQL Editor navigator">
@@ -254,7 +260,7 @@ export function SqlEditorWorkspace() {
       </div>
       <button type="button" className="icon-button" aria-label="New query" title="New query" onClick={() => { workspace.openDocument(); showQuery(); }}><Plus size={14} /></button>
       </div>
-      {!viewingAdministration || !sessionId
+      {!documentsHidden
         ? <div className="editor-document-panel" role="tabpanel" id={`${id}-query-panel`} aria-labelledby={`${id}-query-tab-${state.activeDocumentId}`}>
           {/* The query editor stays mounted behind a design so every query document keeps its undo history. */}
           <div className="editor-document-view" hidden={active.kind !== 'query'}><SqlEditor editorRef={editorRef} /></div>

@@ -27,8 +27,8 @@ import type { TargetBinding } from '../assistant/contract';
 import { closeSqlSession, executeStatements } from '../actions/sqlWorkspaceActions';
 import type { ConnectionProfile, SqlSession } from '../models/sql';
 import {
-  activeQueryDocument, emptyDocument, initialSqlWorkspaceState, isBusy, sqlWorkspaceReducer, tableDesignDocument,
-  type SqlDocument, type SqlWorkspaceAction, type SqlWorkspaceKind, type SqlWorkspaceState,
+  activeDocument, activeQueryDocument, emptyDocument, initialSqlWorkspaceState, isBusy, sqlWorkspaceReducer, tableDesignDocument,
+  type QueryDocument, type SqlDocument, type SqlWorkspaceAction, type SqlWorkspaceKind, type SqlWorkspaceState,
 } from '../reducers/sqlWorkspaceReducer';
 import { SchemaMetadataStore } from '../schema/SchemaMetadataStore';
 import { useSchemaSql } from '../sql/identifiers';
@@ -180,6 +180,20 @@ export class SqlWorkspaceSession {
       },
       subscribe: this.subscribe,
     };
+  }
+
+  #documentsHidden = false;
+  /** The SQL Editor reports when an administration page covers its documents. */
+  readonly setDocumentsHidden = (hidden: boolean): void => {
+    if (this.#disposed || this.#documentsHidden === hidden) return;
+    this.#documentsHidden = hidden;
+    for (const listener of [...this.#listeners]) listener();
+  };
+
+  /** The query document this SQL Editor shows; null behind a table design or an administration page. */
+  shownQuery(): QueryDocument | null {
+    const document = activeDocument(this.#state);
+    return !this.#disposed && !this.#documentsHidden && this.#state.kind === 'editor' && document.kind === 'query' ? document : null;
   }
 
   readonly getState = (): SqlWorkspaceState => this.#state;

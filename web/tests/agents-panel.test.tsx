@@ -481,7 +481,7 @@ describe('actions on completed replies', () => {
       await ask('Example');
       await screen.findByRole('button', { name: 'Send again' });
       expect(screen.getByText(/DELETE FROM orders/, { selector: 'pre' }).closest('.agent-turn')?.getAttribute('data-turn')).toBe(status);
-      expect(screen.queryByRole('button', { name: /Add to query/ })).toBeNull();
+      expect(screen.queryByRole('button', { name: /Add to|More ways/ })).toBeNull();
     } finally { view.unmount(); session.dispose(); }
   });
 
@@ -587,34 +587,159 @@ describe('actions on completed replies', () => {
     } finally { view.close(); }
   });
 
-  it('returns to the bound query and appends statements in click order', async () => {
+  /** A finished reply with two statements, about Orders. */
+  const twoStatements = [delta('```postgresql\nSELECT 4;\n-- next\nSELECT 5;\n```'), done];
+  const moreButtons = () => screen.getAllByRole('button', { name: 'More ways to insert this SQL' });
+
+  it('appends statements to the shown query in click order, also when the conversation is about another one', async () => {
     const { session, current, orders, customers, sql } = workspace();
-    const host = new FakeAgentHost().install().script('codex', [[delta('```postgresql\nSELECT 4;\n-- next\nSELECT 5;\n```'), done]]);
+    const host = new FakeAgentHost().install().script('codex', [twoStatements]);
     const view = panel(current);
     try {
       await ask('Queries');
-      const button = await screen.findByRole('button', { name: /Add to query.*SELECT 5/s });
-      expect(button.title).toBe('Add to query');
+      const button = await screen.findByRole('button', { name: /Add to Orders.*SELECT 5/s });
+      expect(button.title).toBe('Add to Orders');
       expect(button.textContent).toBe('');
       expect(button.querySelector('.lucide-arrow-left-to-line')).toBeTruthy();
-      act(() => session.activateDocument(customers));
-      expect(button).toHaveProperty('disabled', true);
       fireEvent.click(button);
-      expect(session.getState().documents).toHaveLength(2);
+      expect(button.querySelector('.lucide-check')).toBeTruthy();
+      expect(screen.getByText('Added to Orders.').getAttribute('role')).toBe('status');
+      act(() => session.activateDocument(customers));
+      expect(button.title).toBe('Add to Customers');
+      expect(button).toHaveProperty('disabled', false);
+      fireEvent.click(button);
+      fireEvent.click(screen.getByRole('button', { name: /Add to Customers.*SELECT 4/ }));
+      expect(sql(customers)).toBe('select 2;\n\n-- next\nSELECT 5;\n\nSELECT 4;');
+      expect(sql(orders)).toBe('select 1;\n\n-- next\nSELECT 5;');
       fireEvent.click(screen.getByRole('button', { name: 'Go to Orders' }));
       expect(session.getState().activeDocumentId).toBe(orders);
       expect(screen.queryByRole('note')).toBeNull();
-      fireEvent.click(button);
-      expect(button.querySelector('.lucide-check')).toBeTruthy();
-      expect(screen.getByText('Added to query.').getAttribute('role')).toBe('status');
-      expect(button.getAttribute('aria-label')).toContain('Add to query');
+      act(() => { session.activateDocument(customers); session.closeDocument(orders); });
       expect(button).toHaveProperty('disabled', false);
-      fireEvent.click(screen.getByRole('button', { name: /Add to query.*SELECT 4/ }));
-      expect(sql(orders)).toBe('select 1;\n\n-- next\nSELECT 5;\n\nSELECT 4;');
-      expect(sql(customers)).toBe('select 2;');
-      expect(session.getState().documents).toHaveLength(2);
+      expect(session.getState().documents).toHaveLength(1);
       expect(host.calls('resolve')).toHaveLength(0);
       expect(sqlApi.execute).not.toHaveBeenCalled();
+      act(() => session.dispose());
+      expect(button).toHaveProperty('disabled', true);
+    } finally { view.unmount(); session.dispose(); }
+  });
+
+  it('opens a statement in a new tab from the keyboard, and adds to the shown query from the same menu', async () => {
+    const { session, current, customers, sql } = workspace();
+    new FakeAgentHost().install().script('codex', [twoStatements]);
+    const view = panel(current);
+    try {
+      await ask('Queries');
+      await screen.findByRole('button', { name: 'Send again' });
+      act(() => session.activateDocument(customers));
+      const [more] = moreButtons();
+      expect(more.getAttribute('aria-expanded')).toBe('false');
+      fireEvent.click(more);
+      expect(more.getAttribute('aria-expanded')).toBe('true');
+      const menu = screen.getByRole('menu', { name: 'More ways to insert this SQL' });
+      expect(menu.closest('.agents-panel')).toBeNull();
+      expect(within(menu).getAllByRole('menuitem').map(item => item.textContent)).toEqual(['Add to Customers', 'Open in a new tab']);
+      expect(document.activeElement?.textContent).toBe('Add to Customers');
+      fireEvent.keyDown(document.activeElement!, { key: 'ArrowDown' });
+      fireEvent.keyDown(document.activeElement!, { key: 'Enter' });
+      expect(screen.queryByRole('menu')).toBeNull();
+      expect(document.activeElement).toBe(more);
+      const { documents, activeDocumentId } = session.getState();
+      expect(documents).toHaveLength(3);
+      expect(documents[2]).toMatchObject({ id: activeDocumentId, kind: 'query', sql: 'SELECT 4;', executions: [] });
+      expect(screen.getByText('Opened in a new tab.').getAttribute('role')).toBe('status');
+      expect(sql(customers)).toBe('select 2;');
+
+      act(() => session.activateDocument(customers));
+      fireEvent.click(more);
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Add to Customers' }));
+      expect(sql(customers)).toBe('select 2;\n\nSELECT 4;');
+      expect(session.getState().documents).toHaveLength(3);
+      expect(sqlApi.execute).not.toHaveBeenCalled();
+    } finally { view.unmount(); session.dispose(); }
+  });
+
+  it('closes the insert menu with Escape, a press outside or its own button, and keeps one open at a time', async () => {
+    const { session, current, customers } = workspace();
+    new FakeAgentHost().install().script('codex', [twoStatements]);
+    const view = panel(current);
+    const press = (element: Element) => { fireEvent.pointerDown(element); fireEvent.click(element); };
+    try {
+      await ask('Queries');
+      await screen.findByRole('button', { name: 'Send again' });
+      const [first, second] = moreButtons();
+      press(first);
+      fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+      expect(screen.queryByRole('menu')).toBeNull();
+      expect(document.activeElement).toBe(first);
+      press(first);
+      press(second);
+      expect(screen.getAllByRole('menu')).toHaveLength(1);
+      expect([first, second].map(button => button.getAttribute('aria-expanded'))).toEqual(['false', 'true']);
+      press(second);
+      expect(screen.queryByRole('menu')).toBeNull();
+      press(second);
+      fireEvent.pointerDown(document.body);
+      expect(screen.queryByRole('menu')).toBeNull();
+      // The menu goes away with the query it adds to, and does not come back by itself.
+      press(first);
+      act(() => { session.openTableDesign('shop'); });
+      expect(screen.queryByRole('menu')).toBeNull();
+      act(() => session.activateDocument(customers));
+      expect(screen.queryByRole('menu')).toBeNull();
+    } finally { view.unmount(); session.dispose(); }
+  });
+
+  it('offers no insert while the workspace shows a table design or another workspace is shown', async () => {
+    const { session, current, orders, customers, sql } = workspace();
+    const other = workspace();
+    const listeners = new Set<() => void>();
+    let shown: CurrentTarget = current;
+    const switching: CurrentTarget = {
+      describe: () => shown.describe(), key: () => shown.key(), resolve: () => shown.resolve(),
+      subscribe: listener => {
+        const stop = [current.subscribe(listener), other.current.subscribe(listener)];
+        listeners.add(listener);
+        return () => { stop.forEach(end => end()); listeners.delete(listener); };
+      },
+    };
+    const show = (next: CurrentTarget) => act(() => { shown = next; listeners.forEach(listener => listener()); });
+    new FakeAgentHost().install().script('codex', [twoStatements]);
+    const view = panel(switching);
+    const states = () => [screen.getByRole('button', { name: /SELECT 4/ }), moreButtons()[0]].map(button => (button as HTMLButtonElement).disabled);
+    try {
+      await ask('Queries');
+      await screen.findByRole('button', { name: 'Send again' });
+      expect(states()).toEqual([false, false]);
+      // App reports the first query as the current target behind a design, so the key alone does not tell.
+      act(() => { session.openTableDesign('shop'); });
+      show({ ...current, key: () => `sql:w:${orders}` });
+      expect(states()).toEqual([true, true]);
+      fireEvent.click(screen.getByRole('button', { name: /SELECT 4/ }));
+      act(() => session.activateDocument(customers));
+      expect(states()).toEqual([false, false]);
+      for (const key of [`sql:w2:${other.orders}`, 'console:w', 'model:m', null]) {
+        show({ ...other.current, key: () => key });
+        expect(states()).toEqual([true, true]);
+        fireEvent.click(screen.getByRole('button', { name: /SELECT 4/ }));
+      }
+      expect([sql(orders), sql(customers), other.sql(other.orders)]).toEqual(['select 1;', 'select 2;', 'select 1;']);
+    } finally { view.unmount(); session.dispose(); other.session.dispose(); }
+  });
+
+  it('keeps Auto and accepted proposals on the conversation\'s query while another one is shown', async () => {
+    localStorage.setItem('endless.agents.tabs', JSON.stringify({ version: 1, ...DEFAULT_AGENT_PREFS, autoApprove: true }));
+    const { session, current, orders, customers, sql } = workspace();
+    const host = new FakeAgentHost().install().script('codex', [[read('t', 'c', 0)]]);
+    const view = panel(current);
+    try {
+      await ask('Rewrite');
+      await waitFor(() => expect(host.calls('toolResult')).toHaveLength(1));
+      act(() => session.activateDocument(customers));
+      host.push(host.sessionIds('codex')[0], [sqlEdit('t', 'p', 0, 'SELECT 9')]);
+      await waitFor(() => expect(host.calls('resolve').map(call => call.args.decision)).toEqual(['accept']));
+      expect([sql(orders), sql(customers)]).toEqual(['SELECT 9;', 'select 2;']);
+      expect(session.getState().activeDocumentId).toBe(customers);
     } finally { view.unmount(); session.dispose(); }
   });
 
@@ -713,7 +838,7 @@ describe('actions on completed replies', () => {
       expect(screen.getAllByRole('region', { name: 'Expired proposal' })).toHaveLength(2);
       expect(host.calls('resolve')).toHaveLength(0);
       expect(sql(orders)).toBe('select 1;');
-      fireEvent.click(screen.getAllByRole('button', { name: /Add to query/ })[0]);
+      fireEvent.click(screen.getAllByRole('button', { name: /Add to Orders/ })[0]);
       expect(sql(orders)).toBe('select 1;\n\nSELECT 2');
       expect(host.calls('close')).toHaveLength(0);
     } finally { view.unmount(); session.dispose(); }

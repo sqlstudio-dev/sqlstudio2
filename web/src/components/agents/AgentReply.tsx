@@ -1,11 +1,11 @@
-import { memo, useEffect, useMemo, useState, type ReactNode } from 'react';
-import { ArrowLeftToLine, Check } from 'lucide-react';
+import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
+import { ArrowLeftToLine, Check, ChevronDown, FilePlus2 } from 'lucide-react';
 import { isSqlFence, parseReply, replyStatements, type ReplyCode, type ReplyTail } from '../../assistant/reply';
-import type { AgentTarget } from '../../assistant/targets';
+import type { ReplySql } from '../../assistant/targets';
 import { visibleText } from '../../assistant/visibleText';
 import { CodeBlock } from '../CodeBlock';
-
-type ReplySql = NonNullable<AgentTarget['replySql']>;
+import { ContextMenu } from '../ui/ContextMenu';
 
 /** Only paired inline delimiters have meaning. All content, including HTML and links, stays in text nodes. */
 function inline(text: string): ReactNode {
@@ -22,60 +22,90 @@ function inline(text: string): ReactNode {
   return nodes;
 }
 
-export function Statement({ sql, action, disabled }: { sql: string; action: ReplySql; disabled: boolean }) {
-  const [result, setResult] = useState<'idle' | 'added' | 'failed' | 'unfinished'>('idle');
+interface InsertProps {
+  action: ReplySql;
+  /** The query a click adds to; null for the console, or when no query is shown. */
+  destination: string | null;
+  disabled: boolean;
+}
+
+export function Statement({ sql, action, destination, disabled }: InsertProps & { sql: string }) {
+  const [outcome, setOutcome] = useState<{ ok: boolean; text: string } | null>(null);
+  const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
+  const more = useRef<HTMLButtonElement>(null);
   useEffect(() => {
-    if (result !== 'added') return;
-    const timer = setTimeout(() => setResult('idle'), 1800);
+    if (!outcome?.ok) return;
+    const timer = setTimeout(() => setOutcome(null), 1800);
     return () => clearTimeout(timer);
-  }, [result]);
-  const insert = () => {
-    try {
-      const applied = action.apply(sql);
-      setResult(applied === 'unfinished' ? applied : applied ? 'added' : 'failed');
-    } catch {
-      setResult('failed');
-    }
+  }, [outcome]);
+  if (menu && disabled) setMenu(null);
+
+  const title = visibleText(destination ?? 'query');
+  const label = action.kind === 'console-input' ? 'Put in console input' : `Add to ${title}`;
+  const run = (insert: (sql: string) => boolean | 'unfinished', success: string) => {
+    let applied: boolean | 'unfinished' = false;
+    try { applied = insert(sql); } catch { /* reported below */ }
+    setOutcome(applied === true ? { ok: true, text: success }
+      : { ok: false, text: applied === 'unfinished' ? 'Close the unfinished string or comment before adding SQL.' : 'Could not insert SQL. Check the active document.' });
   };
-  const consoleInput = action.kind === 'console-input';
-  const label = consoleInput ? 'Put in console input' : 'Add to query';
-  const success = consoleInput ? 'Added to console' : 'Added to query';
-  const Icon = result === 'added' ? Check : ArrowLeftToLine;
+  const insert = () => run(action.apply, action.kind === 'console-input' ? 'Added to console.' : `Added to ${title}.`);
+  const closeMenu = () => { setMenu(null); more.current?.focus({ preventScroll: true }); };
+  const Icon = outcome?.ok ? Check : ArrowLeftToLine;
   const shown = visibleText(sql);
   const preview = shown.length > 80 ? shown.slice(0, 79).replace(/[\uD800-\uDBFF]$/, '') + '…' : shown;
   return <div className="agent-statement">
     <CodeBlock text={sql}>{shown}</CodeBlock>
     {shown !== sql && <p className="agent-warning">Hidden characters are shown as escapes. Inserting this SQL keeps the original characters.</p>}
-    <button type="button" className="icon-button" disabled={disabled} aria-live="off"
-      title={label} aria-label={label + ' — ' + preview}
-      onKeyDown={event => { if (event.key === 'Enter') event.stopPropagation(); }}
-      onClick={insert}>
-      <Icon size={15} aria-hidden="true" />
-    </button>
-    <span role="status" className="sr-only">{result === 'added' ? success + '.' : ''}</span>
-    {result === 'unfinished' && <p className="agent-error" role="alert">Close the unfinished string or comment before adding SQL.</p>}
-    {result === 'failed' && <p className="agent-error" role="alert">Could not insert SQL. Check the active document.</p>}
+    <div className="agent-insert">
+      <button type="button" className="icon-button" disabled={disabled} aria-live="off"
+        title={label} aria-label={label + ' — ' + preview}
+        // Ctrl/Cmd+Enter here must not reach the console's Run shortcut.
+        onKeyDown={event => { if (event.key === 'Enter') event.stopPropagation(); }} onClick={insert}>
+        <Icon size={15} aria-hidden="true" />
+      </button>
+      {action.kind === 'append-query' && <button ref={more} type="button" className="icon-button agent-insert-more" disabled={disabled}
+        title="More ways to insert this SQL" aria-label="More ways to insert this SQL" aria-haspopup="menu" aria-expanded={!!menu}
+        // A press outside closes an open menu. On its own button, the click that follows closes it instead of opening it again.
+        onPointerDown={event => { if (menu) event.stopPropagation(); }}
+        onClick={event => {
+          if (menu) { closeMenu(); return; }
+          const { left, bottom } = event.currentTarget.getBoundingClientRect();
+          setMenu({ x: left, y: bottom + 2 });
+        }}>
+        <ChevronDown size={12} aria-hidden="true" />
+      </button>}
+    </div>
+    {/* Outside the panel, so neither its scrolling nor the reply's list styles affect the menu. */}
+    {menu && !disabled && action.kind === 'append-query' && createPortal(<ContextMenu label="More ways to insert this SQL" x={menu.x} y={menu.y}
+      items={[{ id: 'add', label, icon: <ArrowLeftToLine size={14} aria-hidden="true" /> },
+        { id: 'new', label: 'Open in a new tab', icon: <FilePlus2 size={14} aria-hidden="true" /> }]}
+      onClose={closeMenu}
+      // Focus returns first: adding to the query then moves it to the editor.
+      onChoose={id => { closeMenu(); if (id === 'add') insert(); else run(action.openNew, 'Opened in a new tab.'); }} />, document.body)}
+    <span role="status" className="sr-only">{outcome?.ok ? outcome.text : ''}</span>
+    {outcome && !outcome.ok && <p className="agent-error" role="alert">{outcome.text}</p>}
   </div>;
 }
 
-function SqlBlock({ text, action, disabled }: { text: string; action: ReplySql; disabled: boolean }) {
+function SqlBlock({ text, action, ...insert }: InsertProps & { text: string }) {
   const statements = useMemo(() => replyStatements(text, action.dialect, action.engine), [text, action.dialect, action.engine]);
-  return <>{statements.map((sql, index) => <Statement key={index} sql={sql} action={action} disabled={disabled} />)}</>;
+  return <>{statements.map((sql, index) => <Statement key={index} sql={sql} action={action} {...insert} />)}</>;
 }
 
 interface Props extends ReplyTail {
   streaming: boolean;
   action?: ReplySql;
+  destination?: string | null;
   disabled: boolean;
 }
 
 /** The conversation re-renders on every delta. Keep earlier replies and their controls mounted and untouched. */
-export const AgentReply = memo(function AgentReply({ text, continuedFence, streaming, action, disabled }: Props) {
+export const AgentReply = memo(function AgentReply({ text, continuedFence, streaming, action, destination = null, disabled }: Props) {
   const blocks = useMemo(() => parseReply(text, continuedFence), [text, continuedFence]);
   const code = (block: ReplyCode, key?: number) => <div className="agent-code" key={key}>
     {block.info && <div className="agent-note">{visibleText(block.info)}</div>}
     {block.closed && !streaming && action && isSqlFence(block.info) && block.text.trim()
-      ? <SqlBlock text={block.text} action={action} disabled={disabled} />
+      ? <SqlBlock text={block.text} action={action} destination={destination} disabled={disabled} />
       : <CodeBlock text={block.text} />}
   </div>;
   return <>{blocks.map((block, index) => {

@@ -23,6 +23,7 @@
  */
 
 import { StrictMode } from 'react';
+import { undo } from '@codemirror/commands';
 import { EditorView } from '@codemirror/view';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -36,6 +37,7 @@ import { tabLabels, type WorkspaceId, type WorkspaceTab } from '../src/models/wo
 import { connectionsReducer, initialConnectionsState } from '../src/reducers/connectionsReducer';
 import { activeDocument, emptyDocument, initialSqlWorkspaceState, isBusy, sqlWorkspaceReducer } from '../src/reducers/sqlWorkspaceReducer';
 import { initialWorkspaceTabsState, workspaceTabsReducer } from '../src/reducers/workspaceTabsReducer';
+import { FakeAgentHost } from './support/fakeAgentHost';
 
 vi.mock('../src/api/sqlApi', () => ({ sqlApi: {
   listPlugins: vi.fn(), listConnections: vi.fn(), createConnection: vi.fn(), updateConnection: vi.fn(), deleteConnection: vi.fn(), importConnections: vi.fn(),
@@ -452,6 +454,45 @@ describe('SQL Editor states', () => {
     fireEvent.click(schemas);
     expect(navigator.getByText('Schema browser unavailable')).toBeTruthy();
     expect(sqlApi.closeSession).not.toHaveBeenCalled();
+  });
+
+  it('inserts reply SQL into the shown query with its own undo step, and not behind an administration page', async () => {
+    new FakeAgentHost().install().script('codex', [[{ type: 'text.delta', turn: 't', text: '```sql\nSELECT 7;\n```' },
+      { type: 'turn.completed', turn: 't', status: 'completed' }]]);
+    vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+    try {
+      mount();
+      await openFromTile('SQL Editor');
+      await screen.findByText('CONNECTED');
+      typeInEditor('SELECT 1;');
+      fireEvent.click(rail().getByRole('button', { name: 'Agents' }));
+      const message = await screen.findByLabelText('Message Codex');
+      await waitFor(() => expect(message).toHaveProperty('disabled', false));
+      fireEvent.change(message, { target: { value: 'Query' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+      const add = await screen.findByRole('button', { name: 'Add to Query 1 — SELECT 7;' });
+      fireEvent.click(screen.getByRole('button', { name: 'New query' }));
+      expect(add.title).toBe('Add to Query 2');
+      typeInEditor('SELECT 2;');
+      fireEvent.click(add);
+      expect(editorText()).toBe('SELECT 2;\n\nSELECT 7;');
+      expect(editorView().hasFocus).toBe(true);
+      act(() => { undo(editorView()); });
+      expect(editorText()).toBe('SELECT 2;');
+      fireEvent.click(tab('Query 1'));
+      expect(editorText()).toBe('SELECT 1;');
+
+      fireEvent.click(screen.getByRole('tab', { name: 'Administration' }));
+      fireEvent.click(await screen.findByRole('button', { name: 'Server Status' }));
+      expect(add).toHaveProperty('disabled', true);
+      fireEvent.click(tab('Query 1'));
+      expect(add).toHaveProperty('disabled', false);
+      fireEvent.click(screen.getByRole('button', { name: 'More ways to insert this SQL' }));
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Open in a new tab' }));
+      expect(tab('Query 3').getAttribute('aria-selected')).toBe('true');
+      expect(editorText()).toBe('SELECT 7;');
+      expect(sqlApi.execute).not.toHaveBeenCalled();
+    } finally { vi.unstubAllGlobals(); }
   });
 
   it('resizes the navigator using the keyboard within its bounds', async () => {

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent } from 'react';
 import { RotateCw } from 'lucide-react';
 import type { AgentStatus } from '../../assistant/agentTabs';
 import { assistantClient, type BoundSession } from '../../assistant/client';
@@ -58,6 +58,7 @@ interface Props {
   autoApprove: boolean;
   /** The conversation is about another document than the one shown: sending waits until the user switches back. */
   elsewhere: boolean;
+  /** The console or SQL Editor workspace that takes this conversation's reply SQL is shown. */
   replyActive: boolean;
   composer: SharedComposer;
   onStatus: (status: AgentStatus) => void;
@@ -107,6 +108,9 @@ export function ChatConversation({ provider, target, first, choice, autoApprove,
     if (list.current && follow.current) list.current.scrollTop = list.current.scrollHeight;
   }, [turns, view, activity, message, database]);
 
+  const { replySql } = target;
+  const destination = useSyncExternalStore(target.binding.subscribe, () => replySql?.kind === 'append-query' ? replySql.destination() : null);
+  const insertDisabled = !replyActive || (replySql?.kind === 'append-query' ? destination === null : closed);
   const last = turns.at(-1);
   const status: AgentStatus = closed ? 'closed' : database ? database.decide ? 'permission' : 'reading'
     : view?.state === 'ready' || view?.state === 'checking' ? 'review'
@@ -218,16 +222,16 @@ export function ChatConversation({ provider, target, first, choice, autoApprove,
           <p className={read.failed ? 'agent-error' : 'agent-note'}>{read.tool}{scope(read)} · {visibleText(read.outcome)}</p>
         </div>)}
         {turn.answer.text && <div className="agent-answer" aria-label={index === turns.length - 1 ? `${name} reply` : undefined}>
-          <AgentReply {...turn.answer} streaming={turn.status === 'running'} action={target.replySql} disabled={closed || !replyActive} />
+          <AgentReply {...turn.answer} streaming={turn.status === 'running'} action={replySql} destination={destination} disabled={insertDisabled} />
           {turn.status === 'running' && <span aria-hidden="true" className="agent-caret">▍</span>}</div>}
         {turn.expired.map(({ id, change }) => {
           const sql = change.tool === 'propose_model_changes' ? null : change.tool === 'propose_sql_edit' ? change.replacement : change.sql;
-          const action = sql?.trim() && target.replySql;
+          const action = sql?.trim() && replySql;
           return <section key={id} className="agent-proposal" aria-label="Expired proposal">
             <h3>Expired proposal</h3>
             <p>{visibleText(change.summary)}</p>
             <p>The assistant stopped waiting for your answer.{action && ' You can still use the SQL below.'}</p>
-            {action && sql && <Statement sql={sql} action={action} disabled={closed || !replyActive} />}
+            {action && sql && <Statement sql={sql} action={action} destination={destination} disabled={insertDisabled} />}
           </section>;
         })}
         {turn.status === 'running' && !turn.answer.text && !activity && !database && <p className="agent-note" role="status">Thinking…</p>}

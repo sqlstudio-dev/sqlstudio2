@@ -13,12 +13,12 @@ describe('reply formatting', () => {
       '```SELECT 1``` returns one row', 'After both lists.', '', '|a|b|', '|--|--|', '|1|2|',
     ].join('\n');
     const apply = vi.fn().mockReturnValue(true);
-    const { container } = render(<AgentReply text={text} streaming={false} disabled={false}
-      action={{ kind: 'append-query', dialect: 'mysql', engine: 'sqlite', apply }} />);
+    const { container } = render(<AgentReply text={text} streaming={false} disabled={false} destination="Totals"
+      action={{ kind: 'append-query', dialect: 'mysql', engine: 'sqlite', apply, destination: () => 'Totals', openNew: vi.fn() }} />);
     expect(Array.from(container.querySelectorAll('ol li'), item => item.getAttribute('value'))).toEqual(['1', '3', '5']);
     expect(screen.getByText('nested')).toBeTruthy();
     expect(Array.from(container.querySelectorAll('li pre'), pre => pre.textContent)).toEqual(['SELECT 3;', 'SELECT 4;']);
-    fireEvent.click(screen.getByRole('button', { name: /Add to query.*SELECT 4/ }));
+    fireEvent.click(screen.getByRole('button', { name: /Add to Totals.*SELECT 4/ }));
     expect(apply).toHaveBeenCalledWith('SELECT 4;');
     expect(container.querySelector('p')?.textContent).toContain('returns one row\nAfter both lists.');
     expect(screen.getAllByRole('cell').map(cell => cell.textContent)).toEqual(['1', '2']);
