@@ -15,11 +15,14 @@ export type Review =
 
 /** Why a proposal can no longer be applied. */
 export interface Outdated { decision: 'stale' | 'invalid'; detail: string }
-export type Applied = { ok: true; message: string } | ({ ok: false } & Outdated);
+/** `held`: nothing was changed and the proposal still applies, but only by taking the user to the change. */
+export type Applied = { ok: true; message: string } | ({ ok: false } & (Outdated | { decision: 'held'; detail: string }));
 
 /** A proposal checked against the bound target: ready to apply after review, outdated, or impossible to apply. */
 export type Prepared =
   | { status: 'ready'; review: Review; /** Null while the proposal still applies; `apply` checks it again. */ outdated: () => Outdated | null;
+      /** Why it cannot be applied now without taking the user to the change, or null; `apply` checks it again. */
+      held?: () => string | null;
       /** `focus`: the user may be taken to the change. Otherwise what they see, and where they type, stays as it is. */
       apply: (options?: { focus: boolean }) => Applied }
   | { status: 'stale'; detail: string }
@@ -58,6 +61,8 @@ export interface AgentTarget {
   prepare(change: ProposalChange, revision: number, signal: AbortSignal): Promise<Prepared>;
   /** Why no read could make this change possible any more, or null. It is the reason to give before a missing read. */
   closed?(change: ProposalChange): Outdated | null;
+  /** SQL Editor only: the error that answers a document read once the pinned query is closed, also a read already made. */
+  closedRead?(): ReadError | null;
   /** Console only: whether reads include a bounded sample of the last result's rows. Off unless the user turns it on. */
   sample?: { get(): boolean; set(share: boolean): void };
 }

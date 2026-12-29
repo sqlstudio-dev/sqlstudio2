@@ -13,7 +13,7 @@ import { WorkspaceView } from '../src/components/workspace/WorkspaceView';
 import { ConnectionsContext } from '../src/context/ConnectionsContext';
 import type { ConnectionProfile } from '../src/models/sql';
 import { newWorkspaceId } from '../src/models/workspace';
-import { mysqlDialect } from '../src/sql/dialects';
+import { mysqlDialect, tsqlDialect } from '../src/sql/dialects';
 import { SqlWorkspaceSession } from '../src/workspaces/SqlWorkspaceSession';
 
 vi.mock('../src/api/sqlApi', () => ({ sqlApi: {
@@ -258,69 +258,183 @@ describe('an edit the user is not taken to', () => {
   const script = 'select 1;\nselect 2;\nselect 3;';
   const [start, end] = [10, 18];
   const replacement = 'DELETE FROM t';
-  const keep = { keepSelection: true };
+  const facts = (dialect = mysqlDialect) => ({ workspace: 'w', engine: 'mysql', dialect });
   const selected = () => {
     const { from, to } = EditorView.findFromDOM(screen.getByTestId('sql-code-editor').querySelector<HTMLElement>('.cm-editor')!)!.state.selection.main;
     return { from, to };
   };
-  /** What the user has selected, what Run sends after `select 2` was replaced, and for a selection that is lost, the caret. */
-  const cases: [string, number, number, string, { text?: string; caret?: number }?][] = [
-    ['a caret before it', 3, 3, 'select 1'],
-    ['a caret after it', 25, 25, 'select 3'],
-    ['a selection before it', 0, 8, 'select 1'],
-    ['a selection up to its start', 0, 10, 'select 1'],
-    ['a selection after it', 20, 28, 'select 3'],
-    ['a selection from its end', 18, 29, 'select 3'],
-    ['a selection of part of it', 12, 15, replacement, { caret: 10 }],
-    ['exactly it', 10, 18, replacement, { caret: 10 }],
-    ['a selection over its start', 0, 14, replacement, { caret: 10 }],
-    ['a selection over its end', 14, 29, replacement, { caret: 10 }],
-    ['everything', 0, 29, replacement, { caret: 10 }],
-    ['a caret at its start, before a new line', 10, 10, replacement, { text: `\n${replacement}`, caret: 11 }],
-    ['a part, before a new line', 12, 15, replacement, { text: `\r\n${replacement}`, caret: 11 }],
+  const select = (view: EditorView, from: number, to = from) => act(() => { view.dispatch({ selection: { anchor: from, head: to } }); });
+  /** The assistant reads `from`–`to` of the shown query and proposes `text` for it. */
+  const propose = async (view: EditorView, from: number, to: number, text: string, dialect = mysqlDialect) => {
+    const target = sqlEditorTarget(session, facts(dialect))!;
+    target.pin!();
+    select(view, from, to);
+    const { revision } = await readContext(target, 'read_sql_context', new AbortController().signal);
+    const prepared = await target.prepare({ tool: 'propose_sql_edit', summary: 's', replacement: text }, revision, new AbortController().signal);
+    if (prepared.status !== 'ready') throw new Error(prepared.detail);
+    return prepared;
+  };
+
+  /** What the user has selected when `select 2` is replaced, what Run then sends, and the selection afterwards; null when the edit is held. */
+  const cases: [string, number, number, string, { from: number; to: number } | null, string?][] = [
+    ['a caret before it', 3, 3, 'select 1', { from: 3, to: 3 }],
+    ['a caret after it', 25, 25, 'select 3', { from: 30, to: 30 }],
+    ['a caret in it', 12, 12, replacement, { from: 10, to: 10 }],
+    ['a caret at its start, before a new line', 10, 10, replacement, { from: 11, to: 11 }, `\n${replacement}`],
+    ['a selection before it', 0, 8, 'select 1', { from: 0, to: 8 }],
+    ['a selection up to its start', 0, 10, 'select 1', { from: 0, to: 10 }],
+    ['a selection after it', 20, 28, 'select 3', { from: 25, to: 33 }],
+    ['a selection from its end', 18, 29, 'select 3', { from: 23, to: 34 }],
+    ['exactly it', 10, 18, replacement, { from: 10, to: 23 }],
+    ['exactly it, before a new line', 10, 18, replacement, { from: 10, to: 24 }, `\r\n${replacement}`],
+    ['exactly it, now a comment', 10, 18, '', { from: 10, to: 14 }, '-- x'],
+    ['exactly it, now nothing', 10, 18, 'select 2', null, ''],
+    ['a selection of part of it', 12, 15, 'lec', null],
+    ['a selection over its start', 0, 14, 'select 1;\nsele', null],
+    ['a selection over its end', 14, 29, 'ct 2;\nselect 3', null],
+    ['everything', 0, 29, 'select 1;\nselect 2;\nselect 3', null],
   ];
   it.each(cases.flatMap(([name, ...rest]) => ['shown', 'another query', 'another workspace'].map(where => [name, where, ...rest] as const)))(
-    'keeps %s (%s)', async (_, where, from, to, runs, { text = replacement, caret } = {}) => {
-      const { a, b, view, sql, show, activate, step } = await open(script);
-      act(() => { view().dispatch({ selection: { anchor: from, head: to } }); });
+    'leaves the user %s (%s)', async (_, where, from, to, runs, expected, text = replacement) => {
+      const { a, b, view, sql, revision, show, activate, step } = await open(script);
+      const prepared = await propose(view(), start, end, text);
+      select(view(), from, to);
+      const before = revision(a);
       if (where === 'another query') activate(b); else if (where === 'another workspace') show(false);
-      act(() => { expect(session.replaceText(a, start, end, text, keep)).toBe(true); });
+      expect(prepared.held!() === null).toBe(expected !== null);
+      act(() => { expect(prepared.apply()).toMatchObject(expected ? { ok: true } : { ok: false, decision: 'held' }); });
       const known = session.selectionOf(a);
       if (where === 'another query') activate(a); else if (where === 'another workspace') show(true);
       await screen.findByTestId('sql-code-editor');
+      expect(known).toEqual(expected ?? { from, to });
       expect(selected()).toEqual(known);
-      if (caret === undefined) expect(sql(a)!.slice(known.from, known.to)).toBe(script.slice(from, to));
-      else expect(known).toEqual({ from: caret, to: caret });
-      expect(mysqlDialect.runTarget(sql(a)!, known, 'current')).toMatchObject({ sql: runs });
-      expect(undoDepth(view().state)).toBe(1);
+      const target = mysqlDialect.runTarget(sql(a)!, known, 'current');
+      expect(target && 'sql' in target ? target.sql.replaceAll(';\n', ';').replaceAll(';', ';\n') : '').toBe(runs);
+      expect(undoDepth(view().state)).toBe(expected ? 1 : 0);
+      if (!expected) { expect([sql(a), revision(a)]).toEqual([script, before]); return; }
       step(undo);
       expect([sql(a), selected()]).toEqual([script, { from, to }]);
     });
 
-  it.each(['shown', 'hidden'])('never selects an earlier edit when a later one is undone (%s)', async where => {
-    const { a, b, view, sql, activate, step } = await open(script);
-    act(() => { view().dispatch({ selection: { anchor: 0, head: script.length } }); });
-    if (where === 'hidden') activate(b);
-    act(() => {
-      session.replaceText(a, start, end, replacement, keep);
-      session.replaceText(a, 0, 8, 'SELECT 1', keep);
-    });
-    if (where === 'hidden') activate(a);
-    step(undo);
-    expect([sql(a), selected()]).toEqual([`select 1;\n${replacement};\nselect 3;`, { from: 10, to: 10 }]);
-    step(undo);
-    expect([sql(a), selected()]).toEqual([script, { from: 0, to: script.length }]);
-  });
-
   it('does not scroll, and leaves the direction and further carets of the selection alone', async () => {
     const { a, view } = await open(script);
-    const dispatched = vi.spyOn(view(), 'dispatch');
+    const prepared = await propose(view(), start, end, replacement);
     act(() => { view().dispatch({ selection: EditorSelection.create([EditorSelection.cursor(3), EditorSelection.range(28, 20)], 1) }); });
-    act(() => { session.replaceText(a, start, end, replacement, keep); });
+    const dispatched = vi.spyOn(view(), 'dispatch');
+    act(() => { expect(prepared.apply().ok).toBe(true); });
     expect(dispatched.mock.lastCall).toEqual([expect.objectContaining({ scrollIntoView: false })]);
     expect(view().state.selection.ranges.map(({ anchor, head }) => [anchor, head])).toEqual([[3, 3], [33, 25]]);
     act(() => { session.replaceText(a, 0, 0, '-- x\n'); });
     expect(dispatched.mock.lastCall).toEqual([expect.objectContaining({ scrollIntoView: true })]);
+  });
+
+  it('never joins the caret with another selected range, which Run would then send', async () => {
+    const text = 'delete from x;\nselect 2;';
+    const { a, view, sql } = await open(text);
+    const prepared = await propose(view(), 15, 23, 'select 9');
+    act(() => { view().dispatch({ selection: EditorSelection.create([EditorSelection.range(0, 15), EditorSelection.cursor(18)], 1) }); });
+    act(() => { expect(prepared.apply().ok).toBe(true); });
+    expect(view().state.selection.ranges.map(({ from, to }) => [from, to])).toEqual([[15, 15]]);
+    expect(session.selectionOf(a)).toEqual({ from: 15, to: 15 });
+    expect(mysqlDialect.runTarget(sql(a)!, session.selectionOf(a), 'current')).toMatchObject({ sql: 'select 9' });
+  });
+
+  describe('in generated scripts', () => {
+    /** Repeatable random numbers (mulberry32). */
+    const random = (seed: number) => () => {
+      seed = seed + 0x6D2B79F5 | 0;
+      let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+      t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+      return ((t ^ t >>> 14) >>> 0) / 4294967296;
+    };
+    type Case = { sql: string; from: number; to: number; text: string; selection: { from: number; to: number } };
+    /** Every number in a script is another one, so equal SQL is SQL from the same place. */
+    const generate = (next: () => number, dialect: typeof mysqlDialect): Case => {
+      const int = (below: number) => Math.floor(next() * below);
+      const pick = <T,>(items: readonly T[]) => items[int(items.length)];
+      let number = 100;
+      const id = () => number++;
+      const go = dialect.id === 'tsql';
+      const statement = () => pick([() => `select ${id()}`, () => `delete from t${id()} where id in (select ${id()})`, () => `-- note ${id()}\nselect ${id()}`,
+        () => `select '${id()};' as a`, () => `create procedure p${id()}() begin select ${id()}; end`, () => `/* ${id()} */`])();
+      const gap = () => go ? pick(['\nGO\n', '\ngo 2\n', '\n\nGO\n\n', ';\n']) : pick([';\n', ';', ' ;\n\n', ';\n  ', ';\ndelimiter $$\n', '$$\ndelimiter ;\n']);
+      let sql = pick(['', '', '\n', '-- head\n']);
+      for (let count = int(5); count > 0; count--) sql += statement() + gap();
+      if (int(2)) sql += statement();
+      const range = () => { const [a, b] = [int(sql.length + 1), int(sql.length + 1)]; return { from: Math.min(a, b), to: Math.max(a, b) }; };
+      const text = pick(['', ' ', '\n', `-- gone ${id()}`, `select ${id()} -- open`, `select '${id()}`, `/* ${id()}`, `select ${id()}); delete from u${id()}; select (${id()}`,
+        `delimiter $$\ncreate procedure q${id()}() begin select ${id()}; end\n$$\ndelimiter ;`, `select ${id()}${gap()}select ${id()}`, `\n  ${statement()}`,
+        statement(), statement(), statement(), statement()]);
+      // As a read shares it: the statement at a caret, or else what is selected.
+      const at = int(sql.length + 1);
+      const { from, to } = int(4) ? { from: at, to: at } : range();
+      return { sql, from, to, text, selection: pick([() => range(), () => ({ from, to }), () => { const caret = int(sql.length + 1); return { from: caret, to: caret }; }])() };
+    };
+    const sent = (dialect: typeof mysqlDialect, sql: string, selection: { from: number; to: number }) => {
+      const target = dialect.runTarget(sql, selection, 'current');
+      return target && 'sql' in target ? target : null;
+    };
+
+    it.each([['mysql', 'shown', 250], ['mysql', 'hidden', 250], ['tsql', 'shown', 250], ['tsql', 'hidden', 250]] as const)(
+      'Run never sends SQL the user did not choose, or the edit is held (%s, %s)', async (name, where, rounds) => {
+        const dialect = name === 'tsql' ? tsqlDialect : mysqlDialect;
+        const next = random(name.length * 1000 + where.length);
+        const { a, b, view, sql, revision, activate, step } = await open();
+        const seen = { held: 0, same: 0, around: 0, replaced: 0, exact: 0, nothing: 0 };
+        for (let round = 0; round < rounds; round++) {
+          const sample = generate(next, dialect);
+          const { selection } = sample;
+          act(() => session.setSql(sample.sql, a));
+          const prepared = await propose(view(), sample.from, sample.to, sample.text, dialect);
+          const { before: old } = prepared.review as { before: string };
+          select(view(), selection.from, selection.to);
+          const [depth, counted] = [undoDepth(view().state), revision(a)];
+          if (where === 'hidden') activate(b);
+          let applied = false;
+          act(() => { applied = prepared.apply().ok; });
+          if (where === 'hidden') activate(a);
+          const about = JSON.stringify({ ...sample, old, after: sql(a), now: selected() });
+          expect(selected(), about).toEqual(session.selectionOf(a));
+          if (!applied) {
+            seen.held++;
+            expect([sql(a), selected(), undoDepth(view().state), revision(a)], about).toEqual([sample.sql, selection, depth, counted]);
+            continue;
+          }
+          const [now, text] = [selected(), sql(a)!];
+          const [before, after] = [sent(dialect, sample.sql, selection), sent(dialect, text, now)];
+          const was = dialect.runTarget(sample.sql, selection, 'current');
+          const broken = was !== null && 'error' in was;
+          const chosen = sample.sql.slice(selection.from, selection.to);
+          if (chosen) {
+            // Still selected: the same text, or exactly the new one in place of exactly the old one.
+            const exact = chosen === old && text.slice(now.from, now.to) === sample.text;
+            expect(now.to > now.from && (exact || text.slice(now.from, now.to) === chosen), about).toBe(true);
+            if (exact) seen.exact++;
+            else if (after) { seen.same++; expect(after, about).toEqual(before); } else seen.nothing++;
+          } else {
+            expect(now.from, about).toBe(now.to);
+            if (!after) seen.nothing++;
+            else if (JSON.stringify(after) === JSON.stringify(before)) seen.same++;
+            else if (after.statements.every(item => sample.text.includes(item))) {
+              seen.replaced++;
+              if (before) expect(before.statements.every(item => old.includes(item)), about).toBe(true);
+              else if (!broken && sample.from < sample.to) expect(selection.from >= sample.from && selection.from <= sample.to, about).toBe(true);
+            } else {
+              seen.around++;
+              const run = before?.statements[0] ?? '';
+              const edited = [...run].some((_, at) => run.startsWith(old, at) && (run.slice(0, at) + sample.text + run.slice(at + old.length)).trim() === after.statements[0]);
+              // Run refuses a broken statement without saying which. Mended by the edit, it has all of the edit in it.
+              expect(before ? edited : broken && after.statements[0].includes(sample.text.trim()), about).toBe(true);
+            }
+          }
+          if (text !== sample.sql) {
+            step(undo);
+            expect([sql(a), selected()], about).toEqual([sample.sql, selection]);
+          }
+        }
+        // Each outcome really occurs.
+        for (const [outcome, count] of Object.entries(seen)) expect(count, `${outcome} ${JSON.stringify(seen)}`).toBeGreaterThan(2);
+      }, 60_000);
   });
 });
 

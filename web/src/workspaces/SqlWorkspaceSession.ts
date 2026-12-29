@@ -33,7 +33,6 @@ import { SchemaMetadataStore } from '../schema/SchemaMetadataStore';
 import { useSchemaSql } from '../sql/identifiers';
 import { TableDesignerCatalog } from '../tableDesigner/catalog';
 import { alterTableDesign, newTableDesign, type TableDesignAction } from '../tableDesigner/design';
-import { keptRange } from '../editor/keptRange';
 import type { StoredDocument } from '../editor/persistence';
 import type { TableDraft } from '../models/tableDesigner';
 
@@ -66,9 +65,9 @@ export function schemaSelectedBy(statement: string): string | null | undefined {
 export interface TextRange { from: number; to: number }
 /**
  * The changed text becomes the selection, from `selectFrom` if given, unless `selection` says what is selected afterwards, or
- * `keepSelection` that the user is not taken to the change: what they have selected stays (see `keptRange`), and nothing scrolls.
+ * `keepSelection`: the user is not taken to the change. That is what they have selected afterwards, and nothing scrolls.
  */
-export interface EditorChangeOptions { focus?: boolean; selectFrom?: number; selection?: TextRange; keepSelection?: boolean }
+export interface EditorChangeOptions { focus?: boolean; selectFrom?: number; selection?: TextRange; keepSelection?: TextRange }
 type EditorChange = (documentId: string, from: number, to: number, text: string, options: EditorChangeOptions) => boolean;
 export interface TextAndSelection { text: string; selection: TextRange }
 /** What an editor needs to show a document as it was left, with everything that happened to it since. */
@@ -81,7 +80,7 @@ export interface EditorMemory {
 }
 
 /** The one line break of every query text, as the editor and the browser's text fields use it. */
-const lines = (text: string) => text.replace(/\r\n?/g, '\n');
+export const lines = (text: string) => text.replace(/\r\n?/g, '\n');
 
 /** Where `range` of `before` is in `after`: moved with its text when that did not change, else a caret where the change starts. */
 function movedRange({ from, to }: TextRange, before: string, after: string): TextRange {
@@ -216,8 +215,8 @@ export class SqlWorkspaceSession {
     if (this.#state.kind === 'editor' && after !== document.sql) {
       this.#missedEdits.set(documentId, [...this.#missedEdits.get(documentId) ?? [], { text: document.sql, selection }].slice(-50));
     }
-    this.setSelection(documentId, options.keepSelection ? keptRange(selection, from, document.sql.slice(from, to), text)
-      : options.selection ?? { from: options.selectFrom ?? from, to: from + text.length });
+    this.setSelection(documentId, options.keepSelection ?? options.selection
+      ?? { from: options.selectFrom ?? from, to: from + text.length });
     this.#dispatch({ type: 'SQL_INPUT_CHANGED', documentId, sql: after });
     return true;
   };

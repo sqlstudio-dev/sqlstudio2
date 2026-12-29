@@ -772,6 +772,131 @@ describe('an applied SQL edit', () => {
     if (where === 'hidden') act(() => session.activateDocument(one));
     expect(cm().state.selection.main).toMatchObject({ from: 0, to: 13 });
   });
+
+  const inner = 'SELECT id FROM old_orders';
+  const orders = `DELETE FROM orders WHERE id IN (${inner});`;
+  const logs = 'DELETE FROM logs;\nselect 1 from a;\nselect 2 from b;';
+  const drop = 'DROP PROCEDURE IF EXISTS p;\nCREATE PROCEDURE p() SELECT 1;';
+  const body = 'CREATE PROCEDURE p()\nBEGIN\n  SELECT 1;\nEND';
+  /** `shared` is what the assistant read and replaces by `text`; `at` is what the user has selected by then, a caret when it is a number. */
+  interface Edit { sql: string; shared: string; at: string | number; text: string; runs: string; held?: true }
+  const edits: Record<string, Edit> = {
+    'the selected subquery of a DELETE': { sql: orders, shared: inner, at: inner, text: `${inner} WHERE y < 2020`, runs: `${inner} WHERE y < 2020` },
+    'a DELETE whose subquery is selected': { sql: orders, shared: orders.slice(0, -1), at: inner, text: 'DELETE FROM orders', runs: inner, held: true },
+    'SQL that is partly selected': { sql: orders, shared: inner, at: 'id FROM old_orders)', text: 'SELECT 9', runs: 'id FROM old_orders)', held: true },
+    'SQL within a larger selection': { sql: orders, shared: inner, at: orders, text: 'SELECT 9', runs: orders.slice(0, -1), held: true },
+    'a procedure after its DROP, now with DELIMITER': { sql: drop, shared: 'CREATE PROCEDURE p() SELECT 1', at: drop.indexOf('p()'), text: `DELIMITER $$\n${body}\n$$\nDELIMITER ;`, runs: body },
+    'the statement at the caret by a comment': { sql: logs, shared: 'select 1 from a', at: logs.indexOf('1'), text: '-- not needed', runs: 'select 1 from a', held: true },
+    'the statement at the caret by nothing': { sql: logs, shared: 'select 1 from a', at: logs.indexOf('1'), text: '', runs: 'select 1 from a', held: true },
+    'the selected statement by nothing': { sql: logs, shared: 'select 1 from a', at: 'select 1 from a', text: '', runs: 'select 1 from a', held: true },
+    'the statement at the caret, with a comment that swallows the next': { sql: logs, shared: 'select 1 from a', at: logs.indexOf('1'), text: 'select 9 -- all', runs: 'select 1 from a', held: true },
+    'the statement before the caret, with a comment that swallows its own': { sql: logs, shared: 'select 1 from a', at: logs.indexOf('2'), text: 'select 9 -- all', runs: 'select 2 from b', held: true },
+    'another statement than the one at the caret': { sql: logs, shared: 'select 1 from a', at: logs.indexOf('2'), text: 'DELETE FROM a', runs: 'select 2 from b' },
+    'the statement at the caret': { sql: logs, shared: 'select 1 from a', at: logs.indexOf('1'), text: 'select 9 from a', runs: 'select 9 from a' },
+    'a part of the statement at the caret': { sql: orders, shared: inner, at: 3, text: 'SELECT 9', runs: 'DELETE FROM orders WHERE id IN (SELECT 9)' },
+  };
+  /** The assistant has read `shared`; `place` then selects what the user has selected, and `propose` sends the edit. */
+  const about = async ({ sql, shared, at, text }: Edit, name: Name = 'Codex') => {
+    const provider = name === 'Codex' ? 'codex' : 'claude';
+    const host = new FakeAgentHost().install().script(provider, [[read('t', 'c', 0)]]);
+    const opened = await withEditor(sql);
+    const from = sql.indexOf(shared);
+    opened.select(from, from + shared.length);
+    await ask('Change it', name);
+    await waitFor(() => expect(host.calls('toolResult').map(call => call.args.result)).toEqual([expect.objectContaining({ shared: expect.objectContaining({ sql: shared }) })]));
+    const [start, end] = typeof at === 'number' ? [at, at] : [sql.indexOf(at), sql.indexOf(at) + at.length];
+    const { cm, session, one } = opened;
+    return { ...opened, host, range: { from: start, to: end }, place: () => opened.select(start, end), after: sql.replace(shared, () => text),
+      propose: () => host.push(`${provider}1`, [sqlEdit('t', 'p', 0, text)]),
+      state: () => ({ sql: opened.sql(one), from: cm().state.selection.main.from, to: cm().state.selection.main.to, undo: undoDepth(cm().state), revision: session.revisionOf(one) }) };
+  };
+  const reason = /^Not applied yet, and nothing changed/;
+  const apply = () => screen.getByRole('button', { name: 'Apply to query' });
+  const settle = () => act(() => new Promise<void>(resolve => setTimeout(resolve, 250)));
+
+  it.each(Object.keys(edits).flatMap(what => [[what, 'shown'], [what, 'hidden']]))('by Auto never makes Run send what the user did not choose: %s (%s)', async (what, where) => {
+    autoApprove();
+    const { runs, held, sql: script } = edits[what];
+    const { host, propose, place, after, state, range, session, one, two, content, cm, runs: run } = await about(edits[what]);
+    place();
+    if (where === 'hidden') act(() => session.activateDocument(two));
+    propose();
+    if (held) await screen.findByText(reason); else await applied(host);
+    if (where === 'hidden') act(() => session.activateDocument(one));
+    content().focus();
+    if (held) {
+      expect(state()).toEqual({ sql: script, ...range, undo: 0, revision: 0 });
+      expect(host.calls('resolve')).toHaveLength(0);
+      expect(apply()).toBeTruthy();
+    } else expect(state()).toMatchObject({ sql: after, undo: 1 });
+    expect(await run()).toEqual([runs]);
+    if (held) return;
+    act(() => { undo(cm()); });
+    expect(state()).toMatchObject({ sql: script, ...range, undo: 0 });
+  });
+
+  it.each(['Codex', 'Claude Code'] as const)('that was held is applied and selected by Apply only, not by Auto again (%s)', async name => {
+    autoApprove();
+    const { host, propose, place, after, state, select, runs } = await about(edits['a DELETE whose subquery is selected'], name);
+    place();
+    propose();
+    await screen.findByText(reason);
+    expect(host.calls('claimProposal')).toHaveLength(0);
+    // Now nothing would be in the way any more.
+    select(3);
+    await settle();
+    expect([state().sql, host.calls('resolve').length]).toEqual([orders, 0]);
+    fireEvent.click(apply());
+    await applied(host);
+    expect(state()).toMatchObject({ sql: after, from: 0, to: after.length - 1, undo: 1 });
+    expect(screen.queryByText(reason)).toBeNull();
+    expect(await runs()).toEqual(['DELETE FROM orders']);
+  });
+
+  it.each(['Apply', 'Auto'])('is held when the user selects a part of it during the confirmation, and can be applied after that (%s)', async how => {
+    if (how === 'Auto') autoApprove();
+    const { host, propose, place, after, state, select, range, content } = await about(edits['a DELETE whose subquery is selected'], 'Claude Code');
+    const claim = Promise.withResolvers<void>();
+    host.duringClaim = () => claim.promise;
+    select(3);
+    propose();
+    if (how === 'Apply') fireEvent.click(await screen.findByRole('button', { name: 'Apply to query' }));
+    await waitFor(() => expect(host.calls('claimProposal')).toHaveLength(1));
+    fireEvent.pointerDown(content());
+    place();
+    claim.resolve();
+    await screen.findByText(reason);
+    await settle();
+    expect(state()).toEqual({ sql: orders, ...range, undo: 0, revision: 0 });
+    expect([host.calls('resolve').length, host.calls('claimProposal').length]).toEqual([0, 1]);
+    fireEvent.click(apply());
+    await applied(host);
+    expect(host.calls('claimProposal')).toHaveLength(2);
+    expect(state()).toMatchObject({ sql: after, from: 0, to: after.length - 1, undo: 1 });
+  });
+
+  it.each(['Stop', 'Reject', 'an edit'])('that is held goes away with %s and changes nothing', async how => {
+    autoApprove();
+    const { host, propose, place, state, one, session } = await about(edits['a DELETE whose subquery is selected'], 'Claude Code');
+    place();
+    propose();
+    await screen.findByText(reason);
+    if (how === 'an edit') act(() => session.setSql(`${orders} `, one));
+    else fireEvent.click(screen.getByRole('button', { name: how }));
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Apply to query' })).toBeNull());
+    if (how === 'Stop') { await screen.findByText('Stopped.'); expect(host.calls('cancel')).toHaveLength(1); }
+    else await waitFor(() => expect(host.calls('resolve').map(call => call.args.decision)).toEqual([how === 'Reject' ? 'reject' : 'stale']));
+    if (how === 'Stop') expect(host.calls('resolve')).toHaveLength(0);
+    expect(state().sql).toBe(how === 'an edit' ? `${orders} ` : orders);
+  });
+
+  it('writes the first SQL into an empty query by Auto', async () => {
+    autoApprove();
+    const { host, propose, state } = await about({ sql: '', shared: '', at: 0, text: 'select 9', runs: 'select 9' });
+    propose();
+    await applied(host);
+    expect(state()).toMatchObject({ sql: 'select 9', from: 0, to: 0 });
+  });
 });
 
 describe('a document read that waits in the queue', () => {
@@ -841,6 +966,15 @@ describe('a document read that waits in the queue', () => {
     expect(JSON.stringify(host.requests)).not.toContain('987654');
     await waitFor(() => expect(host.calls('resolve').map(call => call.args)).toEqual([
       expect.objectContaining({ decision: 'invalid', detail: expect.stringContaining('Call read_console_context first') })]));
+  });
+
+  it('has no SQL once its query was closed, and then counts as no read', async () => {
+    const { host, session, release } = await queued('sql', revision => sqlEdit('t', 'p', revision, 'DELETE FROM a'));
+    act(() => session.closeDocument(session.getState().activeDocumentId));
+    await release();
+    await waitFor(() => expect(answers(host)).toEqual([{ error: 'document_closed', message: expect.stringContaining('was closed') }]));
+    expect(JSON.stringify(host.calls('toolResult'))).not.toContain('select 1');
+    await waitFor(() => expect(host.calls('resolve').map(call => call.args.decision)).toEqual(['invalid']));
   });
 
   it('keeps the revision it was read at, so an edit made meanwhile is never overwritten', async () => {

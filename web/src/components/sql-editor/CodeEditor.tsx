@@ -25,8 +25,8 @@
 import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, type Ref } from 'react';
 import type { CompletionSource } from '@codemirror/autocomplete';
 import { historyField, isolateHistory } from '@codemirror/commands';
-import type { EditorChangeOptions, EditorMemory, TextAndSelection } from '../../workspaces/SqlWorkspaceSession';
-import { EditorSelection, EditorState, type SelectionRange, type TransactionSpec } from '@codemirror/state';
+import type { EditorChangeOptions, EditorMemory, TextAndSelection, TextRange } from '../../workspaces/SqlWorkspaceSession';
+import { EditorSelection, EditorState, type TransactionSpec } from '@codemirror/state';
 import { EditorView } from '@codemirror/view';
 import { keptRange } from '../../editor/keptRange';
 import type { EditorSettings } from '../../editor/persistence';
@@ -88,17 +88,17 @@ function withText(state: EditorState, { text, selection }: Partial<TextAndSelect
   return state.update({ ...change, selection: { anchor: Math.min(selection.from, end), head: Math.min(selection.to, end) } }).state;
 }
 
-/** The selection after `from`–`to` became `text`, for a user who is not taken there. */
-function keptSelection(state: EditorState, from: number, to: number, text: string): EditorSelection {
-  const before = state.sliceDoc(from, to);
-  const moved = (range: SelectionRange) => {
-    const kept = keptRange(range, from, before, text);
-    return range.anchor > range.head ? EditorSelection.range(kept.to, kept.from) : EditorSelection.range(kept.from, kept.to);
-  };
-  const { main, ranges, mainIndex } = state.selection;
-  const kept = moved(main);
-  // Other ranges could touch the caret that is left of the main one, and it would then join them.
-  return kept.empty && !main.empty ? EditorSelection.create([kept]) : EditorSelection.create(ranges.map(moved), mainIndex);
+/** The selection after `from`–`to` became `length` characters, for a user who is not taken there: `kept`, and further ranges beside the change. */
+function keptSelection({ selection: { main, ranges } }: EditorState, from: number, to: number, length: number, kept: TextRange): EditorSelection {
+  const directed = (range: TextRange, backwards: boolean) => backwards ? EditorSelection.range(range.to, range.from) : EditorSelection.range(range.from, range.to);
+  const moved = directed(kept, main.anchor > main.head);
+  const others = ranges.flatMap(range => {
+    const place = range === main ? null : keptRange(range, from, to, length);
+    return place ? [directed(place, range.anchor > range.head)] : [];
+  });
+  const all = EditorSelection.create([moved, ...others]);
+  // Run sends the main range, so it never joins another one.
+  return all.main.eq(moved) ? all : EditorSelection.create([moved]);
 }
 
 function cursorOf(state: EditorState) {
@@ -214,7 +214,7 @@ export function CodeEditor({ ref, documentId, documentIds, value, label, setting
       if (!editor || shownDocument.current !== id || to > editor.state.doc.length) return false;
       const insert = editor.state.toText(text);
       editor.dispatch({ changes: { from, to, insert },
-        selection: keepSelection ? keptSelection(editor.state, from, to, insert.toString())
+        selection: keepSelection ? keptSelection(editor.state, from, to, insert.length, keepSelection)
           : selection ? { anchor: selection.from, head: selection.to } : { anchor: selectFrom, head: from + insert.length },
         annotations: isolateHistory.of('full'), scrollIntoView: !keepSelection, userEvent: 'input.replace' });
       if (focus) editor.focus();

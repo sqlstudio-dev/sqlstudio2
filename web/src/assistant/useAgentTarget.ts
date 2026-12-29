@@ -9,7 +9,7 @@ import { isDatabaseTool, proposalSql, type ProposalChange, type ReadTool } from 
  *  heard by the agent, or settled (with how, for the user to see why). */
 export type ProposalView = { id: string; summary: string; /** The query its message was about; it never changes. */ query: string | null } & (
   | { tool: ProposalChange['tool']; state: 'checking' }
-  | { state: 'ready'; review: Review }
+  | { state: 'ready'; review: Review; /** Why it was not applied without the user, who can still press Apply. */ held?: string }
   | { tool: ProposalChange['tool']; state: 'unsent' | 'settled'; outcome: Decision; detail: string; review?: Review;
       /** The SQL it proposed, still useful when it was not applied; null for a model. */
       sql: string | null });
@@ -147,10 +147,12 @@ export function useAgentTarget(target: AgentTarget, shown: boolean, onExpired: (
         const delivered = grant.reading(session, event.tool);
         const { revision, result } = await readContext(target, event.tool, signal);
         let shared = false;
-        // Asked when the answer is about to be sent: until then the turn can end, and the user can stop sharing rows.
+        // Asked when the answer is about to be sent: until then the turn can end, and the user can close the query or stop sharing rows.
         const events = await session.answer(event.call, revision, () => {
           if (signal.aborted || !session.pending(event.call) || target.binding.revision() === null) return null;
-          const answer = result.sampleShared === true && !target.sample?.get() ? rowsWithdrawn : result;
+          const closed = result.error ? null : target.closedRead?.();
+          const answer = closed ? { error: closed.code, message: closed.message }
+            : result.sampleShared === true && !target.sample?.get() ? rowsWithdrawn : result;
           shared = !answer.error;
           return answer;
         });
@@ -191,9 +193,16 @@ export function useAgentTarget(target: AgentTarget, shown: boolean, onExpired: (
   const decide = useCallback(async (id: string, decision: 'accept' | 'reject' | 'auto') => {
     const entry = pending.current;
     if (entry?.id !== id || entry.prepared?.status !== 'ready') return;
-    const { review, apply } = entry.prepared;
+    const { review, apply, held } = entry.prepared;
     // Claimed before applying: a repeated click, a retried call or the edit the apply itself makes cannot settle it again.
     if (!claim(entry)) return;
+    /** Applying it now would change what the user's next Run sends. It stays open for them; nothing is tried again by itself. */
+    const hold = (detail: string) => {
+      settled.current.delete(entry.id);
+      setView(current => current?.id === entry.id && current.state === 'ready' ? { ...current, held: detail } : current);
+    };
+    const reason = decision === 'auto' ? held?.() : null;
+    if (reason) { hold(reason); return; }
     const untouched = decision === 'accept' && untouchedSince();
     if (decision === 'reject') { void report(entry, 'reject', 'The user rejected the proposal.', review); return; }
     if (entry.session.requiresProposalClaim) {
@@ -215,6 +224,8 @@ export function useAgentTarget(target: AgentTarget, shown: boolean, onExpired: (
     if (refused) { void report(entry, refused.decision, refused.detail, review); return; }
     const applied = apply({ focus: untouched && untouched() && onScreen.current });
     if (applied.ok) void report(entry, 'accept', applied.message, review);
+    // Also after a claim: the provider still waits, has heard nothing, and takes another claim.
+    else if (applied.decision === 'held') hold(applied.detail);
     else void report(entry, applied.decision, applied.detail, review);
   }, [refusal, claim, report, expire]);
 

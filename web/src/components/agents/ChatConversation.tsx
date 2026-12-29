@@ -131,7 +131,7 @@ export function ChatConversation({ provider, workspace, target, first, choice, a
   useEffect(() => { onActivity({ status, active: turnActive }); }, [onActivity, status, turnActive]);
   useEffect(() => () => onActivity({ status: 'idle', active: false }), [onActivity]);
 
-  // Auto: a proposal ready for review applies at once, as if Apply were pressed; each is tried once.
+  // Auto: a proposal ready for review applies at once, unless that would change what the user's next Run is about; each is tried once.
   const autoApplied = useRef(new Set<string>());
   useEffect(() => {
     if (autoApprove && view?.state === 'ready' && !autoApplied.current.has(view.id)) {

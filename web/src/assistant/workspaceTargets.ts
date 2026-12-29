@@ -3,7 +3,8 @@ import { activeQueryDocument, type QueryDocument } from '../reducers/sqlWorkspac
 import { splitBatches } from '../sql/batches';
 import type { SqlDialect } from '../sql/dialects';
 import { parseScript, statementAt } from '../sql/statements';
-import type { SqlWorkspaceSession } from '../workspaces/SqlWorkspaceSession';
+import { keptRange } from '../editor/keptRange';
+import { lines, type SqlWorkspaceSession, type TextRange } from '../workspaces/SqlWorkspaceSession';
 import { appendQuery } from './appendQuery';
 import type { TargetBinding } from './contract';
 import { bounded, ReadError, type AgentTarget, type Outdated, type Prepared } from './targets';
@@ -28,6 +29,49 @@ function statementRange(dialect: SqlDialect, sql: string, position: number): { f
   }
   const statement = statementAt(parseScript(sql), position);
   return statement ? { from: statement.from, to: statement.to } : null;
+}
+
+/**
+ * The user's selection once `from`–`to` of `sql` became `text` without taking them there, or null when the edit must wait
+ * for them. The next Run may then send only the SQL it would have sent before; the same statement with the edit in it; SQL
+ * of the edit, if the edit replaced all that Run would have sent; or nothing. A selection stays around its text, or
+ * becomes the new text when it was exactly what is replaced: as a caret it could run the whole statement around it.
+ */
+function selectionAfterEdit(dialect: SqlDialect, sql: string, selection: TextRange, from: number, to: number, text: string): TextRange | null {
+  const after = sql.slice(0, from) + text + sql.slice(to);
+  const end = from + text.length;
+  const kept = keptRange(selection, from, to, text.length);
+  const sent = (script: string, range: TextRange) => {
+    const target = dialect.runTarget(script, range, 'current');
+    return target && 'statements' in target ? JSON.stringify(target.statements) : null;
+  };
+  const before = sent(sql, selection);
+  if (selection.from !== selection.to) {
+    if (selection.from === from && selection.to === to) return text ? { from, to: end } : null;
+    if (!kept) return null;
+    const now = sent(after, kept);
+    return now === null || now === before ? kept : null;
+  }
+
+  const target = statementRange(dialect, sql, selection.from);
+  const replaced = target ? target.from >= from && target.to <= to : selection.from >= from && selection.from <= to;
+  const untouched = target && keptRange(target, from, to, text.length);
+  const allowed = (caret: number) => {
+    const now = sent(after, { from: caret, to: caret });
+    const range = statementRange(dialect, after, caret);
+    if (now === null || !range) return true;
+    if (replaced && range.from >= from && range.to <= end) return true;
+    if (untouched) return now === before && range.from === untouched.from && range.to === untouched.to;
+    if (!target || target.from > from || target.to < to) return false;
+    // The statement around the edit. Blank space the edit put at its ends does not belong to it.
+    const around = after.slice(target.from, target.to + after.length - sql.length);
+    return range.from === target.from + around.length - around.trimStart().length && after.slice(range.from, range.to) === around.trim();
+  };
+  // A caret beside the edit stays there. In it, or at its edge, it can go to the start or the end of the new SQL.
+  const beside = selection.from < from || selection.from > to;
+  const inside = beside ? [] : [from + Math.max(0, text.search(/\S/)), from + text.trimEnd().length];
+  const caret = [...kept ? [kept.from] : [], ...inside].find(allowed);
+  return caret === undefined ? null : { from: caret, to: caret };
 }
 
 /** What an SQL Editor read shares: the selection, else the statement at the caret, else the whole (short) document. */
@@ -102,12 +146,15 @@ function queryPin(session: SqlWorkspaceSession) {
 }
 
 const queryClosed = 'The query this message is about was closed.';
+const editHeld = 'Not applied yet, and nothing changed: with your current selection or cursor, Run would then send other SQL than you chose. '
+  + '“Apply to query” applies it and selects the new SQL.';
 
 /**
  * The agent target of one SQL Editor. Each message pins the query shown when it is sent. Reads share that query's
  * selected SQL (or the statement at the caret), the dialect, the default schema and cached schema metadata. Edits replace
  * exactly the SQL last shared, in the document and at the revision it was shared from, as one undoable editor change.
- * It is selected only when the user may be taken there, for Run prefers the selection. A new query opens as its own document
+ * It is selected only when the user may be taken there, for Run prefers the selection; otherwise it is held when it would
+ * change what the next Run is about (`selectionAfterEdit`). A new query opens as its own document
  * and depends on neither; it is shown at once only when the user may be taken there, for the next Run is for the query that
  * is shown. Applying a proposal never runs SQL.
  */
@@ -122,10 +169,13 @@ export function sqlEditorTarget(session: SqlWorkspaceSession, facts: WorkspaceFa
   // The SQL of the last read: edits replace exactly this range, only in this document and at this revision.
   let shared: Shared | null = null;
   const closed: Outdated = { decision: 'invalid', detail: `${queryClosed} Nothing was changed.` };
+  const closedRead = () => query.pinned() ? null
+    : new ReadError('document_closed', `${queryClosed} Use propose_new_query, or answer without it.`);
 
   return {
     binding,
     closed: change => change.tool === 'propose_sql_edit' && !query.pinned() ? closed : null,
+    closedRead,
     pin() {
       const pinned = query.move();
       if (pinned?.moved) shared = null;
@@ -153,7 +203,7 @@ export function sqlEditorTarget(session: SqlWorkspaceSession, facts: WorkspaceFa
       if (tool !== 'read_sql_context') throw new ReadError('unknown_tool', 'This target offers read_sql_context.');
       const doc = query.pinned();
       const revision = query.revision();
-      if (!doc || revision === null) throw new ReadError('document_closed', `${queryClosed} Use propose_new_query, or answer without it.`);
+      if (!doc || revision === null) throw closedRead() ?? new ReadError('document_closed', queryClosed);
       const range = sharedRange(session, facts.dialect, doc);
       const text = doc.sql.slice(range.from, range.to);
       if (text.length > toolLimits.sqlChars) {
@@ -193,10 +243,15 @@ export function sqlEditorTarget(session: SqlWorkspaceSession, facts: WorkspaceFa
       const reason: Outdated | null = outdated();
       if (reason) return { status: reason.decision, detail: reason.detail };
       if (revision !== snapshot.revision) return { status: 'stale', detail: 'The query changed after its SQL was shared.' };
-      return { status: 'ready', review: { kind: 'sql-edit', before: snapshot.text, after: change.replacement }, outdated, apply: (options) => {
+      const replacement = lines(change.replacement);
+      const keepSelection = () => selectionAfterEdit(facts.dialect, query.pinned()!.sql, session.selectionOf(snapshot.document), snapshot.from, snapshot.to, replacement);
+      const held = () => outdated() || keepSelection() ? null : editHeld;
+      return { status: 'ready', review: { kind: 'sql-edit', before: snapshot.text, after: change.replacement }, outdated, held, apply: (options) => {
         const late = outdated();
         if (late) return { ok: false, ...late };
-        if (!session.replaceText(snapshot.document, snapshot.from, snapshot.to, change.replacement, { keepSelection: !options?.focus })) return { ok: false, ...closed };
+        const kept = options?.focus ? undefined : keepSelection();
+        if (kept === null) return { ok: false, decision: 'held', detail: editHeld };
+        if (!session.replaceText(snapshot.document, snapshot.from, snapshot.to, replacement, { keepSelection: kept })) return { ok: false, ...closed };
         shared = null;
         return { ok: true, message: 'Applied to the query. Undo reverts it.' };
       } };

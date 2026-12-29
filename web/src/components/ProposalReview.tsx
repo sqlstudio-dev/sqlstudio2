@@ -58,6 +58,7 @@ export function ProposalReview({ view, source, insert, onDecide, onResend, onDis
     {view.state === 'checking' && <p role="status">Checking the proposal…</p>}
     {view.state === 'ready' && <>
       <ReviewBody review={view.review} />
+      {view.held && <p role="status" className="agent-warning">{view.held}</p>}
       <div className="agent-actions">
         <button type="button" className="secondary-button" onClick={() => onDecide('reject')}>Reject</button>
         <button type="button" className="run-button" onClick={() => onDecide('accept')}>
