@@ -2,14 +2,16 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { BoundSession } from './client';
 import type { AgentEvent, Decision } from './contract';
 import { readContext, type AgentTarget, type Prepared, type Review } from './targets';
-import { isDatabaseTool, type ProposalChange, type ReadTool } from './tools';
+import { isDatabaseTool, proposalSql, type ProposalChange, type ReadTool } from './tools';
 
 /** A proposal on screen: being checked, waiting for the user, decided but not yet
  *  heard by the agent, or settled (with how, for the user to see why). */
 export type ProposalView =
   | { id: string; summary: string; tool: ProposalChange['tool']; state: 'checking' }
   | { id: string; summary: string; state: 'ready'; review: Review }
-  | { id: string; summary: string; tool: ProposalChange['tool']; state: 'unsent' | 'settled'; outcome: Decision; detail: string; review?: Review };
+  | { id: string; summary: string; tool: ProposalChange['tool']; state: 'unsent' | 'settled'; outcome: Decision; detail: string; review?: Review;
+      /** The SQL it proposed, still useful when it was not applied; null for a model. */
+      sql: string | null };
 
 interface Outcome { decision: Decision; detail: string; review?: Review }
 interface Pending {
@@ -20,7 +22,7 @@ interface Pending {
 }
 
 const settledView = ({ id, change }: Pending, { decision, detail, review }: Outcome, state: 'unsent' | 'settled' = 'settled'): ProposalView =>
-  ({ id, summary: change.summary, tool: change.tool, state, outcome: decision, detail, review });
+  ({ id, summary: change.summary, tool: change.tool, state, outcome: decision, detail, review, sql: proposalSql(change) });
 
 const outcomeText: Record<Decision, string> = {
   accept: 'Applied.', reject: 'Rejected. The document is unchanged.',

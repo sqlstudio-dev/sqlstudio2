@@ -389,7 +389,9 @@ h6.agent-reply-heading { color:var(--st-muted); }
 .agent-insert > .icon-button { padding:0; border:0; color:var(--c-91a099); background:transparent; }
 .agent-insert > .agent-insert-more { width:16px; }
 .agent-insert > .icon-button:enabled:is(:hover, :focus-visible) { color:var(--st-accent-text); background:var(--st-selected); }
-.agent-table { max-width:100%; overflow-x:auto; }
+/* Always a scrollbar: WebKit does not move the text below when `auto` adds one, so the bar covered it.
+   The clear track keeps a table that fits quiet; WebKit still draws it faintly. */
+.agent-table { max-width:100%; overflow-x:scroll; scrollbar-color:var(--st-muted) transparent; }
 .agent-table table { width:max-content; min-width:100%; border-collapse:collapse; text-align:left; font-variant-numeric:tabular-nums; }
 .agent-table th, .agent-table td { padding:4px 8px; border:1px solid var(--st-border); white-space:pre; }
 .agent-table th { background:var(--st-surface); }

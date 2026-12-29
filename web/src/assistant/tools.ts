@@ -125,6 +125,10 @@ export const isReadTool = (tool: unknown): tool is ReadTool | DatabaseTool => ty
 export const isProposalTool = (tool: unknown): tool is ProposalTool => typeof tool === 'string' && byName.get(tool)?.kind === 'proposal';
 export const toolTargets = (tool: string): readonly string[] => byName.get(tool)?.targets ?? [];
 
+/** The SQL a proposal would insert; null for a model proposal. */
+export const proposalSql = (change: ProposalChange): string | null =>
+  change.tool === 'propose_model_changes' ? null : change.tool === 'propose_sql_edit' ? change.replacement : change.sql;
+
 /** A proposal from the helper as a typed change, or null when it does not match its tool's schema. */
 export function parseChange(tool: unknown, change: unknown): ProposalChange | null {
   if (!isProposalTool(tool) || problem(byName.get(tool)!.inputSchema, change) || !record(change)) return null;

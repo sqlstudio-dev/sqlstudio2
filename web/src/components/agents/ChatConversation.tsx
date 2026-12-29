@@ -5,7 +5,7 @@ import { assistantClient, type BoundSession } from '../../assistant/client';
 import { providerLabels, type ModelChoice, type Provider } from '../../assistant/contract';
 import { appendReply, type ReplyTail } from '../../assistant/reply';
 import type { AgentTarget } from '../../assistant/targets';
-import { isDatabaseTool, type ProposalChange } from '../../assistant/tools';
+import { isDatabaseTool, proposalSql, type ProposalChange } from '../../assistant/tools';
 import { useAgentTarget } from '../../assistant/useAgentTarget';
 import { useDatabaseTools, type DatabaseRecord } from '../../assistant/useDatabaseTools';
 import { visibleText } from '../../assistant/visibleText';
@@ -111,6 +111,7 @@ export function ChatConversation({ provider, target, first, choice, autoApprove,
   const { replySql } = target;
   const destination = useSyncExternalStore(target.binding.subscribe, () => replySql?.kind === 'append-query' ? replySql.destination() : null);
   const insertDisabled = !replyActive || (replySql?.kind === 'append-query' ? destination === null : closed);
+  const insert = replySql && { action: replySql, destination, disabled: insertDisabled };
   const last = turns.at(-1);
   const status: AgentStatus = closed ? 'closed' : database ? database.decide ? 'permission' : 'reading'
     : view?.state === 'ready' || view?.state === 'checking' || view?.state === 'unsent' ? 'review'
@@ -219,20 +220,22 @@ export function ChatConversation({ provider, target, first, choice, autoApprove,
       {turns.map((turn, index) => <div key={turn.id} className="agent-turn" data-turn={turn.status}>
         <p className="agent-user">{turn.prompt}</p>
         {turn.reads.map(read => <div key={read.call} className="agent-database">
-          <CodeBlock text={read.statement} />
+          {read.tool === 'run_query' && insert && read.statement.trim()
+            ? <Statement sql={read.statement} {...insert} />
+            : <CodeBlock text={read.statement} />}
           <p className={read.failed ? 'agent-error' : 'agent-note'}>{read.tool}{scope(read)} · {visibleText(read.outcome)}</p>
         </div>)}
         {turn.answer.text && <div className="agent-answer" aria-label={index === turns.length - 1 ? `${name} reply` : undefined}>
           <AgentReply {...turn.answer} streaming={turn.status === 'running'} action={replySql} destination={destination} disabled={insertDisabled} />
           {turn.status === 'running' && <span aria-hidden="true" className="agent-caret">▍</span>}</div>}
         {turn.expired.map(({ id, change }) => {
-          const sql = change.tool === 'propose_model_changes' ? null : change.tool === 'propose_sql_edit' ? change.replacement : change.sql;
-          const action = sql?.trim() && replySql;
+          const sql = proposalSql(change);
+          const usable = sql?.trim() ? sql : null;
           return <section key={id} className="agent-proposal" aria-label="Expired proposal">
             <h3>Expired proposal</h3>
             <p>{visibleText(change.summary)}</p>
-            <p>The assistant stopped waiting for your answer.{action && ' You can still use the SQL below.'}</p>
-            {action && sql && <Statement sql={sql} action={action} destination={destination} disabled={insertDisabled} />}
+            <p>The assistant stopped waiting for your answer.{usable && insert && ' You can still use the SQL below.'}</p>
+            {usable && insert && <Statement sql={usable} {...insert} />}
           </section>;
         })}
         {turn.status === 'running' && !turn.answer.text && !activity && !database && <p className="agent-note" role="status">Thinking…</p>}
@@ -243,13 +246,15 @@ export function ChatConversation({ provider, target, first, choice, autoApprove,
             onClick={() => void send(turn.prompt)}><RotateCw size={15} aria-hidden="true" /></button>}
       </div>)}
       {activity && <p role="status" className="agent-activity">… {activity}</p>}
-      {database && <section className="agent-proposal" aria-label="Database access">
+      {database && <section key={database.call} className="agent-proposal" aria-label="Database access">
         <h3>{database.tool} · {database.name}</h3>
         <p className="agent-note">{visibleText(database.endpoint)}</p>
         <p className="agent-note">{database.database
           ? <>Unqualified names resolve in <strong>{visibleText(database.database)}</strong>.</>
           : 'No default database is selected.'}{database.maxRows !== null && ` max_rows: ${database.maxRows}.`}</p>
-        <CodeBlock text={database.statement} />
+        {database.tool === 'run_query' && insert && database.statement.trim()
+          ? <Statement sql={database.statement} {...insert} />
+          : <CodeBlock text={database.statement} />}
         {database.decide ? <>
           <p>Allow read-only queries and schema reads on this connection for this conversation? Results are sent to the model provider ({provider === 'codex' ? 'OpenAI' : 'Anthropic'}).</p>
           <div className="agent-actions">
@@ -258,7 +263,7 @@ export function ChatConversation({ provider, target, first, choice, autoApprove,
           </div>
         </> : <p role="status">Reading database…</p>}
       </section>}
-      {view && <ProposalReview key={view.id} view={view} onDecide={decision => void decide(view.id, decision)} onResend={resend} onDismiss={dismiss} />}
+      {view && <ProposalReview key={view.id} view={view} insert={insert} onDecide={decision => void decide(view.id, decision)} onResend={resend} onDismiss={dismiss} />}
       {error && <p role="alert" className="agent-error">{error}</p>}
       {message && <p role="status" className="agent-note">{message}</p>}
       {closed && <p role="status" className="agent-note">{target.title} was closed. Start a new conversation to continue.</p>}

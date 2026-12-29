@@ -1,7 +1,7 @@
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { ArrowLeftToLine, Check, ChevronDown, FilePlus2 } from 'lucide-react';
-import { isSqlFence, parseReply, replyStatements, type ReplyCode, type ReplyTail } from '../../assistant/reply';
+import { isSqlFence, looksLikeSql, parseReply, replyStatements, type ReplyCode, type ReplyTail } from '../../assistant/reply';
 import type { ReplySql } from '../../assistant/targets';
 import { visibleText } from '../../assistant/visibleText';
 import { CodeBlock } from '../CodeBlock';
@@ -22,14 +22,15 @@ function inline(text: string): ReactNode {
   return nodes;
 }
 
-interface InsertProps {
+export interface InsertProps {
   action: ReplySql;
   /** The query a click adds to; null for the console, or when no query is shown. */
   destination: string | null;
   disabled: boolean;
 }
 
-export function Statement({ sql, action, destination, disabled }: InsertProps & { sql: string }) {
+/** SQL with its insert control. `children` replaces the plain rendering of the SQL (a diff). */
+export function Statement({ sql, action, destination, disabled, children }: InsertProps & { sql: string; children?: ReactNode }) {
   const [outcome, setOutcome] = useState<{ ok: boolean; text: string } | null>(null);
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
   const more = useRef<HTMLButtonElement>(null);
@@ -54,7 +55,7 @@ export function Statement({ sql, action, destination, disabled }: InsertProps & 
   const shown = visibleText(sql);
   const preview = shown.length > 80 ? shown.slice(0, 79).replace(/[\uD800-\uDBFF]$/, '') + '…' : shown;
   return <div className="agent-statement">
-    <CodeBlock text={sql}>{shown}</CodeBlock>
+    {children ?? <CodeBlock text={sql}>{shown}</CodeBlock>}
     {shown !== sql && <p className="agent-warning">Hidden characters are shown as escapes. Inserting this SQL keeps the original characters.</p>}
     <div className="agent-insert">
       <button type="button" className="icon-button" disabled={disabled} aria-live="off"
@@ -87,8 +88,11 @@ export function Statement({ sql, action, destination, disabled }: InsertProps & 
   </div>;
 }
 
-function SqlBlock({ text, action, ...insert }: InsertProps & { text: string }) {
-  const statements = useMemo(() => replyStatements(text, action.dialect, action.engine), [text, action.dialect, action.engine]);
+function SqlBlock({ text, info, action, ...insert }: InsertProps & { text: string; info: string }) {
+  const { dialect, engine } = action;
+  const statements = useMemo(() => isSqlFence(info) || (!info && looksLikeSql(text, dialect)) ? replyStatements(text, dialect, engine) : [],
+    [text, info, dialect, engine]);
+  if (!statements.length) return <CodeBlock text={text} />;
   return <>{statements.map((sql, index) => <Statement key={index} sql={sql} action={action} {...insert} />)}</>;
 }
 
@@ -104,8 +108,8 @@ export const AgentReply = memo(function AgentReply({ text, continuedFence, strea
   const blocks = useMemo(() => parseReply(text, continuedFence), [text, continuedFence]);
   const code = (block: ReplyCode, key?: number) => <div className="agent-code" key={key}>
     {block.info && <div className="agent-note">{visibleText(block.info)}</div>}
-    {block.closed && !streaming && action && isSqlFence(block.info) && block.text.trim()
-      ? <SqlBlock text={block.text} action={action} destination={destination} disabled={disabled} />
+    {block.closed && !block.cut && !streaming && action && block.text.trim()
+      ? <SqlBlock text={block.text} info={block.info} action={action} destination={destination} disabled={disabled} />
       : <CodeBlock text={block.text} />}
   </div>;
   return <>{blocks.map((block, index) => {

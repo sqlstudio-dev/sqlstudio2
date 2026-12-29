@@ -3,7 +3,7 @@ import type { SqlDialect } from '../sql/dialects';
 import { parseScript } from '../sql/statements';
 import { visibleText } from './visibleText';
 
-export interface ReplyCode { kind: 'code'; info: string; text: string; closed: boolean }
+export interface ReplyCode { kind: 'code'; info: string; text: string; closed: boolean; /** Its opening fence was cut off, so its language is unknown. */ cut?: true }
 interface ListItem { number?: number; content: string | ReplyCode }
 
 export type ReplyBlock =
@@ -18,6 +18,26 @@ const sqlLanguages = new Set([
   'tsql', 't-sql', 'mssql', 'sqlserver', 'oracle', 'plsql', 'plpgsql', 'influxsql', 'questdb', 'clickhouse',
 ]);
 export const isSqlFence = (info: string) => sqlLanguages.has(info.split(/[ \t]/, 1)[0].toLowerCase());
+
+const common = 'select|insert|update|delete|with|create|alter|drop|truncate|grant|revoke|explain|merge|commit|rollback';
+const openingWords: Record<SqlDialect['id'], string> = {
+  // Also the fallback for engines without a dialect of their own, such as PostgreSQL and SQLite.
+  mysql: `${common}|show|describe|desc|use|set|call|replace|rename|analyze|optimize|start\\s+transaction|begin|values|pragma|vacuum|reindex|refresh|comment\\s+on`,
+  tsql: `${common}|exec|execute|use|set|declare|begin\\s+tran(?:saction)?`,
+  oracle: `${common}|call|rename|analyze|comment\\s+on`,
+  influxsql: 'select|show|create|alter|drop|delete|grant|revoke|explain|kill',
+};
+const leadingComments = /^(?:\s|--[^\n]*|#[^\n]*|\/\*[\s\S]*?\*\/)*/;
+
+/** Whether an unlabelled block is clearly SQL: it splits without problems and every statement starts with a keyword. */
+export function looksLikeSql(text: string, dialect: SqlDialect['id']): boolean {
+  const { problems, ...script } = dialect === 'tsql' ? splitBatches(text) : parseScript(text);
+  const statements = 'batches' in script ? script.batches : script.statements;
+  // Query plans print lines such as "Update on orders", and shell scripts "set -e".
+  const opening = new RegExp(`^\\(*(?:${openingWords[dialect]})(?=$|[\\s(*;"'\`\\[])(?!\\s+(?:on\\b|-[a-z]))`, 'i');
+  return !problems.length && statements.length > 0 &&
+    statements.every(statement => opening.test(statement.text.replace(leadingComments, '')));
+}
 
 // String.trim would also remove invisible characters that must be shown for review.
 function trimLayout(text: string) {
@@ -120,7 +140,7 @@ export function parseReply(text: string, continuedFence?: string): ReplyBlock[] 
     if (closed) i++;
     return { kind: 'code', info, closed, text: body.map(line => stripIndent(line, indent)).join('\n') };
   };
-  if (continuedFence) blocks.push(readCode({ marker: continuedFence, info: '', indent: 0 }));
+  if (continuedFence) blocks.push({ ...readCode({ marker: continuedFence, info: '', indent: 0 }), cut: true });
   while (i < lines.length) {
     const line = lines[i++];
     if (/^[ \t]*$/.test(line)) { flush(); continue; }

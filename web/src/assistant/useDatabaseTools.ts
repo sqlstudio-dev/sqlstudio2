@@ -59,7 +59,7 @@ export function useDatabaseTools(target: AgentTarget, record: (entry: DatabaseRe
     const { call, input, revision, tool } = event;
     if (!isDatabaseTool(tool) || !session.pending(call)) return;
     const source = connection.current;
-    const statement = tool === 'run_query' ? String(input.sql) : JSON.stringify(input, null, 2);
+    const statement = tool !== 'run_query' ? JSON.stringify(input, null, 2) : typeof input.sql === 'string' ? input.sql : '';
     // Captured once: what the prompt and the history show is what the request sends.
     const mysql = source?.type === 'mysql' || source?.type === 'mariadb';
     const defaultSchema = mysql && target.defaultSchema ? target.defaultSchema() : null;

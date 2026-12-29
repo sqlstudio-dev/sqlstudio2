@@ -900,6 +900,37 @@ describe('actions on completed replies', () => {
     } finally { view.unmount(); }
   });
 
+  it.each(['reject', 'stale', 'invalid', 'accept'] as const)('offers the SQL of a settled proposal only when it was not applied (%s)', async decision => {
+    const { session, current, orders, sql } = workspace();
+    const host = new FakeAgentHost().install().script('codex', [[read('t', 'c', 0)], [sqlEdit('t', 'p', decision === 'invalid' ? 7 : 0, 'SELECT 9')]]);
+    if (decision === 'invalid') {
+      const resolve = current.resolve;
+      current.resolve = () => ({ ...resolve()!, prepare: async () => ({ status: 'invalid', detail: 'No such table.' }) });
+    }
+    const view = panel(current);
+    const card = () => screen.getByRole('region', { name: 'Agent proposal' });
+    try {
+      await ask('Rewrite');
+      if (decision !== 'invalid') {
+        const apply = await screen.findByRole('button', { name: 'Apply to query' });
+        expect(card().querySelector('.agent-insert')).toBeNull();
+        if (decision === 'stale') act(() => session.setSql('select 3;'));
+        else fireEvent.click(decision === 'accept' ? apply : screen.getByRole('button', { name: 'Reject' }));
+      }
+      await screen.findByRole('button', { name: 'Dismiss' });
+      expect(host.calls('resolve').map(call => call.args.decision)).toEqual([decision]);
+      if (decision === 'accept') {
+        expect(card().querySelector('.agent-insert')).toBeNull();
+        return;
+      }
+      const before = sql(orders);
+      fireEvent.click(within(card()).getByRole('button', { name: 'Add to Orders — SELECT 9' }));
+      expect(sql(orders)).toBe(`${before}\n\nSELECT 9`);
+      expect(host.calls('resolve')).toHaveLength(1);
+      expect(sqlApi.execute).not.toHaveBeenCalled();
+    } finally { view.unmount(); session.dispose(); }
+  });
+
   it('retains expired SQL when a new proposal and the end arrive in sequence', async () => {
     const { session, current, orders, sql } = workspace();
     const proposal = { type: 'proposal', turn: 't', proposal: 'p', tool: 'propose_new_query', revision: 0,
@@ -1037,6 +1068,105 @@ describe('database tools in a conversation', () => {
       await ask('Try again');
       expect(await allow()).toBeTruthy();
       expect(fetch).not.toHaveBeenCalled();
+    } finally { view.unmount(); session.dispose(); }
+  });
+
+  it('adds a query the assistant ran to the shown query or a new tab, whole and unexecuted, while the turn runs', async () => {
+    const whole = 'SELECT 1;\n-- both\nSELECT 2;';
+    const host = new FakeAgentHost().install().script('codex', [[{ ...query('one'), input: { sql: whole } }]]);
+    const fetch = vi.fn().mockResolvedValue(Response.json(rows));
+    vi.stubGlobal('fetch', fetch);
+    const { session, current, orders, customers, sql: text } = workspace();
+    const other = workspace();
+    const listeners = new Set<() => void>();
+    let shown: CurrentTarget = current;
+    const switching: CurrentTarget = {
+      describe: () => shown.describe(), key: () => shown.key(), resolve: () => shown.resolve(),
+      subscribe: listener => {
+        const stop = current.subscribe(listener);
+        listeners.add(listener);
+        return () => { stop(); listeners.delete(listener); };
+      },
+    };
+    const view = render(<ConnectionsContext.Provider value={{
+      state: { status: 'ready', plugins: [], error: null, connections: [{ ...profile, id: connection.id }] },
+      reload: vi.fn(), add: vi.fn(), update: vi.fn(), remove: vi.fn(), importXml: vi.fn(), setMcpAccess: vi.fn(), markUsed: vi.fn(),
+    }}><AgentsPanel open current={switching} onHide={() => undefined} /></ConnectionsContext.Provider>);
+    try {
+      await ask('Read');
+      const button = await allow();
+      // Inserting from the prompt decides nothing.
+      const prompt = screen.getByRole('region', { name: 'Database access' });
+      fireEvent.click(within(prompt).getByRole('button', { name: /^Add to Orders/ }));
+      expect(text(orders)).toBe(`select 1;\n\n${whole}`);
+      expect(screen.getByRole('button', { name: 'Allow' })).toBe(button);
+      expect(host.calls('toolResult')).toHaveLength(0);
+      expect(fetch).not.toHaveBeenCalled();
+      act(() => session.replaceText(orders, 0, text(orders)!.length, 'select 1;'));
+      fireEvent.click(button);
+      await waitFor(() => expect(screen.queryByRole('region', { name: 'Database access' })).toBeNull());
+      const add = await screen.findByRole('button', { name: /^Add to Orders/ });
+      const more = screen.getByRole('button', { name: 'More ways to insert this SQL' });
+      expect(add.closest('.agent-database')).toBeTruthy();
+      expect(add.closest('.agent-turn')?.getAttribute('data-turn')).toBe('running');
+      await waitFor(() => expect(host.calls('toolResult')).toHaveLength(1));
+      const requests = host.requests.length;
+
+      fireEvent.click(add);
+      expect(text(orders)).toBe(`select 1;\n\n${whole}`);
+      act(() => session.activateDocument(customers));
+      fireEvent.click(more);
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Open in a new tab' }));
+      expect(session.getState().documents.at(-1)).toMatchObject({ kind: 'query', sql: whole });
+      expect(text(customers)).toBe('select 2;');
+
+      act(() => { shown = { ...other.current, key: () => `sql:w2:${other.orders}` }; listeners.forEach(listener => listener()); });
+      expect([add, more].map(item => (item as HTMLButtonElement).disabled)).toEqual([true, true]);
+      expect(host.requests.slice(requests).filter(request => request.op !== 'poll')).toEqual([]);
+      expect(fetch).toHaveBeenCalledOnce();
+      expect(sqlApi.execute).not.toHaveBeenCalled();
+    } finally { view.unmount(); session.dispose(); other.session.dispose(); }
+  });
+
+  it('puts declined and failed queries in the console input, and offers no insert for inspect_schema', async () => {
+    const host = new FakeAgentHost().install().script('codex', [[query('one')]]);
+    const fetch = vi.fn().mockImplementation(() => Promise.resolve(Response.json({ detail: 'Table not found.' }, { status: 422 })));
+    vi.stubGlobal('fetch', fetch);
+    const { session, view } = setup();
+    const input = () => session.getState().documents[0];
+    const inserts = () => screen.queryAllByRole('button', { name: /^Put in console input/ });
+    try {
+      await ask('Read');
+      fireEvent.click(await screen.findByRole('button', { name: "Don't allow" }));
+      const declined = await screen.findByRole('button', { name: /^Put in console input/ });
+      expect(declined.closest('.agent-database')?.textContent).toContain('declined');
+      expect(screen.queryByRole('button', { name: 'More ways to insert this SQL' })).toBeNull();
+      fireEvent.click(declined);
+      expect(input()).toMatchObject({ sql });
+
+      turn(host, inspect('two'));
+      await waitFor(() => expect(view.container.querySelectorAll('.agent-database')).toHaveLength(2));
+      expect(inserts()).toHaveLength(1);
+      turn(host, done);
+      await screen.findByRole('button', { name: 'Send' });
+      turn(host, inspect('schema'));
+      await ask('Inspect');
+      const prompt = await screen.findByRole('region', { name: 'Database access' });
+      expect(prompt.querySelector('.agent-insert')).toBeNull();
+      fireEvent.click(screen.getByRole('button', { name: "Don't allow" }));
+      turn(host, done);
+      await screen.findByRole('button', { name: 'Send' });
+
+      const failing = 'SELECT * FROM missing';
+      turn(host, { ...query('three'), input: { sql: failing } });
+      await ask('Again');
+      fireEvent.click(await allow());
+      await screen.findByText(/Table not found/);
+      expect(inserts()).toHaveLength(2);
+      fireEvent.click(inserts()[1]);
+      expect(input()).toMatchObject({ sql: failing });
+      expect(fetch).toHaveBeenCalledOnce();
+      expect(sqlApi.execute).not.toHaveBeenCalled();
     } finally { view.unmount(); session.dispose(); }
   });
 

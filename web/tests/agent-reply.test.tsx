@@ -1,6 +1,6 @@
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { appendReply, isSqlFence, parseReply, replyStatements } from '../src/assistant/reply';
+import { appendReply, isSqlFence, looksLikeSql, parseReply, replyStatements } from '../src/assistant/reply';
 import { AgentReply } from '../src/components/agents/AgentReply';
 
 afterEach(() => { cleanup(); vi.useRealTimers(); });
@@ -213,12 +213,30 @@ describe('SQL in replies', () => {
     }
   });
 
+  it('recognizes unlabelled SQL by the dialect\'s keywords and by clean statement boundaries', () => {
+    for (const text of ['SELECT 1;', '-- note\n/* x */ with a as (select 1) select * from a', '(SELECT 1) UNION (SELECT 2)', 'SHOW TABLES;\nSELECT 2;',
+      'DELIMITER $$\nCREATE PROCEDURE p() BEGIN SELECT 1; END$$\nDELIMITER ;']) expect(looksLikeSql(text, 'mysql'), text).toBe(true);
+    for (const text of ['', '-- only a comment', 'id | name', 'npm install', 'SELECT 1;\nnpm install;', "SELECT 'open", 'SELECT (1',
+      'Update on orders  (cost=0.00..1.00)', 'set -e', 'select: 1', 'EXEC sp_who;']) expect(looksLikeSql(text, 'mysql'), text).toBe(false);
+    expect(looksLikeSql('EXEC sp_who;\nGO\nSELECT [a] FROM t', 'tsql')).toBe(true);
+    expect(looksLikeSql('SHOW TABLES', 'tsql')).toBe(false);
+  });
+
+  it('offers unlabelled SQL per statement, but not a block whose opening was cut off', () => {
+    const action = { kind: 'console-input' as const, dialect: 'mysql' as const, engine: 'mysql', apply: vi.fn() };
+    const view = render(<AgentReply text={'```\nSELECT 1;\nSELECT 2;\n```'} streaming={false} disabled={false} action={action} />);
+    expect(screen.getAllByRole('button')).toHaveLength(2);
+    view.rerender(<AgentReply text={'SELECT 1;\n```\nEnd'} continuedFence="```" streaming={false} disabled={false} action={action} />);
+    expect(screen.getByText('SELECT 1;').tagName).toBe('PRE');
+    expect(screen.queryByRole('button')).toBeNull();
+  });
+
   it('only offers actions for marked SQL and warns before inserting original hidden characters', () => {
     for (const name of ['SQL', 'mysql', 'postgresql', 'sqlite', 'duckdb', 'tsql']) expect(isSqlFence(name)).toBe(true);
     vi.useFakeTimers();
     const apply = vi.fn().mockReturnValueOnce(false).mockReturnValue(true);
     const sql = "SELECT '\u202Ex';";
-    const text = ['```', 'SELECT 0;', '```', '```python', 'SELECT 1;', '```', '```MySQL', sql, '```'].join('\n');
+    const text = ['```', 'id | name', '```', '```python', 'SELECT 1;', '```', '```MySQL', sql, '```'].join('\n');
     render(<AgentReply text={text} streaming={false} disabled={false} action={{ kind: 'console-input', dialect: 'mysql', engine: 'mysql', apply }} />);
     const button = screen.getByRole('button');
     expect(button.title).toBe('Put in console input');
