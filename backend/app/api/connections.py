@@ -33,10 +33,13 @@ from starlette.concurrency import run_in_threadpool
 from app.database import mcp_secrets
 from app.database.connection_import import ConnectionImportError, parse_connections_xml
 from app.database.connection_store import ConnectionProfile, ConnectionStore
-from app.mcp_db.access import sharing_problem
+from app.mcp_db.access import shared_profiles, sharing_problem
 from app.models.responses import ConnectionCreateRequest, ConnectionImportRequest, McpAccessRequest, McpExpectedEndpoint
 from app.plugins.loader import PluginRegistry
 from app.plugins.tls import VerifiedTLS
+
+SHARING_CHANGED = "Sharing of this connection changed; reopen the dialog."
+REENTER_PASSWORD = "Enter it again, or switch access off and back on to save without one."
 
 
 def create_connections_router(store: ConnectionStore, plugins: PluginRegistry) -> APIRouter:
@@ -114,39 +117,83 @@ def create_connections_router(store: ConnectionStore, plugins: PluginRegistry) -
                 (expected.host, expected.port, expected.username, expected.database, expected.parameters)
                 and (profile.tls.caFile if profile.tls else None) == (expected.tls.caFile if expected.tls else None))
 
+    def grant_of(profile: ConnectionProfile, external: bool) -> tuple[str, str, bool]:
+        """Access level, grant id and whether a password was saved with the grant."""
+        if external:
+            return profile.mcpAccess, profile.mcpId, profile.mcpPasswordSaved
+        return profile.assistantAccess, profile.assistantId, profile.assistantPasswordSaved
+
+    def checked_profile(connection_id: str, request: McpAccessRequest, external: bool) -> ConnectionProfile:
+        """The profile this request may change, as it is now; call with ``mcp_lock`` held."""
+        profile = store.get(connection_id)
+        if profile is None:
+            raise HTTPException(status_code=404, detail="Connection not found.")
+        if request.access != "read":
+            return profile
+        if request.expected is None or not endpoint_matches(profile, request.expected):
+            raise HTTPException(status_code=409, detail="The connection changed; reopen the dialog.")
+        if problem := sharing_problem(profile):
+            raise HTTPException(status_code=422, detail=problem)
+        shared = grant_of(profile, external)[0] != "none"
+        # A missing password must never silently mean "keep" or "drop".
+        if (shared and not request.password and request.keepPassword is None) or (request.keepPassword and not shared):
+            raise HTTPException(status_code=409, detail=SHARING_CHANGED)
+        # A damaged or copied grant is unusable, and its password may belong to another endpoint.
+        if request.keepPassword and all(p.id != connection_id for p in shared_profiles(store, external=external)):
+            raise HTTPException(status_code=422, detail=f"The saved password cannot be kept. {REENTER_PASSWORD}")
+        return profile
+
     def change_mcp_access(connection_id: str, request: McpAccessRequest, external: bool) -> ConnectionProfile:
         """One serialized grant/revoke: the keychain entry is stored before the grant is published and removed
-        again if publishing fails; the previous entry is deleted only after the new grant is saved."""
+        again if publishing fails; the previous entry is deleted only after the new grant is saved.
+
+        A kept password is read first, without the lock: the keychain may prompt, and a revoke must not wait for that."""
+        password = request.password or None
+        kept_id: str | None = None
+        unreadable: mcp_secrets.KeychainUnavailableError | None = None
+        if request.keepPassword:
+            with store.mcp_lock:
+                _, kept_id, saved = grant_of(checked_profile(connection_id, request, external), external)
+            # Without any keychain, a grant not known to have a password has nothing to keep.
+            if saved or mcp_secrets.usable_backend():
+                try:
+                    password = mcp_secrets.load_password(kept_id) or None
+                except mcp_secrets.KeychainUnavailableError as error:
+                    unreadable = error
         with store.mcp_lock:
-            previous = store.get(connection_id)
-            if previous is None:
-                raise HTTPException(status_code=404, detail="Connection not found.")
-            previous_id = previous.mcpId if external else previous.assistantId
+            _, previous_id, saved = grant_of(checked_profile(connection_id, request, external), external)
+            if kept_id is not None:
+                if previous_id != kept_id:
+                    raise HTTPException(status_code=409, detail=SHARING_CHANGED)
+                if unreadable is not None:
+                    raise HTTPException(status_code=503, detail=f"{unreadable} The previous grant is unchanged. "
+                                                                f"{REENTER_PASSWORD}") from unreadable
+                if saved and password is None:
+                    raise HTTPException(status_code=422, detail="The saved password is no longer in the system keychain. "
+                                                                f"The previous grant is unchanged. {REENTER_PASSWORD}")
             grant_id: str | None = None
             if request.access == "read":
-                if request.expected is None or not endpoint_matches(previous, request.expected):
-                    raise HTTPException(status_code=409, detail="The connection changed; reopen the dialog.")
-                if problem := sharing_problem(previous):
-                    raise HTTPException(status_code=422, detail=problem)
                 grant_id = secrets.token_hex(8)
-                if request.password:
+                if password:
                     try:
-                        mcp_secrets.store_password(grant_id, request.password)
+                        mcp_secrets.store_password(grant_id, password)
                     except mcp_secrets.KeychainUnavailableError as error:
                         outcome = ("The previous grant is unchanged." if previous_id
                                    else "The connection was not shared.")
                         raise HTTPException(status_code=503, detail=f"{error} {outcome}") from error
             try:
                 if external:
-                    profile = store.set_mcp_access(connection_id, request.access, request.label, grant_id)
+                    profile = store.set_mcp_access(connection_id, request.access, request.label, grant_id,
+                                                   password_saved=password is not None)
                 else:
-                    profile = store.set_assistant_access(connection_id, request.access, assistant_id=grant_id)
+                    profile = store.set_assistant_access(connection_id, request.access, assistant_id=grant_id,
+                                                         password_saved=password is not None)
             except BaseException:
-                if grant_id and request.password:
+                if grant_id and password:
                     mcp_secrets.delete_password(grant_id)
                 raise
             if profile is None:
-                if grant_id and request.password:
+                if grant_id and password:
                     mcp_secrets.delete_password(grant_id)
                 raise HTTPException(status_code=404, detail="Connection not found.")
             if previous_id:

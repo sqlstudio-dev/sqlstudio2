@@ -53,11 +53,17 @@ export interface ConnectionProfile {
   /** Sharing with the assistant defaults to 'none' for older profiles. */
   assistantAccess?: McpAccess; assistantId?: string;
   mcpAccess?: McpAccess; mcpLabel?: string; mcpId?: string;
+  /** Whether the system keychain holds a password for the grant. Missing in older profiles: unknown. */
+  assistantPasswordSaved?: boolean; mcpPasswordSaved?: boolean;
 }
 export type McpAccess = 'none' | 'read' | 'write';
 /** The endpoint the dialog showed; the backend refuses a grant (409) if the connection changed since. */
 export interface McpExpectedEndpoint { host: string; port: number; username: string; database: string; tls: { caFile: string } | null; parameters: Record<string, string> }
-export interface McpAccessInput { target: 'assistant' | 'mcp'; label?: string; access: McpAccess; password?: string; expected?: McpExpectedEndpoint }
+export interface McpAccessInput {
+  target: 'assistant' | 'mcp'; label?: string; access: McpAccess; password?: string; expected?: McpExpectedEndpoint;
+  /** For an existing grant saved without a new password: true carries its saved password over, false drops it. */
+  keepPassword?: boolean;
+}
 export interface ConnectionInput {
   parameters?: Record<string, string>;
   name: string; type: string; host: string; port: number; username: string; database: string;

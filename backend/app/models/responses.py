@@ -88,6 +88,14 @@ class McpAccessRequest(BaseModel):
     label: str = Field(default="", max_length=4096)
     expected: McpExpectedEndpoint | None = None
     password: str | None = Field(default=None, max_length=4096, repr=False)
+    #: Required without a new password when the grant exists: carry its saved password over (True) or drop it (False).
+    keepPassword: bool | None = None
+
+    @model_validator(mode="after")
+    def keep_or_replace(self) -> "McpAccessRequest":
+        if self.keepPassword and (self.password or self.access != "read"):
+            raise ValueError("Only a grant without a new password can keep the saved one.")
+        return self
 
 
 class ConnectionImportRequest(BaseModel):

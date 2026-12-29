@@ -22,7 +22,7 @@
  * 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
-import { useRef, useState, type FormEvent } from 'react';
+import { useId, useRef, useState, type FormEvent } from 'react';
 import { sqlApi } from '../../api/sqlApi';
 import { endpointText } from '../../assistant/databaseTools';
 import { visibleText } from '../../assistant/visibleText';
@@ -95,6 +95,7 @@ function useAccessSection(connection: ConnectionProfile, expected: McpExpectedEn
   const [saved, setSaved] = useState({
     enabled: ((external ? connection.mcpAccess : connection.assistantAccess) ?? 'none') !== 'none',
     label: external ? connection.mcpLabel ?? '' : '',
+    password: passwordSaved(connection, external),
   });
   const [enabled, setEnabled] = useState(saved.enabled);
   const [label, setLabel] = useState(saved.label);
@@ -104,8 +105,12 @@ function useAccessSection(connection: ConnectionProfile, expected: McpExpectedEn
   const [error, setError] = useState<{ message: string; passwordCleared: boolean } | null>(null);
   const [message, setMessage] = useState('');
   const [warn, setWarn] = useState(false);
+  // Switching a saved section off and on again starts over without its password.
+  const [restarted, setRestarted] = useState(false);
   const needsPassword = enabled && !!error?.passwordCleared && !hasPassword;
-  const changed = !needsPassword && (enabled !== saved.enabled || (enabled && (hasPassword || label !== saved.label)));
+  const dropsPassword = restarted && saved.password;
+  const changed = !needsPassword && (enabled !== saved.enabled || (enabled && (hasPassword || dropsPassword || label !== saved.label)));
+  const emptyWithSaved = enabled && saved.password && !hasPassword && !needsPassword;
 
   const save = async () => {
     const password = passwordInput.current?.value ?? '';
@@ -114,12 +119,15 @@ function useAccessSection(connection: ConnectionProfile, expected: McpExpectedEn
     setWarn(false);
     try {
       const updated = await setMcpAccess(connection.id, enabled
-        ? { target, access: 'read', expected, ...(external && { label }), ...(password && { password }) }
+        ? { target, access: 'read', expected, ...(external && { label }),
+          ...(password ? { password } : saved.enabled && { keepPassword: !restarted }) }
         : { target, access: 'none' });
       const storedLabel = external ? updated.mcpLabel ?? '' : '';
       setLabel(storedLabel);
-      setSaved({ enabled, label: storedLabel });
-      setWarn(enabled && !password && !isFileEngine(connection.type));
+      const storedPassword = passwordSaved(updated, external);
+      setSaved({ enabled, label: storedLabel, password: storedPassword });
+      setRestarted(false);
+      setWarn(enabled && !password && !storedPassword && !isFileEngine(connection.type));
       setMessage(!enabled ? 'Sharing is off.' : external
         ? 'External access saved. Paste the client configuration into your MCP client and keep this app open.'
         : 'Assistant access saved. Open the Agents panel in SQL Editor or Endless Console.');
@@ -136,14 +144,24 @@ function useAccessSection(connection: ConnectionProfile, expected: McpExpectedEn
 
   const toggle = (checked: boolean) => {
     setEnabled(checked);
+    if (!checked && saved.enabled) setRestarted(true);
     setHasPassword(false);
     setError(null);
   };
-  return { external, enabled, toggle, label, setLabel, passwordInput, setHasPassword, needsPassword, changed, save, message, warn, error };
+  return {
+    external, enabled, toggle, label, setLabel, passwordInput, setHasPassword, needsPassword, changed, save, message, warn, error,
+    savedPassword: saved.password, keepsPassword: emptyWithSaved && !restarted, removesPassword: emptyWithSaved && restarted,
+  };
+}
+
+function passwordSaved(connection: ConnectionProfile, external: boolean): boolean {
+  return (external ? connection.mcpPasswordSaved : connection.assistantPasswordSaved) ?? false;
 }
 
 function AccessSection({ section, saving }: { section: ReturnType<typeof useAccessSection>; saving: boolean }) {
-  const { external, enabled, toggle, label, setLabel, passwordInput, setHasPassword, changed, message, warn, error } = section;
+  const { external, enabled, toggle, label, setLabel, passwordInput, setHasPassword, changed, message, warn, error,
+    keepsPassword, removesPassword } = section;
+  const passwordNote = useId();
   const title = external ? 'External AI assistants (MCP)' : 'Assistant in this app';
   return (
     <fieldset className="mcp-access-options" disabled={saving}>
@@ -159,16 +177,26 @@ function AccessSection({ section, saving }: { section: ReturnType<typeof useAcce
         {external && <label>Client-visible label
           <input value={label} maxLength={120} placeholder="Leave blank for a neutral label" onChange={event => setLabel(event.currentTarget.value)} />
         </label>}
-        <label>Password (optional)
-          <input ref={passwordInput} type="password" autoComplete="off" onInput={event => setHasPassword(event.currentTarget.value !== '')} />
-        </label>
-        <p className="form-note">Enter the password again whenever you change this section. Each grant uses a separate system keychain entry.</p>
+        <div className="saved-password-field">
+          <label>Password (optional)
+            <input ref={passwordInput} type="password" autoComplete="off" aria-describedby={passwordNote}
+              onInput={event => setHasPassword(event.currentTarget.value !== '')} />
+          </label>
+          {/* Not a placeholder attribute: screen readers would read the dots instead of the note. */}
+          {keepsPassword && <span className="saved-password-dots" aria-hidden="true">••••••••</span>}
+        </div>
+        <p id={passwordNote} className="form-note">{keepsPassword
+          ? 'A password is saved in the system keychain. Leave this empty to keep it.'
+          : removesPassword
+            ? 'Saving removes the saved password. Enter a password to use one.'
+            : 'Each grant uses a separate system keychain entry.'}</p>
       </>}
       {external && <div className="dialog-actions"><CopyConfiguration /></div>}
       {message && !changed && <p className="form-note" role="status">{message}</p>}
       {warn && !changed && <p className="form-note warning-text" role="note">Saved without a password. Reads may fail if the server requires one.</p>}
       {error && <p className="form-error" role="alert">
-        {error.message}{section.needsPassword && ' Password cleared. Save skips this section until you re-enter the password or switch access off. To save without a password, switch it off and back on.'}
+        {error.message}{section.needsPassword && ` Password cleared. Save skips this section until you re-enter the password or switch access off.${
+          section.savedPassword ? ' To keep the saved password, reopen this dialog.' : ''} To save without a password, switch it off and back on.`}
       </p>}
     </fieldset>
   );

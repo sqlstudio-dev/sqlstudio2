@@ -306,7 +306,7 @@ The client starts `python -I backend/mcp_server.py` over stdio in the same envir
 
 #### Credentials and limits for both assistants
 
-Enter the password on each grant if needed. The app checks the system keychain (service `SQLStudio2`, account `assistantId` for the app or `mcpId` for MCP), then `SQLSTUDIO_PASSWORD_<grant ID>` in the backend environment, then tries without a password. It never saves the password in `connection.json`, and Claude Code does not inherit the `SQLSTUDIO_PASSWORD_` variables.
+Enter the password on each grant if needed. The app checks the system keychain (service `SQLStudio2`, account `assistantId` for the app or `mcpId` for MCP), then `SQLSTUDIO_PASSWORD_<grant ID>` in the backend environment, then tries without a password. When a password is saved, the dialog shows dots in the empty password field; leave it empty to keep that password. It never saves the password in `connection.json`, and Claude Code does not inherit the `SQLSTUDIO_PASSWORD_` variables.
 
 Each call opens a separate read-only connection and closes it afterwards. Share only data the model provider may receive. Queries accept a single read statement such as `SELECT`, `VALUES` or `WITH … SELECT`.
 

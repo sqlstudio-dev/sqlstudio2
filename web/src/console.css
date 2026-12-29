@@ -1148,6 +1148,8 @@ h6.agent-reply-heading { color:var(--st-muted); }
 .mcp-access-options .connection-tls-toggle input::before { content:''; display:block; width:10px; height:10px; border-radius:50%; background:var(--c-cccccc); }
 .mcp-access-options .connection-tls-toggle input:checked { background:var(--st-accent); }
 .mcp-access-options .connection-tls-toggle input:checked::before { transform:translateX(12px); background:var(--c-ffffff); }
+.saved-password-field { position:relative; }
+.saved-password-dots { position:absolute; bottom:0; left:10px; color:var(--st-muted); font:12px/30px 'IBM Plex Sans','Segoe UI',sans-serif; pointer-events:none; }
 dialog.mcp-consent { max-height:90vh; padding:0; color:var(--c-d4d4d4); }
 .mcp-consent::backdrop { background:rgba(0,0,0,.6); }
 .mcp-consent .connect-summary dd { white-space:pre-wrap; overflow-wrap:anywhere; unicode-bidi:plaintext; }
