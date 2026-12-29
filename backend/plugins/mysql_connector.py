@@ -47,6 +47,8 @@ else:
     DRIVER_ERROR = ""
     FIELD_NAMES = {value: name for name, value in vars(FIELD_TYPE).items() if isinstance(value, int)}
 
+KILL_TIMEOUT_SECONDS = 5
+
 KINDS = {
     "TIMESTAMP": "timestamp", "DATETIME": "timestamp", "DATE": "date", "NEWDATE": "date", "TIME": "time", "YEAR": "number",
     "TINY": "number", "SHORT": "number", "INT24": "number", "LONG": "number", "LONGLONG": "number", "FLOAT": "number",
@@ -470,7 +472,11 @@ class MySqlConnector(ConnectorPlugin):
 
     def cancel(self, connection: Any, host: str, port: int, username: str, password: str) -> bool:
         # KILL QUERY must be sent from a second connection; it aborts the statement, not the session.
-        options = {"host": host, "port": port, "user": username, "password": password, "connect_timeout": 5, "autocommit": True}
+        options = {
+            "host": host, "port": port, "user": username, "password": password, "autocommit": True,
+            "connect_timeout": KILL_TIMEOUT_SECONDS, "read_timeout": KILL_TIMEOUT_SECONDS,
+            "write_timeout": KILL_TIMEOUT_SECONDS,
+        }
         context = getattr(connection, "ctx", None)
         if isinstance(context, ssl.SSLContext) and context.check_hostname and context.verify_mode == ssl.CERT_REQUIRED:
             options["ssl"] = context

@@ -25,6 +25,7 @@
 import asyncio
 import json
 import runpy
+import socket
 import sqlite3
 import tempfile
 import threading
@@ -53,6 +54,7 @@ from app.mcp_db.limits import MAX_EXTERNAL_CALLS, MAX_ROWS
 from app.mcp_db.service import McpDatabaseService
 from app.mcp_db.sqlite import SqliteEngine
 from app.plugins.loader import load_plugins
+from plugins import mysql_connector
 from tests.agent_requests import interrupt_query
 
 BASE = "/api/agent/connections"
@@ -247,6 +249,34 @@ class AgentApiTests(unittest.TestCase):
         while self.client.post(LIST, headers=AGENT).status_code != 200:
             self.assertLess(time.monotonic(), deadline)
             time.sleep(0.01)
+
+    def test_silent_mysql_kill_connection_releases_external_capacity(self) -> None:
+        body = self.external_body()
+        accepted = threading.Event()
+
+        def query(*args: object) -> dict[str, object]:
+            # Trigger the real watchdog while the SQLite stand-in is still running.
+            self.store.set_mcp_access("saved", "none")
+            accepted.wait(3)
+            return {"rows": []}
+
+        with (socket.create_server(("127.0.0.1", 0)) as listener,
+              patch.object(mysql_connector, "KILL_TIMEOUT_SECONDS", 0.25),
+              patch("app.api.mcp.MAX_EXTERNAL_CALLS", 1),
+              patch.object(SqliteEngine, "run_query", side_effect=query),
+              ThreadPoolExecutor(max_workers=1) as pool):
+            listener.settimeout(2)
+            cancel = partial(mysql_connector.MySqlConnector().cancel, object(), *listener.getsockname(), "test", "")
+            with patch.object(SqliteEngine, "cancel_action", return_value=cancel):
+                result = pool.submit(self.client.post, EXTERNAL_QUERY, headers=AGENT, json=body)
+                peer, _ = listener.accept()
+                with peer:
+                    accepted.set()
+                    # Never send the greeting. Closing the peer on failure also unblocks a regressed driver.
+                    peer.settimeout(2)
+                    self.assertEqual(peer.recv(1), b"")
+                    self.assertIn(result.result(timeout=2).status_code, (403, 422))
+                    self.wait_for_external_capacity()
 
     def test_disconnect_keeps_external_capacity_until_driver_cancel_exits(self) -> None:
         body = self.external_body()
