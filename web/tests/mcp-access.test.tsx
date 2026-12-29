@@ -235,6 +235,115 @@ describe('AI agent access dialog', () => {
     expect(Boolean(screen.queryByText(/Saved without a password/))).toBe(type === 'postgresql');
   });
 
+  const savedHint = 'A password is saved in the system keychain. Leave this empty to keep it.';
+  const shared: ConnectionProfile = { ...profile, assistantAccess: 'read', assistantPasswordSaved: true,
+    mcpAccess: 'read', mcpLabel: 'Old', mcpPasswordSaved: true };
+  const dots = (name: string) => section(name).queryByText('••••••••');
+  const rename = (label: string) => fireEvent.change(screen.getByLabelText('Client-visible label'), { target: { value: label } });
+
+  it('shows a saved password as dots that are never a value and describes it in words', () => {
+    renderDialog({ ...shared, mcpPasswordSaved: undefined });
+    const input = passwordField(inside);
+    expect(input.value).toBe('');
+    expect(input.placeholder).toBe('');
+    expect(dots(inside)?.getAttribute('aria-hidden')).toBe('true');
+    expect(document.getElementById(input.getAttribute('aria-describedby')!)?.textContent).toBe(savedHint);
+    expect(dots(external)).toBeNull();
+    expect(section(external).queryByText(savedHint)).toBeNull();
+    expect(screen.queryByText(/Enter the password again/)).toBeNull();
+    expect(save().disabled).toBe(true);
+    fireEvent.input(input, { target: { value: 'x' } });
+    expect(dots(inside)).toBeNull();
+    expect(section(inside).queryByText(savedHint)).toBeNull();
+    fireEvent.input(input, { target: { value: '' } });
+    expect(dots(inside)).toBeTruthy();
+    expect(save().disabled).toBe(true);
+  });
+
+  it('keeps the saved password on a label change and never sends the dots', async () => {
+    const update = renderDialog(shared, vi.fn().mockResolvedValue({ ...shared, mcpLabel: 'New' }));
+    rename('New');
+    fireEvent.click(save());
+    await section(external).findByRole('status');
+    expect(update.mock.calls).toEqual([['c1', { target: 'mcp', access: 'read', label: 'New', keepPassword: true, expected }]]);
+    expect(JSON.stringify(update.mock.calls)).not.toContain('•');
+    expect(screen.queryByRole('note')).toBeNull();
+    expect(dots(external)).toBeTruthy();
+  });
+
+  it('asks to keep the password of an older grant and shows it once the backend confirms it', async () => {
+    const update = renderDialog({ ...shared, mcpPasswordSaved: undefined }, vi.fn().mockResolvedValue({ ...shared, mcpLabel: 'New' }));
+    rename('New');
+    fireEvent.click(save());
+    await section(external).findByRole('status');
+    expect(update).toHaveBeenCalledWith('c1', { target: 'mcp', access: 'read', label: 'New', keepPassword: true, expected });
+    expect(dots(external)).toBeTruthy();
+  });
+
+  it('replaces a saved password without asking to keep it', async () => {
+    const update = renderDialog(shared, vi.fn().mockResolvedValue(shared));
+    fireEvent.input(passwordField(inside), { target: { value: 'new' } });
+    fireEvent.click(save());
+    await section(inside).findByRole('status');
+    expect(update.mock.calls).toEqual([['c1', { target: 'assistant', access: 'read', password: 'new', expected }]]);
+    expect(dots(inside)).toBeTruthy();
+  });
+
+  it('drops the saved password after switching off and on, whether or not the revoke was saved', async () => {
+    const update = renderDialog(shared, vi.fn()
+      .mockResolvedValueOnce({ ...shared, assistantPasswordSaved: false })
+      .mockResolvedValueOnce({ ...shared, assistantPasswordSaved: false, mcpAccess: 'none', mcpLabel: '', mcpPasswordSaved: false })
+      .mockResolvedValue({ ...shared, assistantPasswordSaved: false, mcpPasswordSaved: false }));
+    toggle(inside);
+    toggle(inside);
+    expect(dots(inside)).toBeNull();
+    expect(section(inside).getByText(/Saving removes the saved password/)).toBeTruthy();
+    fireEvent.click(save());
+    await section(inside).findByRole('status');
+    expect(update).toHaveBeenLastCalledWith('c1', { target: 'assistant', access: 'read', keepPassword: false, expected });
+    expect(section(inside).getByRole('note').textContent).toContain('Saved without a password');
+    toggle(external);
+    fireEvent.click(save());
+    await section(external).findByRole('status');
+    expect(update).toHaveBeenLastCalledWith('c1', { target: 'mcp', access: 'none' });
+    toggle(external);
+    expect(dots(external)).toBeNull();
+    fireEvent.click(save());
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(3));
+    expect(update).toHaveBeenLastCalledWith('c1', { target: 'mcp', access: 'read', label: '', expected });
+  });
+
+  it('does not fall back to the saved password after a failed replacement', async () => {
+    const update = renderDialog(shared, vi.fn().mockRejectedValueOnce(new Error('Keychain failed')).mockResolvedValue(shared));
+    rename('New');
+    fireEvent.input(passwordField(external), { target: { value: 'new' } });
+    fireEvent.click(save());
+    const alert = await section(external).findByRole('alert');
+    expect(alert.textContent).toContain('To keep the saved password, reopen this dialog.');
+    expect(dots(external)).toBeNull();
+    expect(section(external).queryByText(savedHint)).toBeNull();
+    expect(save().disabled).toBe(true);
+    fireEvent.click(save());
+    expect(update).toHaveBeenCalledTimes(1);
+    toggle(external);
+    toggle(external);
+    fireEvent.click(save());
+    await section(external).findByRole('status');
+    expect(update).toHaveBeenLastCalledWith('c1', { target: 'mcp', access: 'read', label: 'New', keepPassword: false, expected });
+  });
+
+  it('can retry keeping the password after the keychain could not be read', async () => {
+    const update = renderDialog(shared, vi.fn().mockRejectedValueOnce(new Error('Could not read')).mockResolvedValue(shared));
+    rename('New');
+    fireEvent.click(save());
+    expect((await section(external).findByRole('alert')).textContent).toBe('Could not read');
+    expect(dots(external)).toBeTruthy();
+    fireEvent.click(save());
+    await section(external).findByRole('status');
+    expect(update).toHaveBeenCalledTimes(2);
+    expect(update).toHaveBeenLastCalledWith('c1', { target: 'mcp', access: 'read', label: 'New', keepPassword: true, expected });
+  });
+
   it('copies just the client configuration, independent of the password and label inputs', async () => {
     const config = { mcpServers: { sqlstudio2: { command: '/bin/python', args: ['-I', '/app/mcp_server.py'],
       env: { ENDLESS_DATA_DIR: '/data' } } } };

@@ -45,7 +45,7 @@ class KeychainUnavailableError(RuntimeError):
     """The system keychain cannot be used (no backend, locked, or the write failed)."""
 
 
-def _usable_backend() -> bool:
+def usable_backend() -> bool:
     try:
         backend = keyring.get_keyring()
     except KeyringError:
@@ -58,7 +58,7 @@ def _usable_backend() -> bool:
 
 
 def store_password(mcp_id: str, password: str) -> None:
-    if not _usable_backend():
+    if not usable_backend():
         raise KeychainUnavailableError("No usable system keychain was found on this machine.")
     try:
         keyring.set_password(KEYCHAIN_SERVICE, mcp_id, password)
@@ -94,6 +94,16 @@ def read_password(mcp_id: str) -> str | None:
     except Exception as error:  # noqa: BLE001 - a missing backend, a locked keychain and a refused prompt all mean "no entry"
         logger.warning("Could not read the keychain entry of an assistant grant (%s).", type(error).__name__)
         return None
+
+
+def load_password(mcp_id: str) -> str | None:
+    """Like ``read_password``, but an unreadable keychain raises instead of looking like a missing entry."""
+    if not usable_backend():
+        raise KeychainUnavailableError("No usable system keychain was found on this machine.")
+    try:
+        return keyring.get_password(KEYCHAIN_SERVICE, mcp_id)
+    except Exception as error:  # noqa: BLE001 - backends raise arbitrary errors for a locked keychain or a refused prompt
+        raise KeychainUnavailableError("The saved password could not be read from the system keychain.") from error
 
 
 def resolve_password(mcp_id: str) -> str:
