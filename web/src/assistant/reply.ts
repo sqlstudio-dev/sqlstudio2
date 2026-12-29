@@ -82,7 +82,9 @@ export function appendReply(previous: ReplyTail, delta: string): ReplyTail {
     else if (continuedFence && closesFence(line, continuedFence)) continuedFence = undefined;
     else if (end < 0 || end > cut) {
       // Keep the end of long lines, but never interpret a newly exposed fragment as a fence.
-      return { text: '…' + text.slice(cut + 1), continuedFence };
+      const first = text.charCodeAt(cut + 1);
+      const skip = first >= 0xdc00 && first <= 0xdfff ? 2 : 1;
+      return { text: '…' + text.slice(cut + skip), continuedFence };
     }
     if (end < 0) return { text: '', continuedFence };
     start = end + 1;
@@ -208,7 +210,9 @@ export function replyStatements(sql: string, dialect: SqlDialect['id'], engine: 
   }
   // The shared semicolon splitter doesn't understand dollar quotes, procedural blocks
   // or other engines' escaping and identifier rules.
-  if (/\$[a-zA-Z_0-9]*\$|(?:^|[\s;])delimiter[ \t]|\b(?:begin|declare)\b/i.test(sql) ||
+  if (/\$[\p{L}\p{M}\p{N}_]*\$/u.test(sql) ||
+      /\bend[ \t\r\n]+(?:repeat|if|loop|while|case|for)\b/i.test(sql) ||
+      /(?:^|[\s;])delimiter[ \t]|\b(?:begin|declare)\b/i.test(sql) ||
       /(?:^|;|\n|\*\/)[^\S\n]*(?:end|else|elsif|elseif)\b/i.test(sql) ||
       (dialect === 'oracle' && /\b(?:(?:package|type)\b|n?q')/i.test(sql)) ||
       (!mysql && /\\|\[/.test(sql))) return [sql];

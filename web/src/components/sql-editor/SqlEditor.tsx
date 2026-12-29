@@ -71,7 +71,7 @@ function QueryEditor({ editorRef, document }: { editorRef: RefObject<CodeEditorH
 
   // Accepted agent proposals reach the document through the editor, so they join its undo history.
   const { attachEditor } = workspace;
-  useEffect(() => attachEditor((id, from, to, text) => editorRef.current?.applyChange(id, from, to, text) ?? false), [attachEditor, editorRef]);
+  useEffect(() => attachEditor((id, from, to, text, options) => editorRef.current?.applyChange(id, from, to, text, options) ?? false), [attachEditor, editorRef]);
 
   // Focus the editor when its session becomes ready, not merely because this tab was shown.
   const seenStatus = useRef(state.sessionStatus);

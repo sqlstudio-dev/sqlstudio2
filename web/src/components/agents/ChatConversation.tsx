@@ -111,7 +111,7 @@ export function ChatConversation({ provider, target, first, choice, autoApprove,
   useEffect(() => {
     if (autoApprove && view?.state === 'ready' && !autoApplied.current.has(view.id)) {
       autoApplied.current.add(view.id);
-      decide('accept');
+      decide('auto');
     }
   }, [autoApprove, view, decide]);
 

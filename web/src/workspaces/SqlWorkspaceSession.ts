@@ -63,6 +63,9 @@ export function schemaSelectedBy(statement: string): string | null | undefined {
   return match[1]?.replaceAll('``', '`') ?? match[2];
 }
 
+export interface EditorChangeOptions { focus?: boolean; selectFrom?: number }
+type EditorChange = (documentId: string, from: number, to: number, text: string, options: EditorChangeOptions) => boolean;
+
 /**
  * One workspace tab's database session, query documents and results: an external store that React reads with
  * useSyncExternalStore. Every instance opens its own backend session, so tabs on the same saved profile never share a
@@ -120,9 +123,9 @@ export class SqlWorkspaceSession {
   }
 
   // Editors showing this workspace's documents. A change made through one joins that document's undo history.
-  readonly #editors = new Set<(documentId: string, from: number, to: number, text: string) => boolean>();
+  readonly #editors = new Set<EditorChange>();
   /** Registers an editor that can apply a range change to the document it shows; returns its removal. */
-  readonly attachEditor = (apply: (documentId: string, from: number, to: number, text: string) => boolean): (() => void) => {
+  readonly attachEditor = (apply: EditorChange): (() => void) => {
     this.#editors.add(apply);
     return () => { this.#editors.delete(apply); };
   };
@@ -146,11 +149,11 @@ export class SqlWorkspaceSession {
    * Replaces `from`–`to` of a query document as one undoable edit: through its editor when it is shown, else through the
    * document state (the editor records it in that document's history when it is shown again). Never runs anything.
    */
-  replaceText(documentId: string, from: number, to: number, text: string): boolean {
+  replaceText(documentId: string, from: number, to: number, text: string, options: EditorChangeOptions = {}): boolean {
     const document = this.#state.documents.find(item => item.id === documentId);
     if (this.#disposed || document?.kind !== 'query' || from < 0 || to > document.sql.length || from > to) return false;
     if (this.#state.kind === 'editor') {
-      for (const apply of this.#editors) if (apply(documentId, from, to, text)) return true;
+      for (const apply of this.#editors) if (apply(documentId, from, to, text, options)) return true;
     }
     const after = document.sql.slice(0, from) + text + document.sql.slice(to);
     if (this.#state.kind === 'notebook') {
@@ -161,8 +164,9 @@ export class SqlWorkspaceSession {
         this.#promptIndex = this.#promptEdits.length - 1;
       }
       // The mounted prompt may still show an earlier render. Give it the complete new value.
-      for (const apply of this.#editors) if (apply(documentId, 0, document.sql.length, after)) return true;
+      for (const apply of this.#editors) if (apply(documentId, 0, document.sql.length, after, options)) return true;
     }
+    if (options.selectFrom !== undefined) this.setSelection(documentId, { from: options.selectFrom, to: from + text.length });
     this.setSql(after, documentId);
     return true;
   }

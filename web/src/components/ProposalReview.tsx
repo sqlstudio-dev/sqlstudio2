@@ -1,3 +1,5 @@
+import { ArrowLeftToLine } from 'lucide-react';
+import type { ProposalChange } from '../assistant/tools';
 import { useMemo } from 'react';
 import { lineDiff } from '../assistant/lineDiff';
 import type { Review } from '../assistant/targets';
@@ -5,6 +7,13 @@ import { describeOutcome, type ProposalView } from '../assistant/useAgentTarget'
 import { visibleText } from '../assistant/visibleText';
 import { CodeBlock } from './CodeBlock';
 
+const kinds: Record<ProposalChange['tool'], Review['kind']> = {
+  propose_sql_edit: 'sql-edit', propose_new_query: 'new-query', propose_console_input: 'console-input', propose_model_changes: 'model',
+};
+const headings: Record<Review['kind'], string> = {
+  'sql-edit': 'Suggested change to this query', 'new-query': 'Suggested new query',
+  'console-input': 'Suggested console input', model: 'Suggested model changes',
+};
 const applyLabels: Record<Review['kind'], string> = {
   'sql-edit': 'Apply to query', 'new-query': 'Open as new query', 'console-input': 'Put in console input', model: 'Apply to model',
 };
@@ -35,14 +44,17 @@ function ReviewBody({ review }: { review: Review }) {
 /** A proposal under review: what it changes, and Apply or Reject; once settled, how it ended. */
 export function ProposalReview({ view, onDecide, onDismiss }: { view: ProposalView; onDecide: (decision: 'accept' | 'reject') => void; onDismiss: () => void }) {
   return <section className="agent-proposal" aria-label="Agent proposal">
-    <h3>Proposal</h3>
+    <h3>{headings[view.state === 'ready' ? view.review.kind : kinds[view.tool]]}</h3>
     <p>{visibleText(view.summary)}</p>
     {view.state === 'checking' && <p role="status">Checking the proposal…</p>}
     {view.state === 'ready' && <>
       <ReviewBody review={view.review} />
       <div className="agent-actions">
         <button type="button" className="secondary-button" onClick={() => onDecide('reject')}>Reject</button>
-        <button type="button" className="run-button" onClick={() => onDecide('accept')}>{applyLabels[view.review.kind]}</button>
+        <button type="button" className="run-button" onClick={() => onDecide('accept')}>
+          {view.review.kind !== 'model' && <ArrowLeftToLine size={15} aria-hidden="true" />}
+          {applyLabels[view.review.kind]}
+        </button>
       </div>
     </>}
     {view.state === 'settled' && <>

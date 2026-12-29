@@ -38,10 +38,10 @@ export function SqlConsole() {
   // The console has a single query document: its prompt and history.
   const { sql: currentSql, executions } = activeQueryDocument(state) ?? { sql: '', executions: [] };
   const promptRef = useRef<SqlPromptHandle>(null);
-  useEffect(() => attachEditor((id, _from, _to, text) => {
+  useEffect(() => attachEditor((id, _from, _to, text, { focus }) => {
     if (id !== state.activeDocumentId || !promptRef.current) return false;
     promptRef.current.replace(text);
-    promptRef.current.focus();
+    if (focus) promptRef.current.focus();
     return true;
   }), [attachEditor, state.activeDocumentId]);
   const bottomRef = useRef<HTMLDivElement>(null);

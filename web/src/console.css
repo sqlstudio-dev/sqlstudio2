@@ -393,6 +393,7 @@ h6.agent-reply-heading { color:var(--st-muted); }
 .agent-table th { background:var(--st-surface); }
 .agent-table:focus-visible, .agent-statement button:focus-visible { outline:2px solid var(--st-accent); outline-offset:1px; }
 .agent-caret { margin-left:2px; animation:agent-pulse 1s steps(2) infinite; }
+.agent-elsewhere .secondary-button { display:block; margin-top:5px; padding:2px 6px; font-size:11px; max-width:100%; overflow-wrap:anywhere; }
 .agent-elsewhere { padding:6px 12px; border-top:1px solid var(--st-border); font-size:11px; background:color-mix(in srgb, var(--st-warning) 12%, transparent); }
 .agent-problem { padding:6px 12px; border-top:1px solid var(--st-border); color:var(--st-error); font-size:11px; }
 .agent-composer { display:flex; flex-direction:column; margin:8px; border:1px solid var(--st-border); border-radius:8px; background:var(--st-surface); }

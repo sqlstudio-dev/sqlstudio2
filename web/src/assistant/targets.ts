@@ -16,7 +16,7 @@ export type Applied = { ok: true; message: string } | { ok: false; decision: 'st
 
 /** A proposal checked against the bound target: ready to apply after review, outdated, or impossible to apply. */
 export type Prepared =
-  | { status: 'ready'; review: Review; apply: () => Applied }
+  | { status: 'ready'; review: Review; apply: (options?: { focus: boolean }) => Applied }
   | { status: 'stale'; detail: string }
   | { status: 'invalid'; detail: string; review?: Review };
 
@@ -28,8 +28,9 @@ export type Prepared =
 export interface AgentTarget {
   binding: TargetBinding;
   title: string;
+  goTo?: { title: string; activate(): void };
   /** Local user edit from a reply. This never goes through the agent tool protocol. */
-  replySql?: { kind: 'new-query' | 'console-input'; dialect: SqlDialect['id']; engine: string; apply(sql: string): boolean };
+  replySql?: { kind: 'append-query' | 'console-input'; dialect: SqlDialect['id']; engine: string; apply(sql: string): boolean | 'unfinished' };
   /** What reads share automatically, for the user to see. */
   shares: string;
   /** Page only. Never include the connection in the helper binding or a tool response. */

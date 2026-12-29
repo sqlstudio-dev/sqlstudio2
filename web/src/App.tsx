@@ -104,7 +104,8 @@ export default function App() {
   const modelName = area === 'modeling' ? model?.document.model.name ?? null : null;
   const current = useMemo<CurrentTarget>(() => {
     const workspace = area === 'connections' && active && session ? { active, session } : null;
-    const facts = workspace && { workspace: workspace.active.id, engine: workspace.active.connection.type, label: label ?? workspace.active.connection.name,
+    const facts = workspace && { workspace: workspace.active.id, engine: workspace.active.connection.type,
+      activate: () => { setArea('connections'); workspaces.activate(workspace.active.id); }, label: label ?? workspace.active.connection.name,
       dialect: dialectFor(pluginFor(plugins, workspace.active.connection)) };
     const queryDocument = () => workspace && workspace.active.tool === 'sql-editor' ? activeQueryDocument(workspace.session.getState()) : null;
     return {
@@ -113,7 +114,11 @@ export default function App() {
       key: () => modelKey ? `model:${modelKey}` : !workspace ? null : workspace.active.tool === 'console' ? `console:${workspace.active.id}`
         : queryDocument() ? `sql:${workspace.active.id}:${queryDocument()!.id}` : null,
       resolve: (): AgentTarget | null => {
-        if (modelKey) return modelTarget(modeling.actions, modelKey);
+        if (modelKey) {
+          const target = modelTarget(modeling.actions, modelKey);
+          if (target) target.goTo = { title: target.title, activate: () => { setArea('modeling'); modeling.actions.activate(modelKey); } };
+          return target;
+        }
         if (!workspace || !facts) return null;
         if (workspace.active.tool === 'console') return consoleTarget(workspace.session, facts);
         const document = queryDocument();
@@ -121,7 +126,7 @@ export default function App() {
       },
       subscribe: workspace ? workspace.session.subscribe : () => () => undefined,
     };
-  }, [area, active, session, label, plugins, modelKey, modelName, modeling.actions]);
+  }, [area, active, session, label, plugins, modelKey, modelName, modeling.actions, workspaces]);
   const commands = useMemo<Commands>(() => {
     const queryWorkspace = area === 'connections' && active?.tool === 'sql-editor' ? session : undefined;
     const openModel = area === 'modeling' ? model : undefined;

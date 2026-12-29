@@ -24,6 +24,8 @@
 
 import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, type Ref } from 'react';
 import type { CompletionSource } from '@codemirror/autocomplete';
+import { isolateHistory } from '@codemirror/commands';
+import type { EditorChangeOptions } from '../../workspaces/SqlWorkspaceSession';
 import { EditorState } from '@codemirror/state';
 import { EditorView } from '@codemirror/view';
 import type { EditorSettings } from '../../editor/persistence';
@@ -39,7 +41,7 @@ export interface CodeEditorHandle {
   text: () => string;
   selection: () => { from: number; to: number };
   /** Replaces `from`–`to` of `documentId` as one undoable change, when that document is the one shown; else false. */
-  applyChange: (documentId: string, from: number, to: number, text: string) => boolean;
+  applyChange: (documentId: string, from: number, to: number, text: string, options?: EditorChangeOptions) => boolean;
   hasFocus: () => boolean;
 }
 
@@ -158,11 +160,13 @@ export function CodeEditor({ ref, documentId, documentIds, value, label, setting
       return main ? { from: main.from, to: main.to } : { from: 0, to: 0 };
     },
     hasFocus: () => view.current?.hasFocus ?? false,
-    applyChange: (id, from, to, text) => {
+    applyChange: (id, from, to, text, { focus, selectFrom = from } = {}) => {
       const editor = view.current;
       if (!editor || shownDocument.current !== id || to > editor.state.doc.length) return false;
-      editor.dispatch({ changes: { from, to, insert: text }, selection: { anchor: from, head: from + text.length },
-        scrollIntoView: true, userEvent: 'input.assistant' });
+      const insert = editor.state.toText(text);
+      editor.dispatch({ changes: { from, to, insert }, selection: { anchor: selectFrom, head: from + insert.length },
+        annotations: isolateHistory.of('full'), scrollIntoView: true, userEvent: 'input.assistant' });
+      if (focus) editor.focus();
       return true;
     },
   }), []);

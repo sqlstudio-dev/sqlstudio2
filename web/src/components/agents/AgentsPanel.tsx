@@ -117,7 +117,11 @@ function ProviderPanel({ provider, hidden, panelId, info, providers, ready, curr
 
   const notes = <>
     {elsewhere && conversation && <div className="agent-elsewhere" role="note">
-      This conversation is about “{conversation.target.title}”. Switch back to it, or start a new conversation about “{shownTitle}”.</div>}
+      This conversation is about “{conversation.target.title}”. Switch back to it, or start a new conversation about “{shownTitle}”.
+      {conversation.target.goTo && <button type="button" className="secondary-button" onClick={conversation.target.goTo.activate}>
+        Go to {conversation.target.goTo.title}
+      </button>}
+    </div>}
     {problem && <div className="agent-problem" role="alert">{problem}</div>}
   </>;
   const shared: SharedComposer = {

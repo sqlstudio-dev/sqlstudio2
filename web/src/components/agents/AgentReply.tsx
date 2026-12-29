@@ -1,5 +1,5 @@
 import { memo, useEffect, useMemo, useState, type ReactNode } from 'react';
-import { ArrowLeftToLine, Check, FilePlus2 } from 'lucide-react';
+import { ArrowLeftToLine, Check } from 'lucide-react';
 import { isSqlFence, parseReply, replyStatements, type ReplyCode, type ReplyTail } from '../../assistant/reply';
 import type { AgentTarget } from '../../assistant/targets';
 import { visibleText } from '../../assistant/visibleText';
@@ -23,7 +23,7 @@ function inline(text: string): ReactNode {
 }
 
 function Statement({ sql, action, disabled }: { sql: string; action: ReplySql; disabled: boolean }) {
-  const [result, setResult] = useState<'idle' | 'added' | 'failed'>('idle');
+  const [result, setResult] = useState<'idle' | 'added' | 'failed' | 'unfinished'>('idle');
   useEffect(() => {
     if (result !== 'added') return;
     const timer = setTimeout(() => setResult('idle'), 1800);
@@ -31,15 +31,16 @@ function Statement({ sql, action, disabled }: { sql: string; action: ReplySql; d
   }, [result]);
   const insert = () => {
     try {
-      setResult(action.apply(sql) ? 'added' : 'failed');
+      const applied = action.apply(sql);
+      setResult(applied === 'unfinished' ? applied : applied ? 'added' : 'failed');
     } catch {
       setResult('failed');
     }
   };
   const consoleInput = action.kind === 'console-input';
-  const label = consoleInput ? 'Put in console input' : 'Open as new query';
-  const success = consoleInput ? 'Added to console' : 'Opened';
-  const Icon = result === 'added' ? Check : consoleInput ? ArrowLeftToLine : FilePlus2;
+  const label = consoleInput ? 'Put in console input' : 'Add to query';
+  const success = consoleInput ? 'Added to console' : 'Added to query';
+  const Icon = result === 'added' ? Check : ArrowLeftToLine;
   const shown = visibleText(sql);
   const preview = shown.length > 80 ? shown.slice(0, 79).replace(/[\uD800-\uDBFF]$/, '') + '…' : shown;
   return <div className="agent-statement">
@@ -52,6 +53,7 @@ function Statement({ sql, action, disabled }: { sql: string; action: ReplySql; d
       <Icon size={15} aria-hidden="true" />
     </button>
     <span role="status" className="sr-only">{result === 'added' ? success + '.' : ''}</span>
+    {result === 'unfinished' && <p className="agent-error" role="alert">Close the unfinished string or comment before adding SQL.</p>}
     {result === 'failed' && <p className="agent-error" role="alert">Could not insert SQL. Check the active document.</p>}
   </div>;
 }

@@ -126,7 +126,7 @@ describe('Agents panel', () => {
       fireEvent.click(await waitFor(() => inPanel(/Codex/).getByRole('button', { name: 'Apply to query' })));
       expect(sql(orders)).toBe('SELECT 1;');
       expect(sql(customers)).toBe('select 2;');
-      expect(inPanel(/Codex/).getByRole('note').textContent).toMatch(/^This conversation is about “Orders.*”\. Switch back to it, or start a new conversation about “Customers”\.$/);
+      expect(inPanel(/Codex/).getByRole('note').textContent).toMatch(/^This conversation is about “Orders.*”\. Switch back to it, or start a new conversation about “Customers”\./);
       fireEvent.change(inPanel(/Codex/).getByLabelText('Message Codex'), { target: { value: 'More' } });
       await waitFor(() => expect(inPanel(/Codex/).getByRole('button', { name: 'Send' })).toHaveProperty('disabled', true));
       expect(inPanel(/Codex/).queryByRole('button', { name: 'Send again' })).toBeNull();
@@ -479,7 +479,7 @@ describe('actions on completed replies', () => {
       await ask('Example');
       await screen.findByRole('button', { name: 'Send again' });
       expect(screen.getByText(/DELETE FROM orders/, { selector: 'pre' }).closest('.agent-turn')?.getAttribute('data-turn')).toBe(status);
-      expect(screen.queryByRole('button', { name: /Open as new query/ })).toBeNull();
+      expect(screen.queryByRole('button', { name: /Add to query/ })).toBeNull();
     } finally { view.unmount(); session.dispose(); }
   });
 
@@ -540,22 +540,26 @@ describe('actions on completed replies', () => {
     } finally { view.close(); }
   });
 
-  it('undoes an accepted console proposal without executing it', async () => {
+  it.each([false, true])('handles focus and undo for console proposals with Auto set to %s', async auto => {
     const session = new SqlWorkspaceSession('notebook', connection, 'p', () => undefined);
     session.setSql('draft');
-    const host = new FakeAgentHost().install().script('codex', [
-      [{ type: 'proposal', turn: 't', proposal: 'p', tool: 'propose_console_input', revision: 1,
-        change: { summary: 'Replace input.', sql: 'SELECT 2;' } }],
-    ]);
+    const host = new FakeAgentHost().install().script('codex', [[delta('Proposing SQL')]]);
     const view = showConsole(session);
     try {
+      if (auto) fireEvent.click(await inPanel(/Codex/).findByRole('button', { name: 'Auto' }));
       await ask('Propose SQL');
-      const accept = await screen.findByRole('button', { name: 'Put in console input' });
-      expect(accept.textContent).toBe('Put in console input');
-      fireEvent.click(accept);
+      await screen.findByText('Proposing SQL');
+      const composer = inPanel(/Codex/).getByLabelText('Message Codex');
+      composer.focus();
+      expect(document.activeElement).toBe(composer);
+      host.push(host.sessionIds('codex')[0], [{ type: 'proposal', turn: 't', proposal: 'p', tool: 'propose_console_input', revision: 1,
+        change: { summary: 'Replace input.', sql: 'SELECT 2;' } }]);
+      if (!auto) fireEvent.click(await screen.findByRole('button', { name: 'Put in console input' }));
       await waitFor(() => expect(host.calls('resolve').map(call => call.args.decision)).toEqual(['accept']));
       const input = screen.getByLabelText('SQL command');
       expect(input).toHaveProperty('value', 'SELECT 2;');
+      expect(document.activeElement).toBe(auto ? composer : input);
+      input.focus();
       fireEvent.keyDown(input, { key: 'z', ctrlKey: true });
       expect(input).toHaveProperty('value', 'draft');
       expect(sqlApi.execute).not.toHaveBeenCalled();
@@ -581,28 +585,32 @@ describe('actions on completed replies', () => {
     } finally { view.close(); }
   });
 
-  it('opens only the chosen statement in a new query and disables actions off the original document', async () => {
+  it('returns to the bound query and appends statements in click order', async () => {
     const { session, current, orders, customers, sql } = workspace();
     const host = new FakeAgentHost().install().script('codex', [[delta('```postgresql\nSELECT 4;\n-- next\nSELECT 5;\n```'), done]]);
     const view = panel(current);
     try {
       await ask('Queries');
-      const button = await screen.findByRole('button', { name: /Open as new query.*SELECT 5/s });
-      expect(button.title).toBe('Open as new query');
+      const button = await screen.findByRole('button', { name: /Add to query.*SELECT 5/s });
+      expect(button.title).toBe('Add to query');
       expect(button.textContent).toBe('');
-      expect(button.querySelector('.lucide-file-plus2')).toBeTruthy();
+      expect(button.querySelector('.lucide-arrow-left-to-line')).toBeTruthy();
       act(() => session.activateDocument(customers));
       expect(button).toHaveProperty('disabled', true);
       fireEvent.click(button);
       expect(session.getState().documents).toHaveLength(2);
-      act(() => session.activateDocument(orders));
+      fireEvent.click(screen.getByRole('button', { name: 'Go to Orders' }));
+      expect(session.getState().activeDocumentId).toBe(orders);
+      expect(screen.queryByRole('note')).toBeNull();
       fireEvent.click(button);
       expect(button.querySelector('.lucide-check')).toBeTruthy();
-      expect(screen.getByText('Opened.').getAttribute('role')).toBe('status');
-      expect(button.getAttribute('aria-label')).toContain('Open as new query');
-      expect(button).toHaveProperty('disabled', true);
-      expect(sql(session.getState().activeDocumentId)).toBe('-- next\nSELECT 5;');
-      expect(sql(orders)).toBe('select 1;');
+      expect(screen.getByText('Added to query.').getAttribute('role')).toBe('status');
+      expect(button.getAttribute('aria-label')).toContain('Add to query');
+      expect(button).toHaveProperty('disabled', false);
+      fireEvent.click(screen.getByRole('button', { name: /Add to query.*SELECT 4/ }));
+      expect(sql(orders)).toBe('select 1;\n\n-- next\nSELECT 5;\n\nSELECT 4;');
+      expect(sql(customers)).toBe('select 2;');
+      expect(session.getState().documents).toHaveLength(2);
       expect(host.calls('resolve')).toHaveLength(0);
       expect(sqlApi.execute).not.toHaveBeenCalled();
     } finally { view.unmount(); session.dispose(); }

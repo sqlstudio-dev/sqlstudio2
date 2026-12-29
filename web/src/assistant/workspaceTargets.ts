@@ -4,11 +4,12 @@ import { splitBatches } from '../sql/batches';
 import type { SqlDialect } from '../sql/dialects';
 import { parseScript, statementAt } from '../sql/statements';
 import type { SqlWorkspaceSession } from '../workspaces/SqlWorkspaceSession';
+import { appendQuery } from './appendQuery';
 import { bounded, ReadError, type AgentTarget, type Prepared } from './targets';
 import { toolLimits, type JsonObject, type JsonValue, type ProposalChange } from './tools';
 
 /** The connection facts a read may share: never host, user, password or connection string. */
-export interface WorkspaceFacts { workspace: string; engine: string; dialect: SqlDialect; /** The workspace tab's label, e.g. "SQL: shop". */ label: string }
+export interface WorkspaceFacts { activate?(): void; workspace: string; engine: string; dialect: SqlDialect; /** The workspace tab's label, e.g. "SQL: shop". */ label: string }
 
 const SAMPLE_ROWS = 5;
 const SAMPLE_CELL = 200;
@@ -81,8 +82,18 @@ export function sqlEditorTarget(session: SqlWorkspaceSession, documentId: string
 
   return {
     binding, title: `${document.title} · ${facts.label}`,
-    replySql: { kind: 'new-query', dialect: facts.dialect.id, engine: facts.engine,
-      apply: sql => session.getState().activeDocumentId === documentId && openQuery(sql) },
+    goTo: { title: document.title, activate() {
+      if (binding.revision() === null) return;
+      facts.activate?.();
+      session.activateDocument(documentId);
+    } },
+    replySql: { kind: 'append-query', dialect: facts.dialect.id, engine: facts.engine, apply(sql) {
+      if (session.getState().activeDocumentId !== documentId || binding.revision() === null) return false;
+      const before = current().sql;
+      const edit = appendQuery(before, sql, facts.dialect.id, facts.engine);
+      if (!edit) return 'unfinished';
+      return session.replaceText(documentId, edit.from, before.length, edit.text, { focus: true, selectFrom: edit.selectFrom });
+    } },
     connection: () => session.getState().connection,
     defaultSchema: () => session.getState().schemaUnknown ? undefined : session.getState().defaultSchema,
     shares: 'Shares selected or current SQL, dialect, default schema and cached names. Database reads need your permission.',
@@ -166,13 +177,14 @@ export function consoleTarget(session: SqlWorkspaceSession, facts: WorkspaceFact
     if (found?.kind !== 'query' || session.disposed) throw new ReadError('document_closed', 'The console was closed.');
     return found;
   };
-  const replaceInput = (sql: string) => {
+  const replaceInput = (sql: string, focus: boolean) => {
     const input = activeQueryDocument(session.getState());
-    return input?.id === document.id && session.replaceText(document.id, 0, input.sql.length, sql);
+    return input?.id === document.id && session.replaceText(document.id, 0, input.sql.length, sql, { focus });
   };
   return {
     binding, title: facts.label,
-    replySql: { kind: 'console-input', dialect: facts.dialect.id, engine: facts.engine, apply: replaceInput },
+    goTo: facts.activate && { title: facts.label, activate: facts.activate },
+    replySql: { kind: 'console-input', dialect: facts.dialect.id, engine: facts.engine, apply: sql => replaceInput(sql, true) },
     connection: () => session.getState().connection,
     defaultSchema: () => session.getState().schemaUnknown ? undefined : session.getState().defaultSchema,
     shares: 'Shares input, dialect and the last execution summary, with an optional row sample. Database reads need your permission.',
@@ -192,9 +204,9 @@ export function consoleTarget(session: SqlWorkspaceSession, facts: WorkspaceFact
       if (change.tool !== 'propose_console_input') return { status: 'invalid', detail: 'This target accepts console input proposals only.' };
       if (binding.revision() !== revision) return { status: 'stale', detail: 'The console input changed after it was shared.' };
       const before = current().sql;
-      return { status: 'ready', review: { kind: 'console-input', before, after: change.sql }, apply: () => {
+      return { status: 'ready', review: { kind: 'console-input', before, after: change.sql }, apply: (options) => {
         if (binding.revision() !== revision) return { ok: false, decision: 'stale', detail: 'The console input changed after it was shared.' };
-        if (!replaceInput(change.sql)) return { ok: false, decision: 'invalid', detail: 'The console was closed.' };
+        if (!replaceInput(change.sql, options?.focus ?? false)) return { ok: false, decision: 'invalid', detail: 'The console was closed.' };
         return { ok: true, message: 'Placed in the console input. Run it with the console when ready.' };
       } };
     },

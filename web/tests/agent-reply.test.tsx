@@ -14,11 +14,11 @@ describe('reply formatting', () => {
     ].join('\n');
     const apply = vi.fn().mockReturnValue(true);
     const { container } = render(<AgentReply text={text} streaming={false} disabled={false}
-      action={{ kind: 'new-query', dialect: 'mysql', engine: 'sqlite', apply }} />);
+      action={{ kind: 'append-query', dialect: 'mysql', engine: 'sqlite', apply }} />);
     expect(Array.from(container.querySelectorAll('ol li'), item => item.getAttribute('value'))).toEqual(['1', '3', '5']);
     expect(screen.getByText('nested')).toBeTruthy();
     expect(Array.from(container.querySelectorAll('li pre'), pre => pre.textContent)).toEqual(['SELECT 3;', 'SELECT 4;']);
-    fireEvent.click(screen.getByRole('button', { name: /Open as new query.*SELECT 4/ }));
+    fireEvent.click(screen.getByRole('button', { name: /Add to query.*SELECT 4/ }));
     expect(apply).toHaveBeenCalledWith('SELECT 4;');
     expect(container.querySelector('p')?.textContent).toContain('returns one row\nAfter both lists.');
     expect(screen.getAllByRole('cell').map(cell => cell.textContent)).toEqual(['1', '2']);
@@ -144,6 +144,21 @@ describe('SQL in replies', () => {
       'SELECT 1; # possible operator;\nSELECT 2;',
     ]) expect(replyStatements(sql, 'mysql', engine)).toEqual([sql]);
     expect(replyStatements('SELECT 1; -- next\nSELECT 2;', 'mysql', engine)).toEqual(['SELECT 1;', '-- next\nSELECT 2;']);
+  });
+
+  it('keeps surrogate pairs intact when cutting a long line', () => {
+    const tail = appendReply({ text: '' }, '😀'.repeat(40000));
+    expect(tail.text).toBe('…' + '😀'.repeat(32767));
+  });
+
+  it('keeps SQL inside Unicode dollar quotes together', () => {
+    const sql = 'SELECT $ż$a; DELETE FROM t; $ż$; SELECT 2;';
+    expect(replyStatements(sql, 'mysql', 'postgresql')).toEqual([sql]);
+  });
+
+  it.each(['mysql', 'mariadb'])('keeps inline END REPEAT together on %s', engine => {
+    const sql = 'CREATE PROCEDURE p() REPEAT DELETE FROM a; DELETE FROM b; UNTIL 1 END REPEAT;';
+    expect(replyStatements(sql, 'mysql', engine)).toEqual([sql]);
   });
 
   it('keeps compound bodies and empty statement boundaries intact', () => {
