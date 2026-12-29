@@ -22,18 +22,19 @@
  * 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
-import { useEffect, useLayoutEffect, useRef, type KeyboardEvent } from 'react';
+import { useEffect, useLayoutEffect, useRef, type KeyboardEvent, type MouseEvent } from 'react';
 import type { ConnectionProfile } from '../../models/sql';
 import { toolLabels, type WorkspaceTool } from '../../models/workspace';
-import { passRepeatClicksThrough, type ClickPoint } from './repeatClicks';
 
 interface TreeActionsMenuProps {
   connection: ConnectionProfile;
   /** The tools this connection's engine opens in (see toolsFor). */
   tools: readonly WorkspaceTool[];
   x: number; y: number;
-  /** Where a mouse click opened the menu, if its trigger also takes a double click. */
-  clickedAt?: ClickPoint;
+  /** The element that opened the menu, if it also takes a double click. A click on it does not close the menu. */
+  trigger?: HTMLElement;
+  /** The second click of a double click on the trigger, when it lands on the menu that the first one opened. */
+  onDoubleClick?: () => void;
   onChoose: (tool: WorkspaceTool) => void;
   onEdit?: () => void;
   onShare?: () => void;
@@ -42,11 +43,11 @@ interface TreeActionsMenuProps {
 }
 
 /** A connection's actions (WAI-ARIA menu pattern): arrow keys, Home and End move, Enter or Space chooses. */
-export function TreeActionsMenu({ connection, tools, x, y, clickedAt, onChoose, onEdit, onShare, onClose }: TreeActionsMenuProps) {
+export function TreeActionsMenu({ connection, tools, x, y, trigger, onDoubleClick, onChoose, onEdit, onShare, onClose }: TreeActionsMenuProps) {
   const menuRef = useRef<HTMLUListElement>(null);
   const closeRef = useRef(onClose);
-  const clickedAtRef = useRef(clickedAt);
-  useEffect(() => { closeRef.current = onClose; }, [onClose]);
+  const triggerRef = useRef(trigger);
+  useEffect(() => { closeRef.current = onClose; triggerRef.current = trigger; }, [onClose, trigger]);
   useLayoutEffect(() => {
     const menu = menuRef.current;
     if (!menu) return;
@@ -54,13 +55,13 @@ export function TreeActionsMenu({ connection, tools, x, y, clickedAt, onChoose, 
     menu.style.left = `${Math.max(8, Math.min(x, window.innerWidth - bounds.width - 8))}px`;
     menu.style.top = `${Math.max(8, Math.min(y, window.innerHeight - bounds.height - 8))}px`;
   }, [x, y]);
-  useLayoutEffect(() => {
-    if (menuRef.current && clickedAtRef.current) return passRepeatClicksThrough(menuRef.current, clickedAtRef.current);
-  }, []);
 
   useEffect(() => {
     menuRef.current?.querySelector<HTMLElement>('[role="menuitem"]')?.focus();
-    const onPointer = (event: PointerEvent) => { if (!menuRef.current?.contains(event.target as Node)) closeRef.current(); };
+    const onPointer = (event: PointerEvent) => {
+      const target = event.target as Node;
+      if (!menuRef.current?.contains(target) && !triggerRef.current?.contains(target)) closeRef.current();
+    };
     document.addEventListener('pointerdown', onPointer);
     const close = () => closeRef.current();
     window.addEventListener('resize', close);
@@ -78,7 +79,15 @@ export function TreeActionsMenu({ connection, tools, x, y, clickedAt, onChoose, 
     else if (event.key === 'Escape' || event.key === 'Tab') { event.preventDefault(); onClose(); }
   };
 
-  return <ul ref={menuRef} className="tree-menu" role="menu" aria-label={`Open ${connection.name}`} style={{ left: x, top: y }} onKeyDown={onKeyDown}>
+  const onClickCapture = (event: MouseEvent<HTMLUListElement>) => {
+    // A finger aims at the item it sees, so a tap always chooses.
+    const touch = 'pointerType' in event.nativeEvent && event.nativeEvent.pointerType === 'touch';
+    if (!onDoubleClick || event.detail < 2 || touch) return;
+    event.stopPropagation();
+    onDoubleClick();
+  };
+
+  return <ul ref={menuRef} className="tree-menu" role="menu" aria-label={`Open ${connection.name}`} style={{ left: x, top: y }} onKeyDown={onKeyDown} onClickCapture={onClickCapture}>
     {tools.map((tool) => <li key={tool} role="menuitem" tabIndex={-1}
       onClick={() => onChoose(tool)}
       onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onChoose(tool); } }}>

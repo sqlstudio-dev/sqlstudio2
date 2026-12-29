@@ -24,7 +24,7 @@
 
 import { StrictMode } from 'react';
 import { EditorView } from '@codemirror/view';
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { createEvent, act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '../src/App';
 import { AppProviders } from '../src/AppProviders';
@@ -245,12 +245,12 @@ describe('Connection tile menu', () => {
 
 describe('Connection tile double click', () => {
   const at = { clientX: 40, clientY: 60 };
-  /** What the browser would hit at the pointer: a dialog covers everything, and the menu covers the tile unless it lets clicks through. */
+  /** What the browser would hit at the pointer: a dialog covers everything, and the menu covers the tile. */
   const underPointer = (openTile: HTMLElement): HTMLElement => {
     const dialog = screen.queryByRole('dialog');
     if (dialog) return dialog.parentElement!;
     const menu = screen.queryByRole('menu');
-    return menu && menu.style.pointerEvents !== 'none' ? within(menu).getAllByRole('menuitem')[0] : openTile;
+    return menu ? within(menu).getAllByRole('menuitem')[0] : openTile;
   };
   /** Clicks in one place without moving the pointer, with the events and click counts a browser sends. */
   const clicks = (openTile: HTMLElement, count: number) => {
@@ -264,23 +264,75 @@ describe('Connection tile double click', () => {
   };
   const redis: ConnectorPlugin = { ...plugins[0], id: 'redis', name: 'Redis', defaultPort: 6379, sql: false, keyspace: true };
 
-  it('opens the menu at once on a single click, and its items work once the pointer moves', async () => {
-    mount();
-    const openTile = await tile('test');
-    clicks(openTile, 1);
-    const menu = screen.getByRole('menu');
-    expect(screen.queryByRole('dialog')).toBeNull();
-    fireEvent.pointerMove(window, { clientX: at.clientX + 20, clientY: at.clientY });
-    expect(menu.style.pointerEvents).toBe('');
-    fireEvent.click(screen.getByRole('menuitem', { name: 'Open in Endless Console' }), { ...at, clientX: 60, detail: 1 });
-    expect(screen.getByRole('dialog', { name: 'Connect to test' })).toBeTruthy();
-  });
+  /** One click of a chain on a given element. */
+  const click = (target: HTMLElement, detail: number) => {
+    fireEvent.pointerDown(target);
+    fireEvent.mouseDown(target, { detail });
+    fireEvent.click(target, { detail });
+  };
 
-  it('makes the menu clickable without moving the pointer after the double-click time', async () => {
+  it('opens the menu at once on a single click, and a new click chooses an item', async () => {
     mount();
     clicks(await tile('test'), 1);
-    expect(screen.getByRole('menu').style.pointerEvents).toBe('none');
-    await waitFor(() => expect(screen.getByRole('menu').style.pointerEvents).toBe(''), { timeout: 2000 });
+    expect(screen.queryByRole('dialog')).toBeNull();
+    click(screen.getByRole('menuitem', { name: 'Edit connection' }), 1);
+    expect(screen.getByRole('dialog', { name: 'Edit connection' })).toBeTruthy();
+  });
+
+  it('opens SQL Editor when the second click lands on the tile beside the menu', async () => {
+    mount();
+    const openTile = await tile('test');
+    click(openTile, 1);
+    click(openTile, 2);
+    expect(screen.queryByRole('menu')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Connect' }));
+    expect(await screen.findByRole('tab', { name: 'SQL: test' })).toBeTruthy();
+  });
+
+  it('keeps the menu and its focus on another single click on the tile', async () => {
+    mount();
+    const openTile = await tile('test');
+    click(openTile, 1);
+    // False: the default action, which moves the focus to the tile, is prevented.
+    expect(fireEvent.mouseDown(openTile, { detail: 1 })).toBe(false);
+    click(openTile, 1);
+    expect(document.activeElement).toBe(screen.getByRole('menuitem', { name: 'Open in Endless Console' }));
+  });
+
+  it('chooses the menu item on a quick tap', async () => {
+    mount();
+    click(await tile('test'), 1);
+    const tap = createEvent.click(screen.getByRole('menuitem', { name: 'Edit connection' }), { detail: 2 });
+    Object.defineProperty(tap, 'pointerType', { value: 'touch' });
+    fireEvent(screen.getByRole('menuitem', { name: 'Edit connection' }), tap);
+    expect(screen.getByRole('dialog', { name: 'Edit connection' })).toBeTruthy();
+  });
+
+  it.each(['Cancel', 'Close dialog', 'backdrop'])('opens nothing when a double click starts on %s and ends on a tile', async (name) => {
+    mount();
+    const openTile = await tile('test');
+    clicks(openTile, 2);
+    click(name === 'backdrop' ? screen.getByRole('dialog').parentElement! : screen.getByRole('button', { name }), 1);
+    expect(screen.queryByRole('dialog')).toBeNull();
+    click(openTile, 2);
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.queryByRole('menu')).toBeNull();
+    click(openTile, 1);
+    expect(screen.getByRole('menu')).toBeTruthy();
+  });
+
+  it('drops only the clicks that began before the dialog opened', async () => {
+    mount();
+    clicks(await tile('test'), 2);
+    const cancel = screen.getByRole('button', { name: 'Cancel' });
+    click(cancel, 3);
+    expect(screen.getByRole('dialog')).toBeTruthy();
+    // False: the default action, which moves the focus out of the password field, is prevented.
+    expect(fireEvent.mouseDown(cancel, { detail: 3 })).toBe(false);
+    expect(fireEvent.mouseDown(screen.getByLabelText('Password'), { detail: 1 })).toBe(true);
+    expect(fireEvent.mouseDown(screen.getByLabelText('Password'), { detail: 2 })).toBe(true);
+    click(cancel, 1);
+    expect(screen.queryByRole('dialog')).toBeNull();
   });
 
   it.each([['double', 2], ['triple', 3]])('opens one SQL Editor through the password dialog on a %s click', async (_, count) => {
@@ -338,16 +390,27 @@ describe('Connection tile double click', () => {
     expect(fromMenu.alert).toContain('PyMySQL is not installed');
   });
 
-  it('opens nothing when the remove button is double-clicked', async () => {
-    vi.mocked(sqlApi.deleteConnection).mockReturnValue(new Promise(() => {}));
+  it('opens nothing when a double click starts on Remove and ends on the tile that moved there', async () => {
+    vi.mocked(sqlApi.deleteConnection).mockResolvedValue(undefined);
     mount();
-    await tile('test');
-    const remove = screen.getByRole('button', { name: 'Remove test' });
-    fireEvent.click(remove, { detail: 1 });
-    fireEvent.click(remove, { detail: 2 });
-    fireEvent.dblClick(remove, { detail: 2 });
+    const openTile = await tile('test');
+    // The menu of the other tile is open, so only the first click can tell that this is no double click on it.
+    click(openTile, 1);
+    click(screen.getByRole('button', { name: 'Remove analytics' }), 1);
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Open analytics' })).toBeNull());
+    click(openTile, 2);
     expect(screen.queryByRole('menu')).toBeNull();
     expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('removes one connection when the second click lands on the Remove button that moved there', async () => {
+    vi.mocked(sqlApi.deleteConnection).mockClear().mockResolvedValue(undefined);
+    mount();
+    await tile('test');
+    click(screen.getByRole('button', { name: 'Remove analytics' }), 1);
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Open analytics' })).toBeNull());
+    click(screen.getByRole('button', { name: 'Remove test' }), 2);
+    expect(sqlApi.deleteConnection).toHaveBeenCalledTimes(1);
   });
 
   it('keeps opening the menu from the keyboard, ready to use at once', async () => {
@@ -357,7 +420,6 @@ describe('Connection tile double click', () => {
     for (let press = 0; press < 2; press++) {
       openTile.focus();
       fireEvent.click(openTile, { detail: 0 });
-      expect(screen.getByRole('menu').style.pointerEvents).toBe('');
       expect(document.activeElement).toBe(screen.getByRole('menuitem', { name: 'Open in Endless Console' }));
       expect(screen.queryByRole('dialog')).toBeNull();
       fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
