@@ -45,6 +45,8 @@ export function McpAccessDialog({ connectionId, onClose }: McpAccessDialogProps)
 
 function AccessForm({ opened, onClose }: { opened: ConnectionProfile; onClose: () => void }) {
   const [saving, setSaving] = useState(false);
+  const closeButton = useRef<HTMLButtonElement>(null);
+  const saveButton = useRef<HTMLButtonElement>(null);
   const { host, port, username, database, tls, parameters } = opened;
   const expected = { host, port, username, database, tls: tls ?? null, parameters: parameters ?? {} };
   const assistant = useAccessSection(opened, expected, 'assistant');
@@ -54,14 +56,19 @@ function AccessForm({ opened, onClose }: { opened: ConnectionProfile; onClose: (
   const submit = async (event: FormEvent) => {
     event.preventDefault();
     if (saving || !changed.length) return;
+    const saveHadFocus = document.activeElement === saveButton.current;
     setSaving(true);
     try {
-      // Capture both inputs before awaiting a request, in case the dialog closes.
-      const pending = changed.sort((a, b) => Number(a.enabled) - Number(b.enabled))
-        .map(section => ({ section, password: section.passwordInput.current?.value ?? '' }));
-      for (const { section, password } of pending) await section.save(password);
+      // Finish revokes first, even if the dialog unmounts while a request is pending.
+      for (const section of changed.sort((a, b) => Number(a.enabled) - Number(b.enabled))) {
+        if (section.enabled && !saveButton.current) break;
+        await section.save();
+      }
     } finally {
       setSaving(false);
+      if (saveHadFocus && (document.activeElement === document.body || document.activeElement === saveButton.current)) {
+        closeButton.current?.focus();
+      }
     }
   };
 
@@ -75,8 +82,8 @@ function AccessForm({ opened, onClose }: { opened: ConnectionProfile; onClose: (
       <AccessSection section={assistant} saving={saving} />
       <AccessSection section={external} saving={saving} />
       <div className="dialog-actions">
-        <button type="button" className="secondary-button" onClick={onClose}>Close</button>
-        <button type="submit" className="run-button" disabled={saving || !changed.length}>Save</button>
+        <button ref={closeButton} type="button" className="secondary-button" onClick={onClose}>Close</button>
+        <button ref={saveButton} type="submit" className="run-button" disabled={saving || !changed.length}>Save</button>
       </div>
     </form>
   </Modal>;
@@ -97,9 +104,11 @@ function useAccessSection(connection: ConnectionProfile, expected: McpExpectedEn
   const [error, setError] = useState<{ message: string; passwordCleared: boolean } | null>(null);
   const [message, setMessage] = useState('');
   const [warn, setWarn] = useState(false);
-  const changed = enabled !== saved.enabled || (enabled && (hasPassword || label !== saved.label));
+  const needsPassword = enabled && !!error?.passwordCleared && !hasPassword;
+  const changed = !needsPassword && (enabled !== saved.enabled || (enabled && (hasPassword || label !== saved.label)));
 
-  const save = async (password: string) => {
+  const save = async () => {
+    const password = passwordInput.current?.value ?? '';
     setError(null);
     setMessage('');
     setWarn(false);
@@ -130,7 +139,7 @@ function useAccessSection(connection: ConnectionProfile, expected: McpExpectedEn
     setHasPassword(false);
     setError(null);
   };
-  return { external, enabled, toggle, label, setLabel, passwordInput, setHasPassword, changed, save, message, warn, error };
+  return { external, enabled, toggle, label, setLabel, passwordInput, setHasPassword, needsPassword, changed, save, message, warn, error };
 }
 
 function AccessSection({ section, saving }: { section: ReturnType<typeof useAccessSection>; saving: boolean }) {
@@ -159,7 +168,7 @@ function AccessSection({ section, saving }: { section: ReturnType<typeof useAcce
       {message && !changed && <p className="form-note" role="status">{message}</p>}
       {warn && !changed && <p className="form-note warning-text" role="note">Saved without a password. Reads may fail if the server requires one.</p>}
       {error && <p className="form-error" role="alert">
-        {error.message}{error.passwordCleared && ' Password cleared. Re-enter it before saving again.'}
+        {error.message}{section.needsPassword && ' Password cleared. Save skips this section until you re-enter the password or switch access off. To save without a password, switch it off and back on.'}
       </p>}
     </fieldset>
   );

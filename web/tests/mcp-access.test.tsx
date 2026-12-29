@@ -22,7 +22,7 @@
  * 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { setMcpAccess as setMcpAccessAction } from '../src/actions/connectionsActions';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { sqlApi } from '../src/api/sqlApi';
@@ -123,6 +123,80 @@ describe('AI agent access dialog', () => {
     expect(section(external).getByRole('status').textContent).toBe('Sharing is off.');
     expect(update).toHaveBeenLastCalledWith('c1', { target: 'assistant', access: 'read', expected });
     expect(save().disabled).toBe(false);
+  });
+
+  it.each([true, false])('after unmount only finishes revokes (external revoke: %s)', async revoke => {
+    let finish!: (value: ConnectionProfile) => void;
+    const pending = new Promise<ConnectionProfile>(resolve => { finish = resolve; });
+    const update = renderDialog({ ...profile, assistantAccess: 'read', mcpAccess: revoke ? 'read' : 'none' },
+      vi.fn().mockReturnValueOnce(pending).mockResolvedValue(profile));
+    toggle(inside);
+    toggle(external);
+    if (!revoke) fireEvent.input(passwordField(external), { target: { value: 'private' } });
+    fireEvent.click(save());
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(update).toHaveBeenCalledWith('c1', { target: 'assistant', access: 'none' });
+    cleanup();
+    await act(async () => { finish(profile); });
+    expect(update).toHaveBeenCalledTimes(revoke ? 2 : 1);
+    if (revoke) expect(update).toHaveBeenLastCalledWith('c1', { target: 'mcp', access: 'none' });
+  });
+
+  it.each([true, false])('restores lost Save focus without overriding moved focus (moved: %s)', async moved => {
+    let finish!: (value: ConnectionProfile) => void;
+    const pending = new Promise<ConnectionProfile>(resolve => { finish = resolve; });
+    renderDialog(profile, vi.fn().mockReturnValue(pending));
+    toggle(inside);
+    const button = save();
+    button.focus();
+    fireEvent.click(button);
+    const headerClose = screen.getByRole('button', { name: 'Close dialog' });
+    if (moved) headerClose.focus();
+    else button.blur(); // jsdom can keep focus on a disabled button.
+    finish(profile);
+    await screen.findByRole('status');
+    expect(document.activeElement).toBe(moved ? headerClose : screen.getByRole('button', { name: 'Close' }));
+  });
+
+  it('skips a failed label and password change when saving assistant access', async () => {
+    const update = renderDialog({ ...profile, mcpAccess: 'read', mcpLabel: 'Old' },
+      vi.fn().mockRejectedValueOnce(new Error('Keychain failed')).mockResolvedValue({ ...profile, mcpLabel: 'New' }));
+    fireEvent.change(screen.getByLabelText('Client-visible label'), { target: { value: 'New' } });
+    fireEvent.input(passwordField(external), { target: { value: 'first' } });
+    fireEvent.click(save());
+    await section(external).findByRole('alert');
+    expect(save().disabled).toBe(true);
+    toggle(inside);
+    fireEvent.click(save());
+    await section(inside).findByRole('status');
+    expect(update).toHaveBeenCalledTimes(2);
+    expect(update).toHaveBeenLastCalledWith('c1', { target: 'assistant', access: 'read', expected });
+    expect(section(external).getByRole('alert').textContent).toContain('Save skips this section');
+    fireEvent.input(passwordField(external), { target: { value: 'retry' } });
+    expect(section(external).getByRole('alert').textContent).not.toContain('Password cleared');
+    fireEvent.click(save());
+    await section(external).findByRole('status');
+    expect(update).toHaveBeenLastCalledWith('c1', { target: 'mcp', access: 'read', label: 'New', password: 'retry', expected });
+  });
+
+  it('revokes external access without retrying a failed first assistant grant until toggled off and on', async () => {
+    const update = renderDialog({ ...profile, mcpAccess: 'read' },
+      vi.fn().mockRejectedValueOnce(new Error('Keychain failed')).mockResolvedValue(profile));
+    toggle(inside);
+    fireEvent.input(passwordField(inside), { target: { value: 'first' } });
+    fireEvent.click(save());
+    await section(inside).findByRole('alert');
+    toggle(external);
+    fireEvent.click(save());
+    await section(external).findByRole('status');
+    expect(update).toHaveBeenCalledTimes(2);
+    expect(update).toHaveBeenLastCalledWith('c1', { target: 'mcp', access: 'none' });
+    expect(save().disabled).toBe(true);
+    toggle(inside);
+    toggle(inside);
+    fireEvent.click(save());
+    await section(inside).findByRole('status');
+    expect(update).toHaveBeenLastCalledWith('c1', { target: 'assistant', access: 'read', expected });
   });
 
   it('continues after a password-only failure and retries only the failed section', async () => {

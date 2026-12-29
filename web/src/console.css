@@ -361,6 +361,8 @@ button.editor-tab { padding-right:14px; }
 .agent-transcript { display:flex; flex:1; min-height:0; flex-direction:column; gap:12px; padding:12px; overflow-y:auto; }
 .agent-intro p { margin:0; color:var(--st-muted); line-height:1.5; }
 .agent-turn { display:flex; flex-direction:column; gap:6px; }
+.agent-turn > .icon-button { width:26px; height:26px; }
+.agent-turn > .icon-button:focus-visible { outline:2px solid var(--st-accent); outline-offset:1px; }
 .agent-database { padding:6px 8px; border-left:2px solid var(--st-border); background:var(--st-surface); overflow-wrap:anywhere; }
 .agent-database pre { margin:0 0 4px; max-height:6rem; font-size:12px; }
 .agent-user { align-self:flex-end; max-width:85%; margin:0 0 0 24px; padding:6px 10px; border-radius:8px; white-space:pre-wrap; overflow-wrap:anywhere;
@@ -1110,6 +1112,7 @@ button.editor-tab { padding-right:14px; }
 .mcp-access .form-note, .mcp-consent .form-note { font:12px/1.5 var(--font-sans); }
 .mcp-access .dialog-actions { align-items:center; flex-wrap:wrap; }
 .mcp-access-options { display:flex; flex-direction:column; gap:10px; min-width:0; margin:0; padding:0; border:0; }
+.mcp-access-options:first-of-type { margin-bottom:2px; padding-bottom:14px; border-bottom:1px solid var(--c-3f3f46); }
 .mcp-access-options legend { margin-bottom:8px; padding:0; color:var(--c-ffffff); font-size:13px; font-weight:600; }
 .mcp-access-options .connection-tls-toggle input { appearance:none; width:28px; padding:2px; border-radius:10px; cursor:pointer; }
 .mcp-access-options .connection-tls-toggle input::before { content:''; display:block; width:10px; height:10px; border-radius:50%; background:var(--c-cccccc); }
