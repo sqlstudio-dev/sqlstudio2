@@ -24,9 +24,9 @@
 
 import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, type Ref } from 'react';
 import type { CompletionSource } from '@codemirror/autocomplete';
-import { isolateHistory } from '@codemirror/commands';
-import type { EditorChangeOptions } from '../../workspaces/SqlWorkspaceSession';
-import { EditorState } from '@codemirror/state';
+import { historyField, isolateHistory } from '@codemirror/commands';
+import type { EditorChangeOptions, EditorMemory } from '../../workspaces/SqlWorkspaceSession';
+import { EditorState, type TransactionSpec } from '@codemirror/state';
 import { EditorView } from '@codemirror/view';
 import type { EditorSettings } from '../../editor/persistence';
 import { createCompartments, editorExtensions, loadMinimap, minimapReady, settingsEffects } from '../../editor/sqlEditorExtensions';
@@ -36,8 +36,6 @@ export interface CodeEditorHandle {
   focus: () => void;
   /** Replaces the selection (or inserts at the caret) as one undoable change, then focuses the editor. */
   insert: (text: string) => void;
-  /** Replaces the selection, or the whole text when nothing is selected; undoable. */
-  replace: (text: string, whole: boolean) => void;
   text: () => string;
   selection: () => { from: number; to: number };
   /** Replaces `from`–`to` of `documentId` as one undoable change, when that document is the one shown; else false. */
@@ -56,29 +54,33 @@ interface CodeEditorProps {
   settings: EditorSettings;
   readOnly: boolean;
   completion: CompletionSource;
-  onChange: (value: string) => void;
+  /** Told with the document the editor holds, which can still be the previous one while another is about to be shown. */
+  onChange: (value: string, documentId: string) => void;
   onRun: (scope: RunScope) => void;
   onFormat: () => void;
-  onCursor: (position: { line: number; column: number; from: number; to: number }) => void;
+  onCursor: (position: { line: number; column: number; from: number; to: number }, documentId: string) => void;
   /** Fixed for the editor's life: highlighting and keywords of the connection's dialect. */
   language?: 'mysql' | 'mssql';
-  /** The document's text before each edit made while no editor showed it, oldest first; asked once when it is shown. */
-  takeMissedEdits?: (documentId: string) => readonly string[];
+  /** Where documents are kept while this editor is not there to show them; without it their history ends with the editor. */
+  memory?: { take: (documentId: string) => EditorMemory; keep: (documentId: string, state: unknown) => void };
 }
 
-/** `state` with its text replaced by `text` as one undo step. Only the part that differs changes, so the caret stays. */
-function withText(state: EditorState, text: string): EditorState {
+/** Replaces the text of `state` by `text` as one undo step; null when it is the same. Only the part that differs changes, so the caret stays. */
+function textChange(state: EditorState, text: string): TransactionSpec | null {
   const before = state.doc.toString();
   const after = state.toText(text).toString();
-  if (before === after) return state;
+  if (before === after) return null;
   const shorter = Math.min(before.length, after.length);
   let from = 0;
   while (from < shorter && before[from] === after[from]) from += 1;
   let tail = 0;
   while (tail < shorter - from && before[before.length - 1 - tail] === after[after.length - 1 - tail]) tail += 1;
-  return state.update({ changes: { from, to: before.length - tail, insert: state.toText(after.slice(from, after.length - tail)) },
-    annotations: isolateHistory.of('full') }).state;
+  return { changes: { from, to: before.length - tail, insert: state.toText(after.slice(from, after.length - tail)) }, annotations: isolateHistory.of('full') };
 }
+const withText = (state: EditorState, text: string) => {
+  const change = textChange(state, text);
+  return change ? state.update(change).state : state;
+};
 
 /** `state` brought to `value` through the texts before the edits it missed: Undo then goes back one edit at a time. */
 const caughtUp = (state: EditorState, missed: readonly string[], value: string) => [...missed, value].reduce(withText, state);
@@ -91,20 +93,17 @@ function cursorOf(state: EditorState) {
 
 /** CodeMirror 6 SQL editor (see doc/sql_editor_task/implementation-plan.md for why not Monaco). */
 export function CodeEditor({ ref, documentId, documentIds, value, label, settings, readOnly, completion, onChange, onRun, onFormat, onCursor,
-  language = 'mysql', takeMissedEdits }: CodeEditorProps) {
+  language = 'mysql', memory }: CodeEditorProps) {
   const host = useRef<HTMLDivElement>(null);
   const view = useRef<EditorView | null>(null);
   const states = useRef(new Map<string, EditorState>());
   const shownDocument = useRef(documentId);
   const compartments = useRef(createCompartments());
   // Extensions are built once per state; they reach the latest props through this ref, updated after each render.
-  const latest = useRef({ onChange, onRun, onFormat, onCursor, completion, settings, readOnly, label, language, takeMissedEdits });
-  useLayoutEffect(() => { latest.current = { onChange, onRun, onFormat, onCursor, completion, settings, readOnly, label, language, takeMissedEdits }; });
-  const initialValue = useRef(value);
-  // Kept, because Strict Mode creates the view twice and the missed edits are handed out once.
-  const initialState = useRef<EditorState | null>(null);
+  const latest = useRef({ value, onChange, onRun, onFormat, onCursor, completion, settings, readOnly, label, language, memory });
+  useLayoutEffect(() => { latest.current = { value, onChange, onRun, onFormat, onCursor, completion, settings, readOnly, label, language, memory }; });
 
-  const createState = useCallback((doc: string) => EditorState.create({ doc, extensions: editorExtensions({
+  const extensions = useCallback(() => editorExtensions({
     label: latest.current.label, language: latest.current.language, compartments: compartments.current, settings: latest.current.settings, readOnly: latest.current.readOnly,
     completion: (context) => latest.current.completion(context),
     keys: [
@@ -113,47 +112,59 @@ export function CodeEditor({ ref, documentId, documentIds, value, label, setting
       { key: 'Shift-Alt-f', preventDefault: true, run: () => { latest.current.onFormat(); return true; } },
     ],
     onUpdate: EditorView.updateListener.of((update) => {
-      if (update.docChanged) latest.current.onChange(update.state.doc.toString());
-      if (update.docChanged || update.selectionSet) latest.current.onCursor(cursorOf(update.state));
+      if (update.docChanged) latest.current.onChange(update.state.doc.toString(), shownDocument.current);
+      if (update.docChanged || update.selectionSet) latest.current.onCursor(cursorOf(update.state), shownDocument.current);
     }),
-  }) }), []);
+  }), []);
 
-  useEffect(() => {
-    if (!initialState.current) {
-      const missed = latest.current.takeMissedEdits?.(shownDocument.current) ?? [];
-      initialState.current = caughtUp(createState(missed[0] ?? initialValue.current), missed, initialValue.current);
-    }
-    const editor = new EditorView({ state: initialState.current, parent: host.current! });
+  /**
+   * The state to show a document in: `kept` by this editor, else as an earlier editor left it, else a new one. It then has
+   * the text `value` and the selection the workspace knows, which are what the assistant is shown.
+   */
+  const restored = useCallback(({ saved, missed, selection }: Partial<EditorMemory>, value: string, kept?: EditorState): EditorState => {
+    const state = kept ?? (saved ? EditorState.fromJSON(saved, { extensions: extensions() }, { history: historyField })
+      : EditorState.create({ doc: missed?.[0] ?? value, extensions: extensions() }));
+    const next = caughtUp(state, missed ?? [], value);
+    const { from, to } = next.selection.main;
+    if (!selection || (selection.from === from && selection.to === to)) return next;
+    const end = next.doc.length;
+    return next.update({ selection: { anchor: Math.min(selection.from, end), head: Math.min(selection.to, end) } }).state;
+  }, [extensions]);
+
+  // Layout effects, so that no event can reach the editor between showing a document and its text being there.
+  useLayoutEffect(() => {
+    const editor = new EditorView({ state: restored(latest.current.memory?.take(shownDocument.current) ?? {}, latest.current.value), parent: host.current! });
     view.current = editor;
-    latest.current.onCursor({ line: 1, column: 1, from: 0, to: 0 });
+    latest.current.onCursor(cursorOf(editor.state), shownDocument.current);
     const cached = states.current;
-    return () => { editor.destroy(); view.current = null; cached.clear(); };
-  }, [createState]);
+    return () => {
+      cached.set(shownDocument.current, editor.state);
+      for (const [id, state] of cached) latest.current.memory?.keep(id, state.toJSON({ history: historyField }));
+      cached.clear();
+      editor.destroy();
+      view.current = null;
+    };
+  }, [restored]);
 
   // Switching documents swaps editor states, keeping each document's undo history. The text always ends up as `value`: a
   // kept state may be older than an edit made while another document was shown, even when both texts are now the same.
-  useEffect(() => {
+  useLayoutEffect(() => {
     const editor = view.current;
     if (!editor) return;
-    const missed = latest.current.takeMissedEdits?.(documentId) ?? [];
-    let next = editor.state;
-    if (shownDocument.current !== documentId) {
+    const memory: Partial<EditorMemory> = latest.current.memory?.take(documentId) ?? {};
+    if (shownDocument.current !== documentId || memory.missed?.length) {
       states.current.set(shownDocument.current, editor.state);
       shownDocument.current = documentId;
-      next = states.current.get(documentId) ?? createState(missed[0] ?? value);
+      editor.setState(restored(memory, value, states.current.get(documentId)));
       states.current.delete(documentId);
-    }
-    if (missed.length) next = caughtUp(next, missed, value);
-    if (next !== editor.state) {
-      editor.setState(next);
       editor.dispatch({ effects: settingsEffects(compartments.current, latest.current.settings, latest.current.readOnly) });
-      if (missed.length) latest.current.onCursor(cursorOf(next));
+      latest.current.onCursor(cursorOf(editor.state), documentId);
+      return;
     }
     // Text changed outside the editor (an explorer action, a restored document): bring the editor in line.
-    if (editor.state.doc.toString() !== value) {
-      editor.dispatch({ changes: { from: 0, to: editor.state.doc.length, insert: value }, annotations: isolateHistory.of('full') });
-    }
-  }, [documentId, value, createState]);
+    const change = textChange(editor.state, value);
+    if (change) editor.dispatch(change);
+  }, [documentId, value, restored]);
 
   useEffect(() => {
     const open = new Set(documentIds);
@@ -179,25 +190,18 @@ export function CodeEditor({ ref, documentId, documentIds, value, label, setting
       editor.dispatch(editor.state.replaceSelection(text), { scrollIntoView: true, userEvent: 'input.paste' });
       editor.focus();
     },
-    replace: (text, whole) => {
-      const editor = view.current;
-      if (!editor) return;
-      const { from, to } = editor.state.selection.main;
-      const range = whole || from === to ? { from: 0, to: editor.state.doc.length } : { from, to };
-      editor.dispatch({ changes: { ...range, insert: text }, userEvent: 'input.format' });
-    },
     text: () => view.current?.state.doc.toString() ?? '',
     selection: () => {
       const main = view.current?.state.selection.main;
       return main ? { from: main.from, to: main.to } : { from: 0, to: 0 };
     },
     hasFocus: () => view.current?.hasFocus ?? false,
-    applyChange: (id, from, to, text, { focus, selectFrom = from } = {}) => {
+    applyChange: (id, from, to, text, { focus, selectFrom = from, keepSelection } = {}) => {
       const editor = view.current;
       if (!editor || shownDocument.current !== id || to > editor.state.doc.length) return false;
       const insert = editor.state.toText(text);
-      editor.dispatch({ changes: { from, to, insert }, selection: { anchor: selectFrom, head: from + insert.length },
-        annotations: isolateHistory.of('full'), scrollIntoView: true, userEvent: 'input.assistant' });
+      editor.dispatch({ changes: { from, to, insert }, ...(!keepSelection && { selection: { anchor: selectFrom, head: from + insert.length } }),
+        annotations: isolateHistory.of('full'), scrollIntoView: true, userEvent: 'input.replace' });
       if (focus) editor.focus();
       return true;
     },

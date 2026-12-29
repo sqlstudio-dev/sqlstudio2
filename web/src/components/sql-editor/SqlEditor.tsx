@@ -25,6 +25,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { AArrowDown, AArrowUp, AlignLeft, FastForward, Map as MapIcon, Pilcrow, Play, Square, WrapText } from 'lucide-react';
 import { FONT_SIZES, updateEditorSettings, useEditorSettings } from '../../editor/persistence';
+import { focusIsFree } from '../../editor/focus';
 import { formatSql, schemaCompletionSource } from '../../editor/sqlEditorExtensions';
 import { useConnections } from '../../hooks/useConnections';
 import { useSqlWorkspace } from '../../hooks/useWorkspaces';
@@ -69,16 +70,19 @@ function QueryEditor({ editorRef, document }: { editorRef: RefObject<CodeEditorH
   const dialect = dialectFor(pluginFor(plugins, state.connection));
   const completion = useMemo(() => schemaCompletionSource(() => metadata, () => defaultSchema.current, dialect.forEditor), [metadata, dialect]);
 
+  const { takeEditorMemory, keepEditorState } = workspace;
+  const memory = useMemo(() => ({ take: takeEditorMemory, keep: keepEditorState }), [takeEditorMemory, keepEditorState]);
   // Accepted agent proposals reach the document through the editor, so they join its undo history.
   const { attachEditor } = workspace;
   useEffect(() => attachEditor((id, from, to, text, options) => editorRef.current?.applyChange(id, from, to, text, options) ?? false), [attachEditor, editorRef]);
 
-  // Focus the editor when its session becomes ready, not merely because this tab was shown.
+  // Focus the editor when its session becomes ready, not merely because this tab was shown, nor when the user has moved on.
+  const main = useRef<HTMLElement>(null);
   const seenStatus = useRef(state.sessionStatus);
   useEffect(() => {
     const changed = seenStatus.current !== state.sessionStatus;
     seenStatus.current = state.sessionStatus;
-    if (changed && ready) editorRef.current?.focus();
+    if (changed && ready && focusIsFree(main.current)) editorRef.current?.focus();
   }, [state.sessionStatus, ready, editorRef]);
 
   const say = (text: string) => setNotice({ documentId: document.id, text });
@@ -91,21 +95,23 @@ function QueryEditor({ editorRef, document }: { editorRef: RefObject<CodeEditorH
     setNotice(null);
     void workspace.run({ documentId: document.id, statements: target.statements, sql: target.sql });
   };
+  /** Formats the selection, or everything. By the time it is done another query may be shown, or this one edited: the result is for what it started from only. */
   const format = async () => {
-    const editor = editorRef.current;
-    if (!editor) return;
-    const { from, to } = editor.selection();
-    const whole = from === to;
-    const result = await formatSql(whole ? editor.text() : editor.text().slice(from, to));
+    const selection = editorRef.current?.selection();
+    if (!selection) return;
+    const { id, sql, editRevision } = document;
+    const { from, to } = selection.from === selection.to ? { from: 0, to: sql.length } : selection;
+    const result = await formatSql(sql.slice(from, to));
+    if (workspace.revisionOf(id) !== editRevision) return;
     if ('error' in result) say(result.error);
-    else { setNotice(null); editor.replace(result.text, whole); }
+    else { setNotice(null); workspace.replaceText(id, from, to, result.text, { keepSelection: true }); }
   };
 
   const status = pending ? 'Executing statement' : ready ? 'Ready' : state.sessionStatus === 'connecting' ? 'Opening database session' : 'Connection unavailable';
   const toggle = (label: string, pressed: boolean, onClick: () => void, icon: ReactNode) =>
     <button type="button" className={`icon-button${pressed ? ' pressed' : ''}`} aria-label={label} title={label} aria-pressed={pressed} onClick={onClick}>{icon}</button>;
 
-  return <main className="console-main sql-editor">
+  return <main ref={main} className="console-main sql-editor">
     <WorkspaceToolbar>
       <div className="editor-view-options" role="group" aria-label="Editor view options">
         {toggle('Word wrap', settings.wordWrap, () => updateEditorSettings({ wordWrap: !settings.wordWrap }), <WrapText size={15} />)}
@@ -127,9 +133,9 @@ function QueryEditor({ editorRef, document }: { editorRef: RefObject<CodeEditorH
     </WorkspaceToolbar>
     <div className="sql-editor-pane">
       <CodeEditor ref={editorRef} documentId={document.id} documentIds={documentIds} value={document.sql} label={`SQL editor, ${document.title}`}
-        settings={settings} readOnly={false} completion={completion} language={dialect.language} takeMissedEdits={workspace.takeMissedEdits}
-        onChange={(sql) => workspace.setSql(sql, document.id)} onRun={run} onFormat={() => void format()}
-        onCursor={position => { setCursor(position); workspace.setSelection(document.id, position); }} />
+        settings={settings} readOnly={false} completion={completion} language={dialect.language} memory={memory}
+        onChange={workspace.setSql} onRun={run} onFormat={() => void format()}
+        onCursor={(position, id) => { setCursor(position); workspace.setSelection(id, position); }} />
     </div>
     <section className="sql-editor-results console-scroll" aria-label="Results" aria-busy={pending || state.sessionStatus === 'connecting'}>
       <div className="notebook-content">

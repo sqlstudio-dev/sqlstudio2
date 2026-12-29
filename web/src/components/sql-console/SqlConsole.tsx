@@ -24,6 +24,7 @@
 
 import { useCallback, useEffect, useRef } from 'react';
 import { ArrowDownToLine, Eraser, Play } from 'lucide-react';
+import { focusIsFree } from '../../editor/focus';
 import { useSqlWorkspace } from '../../hooks/useWorkspaces';
 import { activeQueryDocument } from '../../reducers/sqlWorkspaceReducer';
 import { useSqlKeyboardShortcuts } from '../../hooks/useSqlKeyboardShortcuts';
@@ -44,26 +45,28 @@ export function SqlConsole() {
     if (focus) promptRef.current.focus();
     return true;
   }), [attachEditor, state.activeDocumentId]);
-  const bottomRef = useRef<HTMLDivElement>(null);
+  const activeCellRef = useRef<HTMLDivElement>(null);
+  const runRef = useRef<HTMLButtonElement>(null);
   const pending = executions.some((execution) => execution.status === 'pending');
   const canExecute = Boolean(currentSql.trim() && state.session && !pending);
   const runQuery = useCallback(() => { if (canExecute) void execute(); }, [canExecute, execute]);
-  const consoleRef = useRef<HTMLElement>(null);
-  useSqlKeyboardShortcuts(consoleRef, runQuery);
-  useEffect(() => { bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' }); }, [executions]);
+  // Only the prompt and the Run button run SQL from the keyboard, no other control of the console.
+  useSqlKeyboardShortcuts(activeCellRef, runQuery);
+  useSqlKeyboardShortcuts(runRef, runQuery);
+  useEffect(() => { activeCellRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' }); }, [executions]);
   // Focus the prompt when the session becomes ready or a run finishes here, not merely because this tab was shown:
-  // that would pull keyboard focus out of the tab strip.
+  // that would pull keyboard focus out of the tab strip. A user who has moved on to another control keeps it.
   const seen = useRef({ status: state.sessionStatus, executions: executions });
   useEffect(() => {
     const changed = seen.current.status !== state.sessionStatus || seen.current.executions !== executions;
     seen.current = { status: state.sessionStatus, executions: executions };
-    if (changed && state.sessionStatus === 'ready') promptRef.current?.focus();
+    if (changed && state.sessionStatus === 'ready' && focusIsFree(activeCellRef.current, runRef.current)) promptRef.current?.focus();
   }, [executions, state.sessionStatus]);
 
-  return <main ref={consoleRef} className="console-main sql-console">
+  return <main className="console-main sql-console">
     <WorkspaceToolbar>
       <button type="button" className="icon-button" aria-label="Clear console" title="Clear history (keeps database session)" disabled={pending} onClick={() => clearExecutions()}><Eraser size={15} /></button>
-      <button type="button" className="run-button" disabled={!canExecute} onClick={runQuery} title="Run SQL (Ctrl+Enter)"><Play size={13} fill="currentColor" /> Run <kbd>Ctrl ↵</kbd></button>
+      <button ref={runRef} type="button" className="run-button" disabled={!canExecute} onClick={runQuery} title="Run SQL (Ctrl+Enter)"><Play size={13} fill="currentColor" /> Run <kbd>Ctrl ↵</kbd></button>
     </WorkspaceToolbar>
     <div className="console-scroll">{state.sessionStatus === 'error' && <div className="connection-error" role="alert">{state.sessionError}</div>}
       <div className="notebook-content">
@@ -71,7 +74,7 @@ export function SqlConsole() {
         {executions.length === 0 && state.sessionStatus === 'ready' && <div className="notebook-welcome"><span className="welcome-index">01</span>
           <div><strong>SQL notebook</strong><span>Session ready. Write a query below to begin.</span></div></div>}
         <SqlExecutionHistory executions={executions} />
-        <div className="active-cell" ref={bottomRef}><SqlPrompt ref={promptRef} value={currentSql} disabled={false}
+        <div className="active-cell" ref={activeCellRef}><SqlPrompt ref={promptRef} value={currentSql} disabled={false}
           history={executions.map((execution) => execution.sql)} onChange={(sql) => setSql(sql)} stepEdit={stepPromptEdit} />
           {!currentSql && !pending && <div className="prompt-hint"><ArrowDownToLine size={12} /> Ctrl/Cmd + Enter to execute · ↑ / ↓ command history · One statement per run</div>}
         </div>

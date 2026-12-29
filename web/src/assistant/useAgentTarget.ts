@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { BoundSession } from './client';
 import type { AgentEvent, Decision } from './contract';
-import { readContext, type AgentTarget, type Prepared, type Review } from './targets';
+import { DocumentGrant, readContext, type AgentTarget, type Prepared, type Review } from './targets';
 import { isDatabaseTool, proposalSql, type ProposalChange, type ReadTool } from './tools';
 
 /** A proposal on screen: being checked, waiting for the user, decided but not yet
@@ -49,6 +49,7 @@ export function useAgentTarget(target: AgentTarget, shown: boolean, onExpired: (
   const [activity, setActivity] = useState<string | null>(null);
   const pending = useRef<Pending | null>(null);
   const settled = useRef(new Set<string>());
+  const [grant] = useState(() => new DocumentGrant());
   const mounted = useRef(true);
   const onScreen = useRef(shown);
   useLayoutEffect(() => { onScreen.current = shown; }, [shown]);
@@ -136,9 +137,10 @@ export function useAgentTarget(target: AgentTarget, shown: boolean, onExpired: (
     if (event.type === 'tool.request' && !isDatabaseTool(event.tool)) {
       setActivity(readLabels[event.tool]);
       try {
+        const delivered = grant.reading(session, event.tool);
         const { revision, result } = await readContext(target, event.tool, signal);
         const events = await session.answer(event.call, revision, result);
-        if (!result.error && events.some(item => item.type === 'tool.answered')) target.delivered?.();
+        if (!result.error && events.some(item => item.type === 'tool.answered')) delivered(revision);
       } finally { if (mounted.current) setActivity(null); }
     } else if (event.type === 'proposal.expired') {
       const entry = pending.current;
@@ -149,6 +151,8 @@ export function useAgentTarget(target: AgentTarget, shown: boolean, onExpired: (
       setError('');
       if (!session.hasProposal(entry.id)) return;
       setView({ id: entry.id, summary: entry.change.summary, query, tool: entry.change.tool, state: 'checking' });
+      const refused = grant.refusal(session, event.change, event.revision);
+      if (refused) { await settle(entry, refused.decision, refused.detail); return; }
       const prepared = await target.prepare(event.change, event.revision, signal);
       if (pending.current !== entry) return;
       entry.prepared = prepared;
@@ -158,7 +162,7 @@ export function useAgentTarget(target: AgentTarget, shown: boolean, onExpired: (
       // The provider gave up on its call (interrupt, timeout, closed conversation): nothing is left to apply.
       finish();
     }
-  }, [target, settle, expire, finish]);
+  }, [target, grant, settle, expire, finish]);
 
   // A proposal waiting for review is settled as soon as it no longer applies, and dropped when its workspace closes. The
   // session closes with the workspace (BoundSession), so a dropped proposal is not reported to the provider.
@@ -191,10 +195,13 @@ export function useAgentTarget(target: AgentTarget, shown: boolean, onExpired: (
       setError('');
     }
     if (!mounted.current || pending.current !== entry || !entry.session.hasProposal(entry.id)) return;
+    // Another read may have withdrawn the permission since the review started.
+    const refused = grant.refusal(entry.session, entry.change, entry.revision);
+    if (refused) { void report(entry, refused.decision, refused.detail, review); return; }
     const applied = apply({ focus: decision === 'accept' && onScreen.current });
     if (applied.ok) void report(entry, 'accept', applied.message, review);
     else void report(entry, applied.decision, applied.detail, review);
-  }, [claim, report, expire]);
+  }, [grant, claim, report, expire]);
 
   /** Takes a settled proposal off the screen, with what was said about it. */
   const dismiss = useCallback(() => {

@@ -33,6 +33,7 @@ const storedWidth = () => { try { return clampWidth(Number(localStorage.getItem(
 
 /** What one provider's conversations do, by workspace key; an idle one, or a workspace without one, has no entry. */
 type Activities = Readonly<Record<string, AgentActivity>>;
+const hasActiveTurn = (activities: Activities) => Object.values(activities).some(activity => activity.active);
 
 /**
  * The Agents panel beside the editor or model canvas, laid out like mStitch's Assistant: one tab per provider, and in it
@@ -45,16 +46,20 @@ export function AgentsPanel({ open, workspaces, shown, onHide }: {
   const [width, setWidth] = useState(storedWidth);
   useEffect(() => { try { localStorage.setItem(WIDTH_KEY, String(width)); } catch { /* the width is only a convenience */ } }, [width]);
   const providers = useProviders(open);
-  const [prefs, updatePrefs] = useAgentPrefs();
+  const [activities, setActivities] = useState<Record<AgentProvider, Activities>>({ codex: {}, claude: {} });
+  /** The same, for events that arrive before the panel has rendered it. */
+  const reported = useRef(activities);
+  const report = useCallback((id: AgentProvider, workspace: string, { status, active }: AgentActivity) => {
+    const previous = reported.current;
+    const { [workspace]: before, ...others } = previous[id];
+    if ((before?.status ?? 'idle') === status && (before?.active ?? false) === active) return;
+    reported.current = { ...previous, [id]: status === 'idle' && !active ? others : { ...others, [workspace]: { status, active } } };
+    setActivities(reported.current);
+  }, []);
+  const [prefs, updatePrefs] = useAgentPrefs(useCallback((id: AgentProvider) => hasActiveTurn(reported.current[id]), []));
   const tabs = openTabs(prefs);
   const current = prefs.active && tabs.includes(prefs.active) ? prefs.active : tabs[0];
   const panelId = useId();
-  const [activities, setActivities] = useState<Record<AgentProvider, Activities>>({ codex: {}, claude: {} });
-  const report = useCallback((id: AgentProvider, workspace: string, { status, active }: AgentActivity) => setActivities(previous => {
-    const { [workspace]: before, ...others } = previous[id];
-    if ((before?.status ?? 'idle') === status && (before?.active ?? false) === active) return previous;
-    return { ...previous, [id]: status === 'idle' && !active ? others : { ...others, [workspace]: { status, active } } };
-  }), []);
   const models = useModels(providers.list);
 
   return <aside id="agents-panel" className="agents-panel" aria-label="Agents" hidden={!open} style={{ width }}>
@@ -140,7 +145,7 @@ function ProviderTabs({ shown, current, activities, panelId, onChoose, onClose, 
   const closed = AGENT_PROVIDERS.filter(id => !shown.includes(id));
   const strip = useRef<HTMLDivElement>(null);
   const closable = shown.length > 1;
-  const canClose = (id: AgentProvider) => closable && !Object.values(activities[id]).some(activity => activity.active);
+  const canClose = (id: AgentProvider) => closable && !hasActiveTurn(activities[id]);
   const move = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
     const step = ({ ArrowLeft: -1, ArrowRight: 1, Home: -index, End: shown.length - 1 - index } as Record<string, number>)[event.key];
     if (step !== undefined) {

@@ -7,9 +7,11 @@ import re
 import signal
 import subprocess
 import sys
+import threading
 import time
 from collections import deque
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, wait
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -31,6 +33,9 @@ MAX_TEXT = 4096
 # Room for one event's fixed fields (generated IDs, tool name, revision, timestamps or status).
 EVENT_OVERHEAD = 1024
 MAX_SESSIONS = 16
+# Longer than any operation that still makes progress (listing models takes at most 38 s), and shorter than the page waits.
+OPERATION_SECONDS = 45
+EXIT_SECONDS = 5
 DECISIONS = ("accept", "reject", "stale", "invalid")
 ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 Message = dict[str, Any]
@@ -504,14 +509,15 @@ class Service:
             text, success = json.dumps(result, separators=(",", ":")), "error" not in result
             # A call that expired was already refused to Claude, which carries on with its turn.
             answered = session.claude is None or session.claude.tools.answer(args["call"], text, success)
+            if session.process:
+                session.respond(text, success)
             # Only a document read that reached the provider moves the revision proposals are made against. Database results,
-            # errors and late answers cannot make a stale proposal current.
+            # errors, and answers that came too late or could not be sent cannot make a stale proposal current.
             if session.document_read and success and answered:
                 session.base = current
             if session.claude:
                 return [session.event("tool.answered" if answered else "tool.expired", turn=session.turn, call=args["call"])]
             if session.process:
-                session.respond(text, success)
                 return [session.event("tool.answered", turn=session.turn, call=args["call"])]
             example = next(item["example"] for item in CATALOG["tools"]
                            if item["kind"] == "proposal" and session.target.kind in item["targets"])
@@ -546,49 +552,101 @@ class Service:
         return [resolved, session.finish("completed")]
 
 
-def serve(source: BinaryIO, sink: BinaryIO, service: Service) -> None:
-    try:
-        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="assistant") as worker:
-            _read_requests(source, sink, service, worker)
-    finally:
-        service.close()
+class Operation:
+    """
+    One deferred request, on its own thread. Every provider call has a time limit, but a write to a provider that stopped
+    reading has none, so an operation can be stuck for good. It is then detached: the other sessions go on without it.
+    """
 
+    def __init__(self, service: Service, request: Message) -> None:
+        self.id: str = request["id"]
+        self.service = service
+        self.request = request
+        self.sessions = set(service.sessions)
+        self.deadline = time.monotonic() + OPERATION_SECONDS
+        self.answer: Future[Message] = Future()
+        # A daemon, because the helper must be able to exit while a provider does not respond.
+        threading.Thread(target=self._run, name="assistant", daemon=True).start()
 
-def _read_requests(source: BinaryIO, sink: BinaryIO, service: Service, worker: ThreadPoolExecutor) -> None:
-    active: Future[Message] | None = None
-    active_id: str | None = None
-    while line := source.readline(MAX_BYTES + 1):
-        if len(line) > MAX_BYTES or not line.endswith(b"\n"):
-            return  # Framing lost. Closing the pipe releases this window's sessions.
-        request_id = None
+    def _run(self) -> None:
         try:
-            request = json.loads(line.decode("utf-8"))
-            if isinstance(request, dict):
-                request_id = identifier(request.get("id"))
-            if active is not None:
-                if request != {"id": active_id, "op": "collect", "args": {}}:
-                    raise ProtocolError("request_busy")
-                if active.done():
-                    finished, active = active, None
-                    reply = finished.result()
+            self.answer.set_result(self.service.handle(self.request))
+        except BaseException as error:  # Raised again where the answer is collected.
+            self.answer.set_exception(error)
+
+    def overdue(self) -> bool:
+        return time.monotonic() > self.deadline
+
+    def detach(self) -> Service:
+        """
+        A service with everything this operation does not work on. The old one stays with the operation, so nothing it
+        still does, or opens, can reach the page or another session, and it is closed: that ends its provider process.
+        """
+        old, args = self.service, self.request.get("args")
+        heir = Service()
+        heir.providers = old.providers
+        own = args.get("session") if isinstance(args, dict) else None
+        for name in self.sessions:
+            if name != own and (session := old.sessions.pop(name, None)):
+                heir.sessions[name] = session
+        if self.request.get("op") not in ("providers", "models", "signIn"):
+            heir.account, old.account = old.account, None
+        heir.claude_login, old.claude_login = old.claude_login, None
+
+        def reap() -> None:
+            for _ in range(2):  # Once to end what it waits for, and once for what it opened until then.
+                with suppress(Exception):
+                    old.close()
+                wait([self.answer])
+
+        threading.Thread(target=reap, name="assistant-reaper", daemon=True).start()
+        return heir
+
+
+def serve(source: BinaryIO, sink: BinaryIO, service: Service) -> None:
+    active: Operation | None = None
+    try:
+        while line := source.readline(MAX_BYTES + 1):
+            if len(line) > MAX_BYTES or not line.endswith(b"\n"):
+                return  # Framing lost. Closing the pipe releases this window's sessions.
+            request_id = None
+            try:
+                request = json.loads(line.decode("utf-8"))
+                if isinstance(request, dict):
+                    request_id = identifier(request.get("id"))
+                collecting = active is not None and request == {"id": active.id, "op": "collect", "args": {}}
+                if active and active.overdue() and not (collecting and active.answer.done()):
+                    # Stuck, or its answer is no longer wanted.
+                    service, active = active.detach(), None
+                    if collecting:
+                        raise CodexError("provider_timeout")
+                if active:
+                    if not collecting:
+                        raise ProtocolError("request_busy")
+                    if active.answer.done():
+                        finished, active = active, None
+                        reply = finished.answer.result()
+                    else:
+                        reply = {"id": active.id, "pending": True}
+                elif isinstance(request, dict) and request.get("op") == "defer":
+                    fields(request, "id", "op", "args")
+                    args = fields(request["args"], "op", "args")
+                    active = Operation(service, {"id": request_id, **args})
+                    reply = {"id": request_id, "pending": True}
                 else:
-                    reply = {"id": active_id, "pending": True}
-            elif isinstance(request, dict) and request.get("op") == "defer":
-                fields(request, "id", "op", "args")
-                args = fields(request["args"], "op", "args")
-                active_id = request_id
-                active = worker.submit(service.handle, {"id": request_id, **args})
-                reply = {"id": request_id, "pending": True}
-            else:
-                reply = service.handle(request)
-        except (ProtocolError, CodexError, ClaudeError, ModelError) as error:
-            reply = {"id": request_id, "error": str(error)}
-        except (OSError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
-            reply = {"id": request_id, "error": "provider_failed"}
-        except (ValueError, RecursionError):
-            reply = {"id": request_id, "error": "bad_request"}
-        sink.write(json.dumps(reply, separators=(",", ":")).encode() + b"\n")
-        sink.flush()
+                    reply = service.handle(request)
+            except (ProtocolError, CodexError, ClaudeError, ModelError) as error:
+                reply = {"id": request_id, "error": str(error)}
+            except (OSError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
+                reply = {"id": request_id, "error": "provider_failed"}
+            except (ValueError, RecursionError):
+                reply = {"id": request_id, "error": "bad_request"}
+            sink.write(json.dumps(reply, separators=(",", ":")).encode() + b"\n")
+            sink.flush()
+    finally:
+        if active:
+            wait([active.answer], timeout=EXIT_SECONDS)  # A session it is opening is closed with the others.
+        service.close()
 
 
 if __name__ == "__main__":

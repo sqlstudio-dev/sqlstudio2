@@ -84,13 +84,18 @@ export function effectiveChoice(models: ModelList | undefined, choice: ModelChoi
   return { model, effort, send };
 }
 
-export function useAgentPrefs(): [AgentPrefs, (change: (prefs: AgentPrefs) => AgentPrefs) => void] {
+/** `inUse` tells, at any moment, whether a provider has an active turn here: another window's choices do not close its tab. */
+export function useAgentPrefs(inUse: (id: AgentProvider) => boolean): [AgentPrefs, (change: (prefs: AgentPrefs) => AgentPrefs) => void] {
   const [prefs, setPrefs] = useState(readAgentPrefs);
   useEffect(() => {
-    const changed = (event: StorageEvent) => { if (event.key === KEY || event.key === null) setPrefs(readAgentPrefs()); };
+    const changed = (event: StorageEvent) => {
+      if (event.key !== KEY && event.key !== null) return;
+      const next = readAgentPrefs();
+      setPrefs({ ...next, closed: next.closed.filter(id => !inUse(id)) });
+    };
     window.addEventListener('storage', changed);
     return () => window.removeEventListener('storage', changed);
-  }, []);
+  }, [inUse]);
   const update = useCallback((change: (prefs: AgentPrefs) => AgentPrefs) => setPrefs(previous => {
     const next = change(previous);
     if (next !== previous) {

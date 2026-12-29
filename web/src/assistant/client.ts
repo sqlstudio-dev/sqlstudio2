@@ -12,10 +12,13 @@ const channel = 'endless.assistant:';
 /** Requests that give up after waiting 6 s in the queue. None belongs to an open conversation: one that failed there would end it. */
 const expiring: ReadonlySet<keyof Commands> = new Set(['providers', 'models', 'signIn', 'open']);
 const desktopRequired = 'Local agents require the desktop app.';
+/** How long a request is waited for, and then how long its answer still holds the queue. The helper gives up a stuck operation after 45 s. */
+const ANSWER_MS = 30_000;
+const LATE_ANSWER_MS = 30_000;
 
-/** The request was given up, but the helper still works on it and serves nobody else until its `answer` is collected. */
+/** The request was given up, but the helper may still work on it, and serves nobody else until its `answer` was collected. */
 export class LateAnswer extends Error {
-  constructor(readonly answer: Promise<string>) { super('Codex request timed out.'); }
+  constructor(readonly answer: Promise<string>) { super('provider_timeout'); }
 }
 
 async function desktopRequest(frame: string): Promise<string> {
@@ -24,20 +27,19 @@ async function desktopRequest(frame: string): Promise<string> {
   const { id, op, args } = JSON.parse(frame);
   if (!['providers', 'models', 'signIn', 'open', 'start', 'close', 'cancel'].includes(op)) return exchange(frame);
   const first = await exchange(JSON.stringify({ id, op: 'defer', args: { op, args } }));
-  /** The answer, or null when it is still pending at `deadline`. */
-  const collect = async (reply: string, deadline: number): Promise<string | null> => {
+  /** The answer; what `late` gives when it is still pending after `limit`. */
+  const collect = async (reply: string, limit: number, late: () => Error): Promise<string> => {
+    const deadline = performance.now() + limit;
     for (;;) {
       const body = JSON.parse(reply);
       if (body.id !== id || body.pending !== true) return reply;
-      if (performance.now() > deadline) return null;
+      if (performance.now() > deadline) throw late();
       await new Promise(resolve => setTimeout(resolve, 100));
       reply = await exchange(JSON.stringify({ id, op: 'collect', args: {} }));
     }
   };
-  const answer = await collect(first, performance.now() + 30000);
-  // Every helper operation has its own time limit, so the late answer does come, or the exchange fails.
-  if (answer === null) throw new LateAnswer(collect(JSON.stringify({ id, pending: true }), Infinity) as Promise<string>);
-  return answer;
+  // By its second limit the helper has dropped the operation, so the requests of the other conversations go on either way.
+  return collect(first, ANSWER_MS, () => new LateAnswer(collect(JSON.stringify({ id, pending: true }), LATE_ANSWER_MS, () => new Error('provider_timeout'))));
 }
 
 function nativeExchange(host: Desktop): Exchange | undefined {
@@ -64,9 +66,15 @@ function nativeExchange(host: Desktop): Exchange | undefined {
 export class AssistantClient {
   private tail = Promise.resolve();
   private pending = 0;
+  /** Sessions being opened: whether anybody still waits for one, and when the queue has moved past it. */
+  private readonly openings = new Set<{ wanted: () => boolean; passed: Promise<void> }>();
   constructor(private readonly exchange: () => Exchange | undefined = () => nativeExchange(window) && desktopRequest) {}
 
-  async request<K extends keyof Commands>(op: K, args: Commands[K]) {
+  /**
+   * Sends one request when its turn comes. A session nobody waits for any more (`wanted`, or a late answer) is closed
+   * before the next request goes out, so it never takes a place from a session opened after it.
+   */
+  async request<K extends keyof Commands>(op: K, args: Commands[K], wanted: () => boolean = () => true) {
     const exchange = this.exchange();
     if (!exchange) throw new Error(desktopRequired);
     const control = op === 'close' || op === 'cancel';
@@ -79,18 +87,20 @@ export class AssistantClient {
     const queued = performance.now();
     const run = this.tail.then(async () => {
       if (expiring.has(op) && performance.now() - queued > 6000) throw new Error('Assistant request expired in queue.');
-      return parseReply(await exchange(frame), id);
+      if (!wanted()) throw new Error('Assistant request withdrawn.');
+      const answer = await exchange(frame);
+      if (!wanted()) { await closeUnowned(exchange, answer, id); throw new Error('Assistant request withdrawn.'); }
+      return parseReply(answer, id);
     });
-    this.tail = run.then(() => undefined, error => error instanceof LateAnswer ? this.drain(error, id) : undefined);
+    // A late answer is waited for, because the helper serves nobody else before it was collected.
+    this.tail = run.then(() => undefined, error => error instanceof LateAnswer
+      ? error.answer.then(answer => closeUnowned(exchange, answer, id)).catch(() => undefined) : undefined);
+    const opening = { wanted, passed: this.tail };
+    if (op === 'open') {
+      this.openings.add(opening);
+      void opening.passed.then(() => { this.openings.delete(opening); });
+    }
     try { return await run; } finally { this.pending--; }
-  }
-
-  /** Waits for an answer nobody expects any more before the next request goes out. A session it opened has no owner, so it is closed. */
-  private async drain(late: LateAnswer, id: string) {
-    try {
-      const opened = parseReply(await late.answer, id).events[0];
-      if (opened?.type === 'session.opened') void this.request('close', { session: opened.session, target: opened.target }).catch(() => undefined);
-    } catch { /* The request failed in the end, or the helper is gone: nothing is left to collect. */ }
   }
 
   async availability() {
@@ -107,17 +117,33 @@ export class AssistantClient {
     return models;
   }
 
-  /** Opens a session on the target. Claude Code starts with `choice`; both providers also take it with each message. */
-  async open(provider: Provider, binding: TargetBinding, choice: ModelChoice = {}) {
+  /**
+   * Opens a session on the target, for as long as it is `wanted`. Claude Code starts with `choice`; both providers also
+   * take it with each message.
+   */
+  async open(provider: Provider, binding: TargetBinding, choice: ModelChoice = {}, wanted: () => boolean = () => true) {
+    // A session that opens for nobody goes first. Waiting for it here does not count as waiting in the queue.
+    await Promise.all([...this.openings].filter(opening => !opening.wanted()).map(opening => opening.passed));
     const revision = binding.revision();
     if (revision === null) throw new Error('Document closed.');
-    const { events } = await this.request('open', { provider, target: binding.target, ...(provider === 'claude' ? { revision, ...choice } : {}) });
+    const { events } = await this.request('open', { provider, target: binding.target, ...(provider === 'claude' ? { revision, ...choice } : {}) },
+      () => wanted() && binding.revision() !== null);
     const opened = events[0];
     if (events.length !== 1 || opened?.type !== 'session.opened' || opened.provider !== provider || !sameTarget(binding.target, opened.target))
       throw new Error('Unexpected assistant target.');
-    const session = new BoundSession(this, binding, opened);
-    if (binding.revision() === null) { await session.close(); throw new Error('Document closed.'); }
-    return session;
+    return new BoundSession(this, binding, opened);
+  }
+}
+
+/** Closes the session an unclaimed answer opened, if it did; called while the queue is still held. */
+async function closeUnowned(exchange: Exchange, answer: string, id: string) {
+  try {
+    const opened = parseReply(answer, id).events[0];
+    if (opened?.type !== 'session.opened') return;
+    await exchange(JSON.stringify({ id: crypto.randomUUID(), op: 'close', args: { session: opened.session, target: opened.target } }));
+  } catch (error) {
+    // Nothing was opened, or the helper is gone with its sessions. A close that is late as well is still collected.
+    if (error instanceof LateAnswer) await error.answer.catch(() => undefined);
   }
 }
 

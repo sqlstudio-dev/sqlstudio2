@@ -1,7 +1,9 @@
+import { StrictMode } from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { sqlApi } from '../src/api/sqlApi';
 import { DEFAULT_AGENT_PREFS } from '../src/assistant/agentTabs';
+import type { AgentTarget } from '../src/assistant/targets';
 import type { AgentWorkspace } from '../src/assistant/agentWorkspaces';
 import { AgentsPanel } from '../src/components/agents/AgentsPanel';
 import { WorkspaceView } from '../src/components/workspace/WorkspaceView';
@@ -9,8 +11,8 @@ import { ConnectionsContext } from '../src/context/ConnectionsContext';
 import { newWorkspaceId } from '../src/models/workspace';
 import type { ConnectionProfile } from '../src/models/sql';
 import { SqlWorkspaceSession } from '../src/workspaces/SqlWorkspaceSession';
-import { agentWorkspace } from './support/agentWorkspace';
-import { FakeAgentHost, read, sqlEdit } from './support/fakeAgentHost';
+import { agentWorkspace, fixedWorkspace } from './support/agentWorkspace';
+import { consoleRead, FakeAgentHost, read, sqlEdit } from './support/fakeAgentHost';
 
 vi.mock('../src/api/sqlApi', () => ({ sqlApi: { createSession: vi.fn(), execute: vi.fn(), closeSession: vi.fn(), cancel: vi.fn(), metadata: vi.fn() } }));
 
@@ -83,6 +85,7 @@ describe('an active turn', () => {
     'opening its session': { status: 'starting', enter: async host => {
       host.held.add('open');
       await ask('Work');
+      await waitFor(() => expect(host.working).toBe('open'));
       return () => { host.held.clear(); };
     } },
     'starting its answer': { status: 'starting', enter: async host => {
@@ -108,7 +111,7 @@ describe('an active turn', () => {
       fireEvent.click(await screen.findByRole('button', { name: 'Allow' }));
     } },
     'checking a proposal': { status: 'review', enter: async host => {
-      host.script('codex', [[sqlEdit('t', 'p', 0, 'SELECT 9')]]);
+      host.script('codex', [[read('t', 'c', 0)], [sqlEdit('t', 'p', 0, 'SELECT 9')]]);
       await ask('Work');
       await screen.findByText('Checking the proposal…');
     } },
@@ -189,6 +192,50 @@ describe('an active turn', () => {
     await waitFor(() => expect(host.calls('poll').length).toBeGreaterThan(0));
   });
 
+  it('is cancelled when Stop is pressed after the answer started but before the page shows that', async () => {
+    const { workspace } = editor();
+    const host = new FakeAgentHost().install();
+    host.held.add('start');
+    render(<StrictMode>{panel(workspace)}</StrictMode>);
+    await ask('Work');
+    await waitFor(() => expect(host.working).toBe('start'));
+    const stop = screen.getByRole('button', { name: 'Stop' });
+    // Inside act nothing renders until it ends, so the button pressed still belongs to the starting state.
+    await act(async () => {
+      host.held.clear();
+      while (!host.calls('start').length) await new Promise(resolve => setTimeout(resolve, 5));
+      await new Promise(resolve => setTimeout(resolve));
+      expect(screen.getByText('Starting Codex…')).toBeTruthy();
+      stop.click();
+    });
+    expect(await screen.findByText('Stopped.')).toBeTruthy();
+    expect(host.calls('cancel')).toHaveLength(1);
+    await waitFor(() => expect(newConversation().disabled).toBe(false));
+    await ask('Next');
+    await waitFor(() => expect(host.calls('poll').length).toBeGreaterThan(0));
+    expect(host.calls('open')).toHaveLength(1);
+  });
+
+  it.each(['the same conversation', 'a new conversation'])('closes an abandoned session before %s opens another one, with a single free place', async where => {
+    const { workspace } = editor();
+    const host = new FakeAgentHost().install();
+    host.capacity = 1;
+    host.held.add('open');
+    render(panel(workspace));
+    await ask('Work');
+    await waitFor(() => expect(host.working).toBe('open'));
+    fireEvent.click(screen.getByRole('button', { name: 'Stop' }));
+    if (where === 'a new conversation') fireEvent.click(newConversation());
+    // Sent at once, while the first session is still opening.
+    fireEvent.change(box(), { target: { value: 'Next' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+    expect(screen.getByText('Next')).toBeTruthy();
+    host.held.clear();
+    await waitFor(() => expect(host.calls('poll').length).toBeGreaterThan(0));
+    expect(host.requests.map(request => request.op).filter(op => /open|close|start/.test(op))).toEqual(['open', 'close', 'open', 'start']);
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
   it('leaves nothing locked or to be sent when the answer ends before its outcome was delivered', async () => {
     const { workspace } = editor();
     const host = new FakeAgentHost().install().script('codex', [[read('t', 'c', 0)], [sqlEdit('t', 'p', 0, 'SELECT 9')]]);
@@ -260,13 +307,195 @@ describe('SQL the agent never received', () => {
     else session.setSelection(one, { from: 10, to: 10 + long.length });
     host.push('codex1', [read('t', 'd', 0)], [sqlEdit('t', 'p', 0, 'SELECT 9')]);
     await waitFor(() => expect(host.calls('resolve').map(call => call.args)).toEqual([
-      expect.objectContaining({ decision: 'invalid', detail: 'Call read_sql_context first; an edit replaces the SQL it shared.' })]));
+      expect.objectContaining({ decision: 'invalid', detail: 'Call read_sql_context first; a proposal can only change what that read has shared.' })]));
     if (how === 'too large') expect(host.calls('toolResult')[1].args.result).toMatchObject({ error: 'too_large' });
     expect(sql(one)).toBe(`select 1;\n${long}`);
   });
 });
 
+describe('content this session never received', () => {
+  const proposal = (tool: string, change: object) => ({ type: 'proposal', turn: 't', proposal: 'p', tool, revision: 0, change: { summary: 'Example', ...change } });
+  const kinds = {
+    sql: { read: 'read_sql_context', change: proposal('propose_sql_edit', { replacement: 'SELECT 9' }), open: () => {
+      const { workspace, one, sql } = editor();
+      return { workspace, content: () => sql(one), before: 'select 1;', after: 'SELECT 9;' };
+    } },
+    console: { read: 'read_console_context', change: proposal('propose_console_input', { sql: 'SELECT 9' }), open: () => {
+      // Empty: that is content as well, and has to be read like any other.
+      const { workspace, session } = notebook();
+      return { workspace, content: () => (session.getState().documents[0] as { sql: string }).sql, before: '', after: 'SELECT 9' };
+    } },
+    model: { read: 'read_model', change: proposal('propose_model_changes', { operations: [{ op: 'rename_table', table: 't1', name: 'new' }] }), open: () => {
+      let content = 'model';
+      const target: AgentTarget = {
+        shares: 'Model', read: async () => ({ model: {} }),
+        binding: { target: { kind: 'model', workspace: 'k', document: 'm1' }, revision: () => 0, subscribe: () => () => undefined },
+        prepare: async () => ({ status: 'ready', review: { kind: 'model', items: [], warnings: [], issues: [], script: '' }, outdated: () => null,
+          apply: () => { content = 'changed'; return { ok: true, message: 'Applied.' }; } }),
+      };
+      return { workspace: fixedWorkspace(target), content: () => content, before: 'model', after: 'changed' };
+    } },
+  };
+
+  it.each(['sql', 'console', 'model'] as const)('cannot be changed in the %s, but can after a read', async kind => {
+    autoApprove();
+    const { read: tool, change, open } = kinds[kind];
+    const { workspace, content, before, after } = open();
+    const host = new FakeAgentHost().install().script('codex', [[change]]);
+    render(panel(workspace));
+    await ask('Rewrite');
+    await waitFor(() => expect(host.calls('resolve').map(call => call.args)).toEqual([
+      expect.objectContaining({ decision: 'invalid', detail: `Call ${tool} first; a proposal can only change what that read has shared.` })]));
+    expect(content()).toBe(before);
+    host.push('codex1', [read('t', 'c', 0, tool)], [{ ...change, proposal: 'p2' }]);
+    await waitFor(() => expect(host.calls('resolve').map(call => call.args.decision)).toEqual(['invalid', 'accept']));
+    expect(content()).toBe(after);
+  });
+
+  it.each(['sql', 'console', 'model'] as const)('cannot be changed in the %s by a session that replaced the one that read it', async kind => {
+    autoApprove();
+    const { read: tool, change, open } = kinds[kind];
+    const { workspace, content, before } = open();
+    const host = new FakeAgentHost().install().script('codex', [[read('t', 'c', 0, tool)]]).script('codex', [[change]]);
+    render(panel(workspace));
+    await ask('Explain');
+    await waitFor(() => expect(host.calls('toolResult')).toHaveLength(1));
+    host.lostPolls = 1;
+    await screen.findByText(/Could not reach Codex/);
+    await ask('Rewrite');
+    await waitFor(() => expect(host.calls('resolve', 'codex').map(call => [call.session, call.args.decision])).toEqual([['codex2', 'invalid']]));
+    expect(content()).toBe(before);
+  });
+
+  it.each(['sql', 'console', 'model'] as const)('cannot be changed in the %s after a read that failed at the same revision', async kind => {
+    autoApprove();
+    const { read: tool, change, open } = kinds[kind];
+    const { workspace, content, before } = open();
+    const { resolve } = workspace;
+    let size = 1;
+    workspace.resolve = () => { const target = resolve()!; return { ...target, read: async (...args) => ({ ...await target.read(...args), padding: 'x'.repeat(size) }) }; };
+    const host = new FakeAgentHost().install().script('codex', [[read('t', 'c', 0, tool)]]);
+    render(panel(workspace));
+    await ask('Rewrite');
+    await waitFor(() => expect(host.calls('toolResult')).toHaveLength(1));
+    size = 60_000;
+    host.push('codex1', [read('t', 'd', 0, tool)], [change]);
+    await waitFor(() => expect(host.calls('resolve').map(call => call.args.decision)).toEqual(['invalid']));
+    expect(host.calls('toolResult')[1].args.result).toMatchObject({ error: 'too_large' });
+    expect(content()).toBe(before);
+  });
+
+  it('neither becomes known nor is forgotten through reads of something else', async () => {
+    autoApprove();
+    const { read: tool, change, open } = kinds.model;
+    const { workspace, content, before, after } = open();
+    const host = new FakeAgentHost().install().script('codex', [[read('t', 'a', 0, 'read_model_types')], [change]]);
+    render(panel(workspace));
+    await ask('Rename');
+    await waitFor(() => expect(host.calls('resolve').map(call => call.args.decision)).toEqual(['invalid']));
+    expect(content()).toBe(before);
+    host.push('codex1', [read('t', 'b', 0, tool)], [read('t', 'c', 0, 'read_model_types')],
+      [{ ...read('t', 'd', 0, 'run_query'), input: { sql: 'SELECT 1' } }], [{ ...change, proposal: 'p2' }]);
+    await waitFor(() => expect(host.calls('resolve').map(call => call.args.decision)).toEqual(['invalid', 'accept']));
+    expect(host.calls('toolResult')).toHaveLength(4);
+    expect(content()).toBe(after);
+  });
+
+  it('includes the part of a long console input that a read cuts off', async () => {
+    autoApprove();
+    const { workspace, session } = notebook();
+    const long = `select '${'x'.repeat(9_000)}'`;
+    session.setSql(long);
+    const host = new FakeAgentHost().install().script('codex', [[read('t', 'c', 1, 'read_console_context')], [{ ...kinds.console.change, revision: 1 }]]);
+    render(panel(workspace));
+    await ask('Rewrite');
+    await waitFor(() => expect(host.calls('resolve').map(call => call.args)).toEqual([
+      expect.objectContaining({ decision: 'invalid', detail: expect.stringMatching(/longer than the 8192 characters/) })]));
+    expect(session.getState().documents[0]).toMatchObject({ sql: long });
+  });
+
+  it('is not needed to propose a new query', async () => {
+    const { workspace } = editor();
+    new FakeAgentHost().install().script('codex', [[proposal('propose_new_query', { title: 'Fresh', sql: 'SELECT 9' })]]);
+    render(panel(workspace));
+    await ask('Write one');
+    expect(await screen.findByRole('button', { name: 'Reject' })).toBeTruthy();
+  });
+});
+
 describe('beside the console', () => {
+  /** A connected console with `sql` running until the returned function is called. */
+  const running = async (session: SqlWorkspaceSession, workspace: AgentWorkspace, sql: string) => {
+    const result = { type: 'resultset' as const, columns: [], rows: [], returnedRows: 0, truncated: false, warningCount: 0, executionTimeMs: 1 };
+    const execution = Promise.withResolvers<typeof result>();
+    vi.mocked(sqlApi.createSession).mockResolvedValue({ ...connection, sessionId: 'live', connectionId: connection.id });
+    vi.mocked(sqlApi.execute).mockReturnValueOnce(execution.promise).mockResolvedValue(result);
+    await act(async () => session.start());
+    new FakeAgentHost().install();
+    render(withConsole(session, workspace)(true));
+    await waitFor(() => expect(box().disabled).toBe(false));
+    const prompt = screen.getByLabelText<HTMLTextAreaElement>('SQL command');
+    prompt.focus();
+    fireEvent.change(prompt, { target: { value: sql } });
+    fireEvent.keyDown(prompt, { key: 'Enter', ctrlKey: true });
+    expect(sqlApi.execute).toHaveBeenCalledTimes(1);
+    return { prompt, finish: () => act(async () => { execution.resolve(result); }) };
+  };
+
+  it('leaves the keyboard where the user moved it while SQL ran, so that Ctrl+Enter there runs nothing', async () => {
+    const { session, workspace } = notebook();
+    const { prompt, finish } = await running(session, workspace, 'select 123;');
+    fireEvent.change(prompt, { target: { value: 'select 456;' } });
+    box().focus();
+    await finish();
+    expect(document.activeElement).toBe(box());
+    fireEvent.keyDown(document.activeElement!, { key: 'Enter', ctrlKey: true });
+    expect(sqlApi.execute).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['the prompt', 'the Run button', 'nowhere'])('goes back to the prompt after a run when the keyboard is in %s', async where => {
+    const { session, workspace } = notebook();
+    const { prompt, finish } = await running(session, workspace, 'select 123;');
+    fireEvent.change(prompt, { target: { value: 'select 456;' } });
+    if (where === 'nowhere') prompt.blur();
+    if (where === 'the Run button') {
+      const button = screen.getByRole<HTMLButtonElement>('button', { name: /^Run/ });
+      button.disabled = false;
+      button.focus();
+      expect(document.activeElement).toBe(button);
+    }
+    await finish();
+    expect(document.activeElement).toBe(prompt);
+  });
+
+  it('does not take the keyboard when the connection opens after the user moved on', async () => {
+    const { session, workspace } = notebook();
+    const opened = Promise.withResolvers<never>();
+    vi.mocked(sqlApi.createSession).mockReturnValue(opened.promise);
+    session.start();
+    new FakeAgentHost().install();
+    render(withConsole(session, workspace)(true));
+    await waitFor(() => expect(box().disabled).toBe(false));
+    box().focus();
+    await act(async () => { opened.resolve({ ...connection, sessionId: 'live', connectionId: connection.id } as never); });
+    expect(session.getState().sessionStatus).toBe('ready');
+    expect(document.activeElement).toBe(box());
+  });
+
+  it('runs SQL from the keyboard only in the prompt and on the Run button', async () => {
+    const { session, workspace } = notebook();
+    const { prompt, finish } = await running(session, workspace, 'select 1;');
+    await finish();
+    fireEvent.change(prompt, { target: { value: 'select 456;' } });
+    const run = screen.getByRole('button', { name: /^Run/ });
+    for (const control of within(screen.getByRole('main')).getAllByRole('button')) if (control !== run) fireEvent.keyDown(control, { key: 'Enter', metaKey: true });
+    fireEvent.keyDown(screen.getByRole('main'), { key: 'Enter', ctrlKey: true });
+    expect(sqlApi.execute).toHaveBeenCalledTimes(1);
+    // Handled here, so the browser does not press the button a second time.
+    expect(fireEvent.keyDown(run, { key: 'Enter', metaKey: true })).toBe(false);
+    await waitFor(() => expect(sqlApi.execute).toHaveBeenCalledTimes(2));
+  });
+
   it('runs console SQL only from the console, whatever is pressed in the panel', async () => {
     const { session, workspace } = notebook();
     vi.mocked(sqlApi.createSession).mockResolvedValue({ ...connection, sessionId: 'live', connectionId: connection.id });
@@ -325,7 +554,7 @@ describe('beside the console', () => {
 
   it.each(['shown', 'panel hidden', 'other provider'])('applies an accepted edit after a slow confirmation, taking focus only when still on screen (%s)', async where => {
     const { session, workspace } = notebook();
-    const host = new FakeAgentHost().install().script('claude', [[consoleEdit]]);
+    const host = new FakeAgentHost().install().script('claude', [[consoleRead()], [consoleEdit]]);
     const claim = Promise.withResolvers<void>();
     host.duringClaim = () => claim.promise;
     const tree = withConsole(session, workspace);

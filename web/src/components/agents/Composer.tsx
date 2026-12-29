@@ -102,7 +102,7 @@ export function Composer(p: ComposerProps) {
         onOpen={() => { if (!Array.isArray(p.models) && p.models !== 'loading') p.onRetryModels(); }}
         button={<>
           <span className="composer-model" data-agent-model>{modelLabel}</span>
-          {p.effort && <span data-agent-effort>{effortName(p.effort)}</span>}
+          {p.effort && <span className="composer-effort" data-agent-effort>{effortName(p.effort)}</span>}
           <ChevronDown size={12} aria-hidden="true" />
         </>}>
         {close => <>
@@ -122,7 +122,8 @@ export function Composer(p: ComposerProps) {
             <div className="composer-heading">Reasoning effort</div>
             {efforts.map(effort => <button key={effort} type="button" role="menuitemradio" aria-checked={effort === p.effort} className="composer-item"
               onClick={() => { p.onChooseEffort(effort); close(); }}>
-              <span className="composer-check">{effort === p.effort && <Check size={13} aria-hidden="true" />}</span>{effortName(effort)}
+              <span className="composer-check">{effort === p.effort && <Check size={13} aria-hidden="true" />}</span>
+              <span className="composer-option">{effortName(effort)}</span>
             </button>)}
           </>}
         </>}

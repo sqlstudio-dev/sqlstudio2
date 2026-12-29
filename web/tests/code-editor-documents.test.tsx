@@ -1,7 +1,7 @@
 import { StrictMode } from 'react';
 import { redo, undo, undoDepth } from '@codemirror/commands';
 import { EditorView } from '@codemirror/view';
-import { act, cleanup, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { sqlApi } from '../src/api/sqlApi';
 import { readContext } from '../src/assistant/targets';
@@ -16,6 +16,17 @@ import { SqlWorkspaceSession } from '../src/workspaces/SqlWorkspaceSession';
 vi.mock('../src/api/sqlApi', () => ({ sqlApi: {
   createSession: vi.fn(), execute: vi.fn(), closeSession: vi.fn(), cancel: vi.fn(), metadata: vi.fn(), administrationCatalog: vi.fn(),
 } }));
+
+/** Format waits here, as it does while its library loads. */
+const formatting = vi.hoisted(() => ({ gate: Promise.resolve(), done: [] as Promise<unknown>[] }));
+vi.mock('../src/editor/sqlEditorExtensions', async original => {
+  const actual = await original<typeof import('../src/editor/sqlEditorExtensions')>();
+  return { ...actual, formatSql: (text: string) => {
+    const result = formatting.gate.then(() => actual.formatSql(text));
+    formatting.done.push(result);
+    return result;
+  } };
+});
 
 const connection: ConnectionProfile = { id: 'c', name: 'Demo', type: 'mysql', host: 'db', port: 3306, username: 'u', database: 'shop',
   default: false, lastConnected: null, options: {} };
@@ -56,7 +67,6 @@ describe('a query edited while the editor does not show it', () => {
     const target = sqlEditorTarget(session, { workspace: 'w', engine: 'mysql', dialect: mysqlDialect })!;
     target.pin!();
     const read = await readContext(target, 'read_sql_context', new AbortController().signal);
-    target.delivered!();
     activate(b);
     const prepared = await target.prepare({ tool: 'propose_sql_edit', summary: 's', replacement: 'select 2' }, read.revision, new AbortController().signal);
     if (prepared.status !== 'ready') throw new Error(prepared.status);
@@ -121,5 +131,170 @@ describe('a query edited while the editor does not show it', () => {
     expect(text()).toBe('SELECT 2;');
     step(undo);
     expect([text(), sql(b)]).toEqual(['select 2;', 'select 2;']);
+  });
+});
+
+describe('the selection the assistant is shown', () => {
+  const two = 'select 1;\nselect 2;';
+  const shared = async () => {
+    const target = sqlEditorTarget(session, { workspace: 'w', engine: 'mysql', dialect: mysqlDialect })!;
+    target.pin!();
+    return (await readContext(target, 'read_sql_context', new AbortController().signal)).result.shared;
+  };
+  type Opened = Awaited<ReturnType<typeof open>>;
+  const shown = ({ view }: Opened) => { const { from, to } = view().state.selection.main; return { from, to }; };
+  const select = ({ view }: Opened, from: number, to: number) => act(() => { view().dispatch({ selection: { anchor: from, head: to } }); });
+  /** Leaves the workspace and comes back. */
+  const leave = async ({ show }: Opened) => { show(false); show(true); await screen.findByTestId('sql-code-editor'); };
+
+  it('is the one on screen after its query was restored in another editor', async () => {
+    const opened = await open(two);
+    const { a, b, activate, view } = opened;
+    select(opened, 10, 19);
+    activate(b);
+    await leave(opened);
+    activate(a);
+    expect(shown(opened)).toEqual({ from: 10, to: 19 });
+    expect(session.selectionOf(a)).toEqual({ from: 10, to: 19 });
+    expect(await shared()).toMatchObject({ scope: 'selection', sql: 'select 2;' });
+    // Shown when the editor went away, and moved by an edit.
+    act(() => { view().dispatch({ changes: { from: 0, insert: 'x ' } }); });
+    await leave(opened);
+    expect(shown(opened)).toEqual({ from: 12, to: 21 });
+    expect(session.selectionOf(a)).toEqual(shown(opened));
+  });
+
+  it.each(['another query', 'another workspace'])('is the replacement as soon as SQL was replaced behind %s, and still on return', async behind => {
+    const opened = await open('select 1, 2, 3, 4, 5, 6, 7, 8, 9;\nselect 2;');
+    const { a, b, activate, show } = opened;
+    select(opened, 0, 34);
+    if (behind === 'another query') activate(b); else show(false);
+    act(() => { session.replaceText(a, 0, 34, 'select 1;\r\n'); });
+    if (behind === 'another workspace') {
+      // Read before any editor shows it again.
+      expect(await shared()).toMatchObject({ scope: 'selection', sql: 'select 1;\n' });
+      show(true);
+      await screen.findByTestId('sql-code-editor');
+    } else {
+      expect(session.selectionOf(a)).toEqual({ from: 0, to: 10 });
+      activate(a);
+    }
+    expect(shown(opened)).toEqual({ from: 0, to: 10 });
+    expect(session.selectionOf(a)).toEqual({ from: 0, to: 10 });
+    expect(await shared()).toMatchObject({ scope: 'selection', sql: 'select 1;\n' });
+  });
+
+  it('follows text set outside the editor, whether the query is shown or not', async () => {
+    const opened = await open(two);
+    const { a, b, activate } = opened;
+    select(opened, 10, 19);
+    act(() => session.setSql(`-- first\n${two}`, a));
+    expect(shown(opened)).toEqual({ from: 19, to: 28 });
+    expect(session.selectionOf(a)).toEqual(shown(opened));
+    activate(b);
+    act(() => session.setSql(two, a));
+    expect(session.selectionOf(a)).toEqual({ from: 10, to: 19 });
+    act(() => session.setSql('select 1;\nselect 33;', a));
+    const { from, to } = session.selectionOf(a);
+    expect(to).toBe(from);
+    activate(a);
+    expect(shown(opened)).toEqual({ from, to });
+  });
+});
+
+describe('undo of an edit no editor showed', () => {
+  it.each(['another workspace', 'another query'])('is exactly one step for SQL with CRLF line breaks replaced behind %s', async behind => {
+    const { a, b, view, text, sql, revision, show, activate, step } = await open();
+    const before = revision(a)!;
+    if (behind === 'another workspace') show(false); else activate(b);
+    act(() => { session.replaceText(a, 0, 9, 'select\r\n  1;\r\n'); });
+    if (behind === 'another workspace') show(true); else activate(a);
+    await screen.findByTestId('sql-code-editor');
+    expect([text(), sql(a)]).toEqual(['select\n  1;\n', 'select\n  1;\n']);
+    expect([undoDepth(view().state), revision(a)]).toEqual([1, before + 1]);
+    step(undo);
+    expect([text(), sql(a), undoDepth(view().state)]).toEqual(['select 1;', 'select 1;', 0]);
+  });
+
+  it('is one step also when a page only covered the editor', async () => {
+    const { a, view, text, sql, revision, step } = await open();
+    act(() => session.setDocumentsHidden(true));
+    act(() => { session.replaceText(a, 0, 9, 'select\r\n  1;'); });
+    act(() => session.setDocumentsHidden(false));
+    expect([text(), undoDepth(view().state), revision(a)]).toEqual(['select\n  1;', 1, 1]);
+    step(undo);
+    expect([text(), sql(a)]).toEqual(['select 1;', 'select 1;']);
+  });
+
+  it('restores a saved query with CRLF line breaks without an edit', async () => {
+    const { a, view, sql, revision } = await open('select\r\n1;');
+    expect([sql(a), revision(a), undoDepth(view().state)]).toEqual(['select\n1;', 0, 0]);
+  });
+
+  it('survives leaving the workspace after it was made behind a table design', async () => {
+    const { a, view, text, sql, show, activate, step } = await open();
+    act(() => { view().dispatch({ changes: { from: 0, to: 6, insert: 'SELECT' } }); });
+    let design = '';
+    act(() => { design = session.openTableDesign('shop'); });
+    act(() => { expect(session.replaceText(a, 7, 8, '9')).toBe(true); });
+    show(false); show(true);
+    await screen.findByTestId('sql-code-editor');
+    expect(session.getState().activeDocumentId).toBe(design);
+    activate(a);
+    expect([text(), undoDepth(view().state)]).toEqual(['SELECT 9;', 2]);
+    step(undo);
+    expect([text(), sql(a)]).toEqual(['SELECT 1;', 'SELECT 1;']);
+    step(undo);
+    expect([text(), sql(a)]).toEqual(['select 1;', 'select 1;']);
+    step(redo);
+    expect(text()).toBe('SELECT 1;');
+  });
+});
+
+describe('Format', () => {
+  /** Presses Format, does something else before it is done, and lets it finish. */
+  const formatDuring = async (meanwhile: () => void) => {
+    const gate = Promise.withResolvers<void>();
+    formatting.gate = gate.promise;
+    fireEvent.click(screen.getByRole('button', { name: 'Format SQL' }));
+    meanwhile();
+    await act(async () => { gate.resolve(); await formatting.done.at(-1); });
+  };
+
+  it('formats the query it started from, not the one shown when it is done', async () => {
+    const { a, b, sql, activate, text, step } = await open('select 1;', 'select 2;');
+    await formatDuring(() => activate(b));
+    expect([text(), sql(b)]).toEqual(['select 2;', 'select 2;']);
+    expect(sql(a)).toBe('SELECT\n  1;');
+    activate(a);
+    step(undo);
+    expect(sql(a)).toBe('select 1;');
+  });
+
+  it.each(['typed', 'assistant', 'closed'])('drops its result when the query was changed meanwhile (%s)', async how => {
+    const { a, b, sql, view } = await open('select 1;', 'select 2;');
+    await formatDuring(() => act(() => {
+      if (how === 'typed') view().dispatch({ changes: { from: 9, insert: ' -- mine' } });
+      if (how === 'assistant') session.replaceText(a, 7, 8, '9');
+      if (how === 'closed') session.closeDocument(a);
+    }));
+    expect([sql(a), sql(b)]).toEqual([{ typed: 'select 1; -- mine', assistant: 'select 9;', closed: undefined }[how], 'select 2;']);
+  });
+
+  it('formats the range that was selected when it started and leaves the caret alone', async () => {
+    const { a, sql, view } = await open('select 1;\nselect 2;');
+    act(() => { view().dispatch({ selection: { anchor: 10, head: 19 } }); });
+    await formatDuring(() => act(() => { view().dispatch({ selection: { anchor: 0 } }); }));
+    expect(sql(a)).toBe('select 1;\nSELECT\n  2;');
+    expect(view().state.selection.main).toMatchObject({ from: 0, to: 0 });
+    expect(session.selectionOf(a)).toEqual({ from: 0, to: 0 });
+  });
+
+  it('says nothing about a query that has changed since', async () => {
+    const { a, view } = await open("select 'open");
+    await formatDuring(() => act(() => { view().dispatch({ changes: { from: 12, insert: "';" } }); }));
+    expect(screen.queryByRole('alert')).toBeNull();
+    await formatDuring(() => undefined);
+    await waitFor(() => expect(session.revisionOf(a)).toBe(2));
   });
 });

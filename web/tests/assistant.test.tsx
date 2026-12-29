@@ -104,17 +104,71 @@ describe('assistant contract', () => {
       slow = true;
       const opening = client.request('open', { provider: 'codex', target }).then(() => 'opened', (error: Error) => error.message);
       await vi.advanceTimersByTimeAsync(31_000);
-      expect(await opening).toBe('Codex request timed out.');
+      expect(await opening).toBe('provider_timeout');
       const poll = client.request('poll', { session: 'other', target }).then(reply => reply.events, (error: Error) => error.message);
       await vi.advanceTimersByTimeAsync(4_000);
       expect(handled).toEqual([]);
       slow = false;
       await vi.advanceTimersByTimeAsync(1_000);
       expect(await poll).toEqual([]);
-      expect(handled).toEqual(['open', 'poll', 'close']);
+      expect(handled).toEqual(['open', 'close', 'poll']);
       const check = client.availability();
       await vi.advanceTimersByTimeAsync(1_000);
       expect(await check).toMatchObject({ message: null });
+    } finally { vi.useRealTimers(); vi.unstubAllGlobals(); }
+  });
+
+  it('opens the next session after a slow one nobody waits for was closed, however long that takes', async () => {
+    vi.useFakeTimers();
+    const handled: string[] = [];
+    let opened = 0;
+    const exchange = async (frame: string) => {
+      const { id, op, args } = JSON.parse(frame);
+      if (op === 'open' && opened === 0) await new Promise(resolve => setTimeout(resolve, 20_000));
+      handled.push(op === 'close' ? `close ${args.session}` : op);
+      return JSON.stringify({ id, events: op === 'open'
+        ? [{ type: 'session.opened', seq: 1, session: `s${++opened}`, provider: args.provider, target: args.target }] : [] });
+    };
+    try {
+      const client = new AssistantClient(() => exchange);
+      const binding: TargetBinding = { target: { kind: 'sql', workspace: 'w', document: 'doc' }, revision: () => 0, subscribe: () => () => undefined };
+      let wanted = true;
+      const abandoned = client.open('codex', binding, {}, () => wanted).catch((error: Error) => error.message);
+      await vi.advanceTimersByTimeAsync(1_000);
+      wanted = false;
+      // Longer than a request may wait in the queue.
+      const next = client.open('codex', binding).then(() => 'opened', (error: Error) => error.message);
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(await abandoned).toBe('Assistant request withdrawn.');
+      expect(await next).toBe('opened');
+      expect(handled).toEqual(['open', 'close s1', 'open']);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('gives up a helper operation that never ends, so that other conversations go on', async () => {
+    vi.useFakeTimers();
+    const collected: number[] = [];
+    vi.stubGlobal('endlessAssistantRequest', async (frame: string) => {
+      const { id, op } = JSON.parse(frame);
+      if (op === 'poll') return JSON.stringify({ id, events: [] });
+      if (op === 'collect') collected.push(performance.now());
+      return JSON.stringify({ id, pending: true });
+    });
+    try {
+      const client = new AssistantClient();
+      const target = { kind: 'sql', workspace: 'w', document: 'doc' } as const;
+      const start = client.request('start', { session: 'stuck', target, revision: 0, prompt: 'Hello' }).catch((error: Error) => error.message);
+      let polled: unknown = null;
+      void client.request('poll', { session: 'other', target }).then(reply => { polled = reply.events; });
+      await vi.advanceTimersByTimeAsync(31_000);
+      // The affected conversation hears it first.
+      expect(await start).toBe('provider_timeout');
+      expect(polled).toBeNull();
+      await vi.advanceTimersByTimeAsync(31_000);
+      expect(polled).toEqual([]);
+      const last = collected.length;
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(collected).toHaveLength(last);
     } finally { vi.useRealTimers(); vi.unstubAllGlobals(); }
   });
 
@@ -131,7 +185,7 @@ describe('assistant contract', () => {
       const client = new AssistantClient();
       const models = client.models('claude').catch((error: Error) => error.message);
       await vi.advanceTimersByTimeAsync(31_000);
-      expect(await models).toBe('Codex request timed out.');
+      expect(await models).toBe('provider_timeout');
       dead = true;
       const poll = client.request('poll', { session: 's', target: { kind: 'sql', workspace: 'w', document: 'doc' } });
       await vi.advanceTimersByTimeAsync(1_000);

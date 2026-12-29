@@ -24,6 +24,8 @@ export class FakeAgentHost {
   duringResolve?: () => Promise<void>;
   /** Deferred operations (such as `open`) that stay pending until they are removed from here. */
   readonly held = new Set<string>();
+  /** How many sessions may be open at once, as the real helper has a limit. */
+  capacity = Infinity;
   /** How many of the next `poll` requests fail, as when the helper is gone. */
   lostPolls = 0;
   /** The next read results reach the helper after it gave up on their calls. */
@@ -43,6 +45,9 @@ export class FakeAgentHost {
   push(session: string, ...steps: Body[][]) { this.sessions.get(session)!.steps.push(...steps); }
   sessionIds(provider: string) { return [...this.sessions.values()].filter(item => item.provider === provider).map(item => item.id); }
   calls(op: string, provider?: string) { return this.requests.filter(item => item.op === op && (!provider || item.provider === provider)); }
+
+  /** The deferred operation the helper works on now. */
+  get working() { return this.deferred?.op; }
 
   install() {
     vi.stubGlobal('endlessAssistantRequest', async (frame: string) => {
@@ -72,6 +77,10 @@ export class FakeAgentHost {
     }
     if (op === 'open') {
       const provider = String(args.provider);
+      if ([...this.sessions.values()].filter(item => !item.closed).length >= this.capacity) {
+        this.requests.push({ op: 'refused open', args, provider });
+        return JSON.stringify({ id, error: 'session_limit' });
+      }
       const session: FakeSession = { id: `${provider}${this.sessions.size + 1}`, provider, target: args.target, seq: 0, steps: this.scripts[provider].shift() ?? [], closed: false };
       this.sessions.set(session.id, session);
       this.requests.push({ op, args, session: session.id, provider });
@@ -109,3 +118,5 @@ export const sqlEdit = (turn: string, proposal: string, revision: number, replac
   ({ type: 'proposal', turn, proposal, tool: 'propose_sql_edit', revision, change: { summary: `Rewrite as ${replacement}`, replacement } });
 export const read = (turn: string, call: string, revision: number, tool = 'read_sql_context'): Body =>
   ({ type: 'tool.request', turn, call, tool, revision, input: {} });
+/** The read a console proposal needs before it. */
+export const consoleRead = (revision = 0, call = 'c') => read('t', call, revision, 'read_console_context');

@@ -24,7 +24,7 @@
 
 import { useEffect, type RefObject } from 'react';
 
-/** Ctrl/Cmd+Enter executes only when pressed inside `scope`, never in another part of the app such as the Agents panel. */
+/** Ctrl/Cmd+Enter executes only when pressed inside `scope`, never in another part of the app. */
 export function useSqlKeyboardShortcuts(scope: RefObject<HTMLElement | null>, onExecute: () => void) {
   useEffect(() => {
     const element = scope.current;

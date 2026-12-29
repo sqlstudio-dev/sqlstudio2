@@ -63,7 +63,10 @@ export interface SqlWorkspace {
   setSql: (sql: string, documentId?: string) => void;
   setSelection: SqlWorkspaceSession['setSelection'];
   attachEditor: SqlWorkspaceSession['attachEditor'];
-  takeMissedEdits: SqlWorkspaceSession['takeMissedEdits'];
+  takeEditorMemory: SqlWorkspaceSession['takeEditorMemory'];
+  keepEditorState: SqlWorkspaceSession['keepEditorState'];
+  replaceText: SqlWorkspaceSession['replaceText'];
+  revisionOf: SqlWorkspaceSession['revisionOf'];
   stepPromptEdit: SqlWorkspaceSession['stepPromptEdit'];
   setDocumentsHidden: SqlWorkspaceSession['setDocumentsHidden'];
   clearExecutions: (documentId?: string) => void;

@@ -4,11 +4,14 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from assistant_helper import MAX_BYTES, ProtocolError, Service, serve
+from assistant_codex import CodexError
+from assistant_helper import MAX_BYTES, MAX_SESSIONS, ProtocolError, Service, Session, Target, serve
 from assistant_tools import TOOLS, problem
 
 BACKEND = Path(__file__).resolve().parents[1]
@@ -122,3 +125,167 @@ class AssistantContractTests(unittest.TestCase):
             env={**os.environ, "ENDLESS_ASSISTANT_TEST_PROVIDER": "1"}, check=True, timeout=5,
         )
         self.assertEqual(json.loads(result.stdout)["events"][0]["type"], "session.opened")
+
+
+class StuckProvider:
+    """A provider process that stopped reading: a call blocks until the process is closed, or for good if that fails too."""
+
+    def __init__(self, unkillable: bool = False) -> None:
+        self.entered, self.released, self.closed = threading.Event(), threading.Event(), threading.Event()
+        self.unkillable = unkillable
+
+    def _block(self) -> None:
+        self.entered.set()
+        self.released.wait()
+        raise CodexError("provider_exited")
+
+    def status(self) -> str:
+        self._block()
+        return "ready"
+
+    models = status
+
+    def next_event(self) -> None:
+        return None
+
+    def close(self) -> None:
+        self.closed.set()
+        if self.unkillable:
+            threading.Event().wait()
+        self.released.set()
+
+
+class HealthyProvider(StuckProvider):
+    def status(self) -> str:
+        return "ready"
+
+    def call(self, method: str, params: dict) -> dict:
+        return {"turn": {"id": "turn1"}}
+
+
+class StuckOperationTests(unittest.TestCase):
+    """The real request loop over pipes, with an operation limit of 0.2 s."""
+
+    def setUp(self) -> None:
+        limit = patch("assistant_helper.OPERATION_SECONDS", 0.2)
+        limit.start()
+        self.addCleanup(limit.stop)
+        exit_limit = patch("assistant_helper.EXIT_SECONDS", 0.2)
+        exit_limit.start()
+        self.addCleanup(exit_limit.stop)
+        self.service = Service()
+        self.target = {"kind": "sql", "workspace": "w", "document": "d"}
+        incoming, requests = os.pipe()
+        replies, outgoing = os.pipe()
+        self.requests, self.replies = os.fdopen(requests, "wb"), os.fdopen(replies, "rb")
+        self.addCleanup(self.replies.close)
+        source, sink = os.fdopen(incoming, "rb"), os.fdopen(outgoing, "wb")
+
+        def run() -> None:
+            with source, sink:
+                serve(source, sink, self.service)
+
+        self.loop = threading.Thread(target=run, daemon=True)
+        self.loop.start()
+        self.addCleanup(self.finish)
+
+    def finish(self) -> None:
+        self.requests.close()
+        self.loop.join(timeout=3)
+        self.assertFalse(self.loop.is_alive(), "the helper must be able to exit")
+
+    def exchange(self, ident: str, op: str, args: dict | None = None) -> dict:
+        self.requests.write(json.dumps({"id": ident, "op": op, "args": args or {}}).encode() + b"\n")
+        self.requests.flush()
+        reply = json.loads(self.replies.readline())
+        self.assertEqual(reply["id"], ident)
+        return reply
+
+    def session(self, name: str, process: StuckProvider) -> dict:
+        self.service.sessions[name] = Session(Target.parse(self.target), name, process=process, thread="thread")
+        return {"session": name, "target": self.target}
+
+    def collect(self, ident: str) -> dict:
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            reply = self.exchange(ident, "collect")
+            if not reply.get("pending"):
+                return reply
+            time.sleep(0.02)
+        self.fail("The operation never ended.")
+
+    def test_a_stuck_start_ends_its_own_session_and_no_other(self) -> None:
+        self.check_stuck_start(StuckProvider())
+
+    def test_a_provider_that_cannot_even_be_closed_blocks_nobody_else(self) -> None:
+        self.check_stuck_start(StuckProvider(unkillable=True))
+
+    def check_stuck_start(self, process: StuckProvider) -> None:
+        stuck, other = self.session("stuck", process), self.session("other", HealthyProvider())
+        self.exchange("a", "defer", {"op": "start", "args": {**stuck, "revision": 0, "prompt": "Hi"}})
+        self.assertTrue(process.entered.wait(2))
+        # Until the limit nobody else is served, and no reply is given for another request.
+        self.assertEqual(self.exchange("b", "poll", other)["error"], "request_busy")
+        self.assertEqual(self.collect("a"), {"id": "a", "error": "provider_timeout"})
+        self.assertEqual(self.exchange("c", "poll", other), {"id": "c", "events": []})
+        self.exchange("d", "defer", {"op": "start", "args": {**other, "revision": 0, "prompt": "Hi"}})
+        self.assertEqual(self.collect("d")["events"][0]["type"], "turn.started")
+        self.assertEqual(self.exchange("e", "poll", stuck)["error"], "unknown_session")
+        self.assertTrue(process.closed.wait(2))
+
+    def test_a_stuck_operation_nobody_collects_stops_blocking(self) -> None:
+        self.check_uncollected(StuckProvider())
+
+    def test_an_answer_nobody_collects_stops_blocking(self) -> None:
+        self.check_uncollected(HealthyProvider())
+
+    def check_uncollected(self, process: StuckProvider) -> None:
+        # The page gave up, or was reloaded: any later request is served once the limit has passed.
+        args, other = self.session("lost", process), self.session("other", HealthyProvider())
+        self.exchange("a", "defer", {"op": "start", "args": {**args, "revision": 0, "prompt": "Hi"}})
+        time.sleep(0.25)
+        self.assertEqual(self.exchange("b", "poll", other), {"id": "b", "events": []})
+        self.assertEqual(self.exchange("c", "collect")["error"], "unknown_operation")
+        self.assertEqual(self.exchange("d", "poll", args)["error"], "unknown_session")
+        self.assertTrue(process.closed.wait(2))
+
+    def test_a_session_that_opens_after_the_limit_is_closed_and_takes_no_place(self) -> None:
+        opening, opened = threading.Event(), HealthyProvider()
+
+        def slow_process() -> HealthyProvider:
+            opening.wait()
+            opened.open_thread = lambda kind: "thread"
+            return opened
+
+        for index in range(MAX_SESSIONS - 1):
+            self.session(f"s{index}", HealthyProvider())
+        args = {"op": "open", "args": {"provider": "codex", "target": self.target}}
+        with patch("assistant_helper.CodexProcess", side_effect=slow_process):
+            self.exchange("a", "defer", args)
+            self.assertEqual(self.collect("a"), {"id": "a", "error": "provider_timeout"})
+            opening.set()
+            self.assertTrue(opened.closed.wait(2))
+            self.exchange("b", "defer", args)
+            self.assertEqual(self.collect("b")["events"][0]["type"], "session.opened")
+
+    def test_a_stuck_account_check_leaves_every_session_open(self) -> None:
+        account = self.service.account = StuckProvider()
+        other = self.session("other", HealthyProvider())
+        self.exchange("a", "defer", {"op": "models", "args": {"provider": "codex"}})
+        self.assertEqual(self.collect("a"), {"id": "a", "error": "provider_timeout"})
+        self.assertTrue(account.closed.wait(2))
+        self.assertEqual(self.exchange("b", "poll", other), {"id": "b", "events": []})
+
+
+class DeliveredReadTests(unittest.TestCase):
+    def test_a_read_that_could_not_be_sent_to_codex_does_not_move_the_revision(self) -> None:
+        class Gone(HealthyProvider):
+            def send(self, message: dict) -> None:
+                raise CodexError("provider_exited")
+
+        service = Service()
+        target = {"kind": "sql", "workspace": "w", "document": "d"}
+        session = service.sessions["s"] = Session(Target.parse(target), "s", turn="t", call="c", document_read=True, base=2, process=Gone(), rpc_id=1)
+        with self.assertRaisesRegex(CodexError, "provider_exited"):
+            service.handle({"id": "r", "op": "toolResult", "args": {"session": "s", "target": target, "turn": "t", "call": "c", "revision": 7, "result": {}}})
+        self.assertEqual(session.base, 2)

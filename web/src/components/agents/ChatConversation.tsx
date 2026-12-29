@@ -2,10 +2,11 @@ import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useSta
 import { RotateCw } from 'lucide-react';
 import type { AgentActivity, AgentProvider, AgentStatus } from '../../assistant/agentTabs';
 import type { AgentWorkspace } from '../../assistant/agentWorkspaces';
-import { assistantClient, type BoundSession } from '../../assistant/client';
+import { assistantClient } from '../../assistant/client';
 import { providerLabels, type ModelChoice } from '../../assistant/contract';
 import { appendReply, type ReplyTail } from '../../assistant/reply';
 import type { AgentTarget } from '../../assistant/targets';
+import { TurnOwner, type Phase, type TurnEnd } from '../../assistant/turnOwner';
 import { isDatabaseTool, proposalSql, type ProposalChange, type ProposalTool } from '../../assistant/tools';
 import { useAgentTarget } from '../../assistant/useAgentTarget';
 import { useDatabaseTools, type DatabaseRecord } from '../../assistant/useDatabaseTools';
@@ -39,8 +40,6 @@ const messagesFor = (name: string): Record<string, string> => ({
 const scope = (read: Pick<DatabaseRecord, 'database' | 'maxRows'>) =>
   `${read.database ? ` · ${visibleText(read.database)}` : ''}${read.maxRows === null ? '' : ` · max_rows ${read.maxRows}`}`;
 
-/** Anything but idle is an active turn: the user can stop it, and until it ends the conversation stays. */
-type Phase = 'idle' | 'starting' | 'running' | 'stopping';
 /** A message and the query it is about: the one shown when it was sent (SQL Editor only). */
 export interface Message { text: string; query: string | null }
 /** One exchange as shown: what the user asked, the agent's streamed reply, and how the turn ended. */
@@ -79,8 +78,6 @@ export function ChatConversation({ provider, workspace, target, first, choice, a
   const name = names[provider];
   const messages = messagesFor(name);
   const explain = (error: unknown) => messages[error instanceof Error ? error.message : ''] ?? `Could not reach ${name}. Check the desktop runtime and send again.`;
-  const session = useRef<BoundSession | null>(null);
-  const mounted = useRef(false);
   const sentFirst = useRef(false);
   const [turns, setTurns] = useState<Turn[]>([]);
   const [phase, setPhase] = useState<Phase>('starting');
@@ -93,8 +90,6 @@ export function ChatConversation({ provider, workspace, target, first, choice, a
   const { view, error, activity, handle, decide, resend, withdraw, finish, dismiss } = useAgentTarget(target, active, recordExpiry);
   /** The query of the running turn. */
   const pinned = useRef<string | null>(null);
-  /** Counts messages and stops, so that an answer to a message the user has stopped is recognised. */
-  const attempt = useRef(0);
   const record = useCallback((read: DatabaseRecord) => {
     setTurns(previous => {
       const last = previous.at(-1);
@@ -105,14 +100,16 @@ export function ChatConversation({ provider, workspace, target, first, choice, a
   const list = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
   const position = useRef(0);
-  useEffect(() => {
-    mounted.current = true;
-    return () => {
-      mounted.current = false;
-      void session.current?.close().catch(() => undefined);
-      session.current = null;
-    };
-  }, []);
+  /** Every way a turn ends comes through here, so nothing of it is left open. */
+  const endTurn = (end: TurnEnd) => {
+    finish();
+    setTurns(previous => previous.length ? [...previous.slice(0, -1),
+      { ...previous.at(-1)!, status: end.status, ...(end.status === 'failed' && { error: explain(end.error) }) }] : previous);
+  };
+  const ended = useRef(endTurn);
+  useLayoutEffect(() => { ended.current = endTurn; });
+  const [owner] = useState(() => new TurnOwner(setPhase, end => ended.current(end)));
+  useEffect(() => owner.attach(), [owner]);
   // A hidden transcript has no height and may lose its position: go back to it when shown, unless the end is followed.
   useLayoutEffect(() => {
     if (active && list.current && !follow.current) list.current.scrollTop = position.current;
@@ -143,95 +140,59 @@ export function ChatConversation({ provider, workspace, target, first, choice, a
     }
   }, [autoApprove, view, decide]);
 
-  /** Every way a turn ends comes through here, so nothing of it is left open. */
-  const endTurn = (status: Turn['status'], error?: string) => {
-    finish();
-    setTurns(previous => previous.length ? [...previous.slice(0, -1), { ...previous.at(-1)!, status, ...(error && { error }) }] : previous);
-    setPhase('idle');
-  };
-  const fail = (e: unknown) => {
-    void session.current?.close().catch(() => undefined);
-    session.current = null;
-    endTurn('failed', explain(e));
-  };
-  const cancelTurn = async (current: BoundSession) => {
-    try {
-      for (const e of await current.cancel()) await handle(current, e, new AbortController().signal, pinned.current);
-      if (mounted.current) endTurn('cancelled');
-    } catch (e) { if (mounted.current) fail(e); }
-  };
-  const send = async ({ text, query }: Message) => {
-    const own = ++attempt.current;
+  const send = ({ text, query }: Message) => {
     pinned.current = query;
-    setPhase('starting'); dismiss();
+    dismiss();
     follow.current = true;
     setTurns(previous => [...previous, { id: (previous.at(-1)?.id ?? 0) + 1, prompt: text, query, answer: { text: '' }, reads: [], expired: [], status: 'running' as const }].slice(-MAX_TURNS));
-    let current = session.current;
-    try {
-      current ??= await assistantClient.open(provider, target.binding, choice);
-      // Stopped while it opened: nobody waits for this session.
-      if (!mounted.current || attempt.current !== own) { await current.close(); return; }
-      session.current = current;
-      await current.start(text, choice);
-      if (!mounted.current) return;
-      if (attempt.current === own) setPhase('running');
-      else await cancelTurn(current);
-    } catch (e) {
-      // A message stopped while its session opened has already ended.
-      if (mounted.current && (attempt.current === own || (current && session.current === current))) fail(e);
-    }
+    void owner.run(wanted => assistantClient.open(provider, target.binding, choice, wanted), session => session.start(text, choice));
   };
   /** Pins the query shown now, before the session opens or starts: its revision is the pinned query's. */
   const sendNow = (text: string) => {
+    if (owner.busy) return false;
     const query = target.pin?.() ?? null;
     if (target.pin && query === null) return false;
-    void send({ text, query });
+    send({ text, query });
     return true;
   };
   // The first message is sent once, when the conversation opens.
-  const sendFirst = useEffectEvent(() => { if (!sentFirst.current) { sentFirst.current = true; void send(first); } });
+  const sendFirst = useEffectEvent(() => { if (!sentFirst.current) { sentFirst.current = true; send(first); } });
   useEffect(() => { sendFirst(); }, []);
 
   useEffect(() => {
-    const current = session.current;
-    if (phase !== 'running' || !current) return;
+    const turn = owner.running();
+    if (phase !== 'running' || !turn) return;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
     const poll = async () => {
       try {
-        const events = await current.poll();
+        const events = await turn.session.poll();
         for (const e of events) {
           if (controller.signal.aborted) return;
           if (e.type === 'tool.request' && isDatabaseTool(e.tool)) {
-            startRead(current, e, controller.signal, fail);
+            startRead(turn.session, e, controller.signal, turn.fail);
             continue;
           }
           if (e.type === 'tool.expired') cancelRead(e.call);
           if (e.type === 'turn.completed' || e.type === 'session.closed') cancelRead();
           if (e.type === 'text.delta') setTurns(previous => previous.length ? [...previous.slice(0, -1),
             { ...previous.at(-1)!, answer: appendReply(previous.at(-1)!.answer, e.text) }] : previous);
-          await handle(current, e, controller.signal, pinned.current);
+          await handle(turn.session, e, controller.signal, pinned.current);
           if (e.type === 'turn.completed') {
-            endTurn(e.reason ? 'failed' : e.status === 'cancelled' ? 'cancelled' : e.status, e.reason && messagesFor(name)[e.reason]);
+            turn.end(e.status === 'failed' ? { status: e.status, error: new Error(e.reason) } : { status: e.status });
             return;
           }
         }
         if (!controller.signal.aborted) timer = setTimeout(() => void poll(), events.length ? 0 : 100);
-      } catch (e) { if (!controller.signal.aborted) fail(e); }
+      } catch (e) { if (!controller.signal.aborted) turn.fail(e); }
     };
     void poll();
     return () => { controller.abort(); clearTimeout(timer); };
-  }, [phase, handle, name, startRead, cancelRead]);
+  }, [phase, last?.id, owner, handle, startRead, cancelRead]);
   const stop = () => {
-    if (phase === 'idle' || phase === 'stopping') return;
-    attempt.current += 1;
+    if (!owner.stop()) return;
     cancelRead();
     withdraw();
-    const current = session.current;
-    // Still opening: nothing was sent. A start on its way is cancelled as soon as it has a turn to cancel.
-    if (!current) { endTurn('cancelled'); return; }
-    setPhase('stopping');
-    if (phase === 'running') void cancelTurn(current);
   };
 
   const { text, setText } = composer;

@@ -1,3 +1,4 @@
+import type { BoundSession } from './client';
 import type { TargetBinding } from './contract';
 import type { ModelIssue } from '../models/modeling';
 import type { ConnectionProfile } from '../models/sql';
@@ -35,7 +36,8 @@ export type ReplySql = { dialect: SqlDialect['id']; engine: string; apply(sql: s
 /**
  * One editor target an agent session is bound to. Reads share only context relevant to the target; proposals are
  * prepared (checked, previewed, validated) without side effects, and `apply` commits one through the editor's own
- * commands as a single undoable change. Database calls are handled separately from context reads.
+ * commands as a single undoable change. Whether the agent knows the content it wants to change is not for the target to
+ * decide (see DocumentGrant). Database calls are handled separately from context reads.
  */
 export interface AgentTarget {
   binding: TargetBinding;
@@ -52,14 +54,40 @@ export interface AgentTarget {
   /** Page only. The tab's current default schema. Null means none selected, undefined means unknown after a switch. */
   defaultSchema?(): string | null | undefined;
   read(tool: ReadTool, signal: AbortSignal): Promise<JsonObject>;
-  /**
-   * SQL Editor only: the agent received the result of the last read. Edits may replace only SQL it was shown, so a read
-   * that failed, was refused or came too late leaves nothing to edit.
-   */
-  delivered?(): void;
   prepare(change: ProposalChange, revision: number, signal: AbortSignal): Promise<Prepared>;
   /** Console only: whether reads include a bounded sample of the last result's rows. Off unless the user turns it on. */
   sample?: { get(): boolean; set(share: boolean): void };
+}
+
+/** The read that shares what each proposal changes. A new query changes nothing that exists, so it needs none. */
+const readBefore: Record<ProposalChange['tool'], ReadTool | null> = {
+  propose_sql_edit: 'read_sql_context', propose_console_input: 'read_console_context', propose_model_changes: 'read_model', propose_new_query: null,
+};
+const documentReads: ReadonlySet<ReadTool | null> = new Set(Object.values(readBefore));
+
+/**
+ * The one rule for changing a document: a proposal that changes existing content applies only if its own session has
+ * received that content, in a document read, at the revision the proposal is made against. Starting a read withdraws what
+ * was granted before and only its delivery grants again, so a read that failed, was refused or came too late leaves
+ * nothing to change. Other reads neither grant nor withdraw, and a new session starts with nothing.
+ */
+export class DocumentGrant {
+  private held: { session: BoundSession; revision: number } | null = null;
+
+  /** A read starts; call the returned function once its result, read at `revision`, has reached the agent. */
+  reading(session: BoundSession, tool: ReadTool): (revision: number) => void {
+    if (!documentReads.has(tool)) return () => undefined;
+    this.held = null;
+    return revision => { this.held = { session, revision }; };
+  }
+
+  /** Why the session may not make this change, or null. */
+  refusal(session: BoundSession, change: ProposalChange, revision: number): Outdated | null {
+    const tool = readBefore[change.tool];
+    if (!tool) return null;
+    if (this.held?.session !== session) return { decision: 'invalid', detail: `Call ${tool} first; a proposal can only change what that read has shared.` };
+    return this.held.revision === revision ? null : { decision: 'stale', detail: `The document changed after it was read. Call ${tool} again.` };
+  }
 }
 
 export class ReadError extends Error {

@@ -62,8 +62,33 @@ export function schemaSelectedBy(statement: string): string | null | undefined {
   return match[1]?.replaceAll('``', '`') ?? match[2];
 }
 
-export interface EditorChangeOptions { focus?: boolean; selectFrom?: number }
+export interface TextRange { from: number; to: number }
+/** The changed text becomes the selection, from `selectFrom` if given, unless `keepSelection` leaves the selection where it was. */
+export interface EditorChangeOptions { focus?: boolean; selectFrom?: number; keepSelection?: boolean }
 type EditorChange = (documentId: string, from: number, to: number, text: string, options: EditorChangeOptions) => boolean;
+/** What an editor needs to show a document as it was left, with everything that happened to it since. */
+export interface EditorMemory {
+  /** The state an editor kept for the document when it went away, in the editor's own form; undefined when there is none. */
+  saved: unknown;
+  /** The document's text before each replacement made while no editor showed it, oldest first. */
+  missed: readonly string[];
+  selection: TextRange;
+}
+
+/** The one line break of every query text, as the editor and the browser's text fields use it. */
+const lines = (text: string) => text.replace(/\r\n?/g, '\n');
+
+/** Where `range` of `before` is in `after`: moved with its text when that did not change, else a caret where the change starts. */
+function movedRange({ from, to }: TextRange, before: string, after: string): TextRange {
+  const shorter = Math.min(before.length, after.length);
+  let head = 0;
+  while (head < shorter && before[head] === after[head]) head += 1;
+  let tail = 0;
+  while (tail < shorter - head && before[before.length - 1 - tail] === after[after.length - 1 - tail]) tail += 1;
+  if (to <= head) return { from, to };
+  const shift = after.length - before.length;
+  return from >= before.length - tail ? { from: from + shift, to: to + shift } : { from: Math.min(from, head), to: Math.min(from, head) };
+}
 
 /**
  * One workspace tab's database session, query documents and results: an external store that React reads with
@@ -102,7 +127,7 @@ export class SqlWorkspaceSession {
     const restored: SqlDocument[] = documents.map((document) => document.kind === 'table'
       ? tableDesignDocument(crypto.randomUUID(), { ...document.design, restored: document.design.original !== null,
         target: { ...document.design.target, connectionId: connection.id, connectionName: connection.name } })
-      : emptyDocument(crypto.randomUUID(), document.title, document.sql));
+      : emptyDocument(crypto.randomUUID(), document.title, lines(document.sql)));
     const queries = restored.filter((document) => document.kind === 'query');
     this.#documentNumber = Math.max(queries.length, ...queries.map((document) => Number(/^Query (\d+)$/.exec(document.title)?.[1] ?? 0)));
     this.#state = sqlWorkspaceReducer(initialSqlWorkspaceState(kind), { type: 'WORKSPACE_OPENED', connection, documents: restored });
@@ -111,13 +136,15 @@ export class SqlWorkspaceSession {
 
   get disposed(): boolean { return this.#disposed; }
 
-  readonly #selections = new Map<string, { from: number; to: number }>();
-  readonly setSelection = (id: string, range: { from: number; to: number }): void => {
+  // Always what the user sees, or will see: the editor that shows a document reports every change, and a document that is
+  // not shown gets its selection back from here.
+  readonly #selections = new Map<string, TextRange>();
+  readonly setSelection = (id: string, range: TextRange): void => {
     this.#selections.set(id, { from: range.from, to: range.to });
   };
 
-  /** The last known selection of a query document; a caret has `from === to`. */
-  selectionOf(id: string): { from: number; to: number } {
+  /** The selection of a query document; a caret has `from === to`. */
+  selectionOf(id: string): TextRange {
     return this.#selections.get(id) ?? { from: 0, to: 0 };
   }
 
@@ -146,18 +173,26 @@ export class SqlWorkspaceSession {
 
   // For each query document: its text before every replacement made while no editor showed it, oldest first.
   readonly #missedEdits = new Map<string, string[]>();
-  /** Hands these texts to the editor that shows the document now, so that Undo reverts each replacement. Once only. */
-  readonly takeMissedEdits = (documentId: string): readonly string[] => {
-    const texts = this.#missedEdits.get(documentId) ?? [];
+  // The editor states of documents no editor holds, so that undo history survives showing another workspace or page.
+  readonly #editorStates = new Map<string, unknown>();
+  /** An editor that goes away leaves the state of its documents here. */
+  readonly keepEditorState = (documentId: string, state: unknown): void => {
+    if (!this.#disposed && this.#state.documents.some(item => item.id === documentId)) this.#editorStates.set(documentId, state);
+  };
+  /** Hands over what the editor that shows the document now has to catch up with. Kept state and missed edits only once. */
+  readonly takeEditorMemory = (documentId: string): EditorMemory => {
+    const memory = { saved: this.#editorStates.get(documentId), missed: this.#missedEdits.get(documentId) ?? [], selection: this.selectionOf(documentId) };
+    this.#editorStates.delete(documentId);
     this.#missedEdits.delete(documentId);
-    return texts;
+    return memory;
   };
 
   /**
    * Replaces `from`–`to` of a query document as one undoable edit: through its editor when it is shown, else through the
    * document state (the editor records it in that document's history when it is shown again). Never runs anything.
    */
-  replaceText(documentId: string, from: number, to: number, text: string, options: EditorChangeOptions = {}): boolean {
+  readonly replaceText = (documentId: string, from: number, to: number, replacement: string, options: EditorChangeOptions = {}): boolean => {
+    const text = lines(replacement);
     const document = this.#state.documents.find(item => item.id === documentId);
     if (this.#disposed || document?.kind !== 'query' || from < 0 || to > document.sql.length || from > to) return false;
     if (this.#state.kind === 'editor') {
@@ -177,10 +212,17 @@ export class SqlWorkspaceSession {
     if (this.#state.kind === 'editor' && after !== document.sql) {
       this.#missedEdits.set(documentId, [...this.#missedEdits.get(documentId) ?? [], document.sql].slice(-50));
     }
-    if (options.selectFrom !== undefined) this.setSelection(documentId, { from: options.selectFrom, to: from + text.length });
-    this.setSql(after, documentId);
+    this.setSelection(documentId, options.keepSelection ? movedRange(this.selectionOf(documentId), document.sql, after)
+      : { from: options.selectFrom ?? from, to: from + text.length });
+    this.#dispatch({ type: 'SQL_INPUT_CHANGED', documentId, sql: after });
     return true;
-  }
+  };
+
+  /** Counts the edits of a query document, so that a result computed from its text can tell whether it still fits; null once closed. */
+  readonly revisionOf = (documentId: string): number | null => {
+    const document = this.#state.documents.find(item => item.id === documentId);
+    return !this.#disposed && document?.kind === 'query' ? document.editRevision : null;
+  };
 
   #documentsHidden = false;
   /** The SQL Editor reports when an administration page covers its documents. */
@@ -302,13 +344,20 @@ export class SqlWorkspaceSession {
     } finally { this.#executing = false; }
   };
 
-  readonly setSql = (sql: string, documentId = this.#state.activeDocumentId): void => this.#dispatch({ type: 'SQL_INPUT_CHANGED', documentId, sql });
+  readonly setSql = (sql: string, documentId = this.#state.activeDocumentId): void => {
+    const before = this.#state.documents.find(item => item.id === documentId);
+    if (this.#disposed || before?.kind !== 'query') return;
+    const after = lines(sql);
+    // An editor that made this change reports its own selection next.
+    this.setSelection(documentId, movedRange(this.selectionOf(documentId), before.sql, after));
+    this.#dispatch({ type: 'SQL_INPUT_CHANGED', documentId, sql: after });
+  };
   readonly clearExecutions = (documentId = this.#state.activeDocumentId): void => this.#dispatch({ type: 'CLEAR_EXECUTIONS', documentId });
 
   /** Opens a new query document with `sql` and shows it; returns its id. */
   readonly openDocument = (sql = '', title?: string): string => {
     this.#documentNumber += 1;
-    const document: SqlDocument = emptyDocument(crypto.randomUUID(), title ?? `Query ${this.#documentNumber}`, sql);
+    const document: SqlDocument = emptyDocument(crypto.randomUUID(), title ?? `Query ${this.#documentNumber}`, lines(sql));
     this.#dispatch({ type: 'DOCUMENT_OPENED', document });
     return document.id;
   };
@@ -334,6 +383,7 @@ export class SqlWorkspaceSession {
     if (this.#state !== before) {
       this.#selections.delete(documentId);
       this.#missedEdits.delete(documentId);
+      this.#editorStates.delete(documentId);
     }
     if (this.#state !== before && this.#state.documents[0]?.id === replacement.id) this.#documentNumber += 1;
   };
@@ -349,6 +399,7 @@ export class SqlWorkspaceSession {
     this.#password = null;
     this.#connecting = false;
     this.metadata?.dispose();
+    this.#editorStates.clear();
     const pending = this.#session;
     this.#session = null;
     void pending?.then((created) => created && closeSqlSession(created));

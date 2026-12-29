@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { modelsApi } from '../src/api/modelsApi';
@@ -17,7 +18,7 @@ import { initialModelingState, modelingReducer, type ModelingState } from '../sr
 import { mysqlDialect } from '../src/sql/dialects';
 import { SqlWorkspaceSession } from '../src/workspaces/SqlWorkspaceSession';
 import { agentWorkspace, fixedWorkspace, modelAgentWorkspace } from './support/agentWorkspace';
-import { FakeAgentHost, read, sqlEdit } from './support/fakeAgentHost';
+import { consoleRead, FakeAgentHost, read, sqlEdit } from './support/fakeAgentHost';
 
 vi.mock('../src/api/sqlApi', () => ({ sqlApi: { createSession: vi.fn(), execute: vi.fn(), closeSession: vi.fn(), cancel: vi.fn(), metadata: vi.fn() } }));
 vi.mock('../src/api/modelsApi', () => ({ modelsApi: { designerCapabilities: vi.fn(), engineer: vi.fn() } }));
@@ -147,6 +148,57 @@ describe('Agents panel', () => {
     } finally { view.unmount(); }
   });
 
+  it.each(['permission', 'review'])('keeps a provider open that another window closes while its turn waits for %s', async state => {
+    const { session, current } = workspace('w', { ...connection, assistantId: 'grant', assistantAccess: 'read' });
+    const host = new FakeAgentHost().install().script('codex', state === 'review' ? [[read('t', 'c', 0)], [sqlEdit('t', 'p', 0, 'SELECT 1')]]
+      : [[{ ...read('t', 'q', 0, 'run_query'), input: { sql: 'SELECT 1' } }]]);
+    const view = panel(current);
+    const closedElsewhere = (key: string | null = 'endless.agents.tabs') => {
+      localStorage.setItem('endless.agents.tabs', JSON.stringify({ version: 1, ...DEFAULT_AGENT_PREFS, closed: ['codex'], active: 'claude', autoApprove: true }));
+      act(() => { window.dispatchEvent(new StorageEvent('storage', { key })); });
+    };
+    try {
+      await ask('Rewrite');
+      await inPanel(/Codex/).findByRole('button', { name: state === 'review' ? 'Reject' : "Don't allow" });
+      closedElsewhere();
+      closedElsewhere(null);
+      expect(screen.getAllByRole('tab')).toHaveLength(2);
+      expect(inPanel(/Codex/).getByText('Rewrite')).toBeTruthy();
+      // The other choices still arrive.
+      expect(tab(/Claude Code/).getAttribute('aria-selected')).toBe('true');
+      expect(host.calls('close')).toHaveLength(0);
+      fireEvent.click(inPanel(/Codex/).getByRole('button', { name: 'Stop', hidden: true }));
+      await inPanel(/Codex/).findByText('Stopped.');
+      closedElsewhere();
+      expect(screen.getAllByRole('tab')).toHaveLength(1);
+      await waitFor(() => expect(host.calls('close')).toHaveLength(1));
+    } finally { view.unmount(); session.dispose(); }
+  });
+
+  it('cuts or wraps long model and effort names instead of widening the panel', async () => {
+    const style = document.createElement('style');
+    style.textContent = readFileSync('src/console.css', 'utf-8');
+    document.head.append(style);
+    const { session, current } = workspace();
+    const host = new FakeAgentHost().install();
+    host.models.codex = [{ id: 'long', name: 'M'.repeat(100), description: 'D'.repeat(200), efforts: ['e'.repeat(20)], defaultEffort: 'e'.repeat(20), isDefault: true }];
+    const view = panel(current);
+    try {
+      const button = await waitFor(() => { const found = inPanel(/Codex/).getByRole('button', { name: 'Model and reasoning effort' }); expect(found.textContent).toContain('MMM'); return found; });
+      for (const label of button.querySelectorAll('span')) {
+        const { minWidth, overflow, textOverflow } = getComputedStyle(label);
+        expect([parseFloat(minWidth), overflow, textOverflow]).toEqual([0, 'hidden', 'ellipsis']);
+      }
+      fireEvent.click(button);
+      const options = inPanel(/Codex/).getAllByRole('menuitemradio').map(item => item.querySelector('.composer-option'));
+      expect(options).toHaveLength(2);
+      for (const option of options) {
+        const { minWidth, overflowWrap } = getComputedStyle(option!);
+        expect([parseFloat(minWidth), overflowWrap]).toEqual([0, 'anywhere']);
+      }
+    } finally { view.unmount(); session.dispose(); style.remove(); }
+  });
+
   it('keeps editing queries when the database is unreachable, and ends agents whose workspace closes', async () => {
     vi.mocked(sqlApi.createSession).mockRejectedValue(new Error('Connection refused'));
     const { session, current, orders, sql } = workspace();
@@ -213,7 +265,7 @@ describe('Agents panel', () => {
     // The proposal stays in review while the offline check is in flight; the model closes meanwhile.
     let finishCheck: (value: never) => void = () => undefined;
     vi.mocked(modelsApi.designerCapabilities).mockReturnValue(new Promise(resolve => { finishCheck = resolve; }));
-    const host = new FakeAgentHost().install().script('codex', [[{ type: 'proposal', turn: 't', proposal: 'p', tool: 'propose_model_changes', revision: 0,
+    const host = new FakeAgentHost().install().script('codex', [[read('t', 'c', 0, 'read_model')], [{ type: 'proposal', turn: 't', proposal: 'p', tool: 'propose_model_changes', revision: 0,
       change: { summary: 'Add a table.', operations: [{ op: 'add_table', ref: 'x', schemaId: 's1', name: 'x', columns: [{ name: 'id', typeId: 'int' }] }] } }]]);
     const view = panel(modelAgentWorkspace(actions, tabOf()!, () => undefined));
     try {
@@ -526,7 +578,7 @@ describe('actions on completed replies', () => {
       const composer = inPanel(/Codex/).getByLabelText('Message Codex');
       composer.focus();
       expect(document.activeElement).toBe(composer);
-      host.push(host.sessionIds('codex')[0], [{ type: 'proposal', turn: 't', proposal: 'p', tool: 'propose_console_input', revision: 1,
+      host.push(host.sessionIds('codex')[0], [consoleRead(1)], [{ type: 'proposal', turn: 't', proposal: 'p', tool: 'propose_console_input', revision: 1,
         change: { summary: 'Replace input.', sql: 'SELECT 2;' } }]);
       if (!auto) fireEvent.click(await screen.findByRole('button', { name: 'Put in console input' }));
       await waitFor(() => expect(host.calls('resolve').map(call => call.args.decision)).toEqual(['accept']));
@@ -713,7 +765,7 @@ describe('actions on completed replies', () => {
     const session = new SqlWorkspaceSession('notebook', connection, 'p', () => undefined);
     const proposal = { type: 'proposal', turn: 't', proposal: 'p', tool: 'propose_console_input', revision: 0,
       change: { summary: 'Example', sql: 'SELECT 1' } };
-    const host = new FakeAgentHost().install().script('claude', [[proposal]]);
+    const host = new FakeAgentHost().install().script('claude', [[consoleRead()], [proposal]]);
     host.expireOn = op;
     const view = showConsole(session);
     try {
@@ -738,7 +790,7 @@ describe('actions on completed replies', () => {
 
   it.each(['retry', 'expiry'] as const)('does not apply on a confirmation that came too late, then allows a %s', async next => {
     const session = new SqlWorkspaceSession('notebook', connection, 'p', () => undefined);
-    const host = new FakeAgentHost().install().script('claude', [[{ type: 'proposal', turn: 't', proposal: 'p',
+    const host = new FakeAgentHost().install().script('claude', [[consoleRead()], [{ type: 'proposal', turn: 't', proposal: 'p',
       tool: 'propose_console_input', revision: 0, change: { summary: 'Example', sql: 'SELECT 1' } }]]);
     host.claimDeadline = Date.now() - 1;
     const view = showConsole(session);
@@ -769,7 +821,7 @@ describe('actions on completed replies', () => {
   it.each(['click', 'Auto'])('applies nothing when Stop comes before the claim of a proposal returns (%s)', async how => {
     if (how === 'Auto') localStorage.setItem('endless.agents.tabs', JSON.stringify({ version: 1, ...DEFAULT_AGENT_PREFS, autoApprove: true }));
     const session = new SqlWorkspaceSession('notebook', connection, 'p', () => undefined);
-    const host = new FakeAgentHost().install().script('claude', [[proposed]]);
+    const host = new FakeAgentHost().install().script('claude', [[consoleRead()], [proposed]]);
     const claim = Promise.withResolvers<void>();
     host.duringClaim = () => claim.promise;
     const view = showConsole(session);
@@ -786,7 +838,7 @@ describe('actions on completed replies', () => {
       expect(host.calls('resolve')).toHaveLength(0);
       expect(screen.queryByRole('alert')).toBeNull();
       // The conversation goes on, and its next proposal works as usual.
-      host.push(host.sessionIds('claude')[0], [{ ...proposed, proposal: 'next', change: { summary: 'Next', sql: 'SELECT 2' } }]);
+      host.push(host.sessionIds('claude')[0], [consoleRead(0, 'd')], [{ ...proposed, proposal: 'next', change: { summary: 'Next', sql: 'SELECT 2' } }]);
       await ask('Again', 'Claude Code');
       if (how === 'click') fireEvent.click(await screen.findByRole('button', { name: 'Put in console input' }));
       await waitFor(() => expect(screen.getByLabelText('SQL command')).toHaveProperty('value', 'SELECT 2'));
@@ -796,7 +848,7 @@ describe('actions on completed replies', () => {
 
   it.each(['accept', 'reject', 'stale'] as const)('sends a lost %s again without applying the edit twice', async decision => {
     const session = new SqlWorkspaceSession('notebook', connection, 'p', () => undefined);
-    const host = new FakeAgentHost().install().script('claude', [[proposed]]);
+    const host = new FakeAgentHost().install().script('claude', [[consoleRead()], [proposed]]);
     host.lostOutcomes = 2;
     const view = showConsole(session);
     const input = () => screen.getByLabelText<HTMLTextAreaElement>('SQL command').value;
@@ -837,7 +889,7 @@ describe('actions on completed replies', () => {
 
   it('shows an applied edit as applied when the agent stopped waiting before it heard so', async () => {
     const session = new SqlWorkspaceSession('notebook', connection, 'p', () => undefined);
-    const host = new FakeAgentHost().install().script('claude', [[proposed]]);
+    const host = new FakeAgentHost().install().script('claude', [[consoleRead()], [proposed]]);
     host.lostOutcomes = 1;
     const view = showConsole(session);
     try {
@@ -856,11 +908,11 @@ describe('actions on completed replies', () => {
     localStorage.setItem('endless.agents.tabs', JSON.stringify({ version: 1, ...DEFAULT_AGENT_PREFS, autoApprove: true }));
     const apply = vi.fn();
     const target: AgentTarget = {
-      shares: 'Model', read: vi.fn(),
+      shares: 'Model', read: async () => ({ model: {} }),
       binding: { target: { kind: 'model', workspace: 'k', document: 'm1' }, revision: () => 0, subscribe: () => () => undefined },
       prepare: async () => ({ status: 'ready', review: { kind: 'model', items: [], warnings: [], issues: [], script: '' }, outdated: () => null, apply }),
     };
-    const host = new FakeAgentHost().install().script('claude', [[{ type: 'proposal', turn: 't', proposal: 'p',
+    const host = new FakeAgentHost().install().script('claude', [[read('t', 'c', 0, 'read_model')], [{ type: 'proposal', turn: 't', proposal: 'p',
       tool: 'propose_model_changes', revision: 0, change: { summary: 'Rename', operations: [{ op: 'rename_table', table: 't1', name: 'new' }] } }]]);
     host.expireOn = 'claimProposal';
     const view = panel(fixedWorkspace(target));
@@ -876,7 +928,7 @@ describe('actions on completed replies', () => {
 
   it.each(['reject', 'stale', 'invalid', 'accept'] as const)('offers the SQL of a settled proposal only when it was not applied (%s)', async decision => {
     const { session, current, orders, sql } = workspace();
-    const host = new FakeAgentHost().install().script('codex', [[read('t', 'c', 0)], [sqlEdit('t', 'p', decision === 'invalid' ? 7 : 0, 'SELECT 9')]]);
+    const host = new FakeAgentHost().install().script('codex', [[read('t', 'c', 0)], [sqlEdit('t', 'p', 0, 'SELECT 9')]]);
     if (decision === 'invalid') {
       const resolve = current.resolve;
       current.resolve = () => ({ ...resolve()!, prepare: async () => ({ status: 'invalid', detail: 'No such table.' }) });
@@ -935,7 +987,7 @@ describe('actions on completed replies', () => {
   it('makes a pending console proposal stale just like typing in the prompt', async () => {
     const session = new SqlWorkspaceSession('notebook', connection, 'p', () => undefined);
     const host = new FakeAgentHost().install().script('codex', [[delta('```sql\nSELECT 1;\n```'), done],
-      [{ type: 'proposal', turn: 't', proposal: 'p', tool: 'propose_console_input', revision: 0,
+      [consoleRead()], [{ type: 'proposal', turn: 't', proposal: 'p', tool: 'propose_console_input', revision: 0,
         change: { summary: 'Replace input.', sql: 'SELECT 2;' } }]]);
     const view = panel(fixedWorkspace(consoleTarget(session, facts)!, 'console:w'));
     try {
@@ -1414,14 +1466,14 @@ describe('database tools in a conversation', () => {
       fireEvent.click(await allow());
       await waitFor(() => expect(host.calls('toolResult')).toHaveLength(1));
       const id = host.sessionIds('claude')[0];
-      host.push(id, [{ type: 'proposal', turn: 't', proposal: 'p', tool: 'propose_console_input', revision: 0,
+      host.push(id, [consoleRead(0, 'read')], [{ type: 'proposal', turn: 't', proposal: 'p', tool: 'propose_console_input', revision: 0,
         change: { summary: 'Replace', sql: 'SELECT 3' } }]);
       await screen.findByRole('button', { name: 'Reject' });
       host.push(id, [{ type: 'proposal.expired', turn: 't', proposal: 'p' }, done]);
       await screen.findByRole('button', { name: 'Send again' });
       host.push(id, [query('two')]);
       await ask('Second', 'Claude Code');
-      await waitFor(() => expect(host.calls('toolResult')).toHaveLength(2));
+      await waitFor(() => expect(host.calls('toolResult')).toHaveLength(3));
       expect(host.calls('open')).toHaveLength(1);
       expect(screen.getByText('First')).toBeTruthy();
       expect(screen.getByRole('region', { name: 'Expired proposal' })).toBeTruthy();
