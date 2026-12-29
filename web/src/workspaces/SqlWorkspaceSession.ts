@@ -127,6 +127,21 @@ export class SqlWorkspaceSession {
     return () => { this.#editors.delete(apply); };
   };
 
+  // The console's controlled textarea has no native undo for programmatic replacements.
+  // Keep the draft and up to 50 replacements across tab switches, including edits made while hidden.
+  #promptEdits: string[] = [];
+  #promptIndex = 0;
+
+  /** Leave typing to native undo until the prompt is back at a replacement boundary. */
+  readonly stepPromptEdit = (direction: 'undo' | 'redo'): string | undefined => {
+    const current = activeQueryDocument(this.#state);
+    if (this.#disposed || !current || current.sql !== this.#promptEdits[this.#promptIndex]) return;
+    const index = this.#promptIndex + (direction === 'undo' ? -1 : 1);
+    if (index < 0 || index >= this.#promptEdits.length) return;
+    this.#promptIndex = index;
+    return this.#promptEdits[index];
+  };
+
   /**
    * Replaces `from`–`to` of a query document as one undoable edit: through its editor when it is shown, else through the
    * document state (the editor records it in that document's history when it is shown again). Never runs anything.
@@ -134,8 +149,21 @@ export class SqlWorkspaceSession {
   replaceText(documentId: string, from: number, to: number, text: string): boolean {
     const document = this.#state.documents.find(item => item.id === documentId);
     if (this.#disposed || document?.kind !== 'query' || from < 0 || to > document.sql.length || from > to) return false;
-    for (const apply of this.#editors) if (apply(documentId, from, to, text)) return true;
-    this.setSql(document.sql.slice(0, from) + text + document.sql.slice(to), documentId);
+    if (this.#state.kind === 'editor') {
+      for (const apply of this.#editors) if (apply(documentId, from, to, text)) return true;
+    }
+    const after = document.sql.slice(0, from) + text + document.sql.slice(to);
+    if (this.#state.kind === 'notebook') {
+      if (after !== document.sql) {
+        const past = this.#promptEdits[this.#promptIndex] === document.sql
+          ? this.#promptEdits.slice(0, this.#promptIndex + 1) : [document.sql];
+        this.#promptEdits = [...past, after].slice(-51);
+        this.#promptIndex = this.#promptEdits.length - 1;
+      }
+      // The mounted prompt may still show an earlier render. Give it the complete new value.
+      for (const apply of this.#editors) if (apply(documentId, 0, document.sql.length, after)) return true;
+    }
+    this.setSql(after, documentId);
     return true;
   }
 
@@ -161,6 +189,10 @@ export class SqlWorkspaceSession {
     if (this.#disposed) return;
     const next = sqlWorkspaceReducer(this.#state, action);
     if (next === this.#state) return;
+    if (action.type === 'EXECUTE_SQL_REQUEST' || action.type === 'CLEAR_EXECUTIONS') {
+      this.#promptEdits = [];
+      this.#promptIndex = 0;
+    }
     this.#state = next;
     for (const listener of [...this.#listeners]) listener();
   };

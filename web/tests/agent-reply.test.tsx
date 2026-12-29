@@ -1,11 +1,29 @@
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { isSqlFence, parseReply, replyStatements } from '../src/assistant/reply';
+import { appendReply, isSqlFence, parseReply, replyStatements } from '../src/assistant/reply';
 import { AgentReply } from '../src/components/agents/AgentReply';
 
 afterEach(() => { cleanup(); vi.useRealTimers(); });
 
 describe('reply formatting', () => {
+  it('keeps marker-line fences inside list items, preserves numbering and resumes prose', () => {
+    const text = [
+      '1. First', '3. ```sql', '   SELECT 3;', '   ```', '5. Last',
+      '    - nested', '      - ```sql', '        SELECT 4;', '        ```',
+      '```SELECT 1``` returns one row', 'After both lists.', '', '|a|b|', '|--|--|', '|1|2|',
+    ].join('\n');
+    const apply = vi.fn().mockReturnValue(true);
+    const { container } = render(<AgentReply text={text} streaming={false} disabled={false}
+      action={{ kind: 'new-query', dialect: 'mysql', engine: 'sqlite', apply }} />);
+    expect(Array.from(container.querySelectorAll('ol li'), item => item.getAttribute('value'))).toEqual(['1', '3', '5']);
+    expect(screen.getByText('nested')).toBeTruthy();
+    expect(Array.from(container.querySelectorAll('li pre'), pre => pre.textContent)).toEqual(['SELECT 3;', 'SELECT 4;']);
+    fireEvent.click(screen.getByRole('button', { name: /Open as new query.*SELECT 4/ }));
+    expect(apply).toHaveBeenCalledWith('SELECT 4;');
+    expect(container.querySelector('p')?.textContent).toContain('returns one row\nAfter both lists.');
+    expect(screen.getAllByRole('cell').map(cell => cell.textContent)).toEqual(['1', '2']);
+  });
+
   it('keeps all ten list numbers and removes only the fence indentation from displayed and inserted SQL', () => {
     const apply = vi.fn().mockReturnValue(true);
     const numbers = Array.from({ length: 10 }, (_, index) => index + 1);
@@ -13,7 +31,7 @@ describe('reply formatting', () => {
       n + '. Query ' + n, '', '     ```sql', '     SELECT', '       ' + n + ' AS n;', '     ```',
     ].join('\n')).join('\n\n');
     const { container } = render(<AgentReply text={text} streaming={false} disabled={false}
-      action={{ kind: 'console-input', dialect: 'mysql', apply }} />);
+      action={{ kind: 'console-input', dialect: 'mysql', engine: 'mysql', apply }} />);
     expect(Array.from(container.querySelectorAll('ol'), list => list.start)).toEqual(numbers);
     const statements = numbers.map(n => 'SELECT\n  ' + n + ' AS n;');
     expect(Array.from(container.querySelectorAll('pre'), block => block.textContent)).toEqual(statements);
@@ -53,13 +71,11 @@ describe('reply formatting', () => {
 
   it('keeps fenced text literal through an incomplete or shorter closing fence', () => {
     const partial = 'Intro\n\n````sql\r\n**raw**\r\n```\r\n| a | b |';
-    const blocks = [
-      { kind: 'paragraph', text: 'Intro' },
-      { kind: 'code', info: 'sql', text: '**raw**\r\n```\r\n| a | b |' },
-    ];
-    expect(parseReply(partial)).toEqual(blocks);
-    expect(parseReply(partial + '\n````\nEnd')).toEqual([...blocks, { kind: 'paragraph', text: 'End' }]);
-    expect(parseReply('~~~\nSELECT 1;\n~~~')).toEqual([{ kind: 'code', info: '', text: 'SELECT 1;' }]);
+    const intro = { kind: 'paragraph', text: 'Intro' };
+    const code = { kind: 'code', info: 'sql', text: '**raw**\r\n```\r\n| a | b |' };
+    expect(parseReply(partial)).toEqual([intro, { ...code, closed: false }]);
+    expect(parseReply(partial + '\n````\nEnd')).toEqual([intro, { ...code, closed: true }, { kind: 'paragraph', text: 'End' }]);
+    expect(parseReply('~~~\nSELECT 1;\n~~~')).toEqual([{ kind: 'code', info: '', text: 'SELECT 1;', closed: true }]);
   });
 
   it('keeps malformed tables readable, including partial rows while streaming', () => {
@@ -98,25 +114,87 @@ describe('reply formatting', () => {
     const text = '*'.repeat(65000) + '\n' + 'a|b\n'.repeat(20000) + '```sql\n' + 'x'.repeat(100000);
     const blocks = parseReply(text);
     expect(blocks).toHaveLength(2);
-    expect(blocks[1]).toEqual({ kind: 'code', info: 'sql', text: 'x'.repeat(100000) });
+    expect(blocks[1]).toEqual({ kind: 'code', info: 'sql', text: 'x'.repeat(100000), closed: false });
+  });
+
+  it('displays the cut block without actions and keeps later complete SQL actionable across repeated cuts', () => {
+    let tail = { text: 'Intro\n- ~~~~sql\n' };
+    for (let i = 0; i < 20; i++) tail = appendReply(tail, 'x'.repeat(4000) + '\n');
+    tail = appendReply(tail, '~~~\nDELETE FROM orders;\n~~~~\nAfter the example\n```sql\nSELECT 2;\n```');
+    expect(tail.text.length).toBeLessThanOrEqual(65536);
+    const { container } = render(<AgentReply {...tail} streaming={false} disabled={false}
+      action={{ kind: 'console-input', dialect: 'mysql', engine: 'mysql', apply: vi.fn() }} />);
+    expect(container.querySelector('pre')?.textContent).toContain('~~~\nDELETE FROM orders;');
+    expect(screen.getByText('After the example').tagName).toBe('P');
+    expect(screen.getByRole('button').getAttribute('aria-label')).toContain('SELECT 2;');
+  });
+
+  it('keeps the closing fence on its own line when the cut falls exactly on the previous newline', () => {
+    const tail = appendReply({ text: '```sql\nSELECT 1;' }, '\n```\n' + 'x'.repeat(65531));
+    expect(parseReply(tail.text, tail.continuedFence).at(-1)).toEqual({ kind: 'paragraph', text: 'x'.repeat(65531) });
   });
 });
 
 describe('SQL in replies', () => {
+  it.each(['postgresql', 'sqlite'])('never detaches commented SQL on %s using the fallback dialect', engine => {
+    for (const sql of [
+      'SELECT 1; --cleanup; DROP TABLE t;\nSELECT 2;',
+      '--DELETE FROM a; DELETE FROM b;\nSELECT 1;',
+      '/* a /* b */ DELETE FROM t; */ SELECT 1; SELECT 2;',
+      'SELECT 1; # possible operator;\nSELECT 2;',
+    ]) expect(replyStatements(sql, 'mysql', engine)).toEqual([sql]);
+    expect(replyStatements('SELECT 1; -- next\nSELECT 2;', 'mysql', engine)).toEqual(['SELECT 1;', '-- next\nSELECT 2;']);
+  });
+
+  it('keeps compound bodies and empty statement boundaries intact', () => {
+    for (const sql of [
+      'SELECT 1; --cleanup; DELETE FROM t;\nSELECT 2;',
+      'BEGIN NOT ATOMIC DELETE FROM a; DELETE FROM b; END;',
+      'CREATE TRIGGER t BEFORE UPDATE ON a FOR EACH ROW IF NEW.x THEN DELETE FROM b; END IF;',
+      'IF flag THEN SELECT 1; /* branch */ ELSE SELECT 2;',
+      'IF flag THEN SELECT 1;\n-- branch\nELSIF flag2 THEN SELECT 2;',
+      'SELECT 1;; SELECT 2;', 'SELECT 1; /* keep this */ ; SELECT 2;',
+    ]) expect(replyStatements(sql, 'mysql', 'mariadb')).toEqual([sql]);
+    for (const sql of ['CREATE PACKAGE p AS PROCEDURE a; PROCEDURE b; END p;',
+      'CREATE OR REPLACE TYPE BODY t AS MEMBER PROCEDURE a; MEMBER PROCEDURE b;']) {
+      expect(replyStatements(sql, 'oracle', 'oracle')).toEqual([sql]);
+    }
+    expect(replyStatements('SELECT 1; # note\nSELECT 2;', 'mysql', 'mariadb')).toEqual(['SELECT 1;', '# note\nSELECT 2;']);
+  });
+
+  it('limits buttons to 50 and shortens the accessible name without shortening the inserted SQL', () => {
+    const sql = 'SELECT 1;\n'.repeat(50) + 'SELECT 51;';
+    expect(replyStatements('SELECT 1;\n'.repeat(50), 'mysql', 'mysql')).toHaveLength(50);
+    const batches = 'SELECT 1;\nGO\n'.repeat(51);
+    expect(replyStatements(batches, 'tsql', 'sqlserver')).toEqual([batches]);
+    const apply = vi.fn().mockReturnValue(true);
+    const { container } = render(<AgentReply text={'```sql\n' + sql + '\n```'} streaming={false} disabled={false}
+      action={{ kind: 'console-input', dialect: 'mysql', engine: 'mysql', apply }} />);
+    const button = screen.getByRole('button');
+    const label = button.getAttribute('aria-label')!;
+    expect(label).toMatch(/^Put in console input — SELECT 1;[\s\S]*…$/);
+    expect(label.length).toBeLessThanOrEqual('Put in console input — '.length + 80);
+    expect(container.querySelector('pre')?.textContent).toBe(sql);
+    fireEvent.click(button);
+    expect(apply).toHaveBeenCalledWith(sql);
+  });
+
   it('keeps each leading comment, literal and terminator with its statement', () => {
     const statements = ['-- first;\nSHOW TABLES FROM x;', '/* second; */\nSHOW FULL TABLES;', "# last;\nSELECT ';' AS `a;b`;"];
-    expect(replyStatements(statements.join('\n\n'), 'mysql')).toEqual(statements);
-    expect(replyStatements('SELECT 1;\r\n-- next\r\nSELECT 2;', 'mysql')).toEqual(['SELECT 1;', '-- next\r\nSELECT 2;']);
-    expect(replyStatements('SELECT 1; SELECT 2; -- end', 'mysql')).toEqual(['SELECT 1;', 'SELECT 2; -- end']);
+    expect(replyStatements(statements.join('\n\n'), 'mysql', 'mysql')).toEqual(statements);
+    expect(replyStatements('SELECT 1;\r\n-- next\r\nSELECT 2;', 'mysql', 'mysql')).toEqual(['SELECT 1;', '-- next\r\nSELECT 2;']);
+    expect(replyStatements('SELECT 1; SELECT 2; -- end', 'mysql', 'mysql')).toEqual(['SELECT 1;', 'SELECT 2; -- end']);
   });
 
   it('uses the tab dialect and keeps unsafe splits and repeated batches whole', () => {
     const tsql = "SELECT ';'; SELECT 2;\nGO\n-- next\nSELECT [;];";
-    expect(replyStatements(tsql, 'tsql')).toEqual(["SELECT ';'; SELECT 2;", '-- next\nSELECT [;];']);
-    expect(replyStatements('SELECT 1;\nGO 9999999999', 'tsql')).toEqual(['SELECT 1;\nGO 9999999999']);
+    expect(replyStatements(tsql, 'tsql', 'sqlserver')).toEqual(["SELECT ';'; SELECT 2;", '-- next\nSELECT [;];']);
+    expect(replyStatements('SELECT 1;\nGO 9999999999', 'tsql', 'sqlserver')).toEqual(['SELECT 1;\nGO 9999999999']);
+    const commented = 'SELECT 1;\nGO -- keep this comment\nSELECT 2;';
+    expect(replyStatements(commented, 'tsql', 'sqlserver')).toEqual([commented]);
     for (const sql of ["SELECT 1; SELECT 'unfinished", 'SELECT 1; /* unfinished', 'SELECT $$a;b$$; SELECT 2;',
       'DELIMITER //\nSELECT 1//\nSELECT 2//', 'CREATE PROCEDURE p() BEGIN SELECT 1; SELECT 2; END; SELECT 3;']) {
-      expect(replyStatements(sql, 'mysql')).toEqual([sql]);
+      expect(replyStatements(sql, 'mysql', 'mysql')).toEqual([sql]);
     }
   });
 
@@ -126,8 +204,11 @@ describe('SQL in replies', () => {
     const apply = vi.fn().mockReturnValueOnce(false).mockReturnValue(true);
     const sql = "SELECT '\u202Ex';";
     const text = ['```', 'SELECT 0;', '```', '```python', 'SELECT 1;', '```', '```MySQL', sql, '```'].join('\n');
-    render(<AgentReply text={text} streaming={false} disabled={false} action={{ kind: 'console-input', dialect: 'mysql', apply }} />);
+    render(<AgentReply text={text} streaming={false} disabled={false} action={{ kind: 'console-input', dialect: 'mysql', engine: 'mysql', apply }} />);
     const button = screen.getByRole('button');
+    expect(button.title).toBe('Put in console input');
+    expect(button.textContent).toBe('');
+    expect(button.querySelector('.lucide-arrow-left-to-line')).toBeTruthy();
     expect(button.getAttribute('aria-label')).toContain("SELECT '⟦U+202E⟧x';");
     expect(screen.getByText(/Hidden characters/)).toBeTruthy();
     fireEvent.click(button);
@@ -135,7 +216,12 @@ describe('SQL in replies', () => {
     fireEvent.click(button);
     expect(apply).toHaveBeenLastCalledWith(sql);
     expect(screen.getByRole('status').textContent).toBe('Added to console.');
-    act(() => vi.advanceTimersByTime(2500));
-    expect(button.textContent).toBe('Put in console input');
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByRole('button', { name: /Put in console input.*SELECT/ })).toBe(button);
+    act(() => vi.advanceTimersByTime(1799));
+    expect(button.querySelector('.lucide-check')).toBeTruthy();
+    act(() => vi.advanceTimersByTime(1));
+    expect(button.querySelector('.lucide-arrow-left-to-line')).toBeTruthy();
+    expect(screen.getByRole('status').textContent).toBe('');
   });
 });

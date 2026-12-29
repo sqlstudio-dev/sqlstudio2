@@ -34,13 +34,14 @@ import { WorkspaceToolbar } from '../workspace/WorkspaceToolbar';
 
 /** Endless Console: a notebook of statements and results on the workspace's own session. */
 export function SqlConsole() {
-  const { state, execute, setSql, clearExecutions, attachEditor } = useSqlWorkspace();
+  const { state, execute, setSql, clearExecutions, attachEditor, stepPromptEdit } = useSqlWorkspace();
   // The console has a single query document: its prompt and history.
   const { sql: currentSql, executions } = activeQueryDocument(state) ?? { sql: '', executions: [] };
   const promptRef = useRef<SqlPromptHandle>(null);
-  useEffect(() => attachEditor((id, from, to, text) => {
+  useEffect(() => attachEditor((id, _from, _to, text) => {
     if (id !== state.activeDocumentId || !promptRef.current) return false;
-    promptRef.current.replace(from, to, text);
+    promptRef.current.replace(text);
+    promptRef.current.focus();
     return true;
   }), [attachEditor, state.activeDocumentId]);
   const bottomRef = useRef<HTMLDivElement>(null);
@@ -70,7 +71,7 @@ export function SqlConsole() {
           <div><strong>SQL notebook</strong><span>Session ready. Write a query below to begin.</span></div></div>}
         <SqlExecutionHistory executions={executions} />
         <div className="active-cell" ref={bottomRef}><SqlPrompt ref={promptRef} value={currentSql} disabled={false}
-          history={executions.map((execution) => execution.sql)} onChange={(sql) => setSql(sql)} />
+          history={executions.map((execution) => execution.sql)} onChange={(sql) => setSql(sql)} stepEdit={stepPromptEdit} />
           {!currentSql && !pending && <div className="prompt-hint"><ArrowDownToLine size={12} /> Ctrl/Cmd + Enter to execute · ↑ / ↓ command history · One statement per run</div>}
         </div>
       </div>

@@ -1,6 +1,6 @@
 import { memo, useEffect, useMemo, useState, type ReactNode } from 'react';
-import { ArrowLeft } from 'lucide-react';
-import { isSqlFence, parseReply, replyStatements } from '../../assistant/reply';
+import { ArrowLeftToLine, Check, FilePlus2 } from 'lucide-react';
+import { isSqlFence, parseReply, replyStatements, type ReplyCode, type ReplyTail } from '../../assistant/reply';
 import type { AgentTarget } from '../../assistant/targets';
 import { visibleText } from '../../assistant/visibleText';
 import { CodeBlock } from '../CodeBlock';
@@ -39,16 +39,17 @@ function Statement({ sql, action, disabled }: { sql: string; action: ReplySql; d
   const consoleInput = action.kind === 'console-input';
   const label = consoleInput ? 'Put in console input' : 'Open as new query';
   const success = consoleInput ? 'Added to console' : 'Opened';
+  const Icon = result === 'added' ? Check : consoleInput ? ArrowLeftToLine : FilePlus2;
   const shown = visibleText(sql);
+  const preview = shown.length > 80 ? shown.slice(0, 79).replace(/[\uD800-\uDBFF]$/, '') + '…' : shown;
   return <div className="agent-statement">
     <CodeBlock text={sql}>{shown}</CodeBlock>
     {shown !== sql && <p className="agent-warning">Hidden characters are shown as escapes. Inserting this SQL keeps the original characters.</p>}
-    <button type="button" className="run-button" disabled={disabled} aria-live="off"
-      aria-label={(result === 'added' ? success : label) + ' — ' + shown}
+    <button type="button" className="icon-button" disabled={disabled} aria-live="off"
+      title={label} aria-label={label + ' — ' + preview}
       onKeyDown={event => { if (event.key === 'Enter') event.stopPropagation(); }}
       onClick={insert}>
-      <ArrowLeft size={15} aria-hidden="true" />
-      {result === 'added' ? success : label}
+      <Icon size={15} aria-hidden="true" />
     </button>
     <span role="status" className="sr-only">{result === 'added' ? success + '.' : ''}</span>
     {result === 'failed' && <p className="agent-error" role="alert">Could not insert SQL. Check the active document.</p>}
@@ -56,20 +57,25 @@ function Statement({ sql, action, disabled }: { sql: string; action: ReplySql; d
 }
 
 function SqlBlock({ text, action, disabled }: { text: string; action: ReplySql; disabled: boolean }) {
-  const statements = useMemo(() => replyStatements(text, action.dialect), [text, action.dialect]);
+  const statements = useMemo(() => replyStatements(text, action.dialect, action.engine), [text, action.dialect, action.engine]);
   return <>{statements.map((sql, index) => <Statement key={index} sql={sql} action={action} disabled={disabled} />)}</>;
 }
 
-interface Props {
-  text: string;
+interface Props extends ReplyTail {
   streaming: boolean;
   action?: ReplySql;
   disabled: boolean;
 }
 
 /** The conversation re-renders on every delta. Keep earlier replies and their controls mounted and untouched. */
-export const AgentReply = memo(function AgentReply({ text, streaming, action, disabled }: Props) {
-  const blocks = useMemo(() => parseReply(text), [text]);
+export const AgentReply = memo(function AgentReply({ text, continuedFence, streaming, action, disabled }: Props) {
+  const blocks = useMemo(() => parseReply(text, continuedFence), [text, continuedFence]);
+  const code = (block: ReplyCode, key?: number) => <div className="agent-code" key={key}>
+    {block.info && <div className="agent-note">{visibleText(block.info)}</div>}
+    {block.closed && !streaming && action && isSqlFence(block.info) && block.text.trim()
+      ? <SqlBlock text={block.text} action={action} disabled={disabled} />
+      : <CodeBlock text={block.text} />}
+  </div>;
   return <>{blocks.map((block, index) => {
     switch (block.kind) {
       case 'paragraph': return <p key={index}>{inline(block.text)}</p>;
@@ -78,8 +84,11 @@ export const AgentReply = memo(function AgentReply({ text, streaming, action, di
         return <Heading key={index} className="agent-reply-heading">{inline(block.text)}</Heading>;
       }
       case 'list': {
-        const items = block.items.map((item, i) => <li key={i}>{inline(item)}</li>);
-        return block.start === undefined ? <ul key={index}>{items}</ul> : <ol key={index} start={block.start}>{items}</ol>;
+        const start = block.items[0].number;
+        const items = block.items.map(({ number, content }, i) => <li key={i} value={number}>
+          {typeof content === 'string' ? inline(content) : code(content)}
+        </li>);
+        return start === undefined ? <ul key={index}>{items}</ul> : <ol key={index} start={start}>{items}</ol>;
       }
       case 'table': return <div className="agent-table" key={index} tabIndex={0} role="region" aria-label="Reply table">
         <table>
@@ -87,12 +96,7 @@ export const AgentReply = memo(function AgentReply({ text, streaming, action, di
           <tbody>{block.rows.map((row, i) => <tr key={i}>{row.map((cell, j) => <td key={j}>{inline(cell)}</td>)}</tr>)}</tbody>
         </table>
       </div>;
-      case 'code': return <div className="agent-code" key={index}>
-        {block.info && <div className="agent-note">{visibleText(block.info)}</div>}
-        {!streaming && action && isSqlFence(block.info) && block.text.trim()
-          ? <SqlBlock text={block.text} action={action} disabled={disabled} />
-          : <CodeBlock text={block.text} />}
-      </div>;
+      case 'code': return code(block, index);
     }
   })}</>;
 });

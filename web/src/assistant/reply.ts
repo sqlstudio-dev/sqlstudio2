@@ -3,12 +3,15 @@ import type { SqlDialect } from '../sql/dialects';
 import { parseScript } from '../sql/statements';
 import { visibleText } from './visibleText';
 
+export interface ReplyCode { kind: 'code'; info: string; text: string; closed: boolean }
+interface ListItem { number?: number; content: string | ReplyCode }
+
 export type ReplyBlock =
   | { kind: 'paragraph'; text: string }
   | { kind: 'heading'; tag: 'h3' | 'h4' | 'h5' | 'h6'; text: string }
-  | { kind: 'list'; start?: number; items: string[] }
+  | { kind: 'list'; items: ListItem[] }
   | { kind: 'table'; header: string[]; rows: string[][] }
-  | { kind: 'code'; info: string; text: string };
+  | ReplyCode;
 
 const sqlLanguages = new Set([
   'sql', 'mysql', 'mariadb', 'postgres', 'postgresql', 'pgsql', 'psql', 'sqlite', 'sqlite3', 'duckdb',
@@ -43,9 +46,49 @@ function cells(line: string): string[] | null {
 }
 
 const fence = /^([ \t]*)(`{3,}|~{3,})(.*)$/s;
-const listItem = /^ {0,3}([-+*]|\d{1,9}[.)])[ \t]+([^ \t].*)$/s;
+const listItem = /^[ \t]*([-+*]|\d{1,9}[.)])[ \t]+([^ \t].*)$/s;
 const heading = /^ {0,3}(#{1,4})(?=[ \t]|$)(.*)$/s;
 const headingTags = ['h3', 'h4', 'h5', 'h6'] as const;
+
+interface Fence { marker: string; info: string; indent: number }
+
+function openingFence(line: string): Fence | null {
+  const content = listItem.exec(line)?.[2] ?? line;
+  const match = fence.exec(content);
+  if (!match || (match[2][0] === '`' && match[3].includes('`'))) return null;
+  return { marker: match[2], info: trimLayout(match[3]), indent: line.length - content.length + match[1].length };
+}
+
+function closesFence(line: string, marker: string) {
+  const match = fence.exec(line);
+  return match && match[2].startsWith(marker) && !trimLayout(match[3]);
+}
+
+export interface ReplyTail { text: string; continuedFence?: string }
+const MAX_ANSWER = 65536;
+
+/** When the transcript drops the opening line, carry its marker forward without the
+ * language. The remaining code stays literal and can never acquire an insert button. */
+export function appendReply(previous: ReplyTail, delta: string): ReplyTail {
+  const text = previous.text + delta;
+  let continuedFence = previous.continuedFence;
+  const cut = text.length - MAX_ANSWER;
+  let start = 0;
+  while (start < cut) {
+    const end = text.indexOf('\n', start);
+    const line = text.slice(start, end < 0 ? undefined : end).replace(/\r$/, '');
+    const opening = continuedFence ? null : openingFence(line);
+    if (opening) continuedFence = opening.marker;
+    else if (continuedFence && closesFence(line, continuedFence)) continuedFence = undefined;
+    else if (end < 0 || end > cut) {
+      // Keep the end of long lines, but never interpret a newly exposed fragment as a fence.
+      return { text: '…' + text.slice(cut + 1), continuedFence };
+    }
+    if (end < 0) return { text: '', continuedFence };
+    start = end + 1;
+  }
+  return { text: text.slice(start), continuedFence };
+}
 
 function stripIndent(line: string, width: number) {
   let i = 0;
@@ -54,7 +97,7 @@ function stripIndent(line: string, width: number) {
 }
 
 /** One forward pass, with one line of lookahead for a table. Keep incomplete input readable during streaming. */
-export function parseReply(text: string): ReplyBlock[] {
+export function parseReply(text: string, continuedFence?: string): ReplyBlock[] {
   const raw = text.split('\n');
   const lines = raw.map((line, index) => index < raw.length - 1 && line.endsWith('\r') ? line.slice(0, -1) : line);
   const blocks: ReplyBlock[] = [];
@@ -65,35 +108,51 @@ export function parseReply(text: string): ReplyBlock[] {
     paragraph = [];
   };
   let i = 0;
+  const readCode = ({ marker, info, indent }: Fence): ReplyCode => {
+    const start = i;
+    while (i < lines.length && !closesFence(lines[i], marker)) i++;
+    // Preserve line endings inside code, excluding the break that introduces the closing fence.
+    const body = raw.slice(start, i);
+    if (body.length) body[body.length - 1] = lines[i - 1];
+    const closed = i < lines.length;
+    if (closed) i++;
+    return { kind: 'code', info, closed, text: body.map(line => stripIndent(line, indent)).join('\n') };
+  };
+  if (continuedFence) blocks.push(readCode({ marker: continuedFence, info: '', indent: 0 }));
   while (i < lines.length) {
     const line = lines[i++];
     if (/^[ \t]*$/.test(line)) { flush(); continue; }
 
-    const opening = fence.exec(line);
-    if (opening) {
+    let item = listItem.exec(line);
+    if (item) {
       flush();
-      const [, indent, marker, info] = opening;
-      const start = i;
-      while (i < lines.length) {
-        const closing = fence.exec(lines[i]);
-        if (closing && closing[2].startsWith(marker) && !trimLayout(closing[3])) break;
+      const ordered = /^\d/.test(item[1]);
+      const items: ListItem[] = [];
+      while (item) {
+        const opening = openingFence(item[0]);
+        items.push({ number: ordered ? Number.parseInt(item[1], 10) : undefined, content: opening ? readCode(opening) : item[2] });
+        item = i < lines.length ? listItem.exec(lines[i]) : null;
+        if (!item || /^\d/.test(item[1]) !== ordered) break;
         i++;
       }
-      // Preserve line endings inside code, excluding the break that introduces the closing fence.
-      const body = raw.slice(start, i);
-      if (body.length) body[body.length - 1] = lines[i - 1];
-      blocks.push({ kind: 'code', info: trimLayout(info), text: body.map(line => stripIndent(line, indent.length)).join('\n') });
-      if (i < lines.length) i++;
+      blocks.push({ kind: 'list', items });
+      continue;
+    }
+
+    const opening = openingFence(line);
+    if (opening) {
+      flush();
+      blocks.push(readCode(opening));
       continue;
     }
 
     const header = cells(line);
     const separator = header && i < lines.length ? cells(lines[i]) : null;
-    if (header && separator && header.length === separator.length && separator.every(cell => /^:?-{3,}:?$/.test(cell))) {
+    if (header && separator && header.length === separator.length && separator.every(cell => /^:?-{2,}:?$/.test(cell))) {
       flush();
       i++;
       const rows: string[][] = [];
-      while (i < lines.length && !fence.test(lines[i])) {
+      while (i < lines.length && !openingFence(lines[i])) {
         const row = cells(lines[i]);
         if (row?.length !== header.length) break;
         rows.push(row);
@@ -115,40 +174,52 @@ export function parseReply(text: string): ReplyBlock[] {
       continue;
     }
 
-    const item = listItem.exec(line);
-    if (item) {
-      flush();
-      const ordered = /^\d/.test(item[1]);
-      const items = [item[2]];
-      while (i < lines.length) {
-        const next = listItem.exec(lines[i]);
-        if (!next || /^\d/.test(next[1]) !== ordered) break;
-        items.push(next[2]);
-        i++;
-      }
-      blocks.push({ kind: 'list', start: ordered ? Number.parseInt(item[1], 10) : undefined, items });
-      continue;
-    }
     paragraph.push(line);
   }
   flush();
   return blocks;
 }
 
+const MAX_STATEMENTS = 50;
+
+// Several engines use the MySQL splitter as a fallback. Prefer one button even for a false
+// positive inside a string over exposing a fragment of a comment as an independent statement.
+function ambiguousComments(sql: string, mysql: boolean) {
+  if (/--\S/.test(sql) || (!mysql && /#|\/\//.test(sql))) return true;
+  let inComment = false;
+  for (const match of sql.matchAll(/\/\*|\*\//g)) {
+    const opening = match[0] === '/*';
+    if (opening === inComment) return true;
+    inComment = opening;
+  }
+  return inComment;
+}
+
 /** Use the editor's ranges, keeping semicolons and comments. Never expand GO counts or detach delimiter directives. */
-export function replyStatements(sql: string, dialect: SqlDialect['id']): string[] {
+export function replyStatements(sql: string, dialect: SqlDialect['id'], engine: string): string[] {
+  const mysql = engine === 'mysql' || engine === 'mariadb';
+  if (ambiguousComments(sql, mysql)) return [sql];
   if (dialect === 'tsql') {
     const { batches, problems } = splitBatches(sql);
-    if (problems.length || !batches.length || batches.some(batch => batch.repeat !== 1) || visibleText(sql) !== sql) return [sql];
+    if (problems.length || !batches.length || batches.length > MAX_STATEMENTS ||
+        batches.some(batch => batch.repeat !== 1) || visibleText(sql) !== sql ||
+        /^[ \t]*go(?:[ \t]+\d+)?[ \t]*--/im.test(sql)) return [sql];
     return batches.map(batch => batch.text);
   }
-  // The shared semicolon splitter doesn't understand dollar-quoted bodies or PL/SQL blocks.
-  if (/\$[a-zA-Z_0-9]*\$|(?:^|[\s;])delimiter[ \t]/i.test(sql) || (dialect === 'oracle' && /\b(?:begin|declare)\b/i.test(sql))) return [sql];
+  // The shared semicolon splitter doesn't understand dollar quotes, procedural blocks
+  // or other engines' escaping and identifier rules.
+  if (/\$[a-zA-Z_0-9]*\$|(?:^|[\s;])delimiter[ \t]|\b(?:begin|declare)\b/i.test(sql) ||
+      /(?:^|;|\n|\*\/)[^\S\n]*(?:end|else|elsif|elseif)\b/i.test(sql) ||
+      (dialect === 'oracle' && /\b(?:(?:package|type)\b|n?q')/i.test(sql)) ||
+      (!mysql && /\\|\[/.test(sql))) return [sql];
   const { statements, problems, delimiters } = parseScript(sql);
-  if (problems.length || delimiters.length || statements.length < 2) return [sql];
+  if (problems.length || delimiters.length || statements.length < 2 || statements.length > MAX_STATEMENTS) return [sql];
   const parts: string[] = [];
   let start = 0;
-  for (const statement of statements.slice(0, -1)) {
+  for (const statement of statements) {
+    // The splitter skips empty statements, possibly with comments attached.
+    if (sql.slice(start, statement.from).includes(';')) return [sql];
+    if (statement === statements.at(-1)) break;
     let end = statement.to;
     while (end < sql.length && /[ \t\n]/.test(sql[end])) end++;
     if (sql[end] !== ';') return [sql];

@@ -104,7 +104,9 @@ The composer works the same in both tabs. Enter sends (Shift+Enter adds a line).
 
 Both tabs are chats: your messages and the agent's streamed replies stay in the transcript, with any proposal below them. Each message is sent with the chosen model and effort. The send button turns into **Stop** while the agent answers (Esc does the same); the next message continues the conversation. You can keep editing while either works.
 
-Replies show formatted text, code and scrollable tables. When a turn ends, SQL in a labeled code block offers **Put in console input** or **Open as new query** for each statement or batch. Switch back to the conversation's document to use these buttons. Neither button runs SQL. In the console, Ctrl/Cmd+Z restores the previous input. Hidden characters appear as escapes in the reply and are preserved when inserted.
+Replies show formatted text, code and scrollable tables. When a turn ends, each statement or batch in a complete, labeled SQL block has an icon at the top right. Use the left arrow to **Put in console input** or the file with a plus sign to **Open as new query**. A check mark confirms the insert. Neither action runs SQL. Switch back to the conversation's document to use these buttons.
+
+If a block has more than 50 statements or the boundaries are uncertain, one button inserts the whole block. Incomplete blocks and blocks whose opening was cut off have no button. Hidden characters appear as escapes and are preserved on insertion. In the console, Ctrl/Cmd+Z restores the previous input, even after switching tabs and returning.
 
 Agents read and propose through a fixed set of editor tools defined in `backend/assistant_tools.json`, with schemas, limits, error codes and examples. Codex and Claude Code use the same tools:
 

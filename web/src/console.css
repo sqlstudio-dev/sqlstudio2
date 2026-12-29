@@ -361,7 +361,7 @@ button.editor-tab { padding-right:14px; }
 .agent-transcript { display:flex; flex:1; min-height:0; flex-direction:column; gap:12px; padding:12px; overflow-y:auto; }
 .agent-intro p { margin:0; color:var(--st-muted); line-height:1.5; }
 .agent-turn { display:flex; flex-direction:column; gap:6px; }
-.agent-turn > .icon-button { width:26px; height:26px; }
+.agent-turn > .icon-button, .agent-statement > .icon-button { width:26px; height:26px; }
 .agent-turn > .icon-button:focus-visible { outline:2px solid var(--st-accent); outline-offset:1px; }
 .agent-database { padding:6px 8px; border-left:2px solid var(--st-border); background:var(--st-surface); overflow-wrap:anywhere; }
 .agent-database pre { margin:0 0 4px; max-height:6rem; font-size:12px; }
@@ -382,10 +382,11 @@ h6.agent-reply-heading { color:var(--st-muted); }
 .agent-answer code { padding:1px 4px; }
 .agent-code { padding:8px; border:1px solid var(--st-border); }
 .agent-code pre { font-size:12px; }
+.agent-statement { display:grid; grid-template-columns:minmax(0,1fr) auto; column-gap:6px; align-items:start; }
+.agent-statement > p { grid-column:1 / -1; }
 .agent-statement + .agent-statement { margin-top:8px; padding-top:8px; border-top:1px solid var(--st-border); }
-.agent-statement .run-button { margin:6px 0 0; font-size:11px; }
-.agent-statement .run-button:not(:disabled) { color:var(--st-on-accent); border-color:var(--c-89d185); background:var(--c-89d185); }
-.agent-statement .run-button:hover:not(:disabled) { background:var(--c-8acb8a); }
+.agent-statement > .icon-button { grid-area:1 / 2; margin-block:-4px; padding:0; border:0; color:var(--c-91a099); background:transparent; }
+.agent-statement > .icon-button:enabled:is(:hover, :focus-visible) { color:var(--st-accent-text); background:var(--st-selected); }
 .agent-table { max-width:100%; overflow-x:auto; }
 .agent-table table { width:max-content; min-width:100%; border-collapse:collapse; text-align:left; font-variant-numeric:tabular-nums; }
 .agent-table th, .agent-table td { padding:4px 8px; border:1px solid var(--st-border); white-space:pre; }

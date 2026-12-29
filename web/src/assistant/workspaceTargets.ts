@@ -81,7 +81,7 @@ export function sqlEditorTarget(session: SqlWorkspaceSession, documentId: string
 
   return {
     binding, title: `${document.title} · ${facts.label}`,
-    replySql: { kind: 'new-query', dialect: facts.dialect.id,
+    replySql: { kind: 'new-query', dialect: facts.dialect.id, engine: facts.engine,
       apply: sql => session.getState().activeDocumentId === documentId && openQuery(sql) },
     connection: () => session.getState().connection,
     defaultSchema: () => session.getState().schemaUnknown ? undefined : session.getState().defaultSchema,
@@ -172,7 +172,7 @@ export function consoleTarget(session: SqlWorkspaceSession, facts: WorkspaceFact
   };
   return {
     binding, title: facts.label,
-    replySql: { kind: 'console-input', dialect: facts.dialect.id, apply: replaceInput },
+    replySql: { kind: 'console-input', dialect: facts.dialect.id, engine: facts.engine, apply: replaceInput },
     connection: () => session.getState().connection,
     defaultSchema: () => session.getState().schemaUnknown ? undefined : session.getState().defaultSchema,
     shares: 'Shares input, dialect and the last execution summary, with an optional row sample. Database reads need your permission.',

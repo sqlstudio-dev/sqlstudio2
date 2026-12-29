@@ -449,21 +449,58 @@ describe('actions on completed replies', () => {
   const delta = (text: string) => ({ type: 'text.delta', turn: 't', text });
   const done = { type: 'turn.completed', turn: 't', status: 'completed' };
 
+  function showConsole(session: SqlWorkspaceSession) {
+    const target = consoleTarget(session, facts)!;
+    const current = fixed(target, 'console:w');
+    const scroll = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = vi.fn();
+    const id = newWorkspaceId();
+    const tree = (shown: boolean) => <ConnectionsContext.Provider value={{
+      state: { status: 'ready', plugins: [], error: null, connections: [connection] },
+      reload: vi.fn(), add: vi.fn(), update: vi.fn(), remove: vi.fn(), importXml: vi.fn(), setMcpAccess: vi.fn(), markUsed: vi.fn(),
+    }}>
+      {shown && <WorkspaceView session={session} labelledBy="console" tab={{ id, tool: 'console', connection, connectionId: connection.id, profileRemoved: false }} />}
+      <AgentsPanel open current={current} onHide={() => undefined} />
+    </ConnectionsContext.Provider>;
+    const view = render(tree(true));
+    return {
+      target,
+      show: (shown: boolean) => view.rerender(tree(shown)),
+      close() { view.unmount(); session.dispose(); Element.prototype.scrollIntoView = scroll; },
+    };
+  }
+
+  it.each(['cancelled', 'failed', 'completed'])('leaves unclosed SQL visible without actions after a %s turn', async status => {
+    const { current, session } = workspace();
+    new FakeAgentHost().install().script('codex', [[delta('```sql\nSELECT 1;\nDELETE FROM orders'),
+      { ...done, status, ...(status === 'failed' && { reason: 'provider_failed' }) }]]);
+    const view = panel(current);
+    try {
+      await ask('Example');
+      await screen.findByRole('button', { name: 'Send again' });
+      expect(screen.getByText(/DELETE FROM orders/, { selector: 'pre' }).closest('.agent-turn')?.getAttribute('data-turn')).toBe(status);
+      expect(screen.queryByRole('button', { name: /Open as new query/ })).toBeNull();
+    } finally { view.unmount(); session.dispose(); }
+  });
+
+  it('uses the connection engine even when the fence and fallback dialect both say mysql', async () => {
+    const session = new SqlWorkspaceSession('notebook', { ...connection, type: 'sqlite' }, 'p', () => undefined);
+    const sql = 'SELECT 1; --cleanup; DROP TABLE t;\nSELECT 2;';
+    new FakeAgentHost().install().script('codex', [[delta('```mysql\n' + sql + '\n```'), done]]);
+    const view = panel(fixed(consoleTarget(session, { ...facts, engine: 'sqlite' })!, 'console:w'));
+    try {
+      await ask('Example');
+      fireEvent.click(await screen.findByRole('button', { name: /Put in console input/ }));
+      expect(session.getState().documents[0]).toMatchObject({ sql });
+    } finally { view.unmount(); session.dispose(); }
+  });
+
   it('streams a block, then replaces console input in one undoable step without calling the agent or database', async () => {
     const host = new FakeAgentHost().install().script('codex', [[delta('```sql\n-- first\nSHOW TABLES FROM x;')]]);
     const session = new SqlWorkspaceSession('notebook', connection, 'p', () => undefined);
     vi.mocked(sqlApi.createSession).mockResolvedValueOnce({ ...connection, sessionId: 'live', connectionId: connection.id });
     await session.start();
-    const current = fixed(consoleTarget(session, facts)!, 'console:w');
-    const scroll = Element.prototype.scrollIntoView;
-    Element.prototype.scrollIntoView = vi.fn();
-    const view = render(<ConnectionsContext.Provider value={{
-      state: { status: 'ready', plugins: [], error: null, connections: [connection] },
-      reload: vi.fn(), add: vi.fn(), update: vi.fn(), remove: vi.fn(), importXml: vi.fn(), setMcpAccess: vi.fn(), markUsed: vi.fn(),
-    }}>
-      <WorkspaceView session={session} labelledBy="console" tab={{ id: newWorkspaceId(), tool: 'console', connection, connectionId: connection.id, profileRemoved: false }} />
-      <AgentsPanel open current={current} onHide={() => undefined} />
-    </ConnectionsContext.Provider>);
+    const view = showConsole(session);
     try {
       const input = screen.getByLabelText('SQL command');
       fireEvent.change(input, { target: { value: 'original draft' } });
@@ -482,17 +519,66 @@ describe('actions on completed replies', () => {
       fireEvent.keyDown(buttons[1], { key: 'Enter', ctrlKey: true });
       fireEvent.click(buttons[1]);
       expect(input).toHaveProperty('value', '-- second\nSHOW FULL TABLES;');
-      expect(buttons[1].textContent).toBe('Added to console');
-      fireEvent.keyDown(input, { key: 'z', metaKey: true });
+      expect(buttons[1].querySelector('.lucide-check')).toBeTruthy();
+      expect(screen.getByText('Added to console.').getAttribute('role')).toBe('status');
+      expect(document.activeElement).toBe(input);
+      fireEvent.keyDown(document.activeElement!, { key: 'z', metaKey: true });
       expect(input).toHaveProperty('value', 'original draft');
       fireEvent.keyDown(input, { key: 'Z', shiftKey: true, ctrlKey: true });
       expect(input).toHaveProperty('value', '-- second\nSHOW FULL TABLES;');
       expect(sqlApi.execute).not.toHaveBeenCalled();
       expect(host.requests).toHaveLength(requests);
       expect(screen.queryByRole('region', { name: 'Database access' })).toBeNull();
+      view.show(false);
+      expect(screen.queryByLabelText('SQL command')).toBeNull();
+      view.show(true);
+      const restored = screen.getByLabelText('SQL command');
+      fireEvent.keyDown(restored, { key: 'z', ctrlKey: true });
+      expect(restored).toHaveProperty('value', 'original draft');
       act(() => session.dispose());
       expect(buttons[0]).toHaveProperty('disabled', true);
-    } finally { view.unmount(); session.dispose(); Element.prototype.scrollIntoView = scroll; }
+    } finally { view.close(); }
+  });
+
+  it('undoes an accepted console proposal without executing it', async () => {
+    const session = new SqlWorkspaceSession('notebook', connection, 'p', () => undefined);
+    session.setSql('draft');
+    const host = new FakeAgentHost().install().script('codex', [
+      [{ type: 'proposal', turn: 't', proposal: 'p', tool: 'propose_console_input', revision: 1,
+        change: { summary: 'Replace input.', sql: 'SELECT 2;' } }],
+    ]);
+    const view = showConsole(session);
+    try {
+      await ask('Propose SQL');
+      const accept = await screen.findByRole('button', { name: 'Put in console input' });
+      expect(accept.textContent).toBe('Put in console input');
+      fireEvent.click(accept);
+      await waitFor(() => expect(host.calls('resolve').map(call => call.args.decision)).toEqual(['accept']));
+      const input = screen.getByLabelText('SQL command');
+      expect(input).toHaveProperty('value', 'SELECT 2;');
+      fireEvent.keyDown(input, { key: 'z', ctrlKey: true });
+      expect(input).toHaveProperty('value', 'draft');
+      expect(sqlApi.execute).not.toHaveBeenCalled();
+    } finally { view.close(); }
+  });
+
+  it('replaces the latest session text even before the textarea has re-rendered', () => {
+    const session = new SqlWorkspaceSession('notebook', connection, 'p', () => undefined);
+    session.setSql('a much longer earlier draft');
+    const view = showConsole(session);
+    try {
+      const input = screen.getByLabelText('SQL command');
+      act(() => {
+        session.setSql('new');
+        expect(view.target.replySql!.apply('SELECT 1;')).toBe(true);
+        expect(view.target.replySql!.apply('SELECT 2;')).toBe(true);
+      });
+      expect(input).toHaveProperty('value', 'SELECT 2;');
+      fireEvent.keyDown(input, { key: 'z', ctrlKey: true });
+      expect(input).toHaveProperty('value', 'SELECT 1;');
+      fireEvent.keyDown(input, { key: 'z', ctrlKey: true });
+      expect(input).toHaveProperty('value', 'new');
+    } finally { view.close(); }
   });
 
   it('opens only the chosen statement in a new query and disables actions off the original document', async () => {
@@ -502,13 +588,18 @@ describe('actions on completed replies', () => {
     try {
       await ask('Queries');
       const button = await screen.findByRole('button', { name: /Open as new query.*SELECT 5/s });
+      expect(button.title).toBe('Open as new query');
+      expect(button.textContent).toBe('');
+      expect(button.querySelector('.lucide-file-plus2')).toBeTruthy();
       act(() => session.activateDocument(customers));
       expect(button).toHaveProperty('disabled', true);
       fireEvent.click(button);
       expect(session.getState().documents).toHaveLength(2);
       act(() => session.activateDocument(orders));
       fireEvent.click(button);
-      expect(button.textContent).toBe('Opened');
+      expect(button.querySelector('.lucide-check')).toBeTruthy();
+      expect(screen.getByText('Opened.').getAttribute('role')).toBe('status');
+      expect(button.getAttribute('aria-label')).toContain('Open as new query');
       expect(button).toHaveProperty('disabled', true);
       expect(sql(session.getState().activeDocumentId)).toBe('-- next\nSELECT 5;');
       expect(sql(orders)).toBe('select 1;');

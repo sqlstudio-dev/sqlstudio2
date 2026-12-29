@@ -3,6 +3,7 @@ import { RotateCw } from 'lucide-react';
 import type { AgentStatus } from '../../assistant/agentTabs';
 import { assistantClient, type BoundSession } from '../../assistant/client';
 import { providerLabels, type ModelChoice, type Provider } from '../../assistant/contract';
+import { appendReply, type ReplyTail } from '../../assistant/reply';
 import type { AgentTarget } from '../../assistant/targets';
 import { isDatabaseTool } from '../../assistant/tools';
 import { useAgentTarget } from '../../assistant/useAgentTarget';
@@ -41,12 +42,11 @@ const scope = (read: Pick<DatabaseRecord, 'database' | 'maxRows'>) =>
 type Phase = 'idle' | 'starting' | 'running' | 'stopping';
 /** One exchange as shown: what the user asked, the agent's streamed reply, and how the turn ended. */
 interface Turn {
-  id: number; prompt: string; answer: string; status: 'running' | 'completed' | 'cancelled' | 'failed'; error?: string;
+  id: number; prompt: string; answer: ReplyTail; status: 'running' | 'completed' | 'cancelled' | 'failed'; error?: string;
   reads: DatabaseRecord[];
 }
 /** The transcript keeps the latest turns and the end of a long reply. */
 const MAX_TURNS = 50;
-const MAX_ANSWER = 65536;
 
 interface Props {
   provider: ChatProvider;
@@ -125,7 +125,7 @@ export function ChatConversation({ provider, target, first, choice, autoApprove,
   const send = async (text: string) => {
     setPhase('starting'); setMessage(''); dismiss();
     follow.current = true;
-    setTurns(previous => [...previous, { id: (previous.at(-1)?.id ?? 0) + 1, prompt: text, answer: '', reads: [], status: 'running' as const }].slice(-MAX_TURNS));
+    setTurns(previous => [...previous, { id: (previous.at(-1)?.id ?? 0) + 1, prompt: text, answer: { text: '' }, reads: [], status: 'running' as const }].slice(-MAX_TURNS));
     try {
       const current = session.current ?? await assistantClient.open(provider, target.binding, choice);
       if (!mounted.current) { await current.close(); return; }
@@ -155,7 +155,7 @@ export function ChatConversation({ provider, target, first, choice, autoApprove,
           if (e.type === 'tool.expired') cancelRead(e.call);
           if (e.type === 'turn.completed' || e.type === 'session.closed') cancelRead();
           if (e.type === 'text.delta') setTurns(previous => previous.length ? [...previous.slice(0, -1),
-            { ...previous.at(-1)!, answer: (previous.at(-1)!.answer + e.text).slice(-MAX_ANSWER) }] : previous);
+            { ...previous.at(-1)!, answer: appendReply(previous.at(-1)!.answer, e.text) }] : previous);
           await handle(current, e, controller.signal);
           if (e.type === 'turn.completed') {
             setPhase('idle');
@@ -210,10 +210,10 @@ export function ChatConversation({ provider, target, first, choice, autoApprove,
           <CodeBlock text={read.statement} />
           <p className={read.failed ? 'agent-error' : 'agent-note'}>{read.tool}{scope(read)} · {visibleText(read.outcome)}</p>
         </div>)}
-        {turn.answer && <div className="agent-answer" aria-label={index === turns.length - 1 ? `${name} reply` : undefined}>
-          <AgentReply text={turn.answer} streaming={turn.status === 'running'} action={target.replySql} disabled={closed || !replyActive} />
+        {turn.answer.text && <div className="agent-answer" aria-label={index === turns.length - 1 ? `${name} reply` : undefined}>
+          <AgentReply {...turn.answer} streaming={turn.status === 'running'} action={target.replySql} disabled={closed || !replyActive} />
           {turn.status === 'running' && <span aria-hidden="true" className="agent-caret">▍</span>}</div>}
-        {turn.status === 'running' && !turn.answer && !activity && !database && <p className="agent-note" role="status">Thinking…</p>}
+        {turn.status === 'running' && !turn.answer.text && !activity && !database && <p className="agent-note" role="status">Thinking…</p>}
         {turn.status === 'cancelled' && <p className="agent-note">Stopped.</p>}
         {turn.status === 'failed' && <p className="agent-error" role="alert">{turn.error ?? 'The answer failed.'}</p>}
         {turn === last && turn.status !== 'running' && canStart &&

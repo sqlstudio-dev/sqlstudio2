@@ -29,7 +29,7 @@ export interface AgentTarget {
   binding: TargetBinding;
   title: string;
   /** Local user edit from a reply. This never goes through the agent tool protocol. */
-  replySql?: { kind: 'new-query' | 'console-input'; dialect: SqlDialect['id']; apply(sql: string): boolean };
+  replySql?: { kind: 'new-query' | 'console-input'; dialect: SqlDialect['id']; engine: string; apply(sql: string): boolean };
   /** What reads share automatically, for the user to see. */
   shares: string;
   /** Page only. Never include the connection in the helper binding or a tool response. */
