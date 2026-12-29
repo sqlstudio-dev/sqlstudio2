@@ -454,6 +454,29 @@ describe('SQL Editor states', () => {
     expect(sqlApi.closeSession).not.toHaveBeenCalled();
   });
 
+  it('keeps one query height across query documents and SQL Editor tabs, and gives the console none', async () => {
+    const heights = () => [...document.querySelectorAll<HTMLElement>('.sql-editor-pane')].map((pane) => pane.style.flexBasis);
+    mount();
+    await openFromTile('SQL Editor');
+    await screen.findByText('CONNECTED');
+    fireEvent.keyDown(screen.getByRole('separator', { name: 'Query and results height' }), { key: 'Home' });
+    expect(heights()).toEqual(['120px']);
+    fireEvent.click(screen.getByRole('button', { name: 'New query' }));
+    expect(heights()).toEqual(['120px']);
+    fireEvent.click(tab('Query 1'));
+    expect(heights()).toEqual(['120px']);
+    await openFromTile('SQL Editor');
+    await waitFor(() => expect(screen.getAllByRole('tab', { name: /^SQL: test/ })).toHaveLength(2));
+    expect(heights()).toEqual(['120px']);
+    fireEvent.doubleClick(screen.getByRole('separator', { name: 'Query and results height' }));
+    expect(heights()).toEqual(['']);
+    fireEvent.click(screen.getAllByRole('tab', { name: /^SQL: test/ })[0]);
+    expect(heights()).toEqual(['']);
+    await openFromTile('Endless Console');
+    await waitFor(() => expect(consoleInput()).toBeTruthy());
+    expect(screen.queryByRole('separator', { name: 'Query and results height' })).toBeNull();
+  });
+
   it('resizes the navigator using the keyboard within its bounds', async () => {
     mount();
     await openFromTile('SQL Editor');

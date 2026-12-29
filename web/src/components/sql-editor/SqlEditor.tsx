@@ -36,6 +36,7 @@ import { SqlExecutionResult } from '../results/SqlExecutionResult';
 import { ResultTableSkeleton } from '../results/ResultTableSkeleton';
 import { WorkspaceToolbar } from '../workspace/WorkspaceToolbar';
 import { CodeEditor, type CodeEditorHandle } from './CodeEditor';
+import { EditorSplit } from './EditorSplit';
 
 /**
  * The query documents of a SQL Editor tab: a CodeMirror editor, Run (selection or current statement), Run All,
@@ -125,21 +126,18 @@ function QueryEditor({ editorRef, document }: { editorRef: RefObject<CodeEditorH
       <button type="button" className="run-button" disabled={!canRun} onClick={() => run('current')} title="Run the selection or the statement at the cursor (Ctrl+Enter)">
         <Play size={13} fill="currentColor" /> Run <kbd>Ctrl ↵</kbd></button>
     </WorkspaceToolbar>
-    <div className="sql-editor-pane">
-      <CodeEditor ref={editorRef} documentId={document.id} documentIds={documentIds} value={document.sql} label={`SQL editor, ${document.title}`}
+    <EditorSplit busy={pending || state.sessionStatus === 'connecting'}
+      editor={<CodeEditor ref={editorRef} documentId={document.id} documentIds={documentIds} value={document.sql} label={`SQL editor, ${document.title}`}
         settings={settings} readOnly={false} completion={completion} language={dialect.language}
         onChange={(sql) => workspace.setSql(sql, document.id)} onRun={run} onFormat={() => void format()}
-        onCursor={position => { setCursor(position); workspace.setSelection(document.id, position); }} />
-    </div>
-    <section className="sql-editor-results console-scroll" aria-label="Results" aria-busy={pending || state.sessionStatus === 'connecting'}>
-      <div className="notebook-content">
+        onCursor={position => { setCursor(position); workspace.setSelection(document.id, position); }} />}
+      results={<div className="notebook-content">
         {notice?.documentId === document.id && <div className="connection-error" role="alert">{notice.text}</div>}
         {state.sessionStatus === 'error' && <div className="connection-error" role="alert">{state.sessionError}</div>}
         {state.sessionStatus === 'connecting' && <div className="session-loading" aria-busy="true"><ResultTableSkeleton label="Opening database session" /></div>}
         {ready && !latest && <p className="sql-editor-empty">Run a query to see its results here.</p>}
         {latest && <SqlExecutionResult key={latest.id} execution={latest} />}
-      </div>
-    </section>
+      </div>} />
     <footer className="console-statusbar"><span><i /> {status}</span>
       <span>Ln {cursor.line}, Col {cursor.column}{state.defaultSchema ? ` · ${state.defaultSchema}` : ''} · {latest?.finishedAt ? `Last run ${new Date(latest.finishedAt).toLocaleTimeString()}` : 'Not run yet'}</span></footer>
   </main>;

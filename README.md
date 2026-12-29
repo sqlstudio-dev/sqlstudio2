@@ -464,6 +464,8 @@ reasoning is recorded in doc/sql_editor_task/implementation-plan.md.
   Alt+drag for rectangles), find/replace (Ctrl/Cmd+F), undo/redo per document, gutter diagnostics for problems detectable without a
   server (unterminated strings, identifiers and comments, unbalanced parentheses, split stored programs), Format (Shift+Alt+F;
   scripts with `DELIMITER` are not formatted). Tab indents; press Escape, then Tab, to move focus out of the editor.
+- **Layout**: drag the border between the query and its results (or focus it and use the arrow keys) to resize them; double-click restores
+  the default, and the size is shared by all SQL Editor tabs and remembered (`endless.editor.queryHeight`).
 - **Completion**: keywords and built-ins, plus schemas, the default schema's tables and views, `schema.` objects, `table.`
   columns and the columns of tables the statement mentions, from the tab's metadata cache: each level is fetched once, never per
   keystroke. Names that need it are inserted with backticks.
