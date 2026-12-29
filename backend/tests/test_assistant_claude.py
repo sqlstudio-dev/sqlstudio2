@@ -9,14 +9,14 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from pathlib import Path
 
 from app.database.mcp_secrets import PASSWORD_ENV_PREFIX
 from assistant_claude import ClaudeError, availability, environment, runtime, sign_in, signed_in, workspace
-from assistant_claude_mcp import EditorTools
-from assistant_helper import ProtocolError, Service
+from assistant_claude_mcp import EditorTools, ToolCall
+from assistant_helper import MAX_BYTES, MAX_EVENTS, ProtocolError, Service, Session, Target
 
 FIXTURE = Path(__file__).parent / "fixtures/claude_stream.py"
 CHANGE = {"summary": "Describe products", "operations": [{"op": "rename_table", "table": "t1", "name": "products"}]}
@@ -33,6 +33,85 @@ def rpc(server: EditorTools, method: str, params: dict[str, Any], token: str | N
         return response.status, json.loads(response.read()) if response.status == 200 else {}
     finally:
         conn.close()
+
+
+def delta(text: str) -> dict[str, Any]:
+    return {"type": "stream_event", "event": {"type": "content_block_delta",
+                                             "delta": {"type": "text_delta", "text": text}}}
+
+
+class ClaudeFrameTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.chat = Mock()
+        self.chat.tools.current.return_value = None
+        self.session = Session(Target("sql", "w", "d"), "s" * 32, turn="t" * 32, claude=self.chat)
+        self.sequence = 0
+
+    def check_frame(self, events: list[dict[str, Any]]) -> None:
+        frame = json.dumps({"id": "i" * 128, "events": events}, separators=(",", ":")).encode() + b"\n"
+        self.assertLessEqual(len(frame), MAX_BYTES)
+        self.assertLessEqual(len(events), MAX_EVENTS)
+        for event in events:
+            self.sequence += 1
+            self.assertEqual(event["seq"], self.sequence)
+            if event["type"] == "text.delta":
+                self.assertLessEqual(len(event["text"].encode("utf-16-le")) // 2, 4096)
+
+    def test_bursts_coalesce_and_end_in_order(self) -> None:
+        for count in (16, 17, 200, 4000):
+            with self.subTest(count=count):
+                self.session.turn = "t"
+                self.chat.next.side_effect = [delta("a")] * count + [{"type": "result", "subtype": "success"}]
+                events = self.session.poll()
+                self.check_frame(events)
+                self.assertEqual([e["type"] for e in events], ["text.delta", "turn.completed"])
+                self.assertEqual(events[0]["text"], "a" * count)
+
+    def test_escaped_text_and_tool_wait_for_room(self) -> None:
+        text = ('"\\\n\x01漢🙂' * 10000) + "🙂" * 4096
+        messages = iter([delta(text)])
+        self.chat.next.side_effect = lambda: next(messages, None)
+        self.chat.tools.current.return_value = ToolCall("run_query", {"sql": "漢" * 8000})
+        parts = []
+        for _ in range(50):
+            events = self.session.poll()
+            self.check_frame(events)
+            parts.extend(e["text"] for e in events if e["type"] == "text.delta")
+            if events[-1]["type"] == "tool.request":
+                break
+        else:
+            self.fail("Missing tool request")
+        self.assertEqual("".join(parts), text)
+        self.assertEqual(self.session.poll(), [])
+        self.chat.tools.current.return_value = None
+        self.check_frame(self.session.poll())
+        self.chat.next.side_effect = [{"type": "result", "subtype": "success"}]
+        done = self.session.poll()
+        self.check_frame(done)
+        self.assertEqual(done[0]["status"], "completed")
+
+    def test_full_event_batch_defers_completion(self) -> None:
+        self.assertEqual(MAX_EVENTS, 16)  # Paired with the parseReply boundary test.
+        self.chat.next.side_effect = [delta(str(i) * 1500 + "x" * 1000) for i in range(16)] + [
+            {"type": "result", "subtype": "success"}]
+        events = self.session.poll()
+        self.check_frame(events)
+        self.assertEqual(len(events), 16)
+        done = self.session.poll()
+        self.check_frame(done)
+        self.assertEqual(done[0]["status"], "completed")
+
+    def test_cancel_discards_unsent_text_without_skipping_sequence_numbers(self) -> None:
+        self.chat.next.side_effect = [delta("漢" * 40000), delta("later"), {"type": "result"}]
+        self.check_frame(self.session.poll())
+        cancelled = self.session.interrupt()
+        self.check_frame(cancelled)
+        self.assertEqual([e["status"] for e in cancelled], ["cancelled"])
+        self.session.turn = "next"
+        self.chat.next.side_effect = [delta("new"), None]
+        events = self.session.poll()
+        self.check_frame(events)
+        self.assertEqual([e["text"] for e in events], ["new"])
 
 
 class ClaudeIntegrationTests(unittest.TestCase):

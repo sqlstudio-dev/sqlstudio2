@@ -8,8 +8,9 @@ import signal
 import subprocess
 import sys
 import time
+from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, BinaryIO
 from uuid import uuid4
@@ -25,6 +26,10 @@ from assistant_tools import CATALOG, DATABASE_TOOLS, LIMITS, TOOLS, ToolError, c
 
 
 MAX_BYTES = 65536
+MAX_EVENTS = 16
+MAX_TEXT = 4096
+# Room for one event's fixed fields (generated IDs, tool name, revision, timestamps or status).
+EVENT_OVERHEAD = 1024
 MAX_SESSIONS = 16
 DECISIONS = ("accept", "reject", "stale", "invalid")
 ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
@@ -86,6 +91,7 @@ class Session:
     wrote: bool = False
     interrupted: bool = False
     failure: str | None = None
+    pending_text: deque[str] = field(default_factory=deque)
 
     def event(self, kind: str, **data: object) -> Message:
         self.sequence += 1
@@ -152,16 +158,55 @@ class Session:
 
     def poll_claude(self, chat: ClaudeChat) -> list[Message]:
         events: list[Message] = []
-        while len(events) < 64 and (message := chat.next()) is not None:
-            events.extend(self.claude_message(chat, message))
+        # Include the longest legal request id, JSON envelope and trailing newline.
+        remaining = MAX_BYTES - encoded_size({"id": "x" * 128, "events": []}) - 1
+        units = 0
+        while len(events) < MAX_EVENTS and remaining >= EVENT_OVERHEAD:
+            if not self.pending_text:
+                message = chat.next()
+                if message is None:
+                    break
+                if completed := self.claude_message(chat, message):
+                    return [*events, completed]
+                continue
+
+            text = self.pending_text.popleft()
+            # JS String.length counts UTF-16 code units. Never split a supplementary character.
+            length = len(text.encode("utf-16-le")) // 2
+            if length > MAX_TEXT:
+                end = MAX_TEXT // 2
+                self.pending_text.appendleft(text[end:])
+                text = text[:end]
+                length = len(text.encode("utf-16-le")) // 2
+            size = encoded_size(text) - 2  # Exclude the two JSON quotes.
+            if size + EVENT_OVERHEAD > remaining:
+                self.pending_text.appendleft(text)
+                return events
+            if units and units + length <= MAX_TEXT:
+                events[-1]["text"] += text
+                remaining -= size
+                units += length
+            else:
+                event = self.event("text.delta", turn=self.turn, text=text)
+                events.append(event)
+                remaining -= encoded_size(event) + 1
+                units = length
+        else:
+            return events
+
         # An editor tool call waits on the MCP endpoint, which validated it against the catalog, until it is answered.
         pending = chat.tools.current()
         if self.database_call and self.call and (not pending or pending.id != self.call):
-            events.append(self.event("tool.expired", turn=self.turn, call=self.call))
+            expired = self.event("tool.expired", turn=self.turn, call=self.call)
+            events.append(expired)
+            remaining -= encoded_size(expired) + 1
             self.call = None
             self.database_call = False
         if pending and pending.id != self.asked:
             if self.turn:
+                # Leave the call on the MCP endpoint until the entire request fits.
+                if len(events) >= MAX_EVENTS or encoded_size(pending.arguments) + EVENT_OVERHEAD > remaining:
+                    return events
                 self.asked = pending.id
                 request = self.request(pending.name, pending.arguments, pending.id)
                 if self.database_call:
@@ -171,42 +216,42 @@ class Session:
                 chat.tools.answer(pending.id, "No answer is running.", False)
         return events
 
-    def claude_message(self, chat: ClaudeChat, message: Message) -> list[Message]:
-        """The editor events for one Claude Code stream-json message. Anything else it prints is not shown."""
+    def claude_message(self, chat: ClaudeChat, message: Message) -> Message | None:
+        """Queue text without assigning sequence numbers. Only a result ends the turn."""
         kind = message.get("type")
         if kind == "system" and message.get("subtype") == "init":
             tools = message.get("tools") or []
             servers = [server.get("name") if isinstance(server, dict) else server for server in message.get("mcp_servers") or []]
             if any(tool not in chat.allowed for tool in tools) or any(name != CLAUDE_SERVER for name in servers):
                 raise ClaudeError("unsafe_configuration")
-            return []
+            return None
         if message.get("parent_tool_use_id") or not self.turn:
-            return []
-        if kind == "stream_event":
+            return None
+        if kind == "stream_event" and not self.interrupted:
             event = message.get("event") or {}
             delta = event.get("delta") or {}
             if event.get("type") == "content_block_start" and (event.get("content_block") or {}).get("type") == "text" and self.wrote:
-                return [self.event("text.delta", turn=self.turn, text="\n\n")]
+                self.pending_text.append("\n\n")
             text = delta.get("text") if event.get("type") == "content_block_delta" and delta.get("type") == "text_delta" else None
             if isinstance(text, str) and text:
                 self.wrote = True
-                return [self.event("text.delta", turn=self.turn, text=text[i:i + 4096]) for i in range(0, len(text), 4096)]
-            return []
+                self.pending_text.extend(text[i:i + MAX_TEXT] for i in range(0, len(text), MAX_TEXT))
+            return None
         if kind == "assistant":
             if isinstance(message.get("error"), str):
                 self.failure = message["error"]
             for block in (message.get("message") or {}).get("content") or []:
                 if isinstance(block, dict) and block.get("type") == "tool_use" and block.get("name") not in chat.allowed:
                     raise ClaudeError("unsafe_configuration")
-            return []
+            return None
         if kind == "result":
             if self.interrupted:
-                return [self.finish("cancelled")]
+                return self.finish("cancelled")
             if message.get("subtype") == "success" and not message.get("is_error"):
-                return [self.finish("completed")]
+                return self.finish("completed")
             reason = "claude_max_turns" if message.get("subtype") == "error_max_turns" else CLAUDE_FAILURES.get(self.failure or "", "provider_failed")
-            return [{**self.finish("failed"), "reason": reason}]
-        return []
+            return {**self.finish("failed"), "reason": reason}
+        return None
 
     def request(self, tool: str, arguments: Message, ident: str | None = None) -> Message:
         """The editor event for a validated tool call: a context read to answer, or a proposal to review."""
@@ -251,17 +296,15 @@ class Session:
         chat.interrupt()
         if (pending := chat.tools.current()) is not None:
             chat.tools.answer(pending.id, "The user stopped this answer.", False)
-        events: list[Message] = []
+        self.pending_text.clear()
         deadline = time.monotonic() + 5
-        while self.turn and time.monotonic() < deadline:
+        while time.monotonic() < deadline:
             message = chat.next()
             if message is None:
                 time.sleep(0.01)
-            else:
-                events.extend(event for event in self.claude_message(chat, message) if event["type"] != "text.delta")
-        if self.turn:
-            raise ClaudeError("provider_timeout")
-        return events
+            elif completed := self.claude_message(chat, message):
+                return [completed]
+        raise ClaudeError("provider_timeout")
 
 
 class Service:

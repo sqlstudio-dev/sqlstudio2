@@ -9,6 +9,13 @@ import type { OpenedModel } from '../src/models/modeling';
 const events = frames.flatMap(({ reply }) => parseReply(JSON.stringify(reply), reply.id).events);
 
 describe('assistant contract', () => {
+  it('accepts a full helper batch of 16 events and rejects a seventeenth', () => {
+    const reply = (count: number) => JSON.stringify({ id: 'a', events: Array.from({ length: count }, (_, i) =>
+      ({ type: 'text.delta', session: 's', turn: 't', seq: i + 1, text: 'a' })) });
+    expect(parseReply(reply(16), 'a').events).toHaveLength(16);
+    expect(() => parseReply(reply(17), 'a')).toThrow('Invalid assistant events');
+  });
+
   it('replays the Python fixture, ignores duplicate deliveries and closes the stream', () => {
     const stream = new SessionStream('s');
     for (const event of events) {
