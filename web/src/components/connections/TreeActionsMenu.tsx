@@ -25,12 +25,15 @@
 import { useEffect, useLayoutEffect, useRef, type KeyboardEvent } from 'react';
 import type { ConnectionProfile } from '../../models/sql';
 import { toolLabels, type WorkspaceTool } from '../../models/workspace';
+import { passRepeatClicksThrough, type ClickPoint } from './repeatClicks';
 
 interface TreeActionsMenuProps {
   connection: ConnectionProfile;
   /** The tools this connection's engine opens in (see toolsFor). */
   tools: readonly WorkspaceTool[];
   x: number; y: number;
+  /** Where a mouse click opened the menu, if its trigger also takes a double click. */
+  clickedAt?: ClickPoint;
   onChoose: (tool: WorkspaceTool) => void;
   onEdit?: () => void;
   onShare?: () => void;
@@ -39,9 +42,10 @@ interface TreeActionsMenuProps {
 }
 
 /** A connection's actions (WAI-ARIA menu pattern): arrow keys, Home and End move, Enter or Space chooses. */
-export function TreeActionsMenu({ connection, tools, x, y, onChoose, onEdit, onShare, onClose }: TreeActionsMenuProps) {
+export function TreeActionsMenu({ connection, tools, x, y, clickedAt, onChoose, onEdit, onShare, onClose }: TreeActionsMenuProps) {
   const menuRef = useRef<HTMLUListElement>(null);
   const closeRef = useRef(onClose);
+  const clickedAtRef = useRef(clickedAt);
   useEffect(() => { closeRef.current = onClose; }, [onClose]);
   useLayoutEffect(() => {
     const menu = menuRef.current;
@@ -50,6 +54,9 @@ export function TreeActionsMenu({ connection, tools, x, y, onChoose, onEdit, onS
     menu.style.left = `${Math.max(8, Math.min(x, window.innerWidth - bounds.width - 8))}px`;
     menu.style.top = `${Math.max(8, Math.min(y, window.innerHeight - bounds.height - 8))}px`;
   }, [x, y]);
+  useLayoutEffect(() => {
+    if (menuRef.current && clickedAtRef.current) return passRepeatClicksThrough(menuRef.current, clickedAtRef.current);
+  }, []);
 
   useEffect(() => {
     menuRef.current?.querySelector<HTMLElement>('[role="menuitem"]')?.focus();
