@@ -25,9 +25,10 @@
 import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, type Ref } from 'react';
 import type { CompletionSource } from '@codemirror/autocomplete';
 import { historyField, isolateHistory } from '@codemirror/commands';
-import type { EditorChangeOptions, EditorMemory } from '../../workspaces/SqlWorkspaceSession';
-import { EditorState, type TransactionSpec } from '@codemirror/state';
+import type { EditorChangeOptions, EditorMemory, TextAndSelection } from '../../workspaces/SqlWorkspaceSession';
+import { EditorSelection, EditorState, type SelectionRange, type TransactionSpec } from '@codemirror/state';
 import { EditorView } from '@codemirror/view';
+import { keptRange } from '../../editor/keptRange';
 import type { EditorSettings } from '../../editor/persistence';
 import { createCompartments, editorExtensions, loadMinimap, minimapReady, settingsEffects } from '../../editor/sqlEditorExtensions';
 import type { RunScope } from '../../sql/statements';
@@ -77,13 +78,28 @@ function textChange(state: EditorState, text: string): TransactionSpec | null {
   while (tail < shorter - from && before[before.length - 1 - tail] === after[after.length - 1 - tail]) tail += 1;
   return { changes: { from, to: before.length - tail, insert: state.toText(after.slice(from, after.length - tail)) }, annotations: isolateHistory.of('full') };
 }
-const withText = (state: EditorState, text: string) => {
+/** `state` with this text and selection. Both change in one step, so Undo of a later one comes back to exactly this selection. */
+function withText(state: EditorState, { text, selection }: Partial<TextAndSelection> & { text: string }): EditorState {
   const change = textChange(state, text);
-  return change ? state.update(change).state : state;
-};
+  const next = change ? state.update(change).state : state;
+  const { from, to } = next.selection.main;
+  if (!selection || (selection.from === from && selection.to === to)) return next;
+  const end = next.doc.length;
+  return state.update({ ...change, selection: { anchor: Math.min(selection.from, end), head: Math.min(selection.to, end) } }).state;
+}
 
-/** `state` brought to `value` through the texts before the edits it missed: Undo then goes back one edit at a time. */
-const caughtUp = (state: EditorState, missed: readonly string[], value: string) => [...missed, value].reduce(withText, state);
+/** The selection after `from`–`to` became `text`, for a user who is not taken there. */
+function keptSelection(state: EditorState, from: number, to: number, text: string): EditorSelection {
+  const before = state.sliceDoc(from, to);
+  const moved = (range: SelectionRange) => {
+    const kept = keptRange(range, from, before, text);
+    return range.anchor > range.head ? EditorSelection.range(kept.to, kept.from) : EditorSelection.range(kept.from, kept.to);
+  };
+  const { main, ranges, mainIndex } = state.selection;
+  const kept = moved(main);
+  // Other ranges could touch the caret that is left of the main one, and it would then join them.
+  return kept.empty && !main.empty ? EditorSelection.create([kept]) : EditorSelection.create(ranges.map(moved), mainIndex);
+}
 
 function cursorOf(state: EditorState) {
   const { head, from, to } = state.selection.main;
@@ -123,12 +139,9 @@ export function CodeEditor({ ref, documentId, documentIds, value, label, setting
    */
   const restored = useCallback(({ saved, missed, selection }: Partial<EditorMemory>, value: string, kept?: EditorState): EditorState => {
     const state = kept ?? (saved ? EditorState.fromJSON(saved, { extensions: extensions() }, { history: historyField })
-      : EditorState.create({ doc: missed?.[0] ?? value, extensions: extensions() }));
-    const next = caughtUp(state, missed ?? [], value);
-    const { from, to } = next.selection.main;
-    if (!selection || (selection.from === from && selection.to === to)) return next;
-    const end = next.doc.length;
-    return next.update({ selection: { anchor: Math.min(selection.from, end), head: Math.min(selection.to, end) } }).state;
+      : EditorState.create({ doc: missed?.[0]?.text ?? value, extensions: extensions() }));
+    // Through what was there before each edit it missed: Undo then goes back one edit at a time.
+    return [...missed ?? [], { text: value, selection }].reduce(withText, state);
   }, [extensions]);
 
   // Layout effects, so that no event can reach the editor between showing a document and its text being there.
@@ -196,13 +209,14 @@ export function CodeEditor({ ref, documentId, documentIds, value, label, setting
       return main ? { from: main.from, to: main.to } : { from: 0, to: 0 };
     },
     hasFocus: () => view.current?.hasFocus ?? false,
-    applyChange: (id, from, to, text, { focus, selectFrom = from, selection } = {}) => {
+    applyChange: (id, from, to, text, { focus, selectFrom = from, selection, keepSelection } = {}) => {
       const editor = view.current;
       if (!editor || shownDocument.current !== id || to > editor.state.doc.length) return false;
       const insert = editor.state.toText(text);
       editor.dispatch({ changes: { from, to, insert },
-        selection: selection ? { anchor: selection.from, head: selection.to } : { anchor: selectFrom, head: from + insert.length },
-        annotations: isolateHistory.of('full'), scrollIntoView: true, userEvent: 'input.replace' });
+        selection: keepSelection ? keptSelection(editor.state, from, to, insert.toString())
+          : selection ? { anchor: selection.from, head: selection.to } : { anchor: selectFrom, head: from + insert.length },
+        annotations: isolateHistory.of('full'), scrollIntoView: !keepSelection, userEvent: 'input.replace' });
       if (focus) editor.focus();
       return true;
     },

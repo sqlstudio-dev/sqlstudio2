@@ -33,6 +33,7 @@ import { SchemaMetadataStore } from '../schema/SchemaMetadataStore';
 import { useSchemaSql } from '../sql/identifiers';
 import { TableDesignerCatalog } from '../tableDesigner/catalog';
 import { alterTableDesign, newTableDesign, type TableDesignAction } from '../tableDesigner/design';
+import { keptRange } from '../editor/keptRange';
 import type { StoredDocument } from '../editor/persistence';
 import type { TableDraft } from '../models/tableDesigner';
 
@@ -63,15 +64,19 @@ export function schemaSelectedBy(statement: string): string | null | undefined {
 }
 
 export interface TextRange { from: number; to: number }
-/** The changed text becomes the selection, from `selectFrom` if given, unless `selection` says what is selected afterwards. */
-export interface EditorChangeOptions { focus?: boolean; selectFrom?: number; selection?: TextRange }
+/**
+ * The changed text becomes the selection, from `selectFrom` if given, unless `selection` says what is selected afterwards, or
+ * `keepSelection` that the user is not taken to the change: what they have selected stays (see `keptRange`), and nothing scrolls.
+ */
+export interface EditorChangeOptions { focus?: boolean; selectFrom?: number; selection?: TextRange; keepSelection?: boolean }
 type EditorChange = (documentId: string, from: number, to: number, text: string, options: EditorChangeOptions) => boolean;
+export interface TextAndSelection { text: string; selection: TextRange }
 /** What an editor needs to show a document as it was left, with everything that happened to it since. */
 export interface EditorMemory {
   /** The state an editor kept for the document when it went away, in the editor's own form; undefined when there is none. */
   saved: unknown;
-  /** The document's text before each replacement made while no editor showed it, oldest first. */
-  missed: readonly string[];
+  /** The document before each replacement made while no editor showed it, oldest first. */
+  missed: readonly TextAndSelection[];
   selection: TextRange;
 }
 
@@ -169,8 +174,8 @@ export class SqlWorkspaceSession {
     return this.#promptEdits[index];
   };
 
-  // For each query document: its text before every replacement made while no editor showed it, oldest first.
-  readonly #missedEdits = new Map<string, string[]>();
+  // For each query document: its text and selection before every replacement made while no editor showed it, oldest first.
+  readonly #missedEdits = new Map<string, TextAndSelection[]>();
   // The editor states of documents no editor holds, so that undo history survives showing another workspace or page.
   readonly #editorStates = new Map<string, unknown>();
   /** An editor that goes away leaves the state of its documents here. */
@@ -207,10 +212,12 @@ export class SqlWorkspaceSession {
       // The mounted prompt may still show an earlier render. Give it the complete new value.
       for (const apply of this.#editors) if (apply(documentId, 0, document.sql.length, after, options)) return true;
     }
+    const selection = this.selectionOf(documentId);
     if (this.#state.kind === 'editor' && after !== document.sql) {
-      this.#missedEdits.set(documentId, [...this.#missedEdits.get(documentId) ?? [], document.sql].slice(-50));
+      this.#missedEdits.set(documentId, [...this.#missedEdits.get(documentId) ?? [], { text: document.sql, selection }].slice(-50));
     }
-    this.setSelection(documentId, options.selection ?? { from: options.selectFrom ?? from, to: from + text.length });
+    this.setSelection(documentId, options.keepSelection ? keptRange(selection, from, document.sql.slice(from, to), text)
+      : options.selection ?? { from: options.selectFrom ?? from, to: from + text.length });
     this.#dispatch({ type: 'SQL_INPUT_CHANGED', documentId, sql: after });
     return true;
   };

@@ -1,5 +1,6 @@
 import { StrictMode } from 'react';
 import { redo, undo, undoDepth } from '@codemirror/commands';
+import { EditorSelection } from '@codemirror/state';
 import { EditorView } from '@codemirror/view';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -250,6 +251,76 @@ describe('undo of an edit no editor showed', () => {
     expect([text(), sql(a)]).toEqual(['select 1;', 'select 1;']);
     step(redo);
     expect(text()).toBe('SELECT 1;');
+  });
+});
+
+describe('an edit the user is not taken to', () => {
+  const script = 'select 1;\nselect 2;\nselect 3;';
+  const [start, end] = [10, 18];
+  const replacement = 'DELETE FROM t';
+  const keep = { keepSelection: true };
+  const selected = () => {
+    const { from, to } = EditorView.findFromDOM(screen.getByTestId('sql-code-editor').querySelector<HTMLElement>('.cm-editor')!)!.state.selection.main;
+    return { from, to };
+  };
+  /** What the user has selected, what Run sends after `select 2` was replaced, and for a selection that is lost, the caret. */
+  const cases: [string, number, number, string, { text?: string; caret?: number }?][] = [
+    ['a caret before it', 3, 3, 'select 1'],
+    ['a caret after it', 25, 25, 'select 3'],
+    ['a selection before it', 0, 8, 'select 1'],
+    ['a selection up to its start', 0, 10, 'select 1'],
+    ['a selection after it', 20, 28, 'select 3'],
+    ['a selection from its end', 18, 29, 'select 3'],
+    ['a selection of part of it', 12, 15, replacement, { caret: 10 }],
+    ['exactly it', 10, 18, replacement, { caret: 10 }],
+    ['a selection over its start', 0, 14, replacement, { caret: 10 }],
+    ['a selection over its end', 14, 29, replacement, { caret: 10 }],
+    ['everything', 0, 29, replacement, { caret: 10 }],
+    ['a caret at its start, before a new line', 10, 10, replacement, { text: `\n${replacement}`, caret: 11 }],
+    ['a part, before a new line', 12, 15, replacement, { text: `\r\n${replacement}`, caret: 11 }],
+  ];
+  it.each(cases.flatMap(([name, ...rest]) => ['shown', 'another query', 'another workspace'].map(where => [name, where, ...rest] as const)))(
+    'keeps %s (%s)', async (_, where, from, to, runs, { text = replacement, caret } = {}) => {
+      const { a, b, view, sql, show, activate, step } = await open(script);
+      act(() => { view().dispatch({ selection: { anchor: from, head: to } }); });
+      if (where === 'another query') activate(b); else if (where === 'another workspace') show(false);
+      act(() => { expect(session.replaceText(a, start, end, text, keep)).toBe(true); });
+      const known = session.selectionOf(a);
+      if (where === 'another query') activate(a); else if (where === 'another workspace') show(true);
+      await screen.findByTestId('sql-code-editor');
+      expect(selected()).toEqual(known);
+      if (caret === undefined) expect(sql(a)!.slice(known.from, known.to)).toBe(script.slice(from, to));
+      else expect(known).toEqual({ from: caret, to: caret });
+      expect(mysqlDialect.runTarget(sql(a)!, known, 'current')).toMatchObject({ sql: runs });
+      expect(undoDepth(view().state)).toBe(1);
+      step(undo);
+      expect([sql(a), selected()]).toEqual([script, { from, to }]);
+    });
+
+  it.each(['shown', 'hidden'])('never selects an earlier edit when a later one is undone (%s)', async where => {
+    const { a, b, view, sql, activate, step } = await open(script);
+    act(() => { view().dispatch({ selection: { anchor: 0, head: script.length } }); });
+    if (where === 'hidden') activate(b);
+    act(() => {
+      session.replaceText(a, start, end, replacement, keep);
+      session.replaceText(a, 0, 8, 'SELECT 1', keep);
+    });
+    if (where === 'hidden') activate(a);
+    step(undo);
+    expect([sql(a), selected()]).toEqual([`select 1;\n${replacement};\nselect 3;`, { from: 10, to: 10 }]);
+    step(undo);
+    expect([sql(a), selected()]).toEqual([script, { from: 0, to: script.length }]);
+  });
+
+  it('does not scroll, and leaves the direction and further carets of the selection alone', async () => {
+    const { a, view } = await open(script);
+    const dispatched = vi.spyOn(view(), 'dispatch');
+    act(() => { view().dispatch({ selection: EditorSelection.create([EditorSelection.cursor(3), EditorSelection.range(28, 20)], 1) }); });
+    act(() => { session.replaceText(a, start, end, replacement, keep); });
+    expect(dispatched.mock.lastCall).toEqual([expect.objectContaining({ scrollIntoView: false })]);
+    expect(view().state.selection.ranges.map(({ anchor, head }) => [anchor, head])).toEqual([[3, 3], [33, 25]]);
+    act(() => { session.replaceText(a, 0, 0, '-- x\n'); });
+    expect(dispatched.mock.lastCall).toEqual([expect.objectContaining({ scrollIntoView: true })]);
   });
 });
 

@@ -106,9 +106,10 @@ const queryClosed = 'The query this message is about was closed.';
 /**
  * The agent target of one SQL Editor. Each message pins the query shown when it is sent. Reads share that query's
  * selected SQL (or the statement at the caret), the dialect, the default schema and cached schema metadata. Edits replace
- * exactly the SQL last shared, in the document and at the revision it was shared from, as one undoable editor change; a
- * new query opens as its own document and depends on neither; it is shown at once only when the user may be taken there, for
- * the next Run is for the query that is shown. Applying a proposal never runs SQL.
+ * exactly the SQL last shared, in the document and at the revision it was shared from, as one undoable editor change.
+ * It is selected only when the user may be taken there, for Run prefers the selection. A new query opens as its own document
+ * and depends on neither; it is shown at once only when the user may be taken there, for the next Run is for the query that
+ * is shown. Applying a proposal never runs SQL.
  */
 export function sqlEditorTarget(session: SqlWorkspaceSession, facts: WorkspaceFacts): AgentTarget | null {
   if (session.getState().kind !== 'editor') return null;
@@ -192,10 +193,10 @@ export function sqlEditorTarget(session: SqlWorkspaceSession, facts: WorkspaceFa
       const reason: Outdated | null = outdated();
       if (reason) return { status: reason.decision, detail: reason.detail };
       if (revision !== snapshot.revision) return { status: 'stale', detail: 'The query changed after its SQL was shared.' };
-      return { status: 'ready', review: { kind: 'sql-edit', before: snapshot.text, after: change.replacement }, outdated, apply: () => {
+      return { status: 'ready', review: { kind: 'sql-edit', before: snapshot.text, after: change.replacement }, outdated, apply: (options) => {
         const late = outdated();
         if (late) return { ok: false, ...late };
-        if (!session.replaceText(snapshot.document, snapshot.from, snapshot.to, change.replacement)) return { ok: false, ...closed };
+        if (!session.replaceText(snapshot.document, snapshot.from, snapshot.to, change.replacement, { keepSelection: !options?.focus })) return { ok: false, ...closed };
         shared = null;
         return { ok: true, message: 'Applied to the query. Undo reverts it.' };
       } };

@@ -37,6 +37,8 @@ const readLabels: Record<ReadTool, string> = {
   read_model_types: 'Reading the data types',
 };
 
+const rowsWithdrawn = { error: 'sharing_changed', message: 'The user stopped sharing result rows. Read the console again.' };
+
 /**
  * Answers an agent session's context reads from its target and walks its proposals through review. A proposal is
  * applied at most once, by Apply or Auto, and only while its target says it still applies: an edit by the user or
@@ -144,8 +146,15 @@ export function useAgentTarget(target: AgentTarget, shown: boolean, onExpired: (
       try {
         const delivered = grant.reading(session, event.tool);
         const { revision, result } = await readContext(target, event.tool, signal);
-        const events = await session.answer(event.call, revision, result);
-        if (!result.error && events.some(item => item.type === 'tool.answered')) delivered(revision);
+        let shared = false;
+        // Asked when the answer is about to be sent: until then the turn can end, and the user can stop sharing rows.
+        const events = await session.answer(event.call, revision, () => {
+          if (signal.aborted || !session.pending(event.call) || target.binding.revision() === null) return null;
+          const answer = result.sampleShared === true && !target.sample?.get() ? rowsWithdrawn : result;
+          shared = !answer.error;
+          return answer;
+        });
+        if (shared && events.some(item => item.type === 'tool.answered')) delivered(revision);
       } finally { if (mounted.current) setActivity(null); }
     } else if (event.type === 'proposal.expired') {
       const entry = pending.current;

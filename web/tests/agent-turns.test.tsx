@@ -1,9 +1,11 @@
 import { StrictMode } from 'react';
+import { undo, undoDepth } from '@codemirror/commands';
+import { EditorView } from '@codemirror/view';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { sqlApi } from '../src/api/sqlApi';
 import { DEFAULT_AGENT_PREFS } from '../src/assistant/agentTabs';
-import { assistantClient } from '../src/assistant/client';
+import { assistantClient, BoundSession } from '../src/assistant/client';
 import type { AgentTarget } from '../src/assistant/targets';
 import type { AgentWorkspace } from '../src/assistant/agentWorkspaces';
 import { AgentsPanel } from '../src/components/agents/AgentsPanel';
@@ -561,6 +563,8 @@ describe('beside the console', () => {
     'types on where the keyboard already was': { taken: false, act: () => { fireEvent.keyDown(document.activeElement!, { key: 'a' }); } },
     'goes to another control': { taken: false, act: () => screen.getByLabelText('Elsewhere').focus() },
     'clicks something that takes no focus': { taken: false, act: () => { fireEvent.pointerDown(screen.getByRole('main')); } },
+    // As assistive technology does: no pointer, no key.
+    'activates something with a click alone': { taken: false, act: () => { fireEvent.click(screen.getByRole('main')); } },
     'hides the panel': { taken: false, act: show => show(false) },
     'shows the other provider': { taken: false, act: () => { fireEvent.click(screen.getByRole('tab', { name: /Codex/ })); } },
   };
@@ -592,38 +596,68 @@ describe('beside the console', () => {
     fireEvent.keyDown(document.activeElement!, { key: 'Enter', ctrlKey: true });
     expect(sqlApi.execute).not.toHaveBeenCalled();
   });
+
+  it.each(['the mouse', 'Enter', 'Space'])('takes the user to an edit applied with %s, whose own events are not moving on', async how => {
+    const { session, workspace } = notebook();
+    const host = new FakeAgentHost().install().script('claude', [[consoleRead()], [consoleEdit]]);
+    const claim = Promise.withResolvers<void>();
+    host.duringClaim = () => claim.promise;
+    render(withConsole(session, workspace)(true));
+    await ask('SQL', 'Claude Code');
+    const apply = await screen.findByRole('button', { name: 'Put in console input' });
+    if (how === 'the mouse') {
+      fireEvent.pointerDown(apply); fireEvent.mouseDown(apply);
+      apply.focus();
+      fireEvent.pointerUp(apply); fireEvent.mouseUp(apply); fireEvent.click(apply, { detail: 1 });
+    } else {
+      const key = how === 'Enter' ? 'Enter' : ' ';
+      apply.focus();
+      fireEvent.keyDown(apply, { key });
+      if (how === 'Space') fireEvent.keyUp(apply, { key });
+      fireEvent.click(apply, { detail: 0 });
+      if (how === 'Enter') fireEvent.keyUp(apply, { key });
+    }
+    await waitFor(() => expect(host.calls('claimProposal')).toHaveLength(1));
+    claim.resolve();
+    const input = screen.getByLabelText('SQL command');
+    await waitFor(() => expect(input).toHaveProperty('value', 'SELECT 2'));
+    expect(document.activeElement).toBe(input);
+  });
 });
+
+const result = { type: 'resultset' as const, columns: [], rows: [], returnedRows: 0, truncated: false, warningCount: 0, executionTimeMs: 1 };
+/** The connected SQL Editor itself beside the panel. */
+const withEditor = async (first?: string) => {
+  vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+  vi.mocked(sqlApi.createSession).mockResolvedValue({ ...connection, sessionId: 'live', connectionId: connection.id });
+  vi.mocked(sqlApi.execute).mockResolvedValue(result);
+  vi.mocked(sqlApi.metadata).mockReturnValue(new Promise(() => undefined));
+  const opened = editor(first);
+  await act(async () => opened.session.start());
+  const id = newWorkspaceId();
+  const tree = (open: boolean) => <ConnectionsContext.Provider value={saved}>
+    <WorkspaceView session={opened.session} labelledBy="editor" tab={{ id, tool: 'sql-editor', connection, connectionId: connection.id, profileRemoved: false }} />
+    {panel(opened.workspace, open)}
+  </ConnectionsContext.Provider>;
+  const view = render(tree(true));
+  await screen.findByTestId('sql-code-editor');
+  const content = () => screen.getByTestId('sql-code-editor').querySelector<HTMLElement>('.cm-content')!;
+  const cm = () => EditorView.findFromDOM(content())!;
+  const { session } = opened;
+  return { ...opened, content, cm,
+    select: (from: number, to = from) => act(() => { content().focus(); cm().dispatch({ selection: { anchor: from, head: to } }); }),
+    show: (open: boolean) => view.rerender(tree(open)),
+    active: () => session.getState().documents.find(item => item.id === session.getState().activeDocumentId)!.title,
+    titles: () => session.getState().documents.map(item => item.title),
+    runs: async () => {
+      fireEvent.keyDown(document.activeElement!, { key: 'Enter', ctrlKey: true });
+      await waitFor(() => expect(sqlApi.execute).toHaveBeenCalled());
+      return vi.mocked(sqlApi.execute).mock.calls.map(call => call[1]);
+    } };
+};
 
 describe('a proposed new query', () => {
   const fresh = { type: 'proposal', turn: 't', proposal: 'p', tool: 'propose_new_query', revision: 0, change: { summary: 'New', title: 'Fresh', sql: 'SELECT 999;' } };
-  const result = { type: 'resultset' as const, columns: [], rows: [], returnedRows: 0, truncated: false, warningCount: 0, executionTimeMs: 1 };
-  /** The connected SQL Editor itself beside the panel. */
-  const withEditor = async () => {
-    vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
-    vi.mocked(sqlApi.createSession).mockResolvedValue({ ...connection, sessionId: 'live', connectionId: connection.id });
-    vi.mocked(sqlApi.execute).mockResolvedValue(result);
-    vi.mocked(sqlApi.metadata).mockReturnValue(new Promise(() => undefined));
-    const opened = editor();
-    await act(async () => opened.session.start());
-    const id = newWorkspaceId();
-    const tree = (open: boolean) => <ConnectionsContext.Provider value={saved}>
-      <WorkspaceView session={opened.session} labelledBy="editor" tab={{ id, tool: 'sql-editor', connection, connectionId: connection.id, profileRemoved: false }} />
-      {panel(opened.workspace, open)}
-    </ConnectionsContext.Provider>;
-    const view = render(tree(true));
-    await screen.findByTestId('sql-code-editor');
-    const content = () => screen.getByTestId('sql-code-editor').querySelector<HTMLElement>('.cm-content')!;
-    const { session } = opened;
-    return { ...opened, content, show: (open: boolean) => view.rerender(tree(open)),
-      active: () => session.getState().documents.find(item => item.id === session.getState().activeDocumentId)!.title,
-      titles: () => session.getState().documents.map(item => item.title),
-      runs: async () => {
-        fireEvent.keyDown(document.activeElement!, { key: 'Enter', ctrlKey: true });
-        await waitFor(() => expect(sqlApi.execute).toHaveBeenCalled());
-        return vi.mocked(sqlApi.execute).mock.calls.map(call => call[1]);
-      } };
-  };
-
   it.each(['hidden', 'shown'])('applied by Auto in a %s conversation leaves the query, the keyboard and what Run executes alone', async where => {
     autoApprove();
     const host = new FakeAgentHost().install().script('codex', []);
@@ -667,6 +701,155 @@ describe('a proposed new query', () => {
     expect(titles()).toEqual(['Query 1', 'Query 2', 'Fresh', 'Later']);
     expect(active()).toBe('Query 2');
     expect(await runs()).toEqual(['select 2']);
+  });
+});
+
+describe('an applied SQL edit', () => {
+  const script = 'select 1 from a;\nselect 2 from b;';
+  const second = script.indexOf('select 2');
+  const change = sqlEdit('t', 'p', 0, 'DELETE FROM a');
+  const applied = async (host: FakeAgentHost) => {
+    await waitFor(() => expect(host.calls('resolve').map(call => call.args.decision)).toEqual(['accept']));
+  };
+  /** The assistant has read the first statement. */
+  const asked = async (name: Name = 'Codex') => {
+    const host = new FakeAgentHost().install().script(name === 'Codex' ? 'codex' : 'claude', [[read('t', 'c', 0)]]);
+    const opened = await withEditor(script);
+    await ask('Change it', name);
+    await waitFor(() => expect(host.calls('toolResult')).toHaveLength(1));
+    expect(host.calls('toolResult')[0].args.result).toMatchObject({ shared: { sql: 'select 1 from a' } });
+    return { ...opened, host, propose: () => host.push(name === 'Codex' ? 'codex1' : 'claude1', [change]) };
+  };
+
+  it.each(['shown', 'hidden'])('by Auto leaves Run with the statement the user went to, with its query %s', async where => {
+    autoApprove();
+    const { host, propose, session, one, two, sql, select, cm, runs, content } = await asked();
+    select(second + 3);
+    if (where === 'hidden') act(() => session.activateDocument(two));
+    propose();
+    await applied(host);
+    expect(sql(one)).toBe('DELETE FROM a;\nselect 2 from b;');
+    if (where === 'hidden') act(() => session.activateDocument(one));
+    content().focus();
+    expect(undoDepth(cm().state)).toBe(1);
+    expect(await runs()).toEqual(['select 2 from b']);
+    act(() => { undo(cm()); });
+    expect([sql(one), cm().state.selection.main.from, cm().state.selection.main.empty]).toEqual([script, second + 3, true]);
+  });
+
+  it('by Auto lets the user type on where they are', async () => {
+    autoApprove();
+    const { host, propose, one, sql, select, cm } = await asked();
+    select(script.length - 1);
+    propose();
+    await applied(host);
+    act(() => { cm().dispatch(cm().state.replaceSelection('x')); });
+    expect(sql(one)).toBe('DELETE FROM a;\nselect 2 from bx;');
+  });
+
+  it('is not selected when the user went to another statement during the confirmation', async () => {
+    const { host, propose, one, sql, select, runs, content } = await asked('Claude Code');
+    const claim = Promise.withResolvers<void>();
+    host.duringClaim = () => claim.promise;
+    propose();
+    fireEvent.click(await screen.findByRole('button', { name: 'Apply to query' }));
+    await waitFor(() => expect(host.calls('claimProposal')).toHaveLength(1));
+    select(second);
+    claim.resolve();
+    await applied(host);
+    expect([sql(one), document.activeElement]).toEqual(['DELETE FROM a;\nselect 2 from b;', content()]);
+    expect(await runs()).toEqual(['select 2 from b']);
+  });
+
+  it.each(['shown', 'hidden'])('is selected when the user pressed Apply and waited, with its query %s', async where => {
+    const { host, propose, session, one, two, select, cm } = await asked('Claude Code');
+    select(second);
+    if (where === 'hidden') act(() => session.activateDocument(two));
+    propose();
+    fireEvent.click(await screen.findByRole('button', { name: 'Apply to query' }));
+    await applied(host);
+    expect(session.selectionOf(one)).toEqual({ from: 0, to: 13 });
+    if (where === 'hidden') act(() => session.activateDocument(one));
+    expect(cm().state.selection.main).toMatchObject({ from: 0, to: 13 });
+  });
+});
+
+describe('a document read that waits in the queue', () => {
+  /** Codex reads the document while a request for the models holds the queue; `release` lets the queue go on. */
+  const queued = async (kind: 'sql' | 'console', next: (revision: number) => Record<string, unknown> = () => done) => {
+    vi.mocked(sqlApi.createSession).mockResolvedValue({ ...connection, sessionId: 'live', connectionId: connection.id });
+    vi.mocked(sqlApi.execute).mockResolvedValue({ ...result, columns: [{ name: 'id' }], rows: [[987654]], returnedRows: 1 });
+    const { session, workspace } = kind === 'sql' ? editor() : notebook();
+    if (kind === 'console') {
+      await act(async () => session.start());
+      session.setSql('select id from t');
+      await act(() => session.execute());
+    }
+    const revision = session.revisionOf(session.getState().activeDocumentId)!;
+    const target = workspace.resolve()!;
+    const reading = Promise.withResolvers<void>();
+    const host = new FakeAgentHost().install().script('codex', [[done], [read('t', 'c', revision, `read_${kind}_context`)], [next(revision)]]);
+    render(panel(fixedWorkspace({ ...target, read: async (tool, signal) => { await reading.promise; return target.read(tool, signal); } })));
+    await ask('First');
+    await screen.findByRole('button', { name: 'Send again' });
+    if (kind === 'console') fireEvent.click(screen.getByRole('checkbox'));
+    await ask('Second');
+    await screen.findByText(/^… Reading the/);
+    host.held.add('models');
+    const models = assistantClient.models('claude');
+    await waitFor(() => expect(host.working).toBe('models'));
+    const answer = vi.spyOn(BoundSession.prototype, 'answer');
+    await act(async () => reading.resolve());
+    await waitFor(() => expect(answer).toHaveBeenCalledTimes(1));
+    expect(host.calls('toolResult')).toHaveLength(0);
+    return { host, session, revision, release: async () => { host.held.clear(); await models; } };
+  };
+  const answers = (host: FakeAgentHost) => host.calls('toolResult').map(call => call.args.result);
+
+  it('is delivered when nothing changed, with the rows the user shares, and lets the assistant propose', async () => {
+    const { host, release } = await queued('console', revision => ({ ...consoleEdit, revision }));
+    await release();
+    await waitFor(() => expect(answers(host)).toEqual([expect.objectContaining({ sampleShared: true })]));
+    expect(JSON.stringify(answers(host))).toContain('987654');
+    expect(await screen.findByRole('button', { name: 'Put in console input' })).toBeTruthy();
+  });
+
+  it.each(['sql', 'console'] as const)('is not sent after Stop (%s)', async kind => {
+    const { host, release } = await queued(kind);
+    fireEvent.click(screen.getByRole('button', { name: 'Stop' }));
+    await release();
+    await screen.findByText('Stopped.');
+    expect(host.calls('cancel')).toHaveLength(1);
+    expect(answers(host)).toEqual([]);
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(host.calls('close')).toHaveLength(0);
+  });
+
+  it('is not sent once the conversation closed', async () => {
+    const { host, release } = await queued('sql');
+    cleanup();
+    await release();
+    await waitFor(() => expect(host.calls('close')).toHaveLength(1));
+    expect(answers(host)).toEqual([]);
+  });
+
+  it('has no rows once the user stopped sharing them, and then counts as no read', async () => {
+    const { host, release } = await queued('console', revision => ({ ...consoleEdit, revision }));
+    fireEvent.click(screen.getByRole('checkbox'));
+    await release();
+    await waitFor(() => expect(answers(host)).toEqual([expect.objectContaining({ error: 'sharing_changed' })]));
+    expect(JSON.stringify(host.requests)).not.toContain('987654');
+    await waitFor(() => expect(host.calls('resolve').map(call => call.args)).toEqual([
+      expect.objectContaining({ decision: 'invalid', detail: expect.stringContaining('Call read_console_context first') })]));
+  });
+
+  it('keeps the revision it was read at, so an edit made meanwhile is never overwritten', async () => {
+    const { host, session, revision, release } = await queued('sql', at => sqlEdit('t', 'p', at, 'DELETE FROM a'));
+    act(() => session.setSql('select 1, 2;'));
+    await release();
+    await waitFor(() => expect(host.calls('resolve').map(call => call.args.decision)).toEqual(['stale']));
+    expect(host.calls('toolResult')[0].args).toMatchObject({ revision, result: { shared: { sql: 'select 1' } } });
+    expect(session.shownQuery()!.sql).toBe('select 1, 2;');
   });
 });
 
