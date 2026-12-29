@@ -36,7 +36,7 @@ from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import duckdb
 import httpx2
@@ -128,10 +128,21 @@ class AgentApiTests(unittest.TestCase):
             self.assertEqual(self.client.post(path, content=nonce).status_code, 401)
         for invalid in (b"", b"x" * 64, nonce[:-1], nonce + b"a"):
             self.assertEqual(self.client.post(PROOF_PATH, content=invalid).status_code, 401)
-        self.assertEqual(self.client.get(PROOF_PATH).status_code, 401)
+        self.assertEqual(self.client.request("GET", PROOF_PATH, content=nonce).status_code, 401)
         self.assertEqual(self.client.post(PROOF_PATH, content=nonce, headers=AGENT).status_code, 401)
         self.assertEqual(self.client.post(PROOF_PATH, content=nonce, headers={"Host": "evil.example"}).status_code, 400)
         self.assertEqual(self.client.post(PROOF_PATH, content=nonce, headers={"Origin": "https://evil.example"}).status_code, 403)
+
+    def test_disconnect_mid_proof_does_not_raise_or_send_a_response(self) -> None:
+        scope = {"type": "http", "method": "POST", "path": PROOF_PATH, "raw_path": PROOF_PATH.encode(),
+                 "server": ("127.0.0.1", 8000), "query_string": b"",
+                 "headers": [(b"host", b"127.0.0.1:8000"), (b"content-length", b"64")]}
+        receive = AsyncMock(side_effect=[{"type": "http.request", "body": b"a" * 32, "more_body": True},
+                                         {"type": "http.disconnect"}])
+        send = AsyncMock()
+        self.client.portal.call(self.app, scope, receive, send)
+        self.assertEqual(receive.await_count, 2)
+        send.assert_not_awaited()
 
     def external_body(self) -> dict[str, str]:
         grant = self.store.set_mcp_access("saved", "read").mcpId
@@ -176,6 +187,38 @@ class AgentApiTests(unittest.TestCase):
             self.password.assert_called_once_with(body["connection_id"])
             connect.assert_not_called()
 
+    def test_list_connections_during_slow_queries_with_a_small_default_executor(self) -> None:
+        body = self.external_body()
+        release = threading.Event()
+
+        async def burst() -> None:
+            loop = asyncio.get_running_loop()
+            loop.set_default_executor(ThreadPoolExecutor(max_workers=5))  # One CPU plus four.
+            running = asyncio.Event()
+
+            def query(*args: object, **kwargs: object) -> dict[str, object]:
+                loop.call_soon_threadsafe(running.set)
+                release.wait(5)
+                return {"rows": []}
+
+            async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=self.app),
+                                         base_url="http://127.0.0.1:8000", headers=AGENT) as client:
+                calls = []
+                with patch.object(McpDatabaseService, "run_query", side_effect=query):
+                    try:
+                        async with asyncio.timeout(3):
+                            for _ in range(6):
+                                running.clear()
+                                calls.append(asyncio.create_task(client.post(EXTERNAL_QUERY, json=body)))
+                                await running.wait()
+                            result = await client.post(LIST)
+                            self.assertEqual(result.json()["connections"][0]["id"], body["connection_id"])
+                    finally:
+                        release.set()
+                        await asyncio.gather(*calls)
+
+        self.client.portal.call(burst)
+
     def test_disconnect_keeps_external_capacity_until_the_worker_exits(self) -> None:
         body = self.external_body()
         running = threading.Event()
@@ -197,14 +240,47 @@ class AgentApiTests(unittest.TestCase):
                     self.assertIn("Too many database calls", response.json()["detail"])
             finally:
                 release.set()
-            deadline = time.monotonic() + 2
-            while self.client.post(LIST, headers=AGENT).status_code != 200:
-                self.assertLess(time.monotonic(), deadline)
-                time.sleep(0.01)
+            self.wait_for_external_capacity()
 
-    def test_revoke_and_endpoint_edit_interrupt_running_reads_without_waiting_for_driver(self) -> None:
-        for edit in (False, True):
-            with self.subTest(edit=edit):
+    def wait_for_external_capacity(self) -> None:
+        deadline = time.monotonic() + 2
+        while self.client.post(LIST, headers=AGENT).status_code != 200:
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.01)
+
+    def test_disconnect_keeps_external_capacity_until_driver_cancel_exits(self) -> None:
+        body = self.external_body()
+        running = threading.Event()
+        cancelled = threading.Event()
+        release = threading.Event()
+
+        def slow_cancel() -> None:
+            cancelled.set()
+            release.wait(5)
+
+        def query(*args: object) -> dict[str, object]:
+            running.set()
+            cancelled.wait(5)
+            return {"rows": []}
+
+        with (patch("app.api.mcp.MAX_EXTERNAL_CALLS", 1),
+              patch.object(SqliteEngine, "run_query", side_effect=query),
+              patch.object(SqliteEngine, "cancel_action", return_value=slow_cancel)):
+            try:
+                status = self.client.portal.call(interrupt_query, self.app, EXTERNAL_QUERY, body,
+                                                 lambda: self.assertTrue(running.wait(2)), AGENT[HEADER])
+                self.assertEqual(status, 499)
+                self.assertTrue(cancelled.wait(2))
+                # The sole database slot is free again, but the driver cancel is still blocked.
+                self.assertEqual(self.post(SCHEMA, {}).status_code, 200)
+                self.assertIn("Too many database calls", self.client.post(LIST, headers=AGENT).json()["detail"])
+            finally:
+                release.set()
+            self.wait_for_external_capacity()
+
+    def test_grant_changes_interrupt_running_reads_without_waiting_for_driver(self) -> None:
+        for action in ("revoke", "edit", "delete"):
+            with self.subTest(action=action):
                 body = self.external_body()
                 running = threading.Event()
                 cancelled = threading.Event()
@@ -220,19 +296,27 @@ class AgentApiTests(unittest.TestCase):
                         cancelled.set()
                     release.wait(5)
 
-                with (patch.object(SqliteEngine, "run_query", side_effect=query),
+                with (patch("app.api.mcp.MAX_EXTERNAL_CALLS", 1),
+                      patch.object(SqliteEngine, "run_query", side_effect=query),
                       patch.object(SqliteEngine, "cancel_action", return_value=slow_cancel),
                       ThreadPoolExecutor(max_workers=2) as pool):
                     result = pool.submit(self.client.post, EXTERNAL_QUERY, headers=AGENT, json=body)
                     try:
                         self.assertTrue(running.wait(2))
-                        if edit:
+                        if action == "delete":
+                            change = pool.submit(self.client.delete, "/api/connections/saved")
+                        elif action == "edit":
                             change = pool.submit(self.client.put, "/api/connections/saved", json={
-                                "name": "Private", "type": "sqlite", "host": "localhost", "port": 0, "database": "other.sqlite"})
+                                "name": "Private", "type": "sqlite", "host": "localhost", "port": 0,
+                                "database": self.profile.database})
                         else:
                             change = pool.submit(self.client.put, "/api/connections/saved/mcp", json={"access": "none"})
-                        self.assertEqual(change.result(timeout=2).status_code, 200)
+                        self.assertEqual(change.result(timeout=2).status_code, 204 if action == "delete" else 200)
                         self.assertTrue(cancelled.wait(2))
+                        if action == "revoke":
+                            page = pool.submit(self.post, SCHEMA, {})
+                            self.assertEqual(page.result(timeout=2).status_code, 200)
+                            self.assertIn("Too many database calls", self.client.post(LIST, headers=AGENT).json()["detail"])
                     finally:
                         release.set()
                     response = result.result(timeout=2)

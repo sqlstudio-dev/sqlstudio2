@@ -80,6 +80,8 @@ def create_mcp_router(database: McpDatabaseService, store: ConnectionStore, watc
     agent = APIRouter(prefix="/agent", dependencies=[Depends(require_agent)])
     consent = Consent()
     workers: set[asyncio.Future[Any]] = set()
+    # One worker and at most one disconnect cancel per call, independent of the page's thread budget.
+    threads = anyio.CapacityLimiter(2 * MAX_EXTERNAL_CALLS)
 
     def finished(worker: asyncio.Future[Any]) -> None:
         workers.discard(worker)
@@ -87,21 +89,25 @@ def create_mcp_router(database: McpDatabaseService, store: ConnectionStore, watc
             worker.exception()  # A disconnected caller may no longer be awaiting this result.
 
     async def external_work[T](work: Callable[[], T], token: CancelToken | None = None) -> T:
-        # All admission runs on the desktop event loop. Shield the executor future so even
-        # after a disconnect it counts until the worker has actually finished.
+        # asyncio.run waits for the default executor at shutdown. AnyIO workers can outlive
+        # the loop. Shield their tasks so a disconnect doesn't release capacity early.
         if len(workers) >= MAX_EXTERNAL_CALLS:
             raise McpToolError("Too many database calls are running at once. Please try again.")
-        worker = asyncio.get_running_loop().run_in_executor(None, work)
+        worker: asyncio.Future[Any] = asyncio.create_task(
+            anyio.to_thread.run_sync(work, abandon_on_cancel=True, limiter=threads))
         workers.add(worker)
         try:
             return await asyncio.shield(worker)
         except asyncio.CancelledError:
             if token is not None:
-                with anyio.CancelScope(shield=True):
-                    await anyio.to_thread.run_sync(token.request, "client")
+                # Either operation can finish first. Keep both in the same slot without
+                # making the HTTP handler (and therefore desktop shutdown) wait for either.
+                cancel = anyio.to_thread.run_sync(token.request, "client", abandon_on_cancel=True, limiter=threads)
+                workers.remove(worker)
+                worker = asyncio.gather(worker, cancel, return_exceptions=True)
+                workers.add(worker)
             raise
         finally:
-            # Either the query or the driver's cancellation can be the last to finish.
             if worker.done():
                 finished(worker)
             else:

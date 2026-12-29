@@ -2,6 +2,7 @@
 single-owner claim on the per-user folder. Each test starts the launcher the way a host does: python -I, piped stdio."""
 
 import errno
+import http.client
 import http.server
 import json
 import os
@@ -20,6 +21,7 @@ import urllib.error
 import urllib.request
 import uuid
 from collections.abc import Callable
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -462,6 +464,40 @@ class DataDirClaimTests(unittest.TestCase):
                 claim_data_dir(Path(folder))
             first.close()
             claim_data_dir(Path(folder)).close()
+
+
+class ExternalCallShutdownTests(LauncherTestCase):
+    def test_lifeline_closes_during_external_mysql_handshake(self) -> None:
+        mysql = self.occupy(listener(0))
+        mysql.settimeout(5)
+        grant = "0123456789abcdef"
+        profile = {"id": "saved", "name": "Test", "type": "mysql", "host": "127.0.0.1",
+                   "port": mysql.getsockname()[1], "username": "test", "database": "test",
+                   "mcpAccess": "read", "mcpId": grant}
+        connections = self.folder / "connection.json"
+        connections.write_text(json.dumps({"connections": [profile]}), encoding="utf-8")
+        self.write_config({"backend": {"port": free_ports(1)}})
+        launch = self.launch(fixture=False, env={"ENDLESS_CONNECTIONS_FILE": str(connections),
+                                                 "PYTHON_KEYRING_BACKEND": "keyring.backends.null.Keyring",
+                                                 f"SQLSTUDIO_PASSWORD_{grant}": ""})
+        report = launch.report()
+        self.assertEqual(report["event"], "ready")
+        port = report["port"]
+        channel = self.folder / "user data" / "mcp-channel.json"
+        token = json.loads(channel.read_text(encoding="utf-8"))["token"]
+        consent = "/api/mcp/consent"
+        call(port, launch.credential, "GET", consent + "?current=sync")
+        with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as client:
+            body = {"session": "a" * 32, "client": "test", "connection_id": grant, "sql": "SELECT 1"}
+            client.request("POST", "/api/mcp/agent/run_query", json.dumps(body),
+                           {"Content-Type": "application/json", "X-Endless-Credential": token})
+            prompt = get_json(port, consent, launch.credential)
+            call(port, launch.credential, "POST", consent, {"id": prompt["id"], "allow": True})
+            # Keep both sockets open. The driver is waiting for the server greeting.
+            with mysql.accept()[0]:
+                launch.process.stdin.close()
+                self.assertEqual(launch.process.wait(timeout=5), 0)
+                self.assertFalse(channel.exists())
 
 
 class SecondLaunchTests(LauncherTestCase):

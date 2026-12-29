@@ -137,6 +137,10 @@ class McpDatabaseService:
             return result
         finally:
             self._slots.release()
+            # A watchdog cancel can outlast the connection. Keep the external worker
+            # occupied until it ends, without holding a shared database slot.
+            if external and token.watchdog is not None:
+                token.watchdog.join()
 
     def _acquire_slot(self, token: CancelToken) -> None:
         """Wait for a free database slot, at most one watchdog period: a burst of parallel calls queues instead of opening a
@@ -160,17 +164,25 @@ class McpDatabaseService:
             return current is None or grant_id not in (current.mcpId, current.assistantId)
 
         def watch() -> None:
+            deadline = time.monotonic() + self.limits.watchdog_seconds
             with changed:
-                revoked = changed.wait_for(stopped, self.limits.watchdog_seconds)
+                revoked = changed.wait_for(stopped, deadline - time.monotonic())
                 if finished:
                     return
-            # The driver may block. Only the watchdog runs it, outside either store lock.
-            token.request("client" if revoked else "timeout")
+            # Driver cancellation can block or fail. Keep it outside both locks and
+            # retry at the original deadline if the revoked call is still running.
+            if revoked:
+                token.request("client")
+                with changed:
+                    if changed.wait_for(lambda: finished, deadline - time.monotonic()):
+                        return
+            token.request("timeout")
 
         watchdog = threading.Thread(target=watch, daemon=True)
         connection: Any = None
         try:
             watchdog.start()
+            token.watchdog = watchdog
             connection = engine.connect(plugin, profile, password, self.limits)
             token.attach(engine.cancel_action(plugin, connection, profile, password))
             token.raise_if_cancelled()

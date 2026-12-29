@@ -37,7 +37,7 @@ from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import anyio
 import psycopg
@@ -527,6 +527,35 @@ class ResultLimitsTest(unittest.TestCase):
 
 
 class CancellationTest(ServiceCase):
+    def test_watchdog_retries_failed_revoke_cancel_at_original_deadline(self) -> None:
+        store = self.write(profile())
+        service = self.service(store, limits=QueryLimits(watchdog_seconds=10))
+        token = CancelToken()
+        retried = threading.Event()
+
+        def query(*args: object) -> dict[str, object]:
+            store.set_assistant_access(PROFILE_ID, "none")
+            retried.wait(2)
+            return {"rows": []}
+
+        def cancel(*args: object) -> bool:
+            if clock.monotonic.return_value == 0:
+                # The first driver cancel fails after consuming the entire time budget.
+                clock.monotonic.return_value = 10
+                return False
+            retried.set()
+            return True
+
+        with (patch("app.mcp_db.service.time") as clock,
+              patch.object(self.engine, "run_query", side_effect=query),
+              patch.object(self.plugin, "cancel", side_effect=cancel),
+              patch.object(token, "request", wraps=token.request) as request):
+            clock.monotonic.return_value = 0
+            with self.assertRaisesRegex(McpToolError, r"fake error \(client\)"):
+                service.run_query(PROFILE_ID, "select 1", token=token)
+            self.assertEqual(request.call_args_list, [call("client"), call("timeout")])
+            self.assertTrue(retried.is_set())
+
     def test_the_watchdog_cancels_a_call_that_runs_too_long_and_cleans_up(self) -> None:
         engine = FakeEngine()
         plugin = FakePlugin()

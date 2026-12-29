@@ -41,7 +41,7 @@ from typing import Any
 
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
-from starlette.requests import Request
+from starlette.requests import ClientDisconnect, Request
 from starlette.responses import Response
 
 from app.mcp_channel import PROOF_PATH, channel_proof
@@ -90,7 +90,10 @@ class CredentialGuard:
             if (request.method == "POST" and scope.get("raw_path") == PROOF_PATH.encode("ascii")
                     and not scope.get("query_string") and HEADER not in request.headers
                     and request.headers.getlist("content-length") == ["64"] and "transfer-encoding" not in request.headers):
-                nonce = await request.body()
+                try:
+                    nonce = await request.body()
+                except ClientDisconnect:
+                    return
                 if re.fullmatch(rb"[0-9a-f]{64}", nonce):
                     response = Response(channel_proof(self._mcp_token, nonce), media_type="application/octet-stream")
             await response(scope, receive, send)

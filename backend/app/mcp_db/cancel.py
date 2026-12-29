@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import functools
 from collections.abc import Callable
-from threading import Lock
+from threading import Lock, Thread
 from typing import TypeVar
 
 import anyio
@@ -44,6 +44,7 @@ class CancelToken:
         self._lock = Lock()
         self._cancel: Callable[[], object] | None = None
         self.reason: str | None = None
+        self.watchdog: Thread | None = None
 
     def attach(self, cancel: Callable[[], object]) -> None:
         with self._lock:
