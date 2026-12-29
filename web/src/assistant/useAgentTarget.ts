@@ -38,15 +38,14 @@ const readLabels: Record<ReadTool, string> = {
 
 /**
  * Answers an agent session's context reads from its target and walks its proposals through review. A proposal is
- * applied at most once, by Apply or Auto, and only at the revision it was made against: an edit by the user
- * or another agent makes it stale, which the agent hears about at once.
+ * applied at most once, by Apply or Auto, and only while its target says it still applies: an edit by the user or
+ * another agent makes it stale, and closing its query makes it invalid, which the agent hears about at once.
  */
 export function useAgentTarget(target: AgentTarget, onExpired: (id: string, change: ProposalChange) => void) {
   const [view, setView] = useState<ProposalView | null>(null);
   const [error, setError] = useState('');
   /** The tool call being answered right now, shown while it runs. */
   const [activity, setActivity] = useState<string | null>(null);
-  const [closed, setClosed] = useState(() => target.binding.revision() === null);
   const pending = useRef<Pending | null>(null);
   const settled = useRef(new Set<string>());
   const mounted = useRef(true);
@@ -152,23 +151,15 @@ export function useAgentTarget(target: AgentTarget, onExpired: (id: string, chan
     }
   }, [target, settle, expire, drop]);
 
-  // A proposal waiting for review goes stale as soon as its document changes, and is dropped when it closes. The
-  // session closes with its document (BoundSession), so a dropped proposal is not reported to the provider.
+  // A proposal waiting for review is settled as soon as it no longer applies, and dropped when its workspace closes. The
+  // session closes with the workspace (BoundSession), so a dropped proposal is not reported to the provider.
   useEffect(() => target.binding.subscribe(() => {
     const entry = pending.current;
-    if (target.binding.revision() === null) {
-      setClosed(true);
-      if (entry) {
-        settled.current.add(entry.id);
-        pending.current = null;
-        setView(settledView(entry, entry.outcome ?? { decision: 'invalid', detail: 'The document was closed; nothing was applied.' }));
-      }
-      return;
-    }
-    if (entry?.prepared?.status === 'ready' && target.binding.revision() !== entry.revision) {
-      void settle(entry, 'stale', 'The document changed after this was proposed.', entry.prepared.review);
-    }
-  }), [target, settle]);
+    if (target.binding.revision() === null) { drop(); return; }
+    if (entry?.prepared?.status !== 'ready') return;
+    const reason = entry.prepared.outdated();
+    if (reason) void settle(entry, reason.decision, reason.detail, entry.prepared.review);
+  }), [target, settle, drop]);
 
   const decide = useCallback(async (id: string, decision: 'accept' | 'reject' | 'auto') => {
     const entry = pending.current;
@@ -191,15 +182,11 @@ export function useAgentTarget(target: AgentTarget, onExpired: (id: string, chan
       setError('');
     }
     if (!mounted.current || pending.current !== entry || !entry.session.hasProposal(entry.id)) return;
-    if (entry.session.requiresProposalClaim && target.binding.revision() !== entry.revision) {
-      void report(entry, 'stale', 'The document changed after this was proposed.', review);
-      return;
-    }
     const applied = apply({ focus: decision === 'accept' });
     if (applied.ok) void report(entry, 'accept', applied.message, review);
     else void report(entry, applied.decision, applied.detail, review);
-  }, [target, claim, report, expire]);
+  }, [claim, report, expire]);
 
   const dismiss = useCallback(() => setView(current => current?.state === 'settled' ? null : current), []);
-  return { view, error, activity, closed, handle, decide, resend, withdraw, dismiss };
+  return { view, error, activity, handle, decide, resend, withdraw, dismiss };
 }

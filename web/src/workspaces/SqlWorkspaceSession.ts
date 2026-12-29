@@ -23,7 +23,6 @@
  */
 
 import { sqlApi } from '../api/sqlApi';
-import type { TargetBinding } from '../assistant/contract';
 import { closeSqlSession, executeStatements } from '../actions/sqlWorkspaceActions';
 import type { ConnectionProfile, SqlSession } from '../models/sql';
 import {
@@ -169,17 +168,6 @@ export class SqlWorkspaceSession {
     if (options.selectFrom !== undefined) this.setSelection(documentId, { from: options.selectFrom, to: from + text.length });
     this.setSql(after, documentId);
     return true;
-  }
-
-  assistantTarget(workspace: string, document: string): TargetBinding {
-    return {
-      target: { kind: this.#state.kind === 'editor' ? 'sql' : 'console', workspace, document },
-      revision: () => {
-        const doc = this.#state.documents.find(item => item.id === document);
-        return !this.#disposed && doc?.kind === 'query' ? doc.editRevision : null;
-      },
-      subscribe: this.subscribe,
-    };
   }
 
   #documentsHidden = false;

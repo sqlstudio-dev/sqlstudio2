@@ -12,17 +12,20 @@ export type Review =
   | { kind: 'console-input'; before: string; after: string }
   | { kind: 'model'; items: ModelChangeItem[]; issues: ModelIssue[]; warnings: string[]; script: string };
 
-export type Applied = { ok: true; message: string } | { ok: false; decision: 'stale' | 'invalid'; detail: string };
+/** Why a proposal can no longer be applied. */
+export interface Outdated { decision: 'stale' | 'invalid'; detail: string }
+export type Applied = { ok: true; message: string } | ({ ok: false } & Outdated);
 
 /** A proposal checked against the bound target: ready to apply after review, outdated, or impossible to apply. */
 export type Prepared =
-  | { status: 'ready'; review: Review; apply: (options?: { focus: boolean }) => Applied }
+  | { status: 'ready'; review: Review; /** Null while the proposal still applies; `apply` checks it again. */ outdated: () => Outdated | null;
+      apply: (options?: { focus: boolean }) => Applied }
   | { status: 'stale'; detail: string }
   | { status: 'invalid'; detail: string; review?: Review };
 
 /**
  * What the user can do with SQL from a reply. These local edits never go through the agent tool protocol and never run
- * SQL. A query conversation adds to the query its workspace shows, which may be another one than the conversation's.
+ * SQL. A query conversation adds to the query its workspace shows, which may be another one than the turn's.
  */
 export type ReplySql = { dialect: SqlDialect['id']; engine: string; apply(sql: string): boolean | 'unfinished' } & (
   | { kind: 'console-input' }
@@ -36,8 +39,11 @@ export type ReplySql = { dialect: SqlDialect['id']; engine: string; apply(sql: s
  */
 export interface AgentTarget {
   binding: TargetBinding;
-  title: string;
-  goTo?: { title: string; activate(): void };
+  /**
+   * SQL Editor only: makes the query shown now the document of the turn about to start and returns its title, or null
+   * when no query is shown. Reads and edits keep to that query until the next pin, whichever query is shown meanwhile.
+   */
+  pin?(): string | null;
   replySql?: ReplySql;
   /** What reads share automatically, for the user to see. */
   shares: string;

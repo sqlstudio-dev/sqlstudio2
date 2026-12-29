@@ -59,7 +59,8 @@ export class AssistantClient {
     const exchange = this.exchange();
     if (!exchange) throw new Error(desktopRequired);
     const control = op === 'close' || op === 'cancel';
-    if (this.pending >= (control ? 48 : 16)) throw new Error('Assistant queue is full.');
+    // Every open conversation (the helper allows 16) can poll and answer at once, beside the status requests.
+    if (this.pending >= (control ? 80 : 48)) throw new Error('Assistant queue is full.');
     const id = crypto.randomUUID();
     const frame = JSON.stringify({ id, op, args });
     if (new TextEncoder().encode(frame).length > 65535) throw new Error('Assistant request too large.');

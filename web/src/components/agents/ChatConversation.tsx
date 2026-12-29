@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent } from 'react';
 import { RotateCw } from 'lucide-react';
-import type { AgentStatus } from '../../assistant/agentTabs';
+import type { AgentProvider, AgentStatus } from '../../assistant/agentTabs';
+import type { AgentWorkspace } from '../../assistant/agentWorkspaces';
 import { assistantClient, type BoundSession } from '../../assistant/client';
-import { providerLabels, type ModelChoice, type Provider } from '../../assistant/contract';
+import { providerLabels, type ModelChoice } from '../../assistant/contract';
 import { appendReply, type ReplyTail } from '../../assistant/reply';
 import type { AgentTarget } from '../../assistant/targets';
-import { isDatabaseTool, proposalSql, type ProposalChange } from '../../assistant/tools';
+import { isDatabaseTool, proposalSql, type ProposalChange, type ProposalTool } from '../../assistant/tools';
 import { useAgentTarget } from '../../assistant/useAgentTarget';
 import { useDatabaseTools, type DatabaseRecord } from '../../assistant/useDatabaseTools';
 import { visibleText } from '../../assistant/visibleText';
@@ -14,9 +15,8 @@ import { ProposalReview } from '../ProposalReview';
 import { AgentReply, Statement } from './AgentReply';
 import { Composer, type ComposerProps } from './Composer';
 import { MESSAGE_CHARS, type SharedComposer } from './composerShared';
+import { names } from './providers';
 
-type ChatProvider = Extract<Provider, 'codex' | 'claude'>;
-const names: Record<ChatProvider, string> = { codex: 'Codex', claude: 'Claude Code' };
 /** What went wrong, in the user's terms; the helper reports only these codes, never provider output. */
 const messagesFor = (name: string): Record<string, string> => ({
   ...providerLabels,
@@ -24,7 +24,7 @@ const messagesFor = (name: string): Record<string, string> => ({
   claude_exited: `${name} stopped. Send again to start a new conversation.`,
   provider_failed: `${name} could not complete this request. Check the connection and send again.`,
   provider_timeout: `${name} timed out. Check the connection and send again.`,
-  session_limit: 'Too many agent sessions are open. Close one and send again.',
+  session_limit: 'Too many agent conversations are open. End one with “New conversation” in its workspace, or close its workspace tab, then send again.',
   bad_model: `${name} does not offer that model to your account. Choose another one.`,
   quota_reached: 'Subscription limit reached. Retry after your limit resets.',
   signed_out: `${name} refused the request for this account. Sign in again, then send again.`,
@@ -42,7 +42,10 @@ const scope = (read: Pick<DatabaseRecord, 'database' | 'maxRows'>) =>
 type Phase = 'idle' | 'starting' | 'running' | 'stopping';
 /** One exchange as shown: what the user asked, the agent's streamed reply, and how the turn ended. */
 interface Turn {
-  id: number; prompt: string; answer: ReplyTail; status: 'running' | 'completed' | 'cancelled' | 'failed'; error?: string;
+  id: number; prompt: string;
+  /** The query the turn is about: the one shown when it was sent (SQL Editor only). */
+  query: string | null;
+  answer: ReplyTail; status: 'running' | 'completed' | 'cancelled' | 'failed'; error?: string;
   reads: DatabaseRecord[];
   expired: { id: string; change: ProposalChange }[];
 }
@@ -50,26 +53,26 @@ interface Turn {
 const MAX_TURNS = 50;
 
 interface Props {
-  provider: ChatProvider;
+  provider: AgentProvider;
+  workspace: AgentWorkspace;
   target: AgentTarget;
   /** The message that started the conversation, sent once when it opens. */
-  first: string | undefined;
+  first: string;
   choice: ModelChoice;
   autoApprove: boolean;
-  /** The conversation is about another document than the one shown: sending waits until the user switches back. */
-  elsewhere: boolean;
-  /** The console or SQL Editor workspace that takes this conversation's reply SQL is shown. */
-  replyActive: boolean;
+  /** On screen now. A hidden conversation keeps running, but announces nothing and offers no inserts. */
+  active: boolean;
   composer: SharedComposer;
   onStatus: (status: AgentStatus) => void;
 }
 
 /**
- * One agent conversation bound to its target: the transcript, then the composer, as in mStitch's Assistant. Its session
+ * One agent conversation bound to its workspace: the transcript, then the composer, as in mStitch's Assistant. Its session
  * (a Codex app-server thread, or one Claude Code process in its stream-json mode) lives as long as the conversation, so
- * later turns keep the provider-side history. Each message is sent with the composer's model and effort.
+ * later turns keep the provider-side history. Each message is sent with the composer's model and effort, and in an SQL
+ * Editor it pins the query shown then: the turn reads and edits only that one.
  */
-export function ChatConversation({ provider, target, first, choice, autoApprove, elsewhere, replyActive, composer, onStatus }: Props) {
+export function ChatConversation({ provider, workspace, target, first, choice, autoApprove, active, composer, onStatus }: Props) {
   const name = names[provider];
   const messages = messagesFor(name);
   const explain = (error: unknown) => messages[error instanceof Error ? error.message : ''] ?? `Could not reach ${name}. Check the desktop runtime and send again.`;
@@ -77,15 +80,14 @@ export function ChatConversation({ provider, target, first, choice, autoApprove,
   const mounted = useRef(false);
   const sentFirst = useRef(false);
   const [turns, setTurns] = useState<Turn[]>([]);
-  const [phase, setPhase] = useState<Phase>('idle');
-  const [message, setMessage] = useState('');
+  const [phase, setPhase] = useState<Phase>('starting');
   const recordExpiry = useCallback((id: string, change: ProposalChange) => {
     setTurns(previous => {
       const last = previous.at(-1);
       return last ? [...previous.slice(0, -1), { ...last, expired: [...last.expired, { id, change }] }] : previous;
     });
   }, []);
-  const { view, error, activity, closed, handle, decide, resend, withdraw, dismiss } = useAgentTarget(target, recordExpiry);
+  const { view, error, activity, handle, decide, resend, withdraw, dismiss } = useAgentTarget(target, recordExpiry);
   const record = useCallback((read: DatabaseRecord) => {
     setTurns(previous => {
       const last = previous.at(-1);
@@ -95,6 +97,7 @@ export function ChatConversation({ provider, target, first, choice, autoApprove,
   const { view: database, start: startRead, cancel: cancelRead } = useDatabaseTools(target, record);
   const list = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
+  const position = useRef(0);
   useEffect(() => {
     mounted.current = true;
     return () => {
@@ -103,20 +106,25 @@ export function ChatConversation({ provider, target, first, choice, autoApprove,
       session.current = null;
     };
   }, []);
+  // A hidden transcript has no height and may lose its position: go back to it when shown, unless the end is followed.
+  useLayoutEffect(() => {
+    if (active && list.current && !follow.current) list.current.scrollTop = position.current;
+  }, [active]);
   // Follow the reply as it streams, unless the user scrolled up to read.
   useLayoutEffect(() => {
-    if (list.current && follow.current) list.current.scrollTop = list.current.scrollHeight;
-  }, [turns, view, activity, message, database]);
+    if (active && list.current && follow.current) list.current.scrollTop = list.current.scrollHeight;
+  }, [active, turns, view, activity, database]);
 
   const { replySql } = target;
   const destination = useSyncExternalStore(target.binding.subscribe, () => replySql?.kind === 'append-query' ? replySql.destination() : null);
-  const insertDisabled = !replyActive || (replySql?.kind === 'append-query' ? destination === null : closed);
+  const insertDisabled = !active || (replySql?.kind === 'append-query' && destination === null);
   const insert = replySql && { action: replySql, destination, disabled: insertDisabled };
   const last = turns.at(-1);
-  const status: AgentStatus = closed ? 'closed' : database ? database.decide ? 'permission' : 'reading'
+  const status: AgentStatus = database ? database.decide ? 'permission' : 'reading'
     : view?.state === 'ready' || view?.state === 'checking' || view?.state === 'unsent' ? 'review'
     : phase === 'starting' ? 'starting' : phase !== 'idle' ? 'running' : last?.status === 'failed' ? 'failed' : last?.status === 'cancelled' ? 'stopped' : 'idle';
   useEffect(() => { onStatus(status); }, [onStatus, status]);
+  useEffect(() => () => onStatus('idle'), [onStatus]);
 
   // Auto: a proposal ready for review applies at once, as if Apply were pressed; each is tried once.
   const autoApplied = useRef(new Set<string>());
@@ -132,12 +140,16 @@ export function ChatConversation({ provider, target, first, choice, autoApprove,
   const fail = (e: unknown) => {
     void session.current?.close().catch(() => undefined);
     session.current = null;
+    withdraw();
     endTurn('failed', explain(e)); setPhase('idle');
   };
   const send = async (text: string) => {
-    setPhase('starting'); setMessage(''); dismiss();
+    // Before the session opens or starts: its revision is the pinned query's.
+    const query = target.pin?.() ?? null;
+    if (target.pin && query === null) { setPhase('idle'); return; }
+    setPhase('starting'); dismiss();
     follow.current = true;
-    setTurns(previous => [...previous, { id: (previous.at(-1)?.id ?? 0) + 1, prompt: text, answer: { text: '' }, reads: [], expired: [], status: 'running' as const }].slice(-MAX_TURNS));
+    setTurns(previous => [...previous, { id: (previous.at(-1)?.id ?? 0) + 1, prompt: text, query, answer: { text: '' }, reads: [], expired: [], status: 'running' as const }].slice(-MAX_TURNS));
     try {
       const current = session.current ?? await assistantClient.open(provider, target.binding, choice);
       if (!mounted.current) { await current.close(); return; }
@@ -147,7 +159,7 @@ export function ChatConversation({ provider, target, first, choice, autoApprove,
     } catch (e) { if (mounted.current) fail(e); }
   };
   // The first message is sent once, when the conversation opens.
-  const sendFirst = useEffectEvent(() => { if (first && !sentFirst.current) { sentFirst.current = true; void send(first); } });
+  const sendFirst = useEffectEvent(() => { if (!sentFirst.current) { sentFirst.current = true; void send(first); } });
   useEffect(() => { sendFirst(); }, []);
 
   useEffect(() => {
@@ -195,9 +207,9 @@ export function ChatConversation({ provider, target, first, choice, autoApprove,
 
   const { text, setText } = composer;
   const tooLong = [...text].length > MESSAGE_CHARS;
-  const ready = composer.props.ready && !closed;
+  const { ready, blocked } = composer.props;
   const running = phase === 'running' || phase === 'stopping';
-  const canStart = ready && phase === 'idle' && !elsewhere;
+  const canStart = ready && phase === 'idle' && !blocked;
   const canSend = canStart && !!text.trim() && !tooLong;
   const submit = () => {
     if (!canSend) return;
@@ -209,16 +221,27 @@ export function ChatConversation({ provider, target, first, choice, autoApprove,
     else if (event.key === 'Escape' && running) { event.preventDefault(); void stop(); }
   };
   const props: ComposerProps = {
-    ...composer.props, text, onText: setText, onKeyDown: keys, onSubmit: submit, onStop: () => void stop(), ready, running,
+    ...composer.props, text, onText: setText, onKeyDown: keys, onSubmit: submit, onStop: () => void stop(), running,
     stopping: phase === 'stopping', canSend, tooLong,
     status: phase === 'starting' ? `Starting ${name}…` : phase === 'stopping' ? 'Stopping…' : running ? 'Answering… (Esc stops)' : '',
   };
 
+  /** What a proposal card is about: the connection, and for an edit the query it changes. */
+  const sourceOf = (tool: ProposalTool | null, query: string | null | undefined) =>
+    tool === 'propose_sql_edit' && query ? `${workspace.name} · ${query}` : workspace.name;
+  const viewTool = view && (view.state !== 'ready' ? view.tool : view.review.kind === 'sql-edit' ? 'propose_sql_edit' : null);
+
   return <>
-    <div ref={list} className="agent-transcript" aria-live="polite" aria-busy={running} aria-label={`${name} conversation about ${target.title}`}
-      onScroll={event => { const element = event.currentTarget; follow.current = element.scrollHeight - element.scrollTop - element.clientHeight < 24; }}>
+    <div ref={list} className="agent-transcript" aria-live={active ? 'polite' : 'off'} aria-busy={running} aria-label={`${name} conversation about ${workspace.label}`}
+      onScroll={event => {
+        if (!active) return;
+        const element = event.currentTarget;
+        position.current = element.scrollTop;
+        follow.current = element.scrollHeight - element.scrollTop - element.clientHeight < 24;
+      }}>
       {turns.map((turn, index) => <div key={turn.id} className="agent-turn" data-turn={turn.status}>
         <p className="agent-user">{turn.prompt}</p>
+        {turn.query !== null && <p className="agent-about"><span className="sr-only">About </span>{visibleText(turn.query)}</p>}
         {turn.reads.map(read => <div key={read.call} className="agent-database">
           {read.tool === 'run_query' && insert && read.statement.trim()
             ? <Statement sql={read.statement} {...insert} />
@@ -233,6 +256,7 @@ export function ChatConversation({ provider, target, first, choice, autoApprove,
           const usable = sql?.trim() ? sql : null;
           return <section key={id} className="agent-proposal" aria-label="Expired proposal">
             <h3>Expired proposal</h3>
+            <p className="agent-source">{visibleText(sourceOf(change.tool, turn.query))}</p>
             <p>{visibleText(change.summary)}</p>
             <p>The assistant stopped waiting for your answer.{usable && insert && ' You can still use the SQL below.'}</p>
             {usable && insert && <Statement sql={usable} proposedEdit={change.tool === 'propose_sql_edit'} {...insert} />}
@@ -263,12 +287,9 @@ export function ChatConversation({ provider, target, first, choice, autoApprove,
           </div>
         </> : <p role="status">Reading database…</p>}
       </section>}
-      {view && <ProposalReview key={view.id} view={view} insert={insert} onDecide={decision => void decide(view.id, decision)} onResend={resend} onDismiss={dismiss} />}
+      {view && <ProposalReview key={view.id} view={view} source={sourceOf(viewTool, last?.query)} insert={insert} onDecide={decision => void decide(view.id, decision)} onResend={resend} onDismiss={dismiss} />}
       {error && <p role="alert" className="agent-error">{error}</p>}
-      {message && <p role="status" className="agent-note">{message}</p>}
-      {closed && <p role="status" className="agent-note">{target.title} was closed. Start a new conversation to continue.</p>}
     </div>
-    {composer.notes}
     <Composer {...props} />
   </>;
 }

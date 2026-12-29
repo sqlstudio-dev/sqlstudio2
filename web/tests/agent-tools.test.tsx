@@ -24,6 +24,7 @@ import type { ColumnDraft, TableDraft } from '../src/models/tableDesigner';
 import { initialModelingState, modelingReducer, type ModelingState } from '../src/modeling/modelingReducer';
 import { tsqlDialect, mysqlDialect } from '../src/sql/dialects';
 import { SqlWorkspaceSession } from '../src/workspaces/SqlWorkspaceSession';
+import { fixedWorkspace } from './support/agentWorkspace';
 
 vi.mock('../src/api/sqlApi', () => ({ sqlApi: {
   createSession: vi.fn(), execute: vi.fn(), closeSession: vi.fn(), cancel: vi.fn(), metadata: vi.fn(),
@@ -32,7 +33,7 @@ vi.mock('../src/api/modelsApi', () => ({ modelsApi: { designerCapabilities: vi.f
 
 const connection: ConnectionProfile = { id: 'c', name: 'Prod', type: 'mysql', host: 'db.internal', port: 3306, username: 'admin',
   database: 'shop', default: false, lastConnected: null, options: {} };
-const facts: WorkspaceFacts = { workspace: 'w', engine: 'mysql', dialect: mysqlDialect, label: 'SQL: Prod' };
+const facts: WorkspaceFacts = { workspace: 'w', engine: 'mysql', dialect: mysqlDialect };
 const signal = () => new AbortController().signal;
 
 beforeEach(() => {
@@ -100,7 +101,7 @@ describe('assistant database limits', () => {
       [{ kind: 'model', items: [], issues: [], warnings: [], script: '' }, 'Suggested model changes'],
     ];
     for (const [review, heading] of cases) {
-      const view = render(<ProposalReview onDecide={vi.fn()} onDismiss={vi.fn()}
+      const view = render(<ProposalReview source="Prod · Query 1" onDecide={vi.fn()} onDismiss={vi.fn()}
         view={{ id: 'p', state: 'ready', summary: 'Change', review }} />);
       expect(screen.getByRole('heading', { name: heading })).toBeTruthy();
       expect(Boolean(view.container.querySelector('.run-button .lucide-arrow-left-to-line'))).toBe(review.kind !== 'model');
@@ -109,7 +110,7 @@ describe('assistant database limits', () => {
   });
 
   it('escapes them in a proposal under review as well', () => {
-    const view = render(<ProposalReview onDecide={() => undefined} onDismiss={() => undefined}
+    const view = render(<ProposalReview source="Prod · Query 1" onDecide={() => undefined} onDismiss={() => undefined}
       view={{ id: 'p', state: 'ready', summary: 'Tidy\u202E', review: { kind: 'sql-edit', before: 'select 1', after: 'select 1 -- \u2066x' } }} />);
     expect(view.container.textContent).toContain('Tidy⟦U+202E⟧');
     expect(view.container.textContent).toContain('select 1 -- ⟦U+2066⟧x');
@@ -188,8 +189,7 @@ function codexBridge(target: TargetBinding['target'], script: (requests: { op: s
 
 /** The Agents panel showing `target`, with Codex ready; the first message starts a conversation about it. */
 async function openCodex(target: AgentTarget) {
-  const view = render(<AgentsPanel open current={{ describe: () => target.title, key: () => 'target', resolve: () => target, subscribe: () => () => undefined }}
-    onHide={() => undefined} />);
+  const view = render(<AgentsPanel open workspaces={[fixedWorkspace(target)]} shown="x:1" onHide={() => undefined} />);
   await waitFor(() => expect(screen.getByLabelText('Message Codex')).toHaveProperty('disabled', false));
   return view;
 }
@@ -204,7 +204,9 @@ describe('SQL Editor workflow', () => {
     const session = new SqlWorkspaceSession('editor', connection, 'secret-password', () => undefined, [{ kind: 'query', title: 'Query 1', sql }]);
     const id = session.getState().documents[0].id;
     session.setSelection(id, { from: caret, to: caret });
-    return { session, id, target: sqlEditorTarget(session, id, facts)! };
+    const target = sqlEditorTarget(session, facts)!;
+    target.pin!();
+    return { session, id, target };
   };
   const rewrite = (revision: number) => [
     [{ type: 'tool.request', turn: 't', call: 'c', tool: 'read_sql_context', revision, input: {} }],
@@ -277,7 +279,7 @@ describe('SQL Editor workflow', () => {
 
   it.each(["SELECT 'open", 'SELECT 1 /* open', 'SELECT $ż$open'])('rejects unfinished SQL in %s', before => {
     const { session, id } = editor(before, 0);
-    const target = sqlEditorTarget(session, id, { ...facts, engine: 'postgresql' })!;
+    const target = sqlEditorTarget(session, { ...facts, engine: 'postgresql' })!;
     expect(target.replySql!.apply('SELECT 2')).toBe('unfinished');
     expect(session.getState().documents[0]).toMatchObject({ sql: before });
   });
@@ -294,7 +296,7 @@ describe('SQL Editor workflow', () => {
   ])('ends a complete query on %s: %s', (engine, before) => {
     for (const comment of ['', ' -- it\'s done']) {
       const { session, id } = editor(before + comment, 0);
-      expect(sqlEditorTarget(session, id, { ...facts, engine })!.replySql!.apply('SELECT 2')).toBe(true);
+      expect(sqlEditorTarget(session, { ...facts, engine })!.replySql!.apply('SELECT 2')).toBe(true);
       expect(session.getState().documents[0]).toMatchObject({ sql: `${before};${comment}\n\nSELECT 2` });
     }
   });
@@ -305,7 +307,7 @@ describe('SQL Editor workflow', () => {
     ['access', 'SELECT [open'], ['oracle', "SELECT q'[it's'"], ['unknown', 'SELECT 1 /* a /* b */'],
   ])('never inserts into an open literal or comment on %s: %s', (engine, before) => {
     const { session, id } = editor(before, 0);
-    expect(sqlEditorTarget(session, id, { ...facts, engine })!.replySql!.apply('SELECT 2')).toBe('unfinished');
+    expect(sqlEditorTarget(session, { ...facts, engine })!.replySql!.apply('SELECT 2')).toBe('unfinished');
     expect(session.getState().documents[0]).toMatchObject({ sql: before });
   });
 
@@ -316,7 +318,7 @@ describe('SQL Editor workflow', () => {
     ['oracle', 'SELECT 4 / 2 FROM dual', 'SELECT 4 / 2 FROM dual;\n\nSELECT 2'],
   ])('keeps the comments and block ends of %s: %s', (engine, before, expected) => {
     const { session, id } = editor(before, 0);
-    expect(sqlEditorTarget(session, id, { ...facts, engine })!.replySql!.apply('SELECT 2')).toBe(true);
+    expect(sqlEditorTarget(session, { ...facts, engine })!.replySql!.apply('SELECT 2')).toBe(true);
     expect(session.getState().documents[0]).toMatchObject({ sql: expected });
   });
 
@@ -325,7 +327,7 @@ describe('SQL Editor workflow', () => {
     for (const [before, statements] of [[`DELIMITER $$\n${routine}$$`, [routine]], [`DELIMITER $$\n${routine}\n`, [routine]],
       [`DELIMITER $$\n${routine}$$ -- done\n`, [routine]], ['DELIMITER $$', []], [`DELIMITER $$\n${routine}$$\nDELIMITER ;\nSELECT 1`, [routine, 'SELECT 1']]] as const) {
       const { session, id } = editor(before, 0);
-      const target = sqlEditorTarget(session, id, { ...facts, engine })!;
+      const target = sqlEditorTarget(session, { ...facts, engine })!;
       expect(target.replySql!.apply('SELECT 2; SELECT 3;')).toBe(true);
       const document = session.getState().documents[0];
       if (document.kind !== 'query') throw new Error('Expected query');
@@ -338,7 +340,7 @@ describe('SQL Editor workflow', () => {
 
   it.each(['SELECT 1;', "SELECT [it's] FROM t", 'SELECT [a/*b] FROM t', 'SELECT 1;\nGO', 'SELECT 1;\nGO\n-- next'])('separates SQL Server batches once after %s', before => {
     const { session, id } = editor(before, 0);
-    const target = sqlEditorTarget(session, id, { ...facts, dialect: tsqlDialect, engine: 'mssql' })!;
+    const target = sqlEditorTarget(session, { ...facts, dialect: tsqlDialect, engine: 'mssql' })!;
     expect(target.replySql!.apply('SELECT 2')).toBe(true);
     const doc = session.getState().documents[0];
     if (doc.kind !== 'query') throw new Error('Expected query');

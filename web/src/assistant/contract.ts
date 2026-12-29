@@ -4,7 +4,7 @@ export type Provider = 'codex' | 'claude' | 'fixture';
 export interface Target { kind: 'sql' | 'console' | 'model'; workspace: string; document: string }
 export interface TargetBinding {
   target: Target;
-  /** Null once the owning workspace or document has closed. */
+  /** Changes with every edit of the bound document, or move to another one, and never repeats. Null once the owning workspace has closed. */
   revision(): number | null;
   subscribe(listener: () => void): () => void;
 }

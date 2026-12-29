@@ -5,11 +5,12 @@ import type { SqlDialect } from '../sql/dialects';
 import { parseScript, statementAt } from '../sql/statements';
 import type { SqlWorkspaceSession } from '../workspaces/SqlWorkspaceSession';
 import { appendQuery } from './appendQuery';
-import { bounded, ReadError, type AgentTarget, type Prepared } from './targets';
+import type { TargetBinding } from './contract';
+import { bounded, ReadError, type AgentTarget, type Outdated, type Prepared } from './targets';
 import { toolLimits, type JsonObject, type JsonValue, type ProposalChange } from './tools';
 
 /** The connection facts a read may share: never host, user, password or connection string. */
-export interface WorkspaceFacts { activate?(): void; workspace: string; engine: string; dialect: SqlDialect; /** The workspace tab's label, e.g. "SQL: shop". */ label: string }
+export interface WorkspaceFacts { workspace: string; engine: string; dialect: SqlDialect }
 
 const SAMPLE_ROWS = 5;
 const SAMPLE_CELL = 200;
@@ -59,34 +60,72 @@ function cachedSchema(session: SqlWorkspaceSession): JsonObject {
 }
 
 /**
- * The agent target of one SQL Editor query document. Reads share the selected SQL (or the statement at the caret), the
- * dialect, the default schema and cached schema metadata. Proposals replace exactly the SQL last shared, at the revision
- * it was shared at, as one undoable editor change, or open a new query document. Applying a proposal never runs SQL.
+ * The query document an SQL Editor conversation works on, and one revision for the whole conversation. Each document
+ * counts its own edits, so two documents can be at the same number. The binding's revision therefore adds an offset that
+ * grows with every move: it never repeats a number for another document or another text, and never goes back. It also
+ * moves on when the pinned document closes, and is null only once the workspace has closed.
  */
-export function sqlEditorTarget(session: SqlWorkspaceSession, documentId: string, facts: WorkspaceFacts): AgentTarget | null {
-  const document = session.getState().documents.find(item => item.id === documentId);
-  if (document?.kind !== 'query' || session.getState().kind !== 'editor') return null;
-  const binding = session.assistantTarget(facts.workspace, documentId);
-  const current = () => {
-    const found = session.getState().documents.find(item => item.id === documentId);
-    if (found?.kind !== 'query' || session.disposed) throw new ReadError('document_closed', 'The query document was closed.');
-    return found;
+function queryPin(session: SqlWorkspaceSession) {
+  let document: string | null = null;
+  let offset = 0;
+  /** The highest revision handed out so far. */
+  let last = -1;
+  const pinned = (): QueryDocument | null => {
+    const found = session.getState().documents.find(item => item.id === document);
+    return found?.kind === 'query' ? found : null;
   };
-  // The SQL shared by the last read: proposals replace exactly this range, and only at this revision.
-  let shared: { revision: number; from: number; to: number; text: string } | null = null;
-  const openQuery = (sql: string, title?: string) => {
-    if (binding.revision() === null) return false;
-    session.openDocument(sql, title);
-    return true;
+  const revision = (): number | null => {
+    if (session.disposed) return null;
+    const found = pinned();
+    if (found) last = offset + found.editRevision;
+    else if (document !== null) {
+      document = null;
+      last += 1;
+    }
+    return Math.max(last, 0);
   };
+  return {
+    revision, pinned,
+    /** Pins the shown query; `moved` tells whether that is another document than before. */
+    move(): { title: string; moved: boolean } | null {
+      const shown = session.shownQuery();
+      if (!shown) return null;
+      const moved = shown.id !== document;
+      if (moved) {
+        revision();
+        document = shown.id;
+        offset = Math.max(0, last + 1 - shown.editRevision);
+      }
+      return { title: shown.title, moved };
+    },
+  };
+}
+
+const queryClosed = 'The query this message is about was closed.';
+
+/**
+ * The agent target of one SQL Editor. Each message pins the query shown when it is sent. Reads share that query's
+ * selected SQL (or the statement at the caret), the dialect, the default schema and cached schema metadata. Edits replace
+ * exactly the SQL last shared, in the document and at the revision it was shared from, as one undoable editor change; a
+ * new query opens as its own document and depends on neither. Applying a proposal never runs SQL.
+ */
+export function sqlEditorTarget(session: SqlWorkspaceSession, facts: WorkspaceFacts): AgentTarget | null {
+  if (session.getState().kind !== 'editor') return null;
+  const query = queryPin(session);
+  const binding: TargetBinding = {
+    target: { kind: 'sql', workspace: facts.workspace, document: 'shown-query' },
+    revision: query.revision, subscribe: session.subscribe,
+  };
+  // The SQL shared by the last read: edits replace exactly this range, only in this document and at this revision.
+  let shared: { document: string; revision: number; from: number; to: number; text: string } | null = null;
 
   return {
-    binding, title: `${document.title} · ${facts.label}`,
-    goTo: { title: document.title, activate() {
-      if (binding.revision() === null) return;
-      facts.activate?.();
-      session.activateDocument(documentId);
-    } },
+    binding,
+    pin() {
+      const pinned = query.move();
+      if (pinned?.moved) shared = null;
+      return pinned?.title ?? null;
+    },
     replySql: { kind: 'append-query', dialect: facts.dialect.id, engine: facts.engine,
       destination: () => session.shownQuery()?.title ?? null,
       apply(sql) {
@@ -106,13 +145,15 @@ export function sqlEditorTarget(session: SqlWorkspaceSession, documentId: string
     shares: 'Shares selected or current SQL, dialect, default schema and cached names. Database reads need your permission.',
     async read(tool) {
       if (tool !== 'read_sql_context') throw new ReadError('unknown_tool', 'This target offers read_sql_context.');
-      const doc = current();
+      const doc = query.pinned();
+      const revision = query.revision();
+      if (!doc || revision === null) throw new ReadError('document_closed', `${queryClosed} Use propose_new_query, or answer without it.`);
       const range = sharedRange(session, facts.dialect, doc);
       const text = doc.sql.slice(range.from, range.to);
       if (text.length > toolLimits.sqlChars) {
         throw new ReadError('selection_too_large', `The shared SQL is ${text.length} characters; ask the user to select at most ${toolLimits.sqlChars}.`);
       }
-      shared = { revision: doc.editRevision, from: range.from, to: range.to, text };
+      shared = { document: doc.id, revision, from: range.from, to: range.to, text };
       const line = doc.sql.slice(0, range.from).split('\n').length;
       return {
         document: { title: doc.title, lines: doc.sql.split('\n').length, characters: doc.sql.length },
@@ -123,20 +164,32 @@ export function sqlEditorTarget(session: SqlWorkspaceSession, documentId: string
     },
     async prepare(change, revision) {
       if (change.tool === 'propose_new_query') {
-        return { status: 'ready', review: { kind: 'new-query', title: change.title, sql: change.sql }, apply: () => {
-          if (!openQuery(change.sql, change.title.trim())) return { ok: false, decision: 'invalid', detail: 'The query document was closed.' };
+        const outdated = (): Outdated | null => session.disposed ? { decision: 'invalid', detail: 'The SQL Editor was closed.' } : null;
+        return { status: 'ready', review: { kind: 'new-query', title: change.title, sql: change.sql }, outdated, apply: () => {
+          const reason = outdated();
+          if (reason) return { ok: false, ...reason };
+          session.openDocument(change.sql, change.title.trim());
           return { ok: true, message: `Opened ${change.title.trim()}.` };
         } };
       }
       if (change.tool !== 'propose_sql_edit') return { status: 'invalid', detail: 'This target accepts SQL edits and new queries only.' };
+      const closed: Outdated = { decision: 'invalid', detail: `${queryClosed} Nothing was changed.` };
+      if (!query.pinned()) return { status: closed.decision, detail: closed.detail };
       const snapshot = shared;
       if (!snapshot) return { status: 'invalid', detail: 'Call read_sql_context first; an edit replaces the SQL it shared.' };
-      if (snapshot.revision !== revision || binding.revision() !== revision) return { status: 'stale', detail: 'The query changed after its SQL was shared.' };
-      return { status: 'ready', review: { kind: 'sql-edit', before: snapshot.text, after: change.replacement }, apply: () => {
-        if (binding.revision() !== snapshot.revision) return { ok: false, decision: 'stale', detail: 'The query changed after its SQL was shared.' };
-        if (!session.replaceText(documentId, snapshot.from, snapshot.to, change.replacement)) {
-          return { ok: false, decision: 'invalid', detail: 'The query document is no longer open.' };
-        }
+      const outdated = (): Outdated | null => {
+        const doc = query.pinned();
+        if (!doc) return closed;
+        return doc.id === snapshot.document && query.revision() === snapshot.revision ? null
+          : { decision: 'stale', detail: 'The query changed after its SQL was shared.' };
+      };
+      const reason: Outdated | null = outdated();
+      if (reason) return { status: reason.decision, detail: reason.detail };
+      if (revision !== snapshot.revision) return { status: 'stale', detail: 'The query changed after its SQL was shared.' };
+      return { status: 'ready', review: { kind: 'sql-edit', before: snapshot.text, after: change.replacement }, outdated, apply: () => {
+        const late = outdated();
+        if (late) return { ok: false, ...late };
+        if (!session.replaceText(snapshot.document, snapshot.from, snapshot.to, change.replacement)) return { ok: false, ...closed };
         shared = null;
         return { ok: true, message: 'Applied to the query. Undo reverts it.' };
       } };
@@ -177,7 +230,11 @@ export function consoleTarget(session: SqlWorkspaceSession, facts: WorkspaceFact
   const state = session.getState();
   const document = activeQueryDocument(state);
   if (!document || state.kind !== 'notebook') return null;
-  const binding = session.assistantTarget(facts.workspace, document.id);
+  const binding: TargetBinding = {
+    target: { kind: 'console', workspace: facts.workspace, document: document.id },
+    revision: () => session.disposed ? null : activeQueryDocument(session.getState())?.editRevision ?? null,
+    subscribe: session.subscribe,
+  };
   let shareSample = false;
   const current = () => {
     const found = session.getState().documents.find(item => item.id === document.id);
@@ -189,8 +246,7 @@ export function consoleTarget(session: SqlWorkspaceSession, facts: WorkspaceFact
     return input?.id === document.id && session.replaceText(document.id, 0, input.sql.length, sql, { focus });
   };
   return {
-    binding, title: facts.label,
-    goTo: facts.activate && { title: facts.label, activate: facts.activate },
+    binding,
     replySql: { kind: 'console-input', dialect: facts.dialect.id, engine: facts.engine, apply: sql => replaceInput(sql, true) },
     connection: () => session.getState().connection,
     defaultSchema: () => session.getState().schemaUnknown ? undefined : session.getState().defaultSchema,
@@ -211,8 +267,11 @@ export function consoleTarget(session: SqlWorkspaceSession, facts: WorkspaceFact
       if (change.tool !== 'propose_console_input') return { status: 'invalid', detail: 'This target accepts console input proposals only.' };
       if (binding.revision() !== revision) return { status: 'stale', detail: 'The console input changed after it was shared.' };
       const before = current().sql;
-      return { status: 'ready', review: { kind: 'console-input', before, after: change.sql }, apply: (options) => {
-        if (binding.revision() !== revision) return { ok: false, decision: 'stale', detail: 'The console input changed after it was shared.' };
+      const outdated = (): Outdated | null => binding.revision() === revision ? null
+        : { decision: 'stale', detail: 'The console input changed after it was shared.' };
+      return { status: 'ready', review: { kind: 'console-input', before, after: change.sql }, outdated, apply: (options) => {
+        const late = outdated();
+        if (late) return { ok: false, ...late };
         if (!replaceInput(change.sql, options?.focus ?? false)) return { ok: false, decision: 'invalid', detail: 'The console was closed.' };
         return { ok: true, message: 'Placed in the console input. Run it with the console when ready.' };
       } };

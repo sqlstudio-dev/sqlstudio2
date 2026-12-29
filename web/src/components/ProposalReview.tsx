@@ -45,14 +45,15 @@ function ReviewBody({ review, sql = box => box }: { review: Review; sql?: (box: 
 
 /** A proposal under review: what it changes, and Apply or Reject; once decided, how it ended.
  *  SQL that was not applied can then still be inserted by hand (`insert`). */
-export function ProposalReview({ view, insert, onDecide, onResend, onDismiss }: {
-  view: ProposalView; insert?: InsertProps; onDecide: (decision: 'accept' | 'reject') => void; onResend?: () => void; onDismiss: () => void;
+export function ProposalReview({ view, source, insert, onDecide, onResend, onDismiss }: {
+  view: ProposalView; /** The connection or model the proposal is for, and the query an edit changes. */ source: string; insert?: InsertProps; onDecide: (decision: 'accept' | 'reject') => void; onResend?: () => void; onDismiss: () => void;
 }) {
   const unused = (view.state === 'settled' || view.state === 'unsent') && view.outcome !== 'accept' && view.sql?.trim() ? view.sql : null;
   const proposedEdit = view.state !== 'ready' && view.tool === 'propose_sql_edit';
   const statement = (box?: ReactNode) => unused && insert ? <Statement sql={unused} proposedEdit={proposedEdit} {...insert}>{box}</Statement> : box;
   return <section className="agent-proposal" aria-label="Agent proposal">
     <h3>{headings[view.state === 'ready' ? view.review.kind : kinds[view.tool]]}</h3>
+    <p className="agent-source">{visibleText(source)}</p>
     <p>{visibleText(view.summary)}</p>
     {view.state === 'checking' && <p role="status">Checking the proposal…</p>}
     {view.state === 'ready' && <>

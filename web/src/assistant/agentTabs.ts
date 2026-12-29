@@ -3,7 +3,13 @@ import { isEffort, isModelId, type ModelChoice, type ModelInfo } from './contrac
 
 export type AgentProvider = 'codex' | 'claude';
 /** What a provider tab's agent is doing, for the tab strip and its header. */
-export type AgentStatus = 'idle' | 'starting' | 'running' | 'review' | 'permission' | 'reading' | 'stopped' | 'failed' | 'closed';
+export type AgentStatus = 'idle' | 'starting' | 'running' | 'review' | 'permission' | 'reading' | 'stopped' | 'failed';
+
+/** The statuses a provider tab sums up, the most urgent first. */
+const URGENCY: readonly AgentStatus[] = ['permission', 'review', 'failed', 'reading', 'running', 'starting', 'stopped', 'idle'];
+export const mostUrgent = (statuses: readonly AgentStatus[]): AgentStatus => URGENCY.find(status => statuses.includes(status)) ?? 'idle';
+/** A conversation in one of these is waiting for its provider: it cannot be dropped, nor its provider tab closed. */
+export const isBusy = (status: AgentStatus) => status === 'starting' || status === 'running';
 
 /**
  * The Agents panel's provider tabs, as in mStitch: which ones the user closed and which one was last chosen, each

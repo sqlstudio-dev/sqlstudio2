@@ -4,10 +4,10 @@ import { modelsApi } from '../src/api/modelsApi';
 import { sqlApi } from '../src/api/sqlApi';
 import { closeTab, DEFAULT_AGENT_PREFS, effectiveChoice, openTabs, readAgentPrefs, reopenTab } from '../src/assistant/agentTabs';
 import type { TargetBinding } from '../src/assistant/contract';
-import { modelTarget } from '../src/assistant/modelTarget';
+import type { AgentWorkspace } from '../src/assistant/agentWorkspaces';
 import type { AgentTarget } from '../src/assistant/targets';
-import { consoleTarget, sqlEditorTarget, type WorkspaceFacts } from '../src/assistant/workspaceTargets';
-import { AgentsPanel, type CurrentTarget } from '../src/components/agents/AgentsPanel';
+import { consoleTarget, type WorkspaceFacts } from '../src/assistant/workspaceTargets';
+import { AgentsPanel } from '../src/components/agents/AgentsPanel';
 import { WorkspaceView } from '../src/components/workspace/WorkspaceView';
 import { ConnectionsContext } from '../src/context/ConnectionsContext';
 import { newWorkspaceId } from '../src/models/workspace';
@@ -16,6 +16,7 @@ import type { ConnectionProfile } from '../src/models/sql';
 import { initialModelingState, modelingReducer, type ModelingState } from '../src/modeling/modelingReducer';
 import { mysqlDialect } from '../src/sql/dialects';
 import { SqlWorkspaceSession } from '../src/workspaces/SqlWorkspaceSession';
+import { agentWorkspace, fixedWorkspace, modelAgentWorkspace } from './support/agentWorkspace';
 import { FakeAgentHost, read, sqlEdit } from './support/fakeAgentHost';
 
 vi.mock('../src/api/sqlApi', () => ({ sqlApi: { createSession: vi.fn(), execute: vi.fn(), closeSession: vi.fn(), cancel: vi.fn(), metadata: vi.fn() } }));
@@ -23,7 +24,7 @@ vi.mock('../src/api/modelsApi', () => ({ modelsApi: { designerCapabilities: vi.f
 
 const connection: ConnectionProfile = { id: 'c', name: 'Prod', type: 'mysql', host: 'db', port: 3306, username: 'u', database: 'shop',
   default: false, lastConnected: null, options: {} };
-const facts: WorkspaceFacts = { workspace: 'w', engine: 'mysql', dialect: mysqlDialect, label: 'SQL: Prod' };
+const facts: WorkspaceFacts = { workspace: 'w', engine: 'mysql', dialect: mysqlDialect };
 
 beforeEach(() => {
   vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
@@ -32,24 +33,18 @@ beforeEach(() => {
 afterEach(() => { vi.clearAllMocks(); vi.unstubAllGlobals(); localStorage.clear(); });
 
 /** A SQL Editor workspace with two query documents, the first shown, nothing connected. */
-function workspace() {
-  const session = new SqlWorkspaceSession('editor', connection, 'p', () => undefined,
+function workspace(id = 'w', profile = connection, activate?: () => void) {
+  const session = new SqlWorkspaceSession('editor', profile, 'p', () => undefined,
     [{ kind: 'query', title: 'Orders', sql: 'select 1;' }, { kind: 'query', title: 'Customers', sql: 'select 2;' }]);
   const [orders, customers] = session.getState().documents.map(document => document.id);
   session.activateDocument(orders);
-  const current: CurrentTarget = {
-    describe: () => { const id = session.getState().activeDocumentId; return session.getState().documents.find(item => item.id === id)?.title ?? null; },
-    key: () => `sql:w:${session.getState().activeDocumentId}`,
-    resolve: () => sqlEditorTarget(session, session.getState().activeDocumentId, facts),
-    subscribe: session.subscribe,
-  };
+  const current = agentWorkspace(session, profile, { id, activate });
   const sql = (id: string) => { const document = session.getState().documents.find(item => item.id === id); return document?.kind === 'query' ? document.sql : null; };
   return { session, orders, customers, current, sql };
 }
 
-const panel = (current: CurrentTarget) => render(<AgentsPanel open current={current} onHide={() => undefined} />);
-/** A fixed current target, as App gives for a console or a model. */
-const fixed = (target: AgentTarget, key = 'x:1'): CurrentTarget => ({ describe: () => target.title, key: () => key, resolve: () => target, subscribe: () => () => undefined });
+const agents = (current: AgentWorkspace, open = true, onHide = () => undefined) => <AgentsPanel open={open} workspaces={[current]} shown={current.key} onHide={onHide} />;
+const panel = (current: AgentWorkspace) => render(agents(current));
 const tab = (name: RegExp) => screen.getByRole('tab', { name });
 const inPanel = (name: RegExp) => within(document.getElementById(tab(name).getAttribute('aria-controls')!)!);
 /** Sends a message from the provider tab's composer, once the provider is ready. */
@@ -96,7 +91,7 @@ describe('Agents panel', () => {
       await waitFor(() => inPanel(/Codex/).getByRole('button', { name: 'Apply to query' }));
       await ask('Review', 'Claude Code');
       expect(tab(/Claude Code/).getAttribute('aria-selected')).toBe('true');
-      expect(inPanel(/Claude Code/).getByText(/^Orders/, { selector: 'strong' })).toBeTruthy();
+      expect(inPanel(/Claude Code/).getByText('Orders', { selector: '.agent-about' })).toBeTruthy();
       await waitFor(() => expect(inPanel(/Claude Code/).getByRole('button', { name: 'Apply to query' })).toBeTruthy());
       // Both conversations stay mounted: Codex's proposal is still there while Claude's tab is shown.
       expect(inPanel(/Codex/).getByRole('button', { name: 'Apply to query', hidden: true })).toBeTruthy();
@@ -112,39 +107,11 @@ describe('Agents panel', () => {
     } finally { view.unmount(); }
   });
 
-  it('keeps a conversation on the document it started on, and a new conversation takes the shown one', async () => {
-    const { session, current, orders, customers, sql } = workspace();
-    const host = new FakeAgentHost().install()
-      .script('codex', [[read('t', 'c', 0)], [], [], [sqlEdit('t', 'p', 0, 'SELECT 1')]])
-      .script('codex', [[{ type: 'turn.completed', turn: 't', status: 'completed' }]]);
-    const view = panel(current);
-    try {
-      await ask('Uppercase');
-      await waitFor(() => expect(host.calls('toolResult', 'codex')).toHaveLength(1));
-      // Switch documents mid-turn: the turn goes on with Orders, and sending waits for a switch back or a new conversation.
-      act(() => session.activateDocument(customers));
-      fireEvent.click(await waitFor(() => inPanel(/Codex/).getByRole('button', { name: 'Apply to query' })));
-      expect(sql(orders)).toBe('SELECT 1;');
-      expect(sql(customers)).toBe('select 2;');
-      await waitFor(() => expect(host.calls('resolve', 'codex')).toHaveLength(1));
-      host.push(host.sessionIds('codex')[0], [{ type: 'turn.completed', turn: 't', status: 'completed' }]);
-      expect(inPanel(/Codex/).getByRole('note').textContent).toMatch(/^This conversation is about “Orders.*”\. Switch back to it, or start a new conversation about “Customers”\./);
-      fireEvent.change(inPanel(/Codex/).getByLabelText('Message Codex'), { target: { value: 'More' } });
-      await waitFor(() => expect(inPanel(/Codex/).getByRole('button', { name: 'Send' })).toHaveProperty('disabled', true));
-      expect(inPanel(/Codex/).queryByRole('button', { name: 'Send again' })).toBeNull();
-      fireEvent.click(await waitFor(() => { const button = inPanel(/Codex/).getByRole('button', { name: 'New conversation' }); expect(button).toHaveProperty('disabled', false); return button; }));
-      await waitFor(() => expect(host.calls('close', 'codex')).toHaveLength(1));
-      expect(inPanel(/Codex/).getByLabelText('Message Codex')).toHaveProperty('value', 'More');
-      await ask('More');
-      await waitFor(() => expect(host.calls('open', 'codex').map(call => (call.args.target as { document: string }).document)).toEqual([orders, customers]));
-    } finally { view.unmount(); }
-  });
-
   it('stops one provider without disturbing the other; hiding keeps both running; closing a tab ends its conversation', async () => {
     const { current } = workspace();
     const host = new FakeAgentHost().install().script('codex', []).script('claude', []);
     const hide = vi.fn();
-    const view = render(<AgentsPanel open current={current} onHide={hide} />);
+    const view = render(agents(current, true, hide));
     try {
       await ask('Think for a while');
       await ask('Think too', 'Claude Code');
@@ -160,10 +127,10 @@ describe('Agents panel', () => {
 
       fireEvent.click(screen.getByRole('button', { name: 'Hide Agents panel' }));
       expect(hide).toHaveBeenCalledOnce();
-      view.rerender(<AgentsPanel open={false} current={current} onHide={hide} />);
+      view.rerender(agents(current, false, hide));
       expect(screen.queryByRole('complementary', { name: 'Agents' })).toBeNull();
       expect(host.calls('close')).toHaveLength(0);
-      view.rerender(<AgentsPanel open current={current} onHide={hide} />);
+      view.rerender(agents(current, true, hide));
       expect(within(tab(/Codex/)).getByText('Stopped')).toBeTruthy();
 
       fireEvent.click(screen.getByRole('button', { name: 'Close the Codex tab' }));
@@ -197,11 +164,15 @@ describe('Agents panel', () => {
 
       await ask('Review', 'Claude Code');
       await waitFor(() => expect(inPanel(/Claude Code/).getByRole('button', { name: 'Apply to query' })).toBeTruthy());
+      const apply = inPanel(/Claude Code/).getByRole('button', { name: 'Apply to query' });
       act(() => session.dispose());
+      fireEvent.click(apply);
+      view.rerender(<AgentsPanel open workspaces={[]} shown={null} onHide={() => undefined} />);
       await waitFor(() => expect(host.calls('close').map(call => call.provider).sort()).toEqual(['claude', 'codex']));
-      expect(within(tab(/Claude Code/)).getByText('Document closed')).toBeTruthy();
-      expect(inPanel(/Claude Code/).getByText('The document was closed; nothing was applied.')).toBeTruthy();
-      expect(inPanel(/Claude Code/).queryByRole('button', { name: 'Apply to query' })).toBeNull();
+      for (const name of [/Codex/, /Claude Code/]) expect(within(tab(name)).getByText('Ready')).toBeTruthy();
+      expect(inPanel(/Claude Code/).getByText('Open a query, a console or a model to work on it with Claude Code.')).toBeTruthy();
+      expect(inPanel(/Claude Code/).queryByRole('textbox')).toBeNull();
+      expect(sql(orders)).toBe('SELECT 1;');
       expect(host.calls('resolve', 'claude')).toHaveLength(0);
       expect(sqlApi.execute).not.toHaveBeenCalled();
     } finally { view.unmount(); }
@@ -212,7 +183,7 @@ describe('Agents panel', () => {
     const target = consoleTarget(session, facts)!;
     const host = new FakeAgentHost().install().script('codex', [[read('t', 'c', 0, 'read_console_context')],
       [{ type: 'turn.completed', turn: 't', status: 'completed' }], [read('t', 'd', 0, 'read_console_context')]]);
-    const view = panel(fixed(target, 'console:w'));
+    const view = panel(fixedWorkspace(target, 'console:w'));
     try {
       await ask('Why did it fail?');
       await waitFor(() => expect(host.calls('toolResult')[0]?.args.result).toMatchObject({ sampleShared: false }));
@@ -244,17 +215,20 @@ describe('Agents panel', () => {
     vi.mocked(modelsApi.designerCapabilities).mockReturnValue(new Promise(resolve => { finishCheck = resolve; }));
     const host = new FakeAgentHost().install().script('codex', [[{ type: 'proposal', turn: 't', proposal: 'p', tool: 'propose_model_changes', revision: 0,
       change: { summary: 'Add a table.', operations: [{ op: 'add_table', ref: 'x', schemaId: 's1', name: 'x', columns: [{ name: 'id', typeId: 'int' }] }] } }]]);
-    const view = panel({ describe: () => 'Shop', key: () => 'model:k', resolve: () => modelTarget(actions, 'k'), subscribe: () => () => undefined });
+    const view = panel(modelAgentWorkspace(actions, tabOf()!, () => undefined));
     try {
+      expect(within(screen.getByRole('group', { name: 'Model' })).getByText('Offline model')).toBeTruthy();
       await ask('Add a table');
       expect(await screen.findByText('Checking the proposal…')).toBeTruthy();
+      expect(screen.getByRole('region', { name: 'Agent proposal' }).textContent).toContain('Shop');
       act(() => { state = modelingReducer(state, { type: 'MODEL_CLOSED', key: 'k' }); listeners.forEach(listener => listener()); });
-      expect(await screen.findByText('The document was closed; nothing was applied.')).toBeTruthy();
+      expect(screen.queryByRole('region', { name: 'Agent proposal' })).toBeNull();
+      view.rerender(<AgentsPanel open workspaces={[]} shown={null} onHide={() => undefined} />);
       await waitFor(() => expect(host.calls('close')).toHaveLength(1));
       finishCheck(undefined as never);
       expect(edit).not.toHaveBeenCalled();
       expect(host.calls('resolve')).toHaveLength(0);
-      expect(within(tab(/Codex/)).getByText('Document closed')).toBeTruthy();
+      expect(within(tab(/Codex/)).getByText('Ready')).toBeTruthy();
     } finally { view.unmount(); }
   });
 
@@ -453,7 +427,7 @@ describe('actions on completed replies', () => {
 
   function showConsole(session: SqlWorkspaceSession) {
     const target = consoleTarget(session, facts)!;
-    const current = fixed(target, 'console:w');
+    const current = fixedWorkspace(target, 'console:w');
     const scroll = Element.prototype.scrollIntoView;
     Element.prototype.scrollIntoView = vi.fn();
     const id = newWorkspaceId();
@@ -462,7 +436,7 @@ describe('actions on completed replies', () => {
       reload: vi.fn(), add: vi.fn(), update: vi.fn(), remove: vi.fn(), importXml: vi.fn(), setMcpAccess: vi.fn(), markUsed: vi.fn(),
     }}>
       {shown && <WorkspaceView session={session} labelledBy="console" tab={{ id, tool: 'console', connection, connectionId: connection.id, profileRemoved: false }} />}
-      <AgentsPanel open current={current} onHide={() => undefined} />
+      {agents(current)}
     </ConnectionsContext.Provider>;
     const view = render(tree(true));
     return {
@@ -489,7 +463,7 @@ describe('actions on completed replies', () => {
     const session = new SqlWorkspaceSession('notebook', { ...connection, type: 'sqlite' }, 'p', () => undefined);
     const sql = 'SELECT 1; --cleanup; DROP TABLE t;\nSELECT 2;';
     new FakeAgentHost().install().script('codex', [[delta('```mysql\n' + sql + '\n```'), done]]);
-    const view = panel(fixed(consoleTarget(session, { ...facts, engine: 'sqlite' })!, 'console:w'));
+    const view = panel(fixedWorkspace(consoleTarget(session, { ...facts, engine: 'sqlite' })!, 'console:w'));
     try {
       await ask('Example');
       fireEvent.click(await screen.findByRole('button', { name: /Put in console input/ }));
@@ -537,8 +511,6 @@ describe('actions on completed replies', () => {
       const restored = screen.getByLabelText('SQL command');
       fireEvent.keyDown(restored, { key: 'z', ctrlKey: true });
       expect(restored).toHaveProperty('value', 'original draft');
-      act(() => session.dispose());
-      expect(buttons[0]).toHaveProperty('disabled', true);
     } finally { view.close(); }
   });
 
@@ -591,7 +563,7 @@ describe('actions on completed replies', () => {
   const twoStatements = [delta('```postgresql\nSELECT 4;\n-- next\nSELECT 5;\n```'), done];
   const moreButtons = () => screen.getAllByRole('button', { name: 'More ways to insert this SQL' });
 
-  it('appends statements to the shown query in click order, also when the conversation is about another one', async () => {
+  it('appends statements to the shown query in click order, also when the message was about another one', async () => {
     const { session, current, orders, customers, sql } = workspace();
     const host = new FakeAgentHost().install().script('codex', [twoStatements]);
     const view = panel(current);
@@ -611,10 +583,7 @@ describe('actions on completed replies', () => {
       fireEvent.click(screen.getByRole('button', { name: /Add to Customers.*SELECT 4/ }));
       expect(sql(customers)).toBe('select 2;\n\n-- next\nSELECT 5;\n\nSELECT 4;');
       expect(sql(orders)).toBe('select 1;\n\n-- next\nSELECT 5;');
-      fireEvent.click(screen.getByRole('button', { name: 'Go to Orders' }));
-      expect(session.getState().activeDocumentId).toBe(orders);
-      expect(screen.queryByRole('note')).toBeNull();
-      act(() => { session.activateDocument(customers); session.closeDocument(orders); });
+      act(() => session.closeDocument(orders));
       expect(button).toHaveProperty('disabled', false);
       expect(session.getState().documents).toHaveLength(1);
       expect(host.calls('resolve')).toHaveLength(0);
@@ -690,44 +659,41 @@ describe('actions on completed replies', () => {
     } finally { view.unmount(); session.dispose(); }
   });
 
-  it('offers no insert while the workspace shows a table design or another workspace is shown', async () => {
+  it('offers no insert and sends nothing while the workspace shows a table design, and no insert while another one is shown', async () => {
     const { session, current, orders, customers, sql } = workspace();
-    const other = workspace();
-    const listeners = new Set<() => void>();
-    let shown: CurrentTarget = current;
-    const switching: CurrentTarget = {
-      describe: () => shown.describe(), key: () => shown.key(), resolve: () => shown.resolve(),
-      subscribe: listener => {
-        const stop = [current.subscribe(listener), other.current.subscribe(listener)];
-        listeners.add(listener);
-        return () => { stop.forEach(end => end()); listeners.delete(listener); };
-      },
-    };
-    const show = (next: CurrentTarget) => act(() => { shown = next; listeners.forEach(listener => listener()); });
-    new FakeAgentHost().install().script('codex', [twoStatements]);
-    const view = panel(switching);
-    const states = () => [screen.getByRole('button', { name: /SELECT 4/ }), moreButtons()[0]].map(button => (button as HTMLButtonElement).disabled);
+    const other = workspace('w2');
+    const host = new FakeAgentHost().install().script('codex', [twoStatements]);
+    const two = (shown: string) => <AgentsPanel open workspaces={[current, other.current]} shown={shown} onHide={() => undefined} />;
+    const view = render(two('w'));
     try {
       await ask('Queries');
       await screen.findByRole('button', { name: 'Send again' });
+      const add = screen.getByRole('button', { name: /SELECT 4/ });
+      const [more] = moreButtons();
+      const states = () => [add, more].map(button => (button as HTMLButtonElement).disabled);
       expect(states()).toEqual([false, false]);
-      // App reports the first query as the current target behind a design, so the key alone does not tell.
       act(() => { session.openTableDesign('shop'); });
-      show({ ...current, key: () => `sql:w:${orders}` });
       expect(states()).toEqual([true, true]);
-      fireEvent.click(screen.getByRole('button', { name: /SELECT 4/ }));
+      fireEvent.click(add);
+      fireEvent.change(screen.getByLabelText('Message Codex'), { target: { value: 'Not now' } });
+      expect(screen.getByText('Show a query in this SQL Editor to send a message.')).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'Send' })).toHaveProperty('disabled', true);
+      expect(screen.queryByRole('button', { name: 'Send again' })).toBeNull();
+      fireEvent.keyDown(screen.getByLabelText('Message Codex'), { key: 'Enter' });
       act(() => session.activateDocument(customers));
       expect(states()).toEqual([false, false]);
-      for (const key of [`sql:w2:${other.orders}`, 'console:w', 'model:m', null]) {
-        show({ ...other.current, key: () => key });
-        expect(states()).toEqual([true, true]);
-        fireEvent.click(screen.getByRole('button', { name: /SELECT 4/ }));
-      }
+      expect(screen.getByRole('button', { name: 'Send' })).toHaveProperty('disabled', false);
+      fireEvent.click(more);
+      view.rerender(two('w2'));
+      expect(screen.queryByRole('menu')).toBeNull();
+      expect(states()).toEqual([true, true]);
+      fireEvent.click(add);
       expect([sql(orders), sql(customers), other.sql(other.orders)]).toEqual(['select 1;', 'select 2;', 'select 1;']);
+      expect(host.calls('start')).toHaveLength(1);
     } finally { view.unmount(); session.dispose(); other.session.dispose(); }
   });
 
-  it('keeps Auto and accepted proposals on the conversation\'s query while another one is shown', async () => {
+  it('keeps Auto and accepted proposals on the query the message was about while another one is shown', async () => {
     localStorage.setItem('endless.agents.tabs', JSON.stringify({ version: 1, ...DEFAULT_AGENT_PREFS, autoApprove: true }));
     const { session, current, orders, customers, sql } = workspace();
     const host = new FakeAgentHost().install().script('codex', [[read('t', 'c', 0)]]);
@@ -890,14 +856,14 @@ describe('actions on completed replies', () => {
     localStorage.setItem('endless.agents.tabs', JSON.stringify({ version: 1, ...DEFAULT_AGENT_PREFS, autoApprove: true }));
     const apply = vi.fn();
     const target: AgentTarget = {
-      title: 'Shop', shares: 'Model', read: vi.fn(),
+      shares: 'Model', read: vi.fn(),
       binding: { target: { kind: 'model', workspace: 'k', document: 'm1' }, revision: () => 0, subscribe: () => () => undefined },
-      prepare: async () => ({ status: 'ready', review: { kind: 'model', items: [], warnings: [], issues: [], script: '' }, apply }),
+      prepare: async () => ({ status: 'ready', review: { kind: 'model', items: [], warnings: [], issues: [], script: '' }, outdated: () => null, apply }),
     };
     const host = new FakeAgentHost().install().script('claude', [[{ type: 'proposal', turn: 't', proposal: 'p',
       tool: 'propose_model_changes', revision: 0, change: { summary: 'Rename', operations: [{ op: 'rename_table', table: 't1', name: 'new' }] } }]]);
     host.expireOn = 'claimProposal';
-    const view = panel(fixed(target));
+    const view = panel(fixedWorkspace(target));
     try {
       await ask('Rename', 'Claude Code');
       const card = await screen.findByRole('region', { name: 'Expired proposal' });
@@ -971,7 +937,7 @@ describe('actions on completed replies', () => {
     const host = new FakeAgentHost().install().script('codex', [[delta('```sql\nSELECT 1;\n```'), done],
       [{ type: 'proposal', turn: 't', proposal: 'p', tool: 'propose_console_input', revision: 0,
         change: { summary: 'Replace input.', sql: 'SELECT 2;' } }]]);
-    const view = panel(fixed(consoleTarget(session, facts)!, 'console:w'));
+    const view = panel(fixedWorkspace(consoleTarget(session, facts)!, 'console:w'));
     try {
       await ask('Example');
       const insert = await screen.findByRole('button', { name: /Put in console input.*SELECT 1/ });
@@ -997,7 +963,7 @@ describe('database tools in a conversation', () => {
   const setup = (saved = profile) => {
     const session = new SqlWorkspaceSession('notebook', saved, 'private-password', () => undefined);
     const target = consoleTarget(session, facts)!;
-    const view = panel(fixed(target, 'console:w'));
+    const view = panel(fixedWorkspace(target, 'console:w'));
     return { session, target, view };
   };
 
@@ -1010,7 +976,7 @@ describe('database tools in a conversation', () => {
     const renderPanel = (grant: string) => <ConnectionsContext.Provider value={{
       state: { status: 'ready', plugins: [], error: null, connections: [{ ...profile, id: connection.id, assistantId: grant }] },
       reload: vi.fn(), add: vi.fn(), update: vi.fn(), remove: vi.fn(), importXml: vi.fn(), setMcpAccess: vi.fn(), markUsed: vi.fn(),
-    }}><AgentsPanel open current={current} onHide={() => undefined} /></ConnectionsContext.Provider>;
+    }}>{agents(current)}</ConnectionsContext.Provider>;
     const view = render(renderPanel('0123456789abcdef'));
     try {
       await ask('Check');
@@ -1087,21 +1053,10 @@ describe('database tools in a conversation', () => {
     const fetch = vi.fn().mockResolvedValue(Response.json(rows));
     vi.stubGlobal('fetch', fetch);
     const { session, current, orders, customers, sql: text } = workspace();
-    const other = workspace();
-    const listeners = new Set<() => void>();
-    let shown: CurrentTarget = current;
-    const switching: CurrentTarget = {
-      describe: () => shown.describe(), key: () => shown.key(), resolve: () => shown.resolve(),
-      subscribe: listener => {
-        const stop = current.subscribe(listener);
-        listeners.add(listener);
-        return () => { stop(); listeners.delete(listener); };
-      },
-    };
     const view = render(<ConnectionsContext.Provider value={{
       state: { status: 'ready', plugins: [], error: null, connections: [{ ...profile, id: connection.id }] },
       reload: vi.fn(), add: vi.fn(), update: vi.fn(), remove: vi.fn(), importXml: vi.fn(), setMcpAccess: vi.fn(), markUsed: vi.fn(),
-    }}><AgentsPanel open current={switching} onHide={() => undefined} /></ConnectionsContext.Provider>);
+    }}>{agents(current)}</ConnectionsContext.Provider>);
     try {
       await ask('Read');
       const button = await allow();
@@ -1130,12 +1085,10 @@ describe('database tools in a conversation', () => {
       expect(session.getState().documents.at(-1)).toMatchObject({ kind: 'query', sql: whole });
       expect(text(customers)).toBe('select 2;');
 
-      act(() => { shown = { ...other.current, key: () => `sql:w2:${other.orders}` }; listeners.forEach(listener => listener()); });
-      expect([add, more].map(item => (item as HTMLButtonElement).disabled)).toEqual([true, true]);
       expect(host.requests.slice(requests).filter(request => request.op !== 'poll')).toEqual([]);
       expect(fetch).toHaveBeenCalledOnce();
       expect(sqlApi.execute).not.toHaveBeenCalled();
-    } finally { view.unmount(); session.dispose(); other.session.dispose(); }
+    } finally { view.unmount(); session.dispose(); }
   });
 
   it('puts declined and failed queries in the console input, and offers no insert for inspect_schema', async () => {
@@ -1342,7 +1295,7 @@ describe('database tools in a conversation', () => {
     const view = render(<ConnectionsContext.Provider value={{
       state: { status: 'ready', plugins: [], error: null, connections: [{ ...profile, id: connection.id, host: 'elsewhere' }] },
       reload: vi.fn(), add: vi.fn(), update: vi.fn(), remove: vi.fn(), importXml: vi.fn(), setMcpAccess: vi.fn(), markUsed: vi.fn(),
-    }}><AgentsPanel open current={current} onHide={() => undefined} /></ConnectionsContext.Provider>);
+    }}>{agents(current)}</ConnectionsContext.Provider>);
     try {
       await ask('Check');
       await waitFor(() => expect(host.calls('toolResult')[0]?.args.result).toMatchObject({

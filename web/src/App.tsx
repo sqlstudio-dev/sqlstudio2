@@ -24,10 +24,8 @@
 
 import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
 import { ArrowRightLeft, Bot, Braces, Infinity as InfinityIcon, LayoutGrid } from 'lucide-react';
-import { AgentsPanel, type CurrentTarget } from './components/agents/AgentsPanel';
-import { modelTarget } from './assistant/modelTarget';
-import type { AgentTarget } from './assistant/targets';
-import { consoleTarget, sqlEditorTarget } from './assistant/workspaceTargets';
+import { AgentsPanel } from './components/agents/AgentsPanel';
+import { modelAgentWorkspace, sqlAgentWorkspace } from './assistant/agentWorkspaces';
 import { McpConsent } from './components/connections/McpConsent';
 import { ConnectionsHome } from './components/connections/ConnectionsHome';
 import { MenuBar, type Commands, type Menu } from './components/MenuBar';
@@ -44,8 +42,6 @@ import { tabLabels } from './models/workspace';
 import { useModeling } from './modeling/ModelingContext';
 import { isModelDirty } from './modeling/modelingReducer';
 import { pluginFor } from './reducers/connectionsReducer';
-import { activeQueryDocument } from './reducers/sqlWorkspaceReducer';
-import { dialectFor } from './sql/dialects';
 
 /** The independent workspaces of the activity rail. Each keeps its tabs and state while another is shown. */
 type Area = 'connections' | 'modeling' | 'migration';
@@ -77,7 +73,8 @@ export default function App() {
   const workspaces = useWorkspaceActions();
   const active = tabs.find((tab) => tab.id === activeId) ?? null;
   const session = active ? workspaces.session(active.id) : undefined;
-  const label = useMemo(() => active ? tabLabels(tabs).get(active.id) : undefined, [tabs, active]);
+  const labels = useMemo(() => tabLabels(tabs), [tabs]);
+  const label = active ? labels.get(active.id) : undefined;
   const [area, setArea] = useState<Area>(storedArea);
   // The Agents panel mounts on first use and then stays mounted while hidden, so its conversations keep running.
   const [agents, setAgents] = useState<'never' | 'shown' | 'hidden'>('never');
@@ -99,34 +96,17 @@ export default function App() {
   }, []);
   const modeling = useModeling();
   const model = modeling.state.tabs.find((tab) => tab.key === modeling.state.activeKey);
-  // What a newly opened agent works on: the shown query document, console or model. Open agents keep their own target.
-  const modelKey = area === 'modeling' ? model?.key ?? null : null;
-  const modelName = area === 'modeling' ? model?.document.model.name ?? null : null;
-  const current = useMemo<CurrentTarget>(() => {
-    const workspace = area === 'connections' && active && session ? { active, session } : null;
-    const facts = workspace && { workspace: workspace.active.id, engine: workspace.active.connection.type,
-      activate: () => { setArea('connections'); workspaces.activate(workspace.active.id); }, label: label ?? workspace.active.connection.name,
-      dialect: dialectFor(pluginFor(plugins, workspace.active.connection)) };
-    const queryDocument = () => workspace && workspace.active.tool === 'sql-editor' ? activeQueryDocument(workspace.session.getState()) : null;
-    return {
-      describe: () => modelKey ? modelName : !facts ? null : workspace!.active.tool === 'console' ? facts.label
-        : queryDocument() ? `${queryDocument()!.title} · ${facts.label}` : null,
-      key: () => modelKey ? `model:${modelKey}` : !workspace ? null : workspace.active.tool === 'console' ? `console:${workspace.active.id}`
-        : queryDocument() ? `sql:${workspace.active.id}:${queryDocument()!.id}` : null,
-      resolve: (): AgentTarget | null => {
-        if (modelKey) {
-          const target = modelTarget(modeling.actions, modelKey);
-          if (target) target.goTo = { title: target.title, activate: () => { setArea('modeling'); modeling.actions.activate(modelKey); } };
-          return target;
-        }
-        if (!workspace || !facts) return null;
-        if (workspace.active.tool === 'console') return consoleTarget(workspace.session, facts);
-        const document = queryDocument();
-        return document ? sqlEditorTarget(workspace.session, document.id, facts) : null;
-      },
-      subscribe: workspace ? workspace.session.subscribe : () => () => undefined,
-    };
-  }, [area, active, session, label, plugins, modelKey, modelName, modeling.actions, workspaces]);
+  // The open workspaces an agent can work on. The two lists are kept apart so that editing a model, which replaces its tab,
+  // does not render the conversations of the SQL workspaces.
+  const sqlWorkspaces = useMemo(() => tabs.flatMap(tab => {
+    const opened = workspaces.session(tab.id);
+    return tab.tool === 'keyspace' || !opened ? [] : [sqlAgentWorkspace(tab, opened, labels.get(tab.id) ?? tab.connection.name,
+      pluginFor(plugins, tab.connection), () => { setArea('connections'); workspaces.activate(tab.id); })];
+  }), [tabs, labels, plugins, workspaces]);
+  const modelWorkspaces = useMemo(() => modeling.state.tabs.map(tab => modelAgentWorkspace(modeling.actions, tab,
+    () => { setArea('modeling'); modeling.actions.activate(tab.key); })), [modeling.state.tabs, modeling.actions]);
+  const agentWorkspaces = useMemo(() => [...sqlWorkspaces, ...modelWorkspaces], [sqlWorkspaces, modelWorkspaces]);
+  const agentWorkspace = area === 'modeling' ? model && `model:${model.key}` : area === 'connections' ? active?.id : undefined;
   const commands = useMemo<Commands>(() => {
     const queryWorkspace = area === 'connections' && active?.tool === 'sql-editor' ? session : undefined;
     const openModel = area === 'modeling' ? model : undefined;
@@ -196,7 +176,7 @@ export default function App() {
         ? <WorkspaceView key={active.id} tab={active} session={session} labelledBy={tabElementId(active.id)} />
         : <div className="workspace-panel" role="tabpanel" id={panelElementId(MANAGEMENT_TAB)} aria-labelledby={tabElementId(MANAGEMENT_TAB)}><ConnectionsHome /></div>}
     </section>}
-    {agents !== 'never' && <AgentsPanel open={agents === 'shown'} current={current} onHide={() => setAgents('hidden')} />}
+    {agents !== 'never' && <AgentsPanel open={agents === 'shown'} workspaces={agentWorkspaces} shown={agentWorkspace ?? null} onHide={() => setAgents('hidden')} />}
     </div>
   </div>
   <McpConsent />

@@ -54,8 +54,12 @@ export interface ComposerProps {
   status: string;
   tooLong: boolean;
   providerName: string;
-  /** The document kind the + menu's quick requests are for, or null when nothing is shown. */
-  kind: TargetKind | null;
+  /** The connection or model messages are about, named in the placeholder. */
+  about: string;
+  /** Why no message can be sent now, or an empty string. */
+  blocked: string;
+  /** The document kind the + menu's quick requests are for. */
+  kind: TargetKind;
   models: ModelList | undefined;
   model: ModelInfo | undefined;
   effort: string | undefined;
@@ -78,16 +82,16 @@ export function Composer(p: ComposerProps) {
   return <form className="agent-composer" data-agent-composer onSubmit={event => { event.preventDefault(); p.onSubmit(); }}>
     <label htmlFor={p.inputId} className="sr-only">{`Message ${p.providerName}`}</label>
     <textarea id={p.inputId} rows={3} value={p.text} disabled={!p.ready} maxLength={p.maxLength}
-      placeholder={p.ready ? `Ask ${p.providerName}… (Enter sends, Shift+Enter new line)` : `${p.providerName} is not ready`}
+      placeholder={p.ready ? `Ask about ${p.about}… (Enter sends, Shift+Enter new line)` : `${p.providerName} is not ready`}
       onChange={event => p.onText(event.target.value)} onKeyDown={p.onKeyDown} />
-    {(p.status || p.tooLong) && <div className="composer-status" role="status">
-      {p.tooLong ? <span className="agent-error">The message is too long.</span> : p.status}</div>}
+    {(p.status || p.tooLong || p.blocked) && <div className="composer-status" role="status">
+      {p.tooLong ? <span className="agent-error">The message is too long.</span> : p.status || p.blocked}</div>}
     <div className="composer-bar">
       <MenuButton label="Add" title="Add a request, or start a new conversation" button={<Plus size={15} aria-hidden="true" />}>
         {close => <>
-          {(p.kind ? SNIPPETS[p.kind] : []).map(([label, snippet]) => <button key={label} type="button" role="menuitem" className="composer-item"
+          {SNIPPETS[p.kind].map(([label, snippet]) => <button key={label} type="button" role="menuitem" className="composer-item"
             disabled={!p.ready} onClick={() => { p.onSnippet(snippet); close(); }}>{label}</button>)}
-          {p.kind && <div role="separator" className="menu-separator" />}
+          <div role="separator" className="menu-separator" />
           <button type="button" role="menuitem" className="composer-item" aria-disabled={!p.onNewConversation}
             onClick={() => { if (p.onNewConversation) { p.onNewConversation(); close(); } }}>New conversation</button>
         </>}

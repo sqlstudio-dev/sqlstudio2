@@ -25,6 +25,7 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { FileCode2, Infinity as InfinityIcon, KeyRound, LayoutGrid, X } from 'lucide-react';
 import { useWorkspaceActions, useWorkspaceTabs } from '../../hooks/useWorkspaces';
+import { connectionAccent } from '../../models/connectionAccent';
 import { tabLabels, type WorkspaceId, type WorkspaceTab } from '../../models/workspace';
 import { hasUnsavedWork } from '../../reducers/sqlWorkspaceReducer';
 import { Modal } from '../ui/Modal';
@@ -94,7 +95,7 @@ export function WorkspaceTabs() {
       {tabs.map((tab) => {
         const label = labels.get(tab.id) ?? tab.connection.name;
         const Icon = tab.tool === 'console' ? InfinityIcon : tab.tool === 'keyspace' ? KeyRound : FileCode2;
-        return <div key={tab.id} role="presentation" className={`editor-tab${selected === tab.id ? ' active' : ''}${tab.profileRemoved ? ' orphaned' : ''}`}>
+        return <div key={tab.id} role="presentation" data-accent={connectionAccent(tab.connectionId)} className={`editor-tab${selected === tab.id ? ' active' : ''}${tab.profileRemoved ? ' orphaned' : ''}`}>
           {tabButton(tab.id, label, <Icon size={14} aria-hidden="true" />)}
           {/* Reachable by mouse; keyboard users press Delete on the tab, which the tab announces. */}
           <button type="button" className="editor-tab-close" tabIndex={-1} aria-label={`Close ${label}`}
