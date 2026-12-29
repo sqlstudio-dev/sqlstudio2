@@ -154,7 +154,11 @@ class ClaudeChat:
                     "--settings", json.dumps({"disableAllHooks": True}), "--no-session-persistence", "--max-turns", "40",
                     "--append-system-prompt", instructions(kind) + f" Use only the {SERVER} MCP tools.",
                     *(["--model", model] if model else []), *(["--effort", effort] if effort else [])]
-            self.child = subprocess.Popen(args, cwd=cwd, env=environment(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            # Keep editor calls in the foreground until our endpoint returns the review outcome.
+            # The deadline itself is the server's `timeout` in the MCP configuration, not the user's setting.
+            env = {**environment(), "CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS": "0"}
+            env.pop("MCP_TOOL_TIMEOUT", None)
+            self.child = subprocess.Popen(args, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                           stderr=subprocess.DEVNULL, start_new_session=os.name != "nt", creationflags=FLAGS)
             stack.callback(self._kill)
             if os.name == "nt":

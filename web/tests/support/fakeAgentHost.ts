@@ -16,6 +16,8 @@ export class FakeAgentHost {
   private deferred?: { id: string; op: string; args: Record<string, unknown> };
   /** Errors the helper answers the next `toolResult` requests with, leaving their calls open. */
   readonly refusedResults: string[] = [];
+  expireOn?: 'claimProposal' | 'resolve';
+  claimDeadline?: number;
   providers = [{ id: 'codex', state: 'ready' }, { id: 'claude', state: 'ready' }];
   /** What `models` answers per provider; a missing entry fails the request, as a provider that lists nothing. */
   models: Record<string, Body[]> = {
@@ -59,7 +61,12 @@ export class FakeAgentHost {
     this.requests.push({ op, args, session: session.id, provider: session.provider });
     const refused = op === 'toolResult' ? this.refusedResults.shift() : undefined;
     if (refused) return JSON.stringify({ id, error: refused });
+    if (op === this.expireOn) {
+      this.expireOn = undefined;
+      return this.reply(id, session, [{ type: 'proposal.expired', turn: args.turn, proposal: args.proposal }]);
+    }
     switch (op) {
+      case 'claimProposal': return this.reply(id, session, [{ type: 'proposal.claimed', turn: args.turn, proposal: args.proposal, expiresAt: this.claimDeadline ?? Date.now() + 30000 }]);
       case 'start': return this.reply(id, session, [{ type: 'turn.started', turn: 't' }]);
       case 'poll': return this.reply(id, session, session.steps.shift() ?? []);
       case 'toolResult': return this.reply(id, session, [{ type: 'tool.answered', turn: args.turn, call: args.call }]);

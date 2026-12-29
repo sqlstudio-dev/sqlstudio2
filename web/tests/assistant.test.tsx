@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import frames from '../../tests/fixtures/assistant-session.json';
 import { AssistantClient } from '../src/assistant/client';
 import { parseReply, SessionStream, type TargetBinding } from '../src/assistant/contract';
@@ -9,6 +9,33 @@ import type { OpenedModel } from '../src/models/modeling';
 const events = frames.flatMap(({ reply }) => parseReply(JSON.stringify(reply), reply.id).events);
 
 describe('assistant contract', () => {
+  it('keeps polling an answer after 6.3 seconds behind a status request', async () => {
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
+    const status = Promise.withResolvers<void>();
+    const client = new AssistantClient(() => async frame => {
+      const { id, op } = JSON.parse(frame);
+      if (op === 'providers') {
+        await status.promise;
+        return JSON.stringify({ id, events: [], providers: [] });
+      }
+      if (op === 'open') return JSON.stringify({ id, events: [events[0]] });
+      if (op === 'start') return JSON.stringify({ id, events: [events[1]] });
+      return JSON.stringify({ id, events: [{ ...events[1], seq: 3, type: 'text.delta', text: 'continued' }] });
+    });
+    try {
+      const session = await client.open('fixture', { target: { kind: 'sql', workspace: 'w', document: 'doc' },
+        revision: () => 0, subscribe: () => () => undefined });
+      await session.start('Hello');
+      const check = client.availability();
+      await Promise.resolve();
+      const poll = session.poll();
+      clock.mockReturnValue(6300);
+      status.resolve();
+      await check;
+      expect(await poll).toMatchObject([{ type: 'text.delta', text: 'continued' }]);
+    } finally { clock.mockRestore(); }
+  });
+
   it('accepts a full helper batch of 16 events and rejects a seventeenth', () => {
     const reply = (count: number) => JSON.stringify({ id: 'a', events: Array.from({ length: count }, (_, i) =>
       ({ type: 'text.delta', session: 's', turn: 't', seq: i + 1, text: 'a' })) });

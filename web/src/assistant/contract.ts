@@ -43,6 +43,7 @@ export interface Commands {
   poll: SessionArgs;
   /** Only document reads update the revision later proposals are checked against. */
   toolResult: SessionArgs & { turn: string; call: string; revision: number; result: JsonObject };
+  claimProposal: SessionArgs & { turn: string; proposal: string };
   resolve: SessionArgs & { turn: string; proposal: string; decision: Decision; revision: number; detail: string };
 }
 type EventBody =
@@ -53,6 +54,8 @@ type EventBody =
   | { type: 'tool.expired'; turn: string; call: string }
   | { type: 'tool.request'; turn: string; call: string; tool: ReadTool | DatabaseTool; revision: number; input: JsonObject; expiresAt?: number }
   | { type: 'proposal'; turn: string; proposal: string; revision: number; change: ProposalChange }
+  | { type: 'proposal.expired'; turn: string; proposal: string }
+  | { type: 'proposal.claimed'; turn: string; proposal: string; expiresAt: number }
   | { type: 'proposal.resolved'; turn: string; proposal: string; outcome: Decision }
   | { type: 'turn.completed'; turn: string; status: 'completed' | 'cancelled' | 'failed'; reason?: FailureReason }
   | { type: 'session.closed' };
@@ -79,6 +82,8 @@ function event(v: unknown): v is AgentEvent {
     case 'tool.request': return id(v.call) && isReadTool(v.tool) && count(v.revision) && record(v.input)
       && (v.expiresAt === undefined || count(v.expiresAt));
     case 'proposal': return id(v.proposal) && count(v.revision) && parseChange(v.tool, v.change) !== null;
+    case 'proposal.expired': return id(v.proposal);
+    case 'proposal.claimed': return id(v.proposal) && count(v.expiresAt);
     case 'proposal.resolved': return id(v.proposal) && decisions.includes(v.outcome);
     case 'turn.completed': return v.status === 'completed' || v.status === 'cancelled' ||
       (v.status === 'failed' && (failureReasons as readonly unknown[]).includes(v.reason));
@@ -161,7 +166,8 @@ export class SessionStream {
         this.call = null;
         this.proposal = e.proposal;
         return true;
-      case 'proposal.resolved':
+      case 'proposal.claimed': return this.proposal === e.proposal;
+      case 'proposal.expired': case 'proposal.resolved':
         if (this.proposal !== e.proposal) return false;
         this.proposal = null;
         return true;

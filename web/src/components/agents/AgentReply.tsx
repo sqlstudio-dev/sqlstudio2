@@ -22,7 +22,7 @@ function inline(text: string): ReactNode {
   return nodes;
 }
 
-function Statement({ sql, action, disabled }: { sql: string; action: ReplySql; disabled: boolean }) {
+export function Statement({ sql, action, disabled }: { sql: string; action: ReplySql; disabled: boolean }) {
   const [result, setResult] = useState<'idle' | 'added' | 'failed' | 'unfinished'>('idle');
   useEffect(() => {
     if (result !== 'added') return;

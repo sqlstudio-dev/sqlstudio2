@@ -81,6 +81,7 @@ class Session:
     call: str | None = None
     database_call: bool = False
     proposal: str | None = None
+    expired_proposal: tuple[str, str] | None = None
     base: int = 0
     process: CodexProcess | None = None
     claude: ClaudeChat | None = None
@@ -96,6 +97,15 @@ class Session:
     def event(self, kind: str, **data: object) -> Message:
         self.sequence += 1
         return dict(session=self.id, seq=self.sequence, type=kind, **data)
+
+    def expire_proposal(self) -> Message:
+        """Close a proposal in stream order, retaining its identity for a racing page response."""
+        if not self.turn or not self.proposal:
+            raise ProtocolError("unknown_proposal")
+        self.expired_proposal = (self.turn, self.proposal)
+        self.proposal = None
+        self.rpc_id = None
+        return self.event("proposal.expired", turn=self.turn, proposal=self.expired_proposal[1])
 
     def finish(self, status: str) -> Message:
         event = self.event("turn.completed", turn=self.turn, status=status)
@@ -122,7 +132,8 @@ class Session:
             if method == "turn/completed" and params["turn"]["id"] == self.turn:
                 final = params["turn"]
                 if final.get("status") == "completed":
-                    return [self.finish("completed")]
+                    events = [self.expire_proposal()] if self.proposal else []
+                    return [*events, self.finish("completed")]
                 if final.get("status") == "interrupted":
                     return [self.finish("cancelled")]
                 info = (final.get("error") or {}).get("codexErrorInfo")
@@ -161,11 +172,17 @@ class Session:
         # Include the longest legal request id, JSON envelope and trailing newline.
         remaining = MAX_BYTES - encoded_size({"id": "x" * 128, "events": []}) - 1
         units = 0
-        while len(events) < MAX_EVENTS and remaining >= EVENT_OVERHEAD:
+        # A result can arrive just as the endpoint times out. Leave room to end the
+        # proposal before turn.completed, even when the frame already contains text.
+        reserve = int(self.proposal is not None)
+        while len(events) < MAX_EVENTS - reserve and remaining >= (1 + reserve) * EVENT_OVERHEAD:
             if not self.pending_text:
                 message = chat.next()
                 if message is None:
                     break
+                if self.proposal and message.get("type") == "result" and not message.get("parent_tool_use_id"):
+                    chat.tools.answer(self.proposal, "The turn ended without a decision.", False)
+                    events.append(self.expire_proposal())
                 if completed := self.claude_message(chat, message):
                     return [*events, completed]
                 continue
@@ -196,6 +213,10 @@ class Session:
 
         # An editor tool call waits on the MCP endpoint, which validated it against the catalog, until it is answered.
         pending = chat.tools.current()
+        if self.proposal and (not pending or pending.id != self.proposal):
+            expired = self.expire_proposal()
+            events.append(expired)
+            remaining -= encoded_size(expired) + 1
         if self.database_call and self.call and (not pending or pending.id != self.call):
             expired = self.event("tool.expired", turn=self.turn, call=self.call)
             events.append(expired)
@@ -399,6 +420,7 @@ class Service:
     def session_command(self, op: object, args: object) -> list[Message]:
         params = {"start": ("revision", "prompt"), "cancel": ("turn",), "close": (), "poll": (),
                   "toolResult": ("turn", "call", "revision", "result"),
+                  "claimProposal": ("turn", "proposal"),
                   "resolve": ("turn", "proposal", "decision", "revision", "detail")}
         if not isinstance(op, str) or op not in params:
             raise ProtocolError("unknown_operation")
@@ -442,6 +464,8 @@ class Service:
             session.turn = uuid4().hex
             read = next(tool for tool in tools_for(session.target.kind) if tool.kind == "read" and tool.name not in DATABASE_TOOLS)
             return [session.event("turn.started", turn=session.turn), session.request(read.name, {})]
+        if op in ("resolve", "claimProposal") and session.expired_proposal == (args["turn"], args["proposal"]):
+            return []  # A poll already delivered the expiry, possibly followed by another proposal or turn.
         if identifier(args["turn"]) != session.turn:
             raise ProtocolError("unknown_turn")
         if op == "cancel":
@@ -472,6 +496,13 @@ class Service:
             return [session.event("tool.answered", turn=session.turn, call=args["call"]), session.request(proposal.name, example)]
         if identifier(args["proposal"]) != session.proposal:
             raise ProtocolError("unknown_proposal")
+        if op == "claimProposal":
+            if not session.claude:
+                raise ProtocolError("unknown_operation")
+            deadline = session.claude.tools.claim(args["proposal"])
+            if deadline is None:
+                return [session.expire_proposal()]
+            return [session.event("proposal.claimed", turn=session.turn, proposal=session.proposal, expiresAt=deadline)]
         decision, detail = args["decision"], args["detail"]
         current = revision(args["revision"])
         if decision not in DECISIONS:
@@ -483,8 +514,7 @@ class Service:
             raise ProtocolError("stale_revision")
         text, outcome = json.dumps({"outcome": decision, "detail": detail}), decision
         if session.claude and not session.claude.tools.answer(args["proposal"], text, outcome == "accept"):
-            session.proposal = None
-            return []
+            return [session.expire_proposal()]
         resolved = session.event("proposal.resolved", turn=session.turn, proposal=session.proposal, outcome=outcome)
         if session.process or session.claude:
             session.respond(text, outcome == "accept")

@@ -5,13 +5,13 @@ import { assistantClient, type BoundSession } from '../../assistant/client';
 import { providerLabels, type ModelChoice, type Provider } from '../../assistant/contract';
 import { appendReply, type ReplyTail } from '../../assistant/reply';
 import type { AgentTarget } from '../../assistant/targets';
-import { isDatabaseTool } from '../../assistant/tools';
+import { isDatabaseTool, type ProposalChange } from '../../assistant/tools';
 import { useAgentTarget } from '../../assistant/useAgentTarget';
 import { useDatabaseTools, type DatabaseRecord } from '../../assistant/useDatabaseTools';
 import { visibleText } from '../../assistant/visibleText';
 import { CodeBlock } from '../CodeBlock';
 import { ProposalReview } from '../ProposalReview';
-import { AgentReply } from './AgentReply';
+import { AgentReply, Statement } from './AgentReply';
 import { Composer, type ComposerProps } from './Composer';
 import { MESSAGE_CHARS, type SharedComposer } from './composerShared';
 
@@ -44,6 +44,7 @@ type Phase = 'idle' | 'starting' | 'running' | 'stopping';
 interface Turn {
   id: number; prompt: string; answer: ReplyTail; status: 'running' | 'completed' | 'cancelled' | 'failed'; error?: string;
   reads: DatabaseRecord[];
+  expired: { id: string; change: ProposalChange }[];
 }
 /** The transcript keeps the latest turns and the end of a long reply. */
 const MAX_TURNS = 50;
@@ -77,7 +78,13 @@ export function ChatConversation({ provider, target, first, choice, autoApprove,
   const [turns, setTurns] = useState<Turn[]>([]);
   const [phase, setPhase] = useState<Phase>('idle');
   const [message, setMessage] = useState('');
-  const { view, error, activity, closed, handle, decide, dismiss } = useAgentTarget(target);
+  const recordExpiry = useCallback((id: string, change: ProposalChange) => {
+    setTurns(previous => {
+      const last = previous.at(-1);
+      return last ? [...previous.slice(0, -1), { ...last, expired: [...last.expired, { id, change }] }] : previous;
+    });
+  }, []);
+  const { view, error, activity, closed, handle, decide, dismiss } = useAgentTarget(target, recordExpiry);
   const record = useCallback((read: DatabaseRecord) => {
     setTurns(previous => {
       const last = previous.at(-1);
@@ -111,7 +118,7 @@ export function ChatConversation({ provider, target, first, choice, autoApprove,
   useEffect(() => {
     if (autoApprove && view?.state === 'ready' && !autoApplied.current.has(view.id)) {
       autoApplied.current.add(view.id);
-      decide('auto');
+      void decide(view.id, 'auto');
     }
   }, [autoApprove, view, decide]);
 
@@ -125,7 +132,7 @@ export function ChatConversation({ provider, target, first, choice, autoApprove,
   const send = async (text: string) => {
     setPhase('starting'); setMessage(''); dismiss();
     follow.current = true;
-    setTurns(previous => [...previous, { id: (previous.at(-1)?.id ?? 0) + 1, prompt: text, answer: { text: '' }, reads: [], status: 'running' as const }].slice(-MAX_TURNS));
+    setTurns(previous => [...previous, { id: (previous.at(-1)?.id ?? 0) + 1, prompt: text, answer: { text: '' }, reads: [], expired: [], status: 'running' as const }].slice(-MAX_TURNS));
     try {
       const current = session.current ?? await assistantClient.open(provider, target.binding, choice);
       if (!mounted.current) { await current.close(); return; }
@@ -213,6 +220,16 @@ export function ChatConversation({ provider, target, first, choice, autoApprove,
         {turn.answer.text && <div className="agent-answer" aria-label={index === turns.length - 1 ? `${name} reply` : undefined}>
           <AgentReply {...turn.answer} streaming={turn.status === 'running'} action={target.replySql} disabled={closed || !replyActive} />
           {turn.status === 'running' && <span aria-hidden="true" className="agent-caret">▍</span>}</div>}
+        {turn.expired.map(({ id, change }) => {
+          const sql = change.tool === 'propose_model_changes' ? null : change.tool === 'propose_sql_edit' ? change.replacement : change.sql;
+          const action = sql?.trim() && target.replySql;
+          return <section key={id} className="agent-proposal" aria-label="Expired proposal">
+            <h3>Expired proposal</h3>
+            <p>{visibleText(change.summary)}</p>
+            <p>The assistant stopped waiting for your answer.{action && ' You can still use the SQL below.'}</p>
+            {action && sql && <Statement sql={sql} action={action} disabled={closed || !replyActive} />}
+          </section>;
+        })}
         {turn.status === 'running' && !turn.answer.text && !activity && !database && <p className="agent-note" role="status">Thinking…</p>}
         {turn.status === 'cancelled' && <p className="agent-note">Stopped.</p>}
         {turn.status === 'failed' && <p className="agent-error" role="alert">{turn.error ?? 'The answer failed.'}</p>}
@@ -236,7 +253,7 @@ export function ChatConversation({ provider, target, first, choice, autoApprove,
           </div>
         </> : <p role="status">Reading database…</p>}
       </section>}
-      {view && <ProposalReview view={view} onDecide={decide} onDismiss={dismiss} />}
+      {view && <ProposalReview key={view.id} view={view} onDecide={decision => void decide(view.id, decision)} onDismiss={dismiss} />}
       {error && <p role="alert" className="agent-error">{error}</p>}
       {message && <p role="status" className="agent-note">{message}</p>}
       {closed && <p role="status" className="agent-note">{target.title} was closed. Start a new conversation to continue.</p>}

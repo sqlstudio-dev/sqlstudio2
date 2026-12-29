@@ -29,7 +29,7 @@ const readLabels: Record<ReadTool, string> = {
  * applied at most once, by Apply or Auto, and only at the revision it was made against: an edit by the user
  * or another agent makes it stale, which the agent hears about at once.
  */
-export function useAgentTarget(target: AgentTarget) {
+export function useAgentTarget(target: AgentTarget, onExpired: (id: string, change: ProposalChange) => void) {
   const [view, setView] = useState<ProposalView | null>(null);
   const [error, setError] = useState('');
   /** The tool call being answered right now, shown while it runs. */
@@ -44,19 +44,31 @@ export function useAgentTarget(target: AgentTarget) {
   const claim = useCallback((entry: Pending) => {
     if (settled.current.has(entry.id)) return false;
     settled.current.add(entry.id);
-    if (pending.current?.id === entry.id) pending.current = null;
     return true;
   }, []);
 
+  const expire = useCallback((entry: Pending) => {
+    if (pending.current !== entry || !mounted.current) return;
+    pending.current = null;
+    settled.current.add(entry.id);
+    setError('');
+    setView(current => current?.id === entry.id ? null : current);
+    onExpired(entry.id, entry.change);
+  }, [onExpired]);
+
   const report = useCallback(async (entry: Pending, decision: Decision, detail: string, review?: Review) => {
-    if (mounted.current) setView({ id: entry.id, summary: entry.change.summary, tool: entry.change.tool, state: 'settled', outcome: decision, detail, review });
+    if (!entry.session.hasProposal(entry.id)) return;
     try {
       // An accepted proposal was applied at the revision it was made against; report that one.
-      await entry.session.resolve(entry.id, decision, decision === 'accept' ? entry.revision : target.binding.revision() ?? entry.revision, detail);
+      const events = await entry.session.resolve(entry.id, decision, decision === 'accept' ? entry.revision : target.binding.revision() ?? entry.revision, detail);
+      if (events.some(event => event.type === 'proposal.expired')) { expire(entry); return; }
+      if (pending.current !== entry || !mounted.current || !events.some(event => event.type === 'proposal.resolved')) return;
+      pending.current = null;
+      setView({ id: entry.id, summary: entry.change.summary, tool: entry.change.tool, state: 'settled', outcome: decision, detail, review });
     } catch {
       if (mounted.current) setError('The agent session ended before it heard the outcome.');
     }
-  }, [target]);
+  }, [target, expire]);
   const settle = useCallback((entry: Pending, decision: Decision, detail: string, review?: Review) =>
     claim(entry) ? report(entry, decision, detail, review) : Promise.resolve(), [claim, report]);
 
@@ -68,10 +80,14 @@ export function useAgentTarget(target: AgentTarget) {
         const { revision, result } = await readContext(target, event.tool, signal);
         await session.answer(event.call, revision, result);
       } finally { if (mounted.current) setActivity(null); }
+    } else if (event.type === 'proposal.expired') {
+      const entry = pending.current;
+      if (entry?.id === event.proposal) expire(entry);
     } else if (event.type === 'proposal') {
       const entry: Pending = { id: event.proposal, revision: event.revision, change: event.change, session, prepared: null };
       pending.current = entry;
       setError('');
+      if (!session.hasProposal(entry.id)) return;
       setView({ id: entry.id, summary: entry.change.summary, tool: entry.change.tool, state: 'checking' });
       const prepared = await target.prepare(event.change, event.revision, signal);
       if (pending.current !== entry) return;
@@ -87,7 +103,7 @@ export function useAgentTarget(target: AgentTarget) {
         setView(current => current?.id === entry.id ? null : current);
       }
     }
-  }, [target, settle]);
+  }, [target, settle, expire]);
 
   // A proposal waiting for review goes stale as soon as its document changes, and is dropped when it closes. The
   // session closes with its document (BoundSession), so a dropped proposal is not reported to the provider.
@@ -95,7 +111,9 @@ export function useAgentTarget(target: AgentTarget) {
     const entry = pending.current;
     if (target.binding.revision() === null) {
       setClosed(true);
-      if (entry && claim(entry)) {
+      if (entry) {
+        settled.current.add(entry.id);
+        pending.current = null;
         setView({ id: entry.id, summary: entry.change.summary, tool: entry.change.tool, state: 'settled', outcome: 'invalid', detail: 'The document was closed; nothing was applied.' });
       }
       return;
@@ -103,19 +121,37 @@ export function useAgentTarget(target: AgentTarget) {
     if (entry?.prepared?.status === 'ready' && target.binding.revision() !== entry.revision) {
       void settle(entry, 'stale', 'The document changed after this was proposed.', entry.prepared.review);
     }
-  }), [target, settle, claim]);
+  }), [target, settle]);
 
-  const decide = useCallback((decision: 'accept' | 'reject' | 'auto') => {
+  const decide = useCallback(async (id: string, decision: 'accept' | 'reject' | 'auto') => {
     const entry = pending.current;
-    if (!entry || entry.prepared?.status !== 'ready') return;
+    if (entry?.id !== id || entry.prepared?.status !== 'ready') return;
     const { review, apply } = entry.prepared;
     // Claimed before applying: a repeated click, a retried call or the edit the apply itself makes cannot settle it again.
     if (!claim(entry)) return;
     if (decision === 'reject') { void report(entry, 'reject', 'The user rejected the proposal.', review); return; }
+    if (entry.session.requiresProposalClaim) {
+      const claimed = await entry.session.claimProposal(entry.id).catch(() => false);
+      if (!claimed) {
+        // Without an expiry from the helper Claude may still be waiting, so the user can decide again.
+        if (!entry.session.hasProposal(entry.id)) expire(entry);
+        else if (mounted.current && pending.current === entry) {
+          settled.current.delete(entry.id);
+          setError('Could not confirm the proposal. Try again.');
+        }
+        return;
+      }
+      setError('');
+    }
+    if (!mounted.current || pending.current !== entry || !entry.session.hasProposal(entry.id)) return;
+    if (entry.session.requiresProposalClaim && target.binding.revision() !== entry.revision) {
+      void report(entry, 'stale', 'The document changed after this was proposed.', review);
+      return;
+    }
     const applied = apply({ focus: decision === 'accept' });
     if (applied.ok) void report(entry, 'accept', applied.message, review);
     else void report(entry, applied.decision, applied.detail, review);
-  }, [claim, report]);
+  }, [target, claim, report, expire]);
 
   const dismiss = useCallback(() => setView(current => current?.state === 'settled' ? null : current), []);
   return { view, error, activity, closed, handle, decide, dismiss };

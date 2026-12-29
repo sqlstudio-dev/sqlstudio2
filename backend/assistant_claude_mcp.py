@@ -12,9 +12,14 @@ from socket import socket
 from typing import Any
 from uuid import uuid4
 
-from assistant_tools import ToolError, check_call, tools_for
+from assistant_tools import TOOLS, ToolError, check_call, tools_for
 
 CALL_SECONDS = 120
+# Human review can take longer than a database or context read.
+PROPOSAL_SECONDS = 30 * 60
+REPORT_SECONDS = 30
+# Give the endpoint time to return the outcome before Claude's HTTP deadline.
+SERVER_TIMEOUT_MS = (PROPOSAL_SECONDS + REPORT_SECONDS + 30) * 1000
 
 
 @dataclass
@@ -22,10 +27,16 @@ class ToolCall:
     name: str
     arguments: dict[str, Any]
     id: str = field(default_factory=lambda: uuid4().hex)
-    expires_at: int = field(default_factory=lambda: int((time.time() + CALL_SECONDS) * 1000))
+    wait_seconds: int = field(init=False)
+    expires_at: int = field(init=False)
     done: threading.Event = field(default_factory=threading.Event)
     text: str = "The editor session closed or the request expired."
     success: bool = False
+    claimed: bool = False
+
+    def __post_init__(self) -> None:
+        self.wait_seconds = PROPOSAL_SECONDS if TOOLS[self.name].kind == "proposal" else CALL_SECONDS
+        self.expires_at = int((time.time() + self.wait_seconds) * 1000)
 
 
 class EditorTools:
@@ -102,6 +113,7 @@ class EditorTools:
         self.server = Server(("127.0.0.1", 0), Handler)
         self.address = f"127.0.0.1:{self.server.server_port}"
         self.config = {"mcpServers": {"endless_editor": {"type": "http", "url": f"http://{self.address}/mcp",
+                                                         "timeout": SERVER_TIMEOUT_MS,
                                                          "headers": {"Authorization": f"Bearer {secret}"}}}}
         self.thread = threading.Thread(target=self.server.serve_forever, args=(0.05,), daemon=True)
         self.thread.start()
@@ -135,7 +147,14 @@ class EditorTools:
                 if self.closed or self.pending:
                     return {**envelope, "error": {"code": -32000, "message": "Editor unavailable"}}
                 self.pending = call
-            call.done.wait(CALL_SECONDS)
+            if not call.done.wait(call.wait_seconds):
+                with self.lock:
+                    if self.pending is call and not call.claimed:
+                        self.pending = None
+                # A click won the lock before expiry. Allow the page to report the actual edit
+                # result, bounded even if the webview disappears between claim and resolve.
+                if call.claimed:
+                    call.done.wait(REPORT_SECONDS)
             with self.lock:
                 if self.pending is call:
                     self.pending = None
@@ -147,6 +166,17 @@ class EditorTools:
     def current(self) -> ToolCall | None:
         with self.lock:
             return self.pending
+
+    def claim(self, call_id: str) -> int | None:
+        """Reserve a pending edit and return the latest time to apply it, in epoch milliseconds."""
+        with self.lock:
+            call = self.pending
+            if call is None or call.id != call_id:
+                return None
+            call.claimed = True
+            # The endpoint waits at least this long after any claim. Counting from now also holds after the computer
+            # slept, when the wall clock is past expires_at but the wait is not over.
+            return int((time.time() + REPORT_SECONDS) * 1000)
 
     def answer(self, call_id: str, text: str, success: bool) -> bool:
         with self.lock:

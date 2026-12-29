@@ -57,6 +57,32 @@ class ClaudeFrameTests(unittest.TestCase):
             if event["type"] == "text.delta":
                 self.assertLessEqual(len(event["text"].encode("utf-16-le")) // 2, 4096)
 
+    def test_expiry_precedes_next_proposal_and_completion(self) -> None:
+        self.chat.next.return_value = None
+        self.chat.tools.current.return_value = ToolCall("propose_sql_edit", {"summary": "First", "replacement": "a"})
+        first = self.session.poll()
+        self.check_frame(first)
+        self.chat.tools.current.return_value = ToolCall("propose_sql_edit", {"summary": "Next", "replacement": "b"})
+        events = self.session.poll()
+        self.check_frame(events)
+        self.assertEqual([event["type"] for event in events], ["proposal.expired", "proposal"])
+        self.assertEqual(events[0]["proposal"], first[0]["proposal"])
+        self.chat.tools.current.return_value = None
+        self.chat.next.side_effect = [delta("continued"), {"type": "result", "subtype": "success"}]
+        final = self.session.poll()
+        self.check_frame(final)
+        self.assertEqual([event["type"] for event in final], ["text.delta", "proposal.expired", "turn.completed"])
+        self.assertEqual(final[1]["proposal"], events[1]["proposal"])
+
+    def test_codex_completion_with_pending_proposal(self) -> None:
+        process = Mock()
+        process.next_event.return_value = {"method": "turn/completed", "params": {
+            "threadId": "thread", "turn": {"id": "t", "status": "completed"}}}
+        session = Session(Target("sql", "w", "d"), "s", turn="t", process=process, thread="thread",
+                          proposal="p", rpc_id="rpc")
+        self.assertEqual([event["type"] for event in session.poll()], ["proposal.expired", "turn.completed"])
+        process.send.assert_not_called()
+
     def test_bursts_coalesce_and_end_in_order(self) -> None:
         for count in (16, 17, 200, 4000):
             with self.subTest(count=count):
@@ -148,6 +174,44 @@ class ClaudeIntegrationTests(unittest.TestCase):
             time.sleep(0.01)
         self.fail(f"Missing event {kind}")
 
+    def test_chat_controls_mcp_deadlines_independently_of_environment(self) -> None:
+        with (
+            patch.dict(os.environ, {"MCP_TOOL_TIMEOUT": "1000", "CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS": "1"}),
+            patch("assistant_claude.subprocess.Popen", wraps=subprocess.Popen) as launch,
+        ):
+            _, server = self.open()
+        env = launch.call_args.kwargs["env"]
+        self.assertEqual(env["CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS"], "0")
+        self.assertNotIn("MCP_TOOL_TIMEOUT", env)
+        config = server.config["mcpServers"]["endless_editor"]
+        self.assertGreater(config["timeout"], (1800 + 30) * 1000)
+        self.assertLessEqual(config["timeout"], 32 * 60 * 1000)
+        with patch("assistant_claude_mcp.time.time", return_value=100):
+            for name in ("run_query", "inspect_schema", "read_sql_context", "read_console_context", "read_model"):
+                self.assertEqual(ToolCall(name, {}).expires_at, 220_000)
+            for name in ("propose_sql_edit", "propose_console_input", "propose_model_changes", "propose_new_query"):
+                self.assertEqual(ToolCall(name, {}).expires_at, 1_900_000)
+
+    def test_stop_and_service_close_release_independent_proposal_waits(self) -> None:
+        first, server = self.open()
+        second, other = self.open()
+        turn = self.send("start", **first, prompt="hold", revision=3)[0]["turn"]
+        self.send("start", **second, prompt="hold", revision=3)
+        params = {"name": "propose_model_changes", "arguments": CHANGE}
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            waiting = pool.submit(rpc, server, "tools/call", params)
+            self.until(first, "proposal")
+            self.assertEqual(rpc(server, "ping", {})[0], 200)
+            concurrent = pool.submit(rpc, other, "tools/call", params)
+            self.until(second, "proposal")
+            started = time.monotonic()
+            self.assertEqual(self.send("cancel", **first, turn=turn)[0]["status"], "cancelled")
+            self.assertTrue(waiting.result(timeout=1)[1]["result"]["isError"])
+            self.assertFalse(concurrent.done())
+            self.service.close()
+            self.assertTrue(concurrent.result(timeout=1)[1]["result"]["isError"])
+            self.assertLess(time.monotonic() - started, 3)
+
     def test_chat_runs_the_cli_locked_down_with_only_the_targets_tools(self) -> None:
         args, _ = self.open(model="sonnet", effort="high")
         self.send("start", **args, prompt="hold", revision=3)
@@ -198,6 +262,42 @@ class ClaudeIntegrationTests(unittest.TestCase):
         self.assertEqual((failed["status"], failed["reason"]), ("failed", "quota_reached"))
         self.assertEqual(len([e for e in self.logged() if isinstance(e, list)]), 1)
         self.assertIsNone(server.current())
+
+    def test_expired_model_proposal_and_late_decisions(self) -> None:
+        args, server = self.open()
+        turn = self.send("start", **args, prompt="hold", revision=3)[0]["turn"]
+        with ThreadPoolExecutor(max_workers=1) as pool, patch("assistant_claude_mcp.PROPOSAL_SECONDS", 0.3):
+            for op in ("claimProposal", "resolve", "poll"):
+                request = pool.submit(rpc, server, "tools/call", {"name": "propose_model_changes", "arguments": CHANGE})
+                edit = self.until(args, "proposal")
+                self.assertTrue(request.result(timeout=3)[1]["result"]["isError"])
+                proposal = dict(**args, turn=turn, proposal=edit["proposal"])
+                reject = dict(**proposal, decision="reject", revision=3, detail="")
+                events = self.send(op, **(args if op == "poll" else reject if op == "resolve" else proposal))
+                self.assertEqual([e["type"] for e in events], ["proposal.expired"])
+                self.assertEqual(events[0]["proposal"], edit["proposal"])
+                self.assertEqual(self.send("resolve", **reject), [])
+                self.assertEqual(self.send("resolve", **proposal, decision="accept", revision=3, detail=""), [])
+                self.assertEqual(self.send("claimProposal", **proposal), [])
+
+    def test_claim_wins_timeout_before_page_reports_edit(self) -> None:
+        args, server = self.open()
+        turn = self.send("start", **args, prompt="hold", revision=3)[0]["turn"]
+        with ThreadPoolExecutor(max_workers=1) as pool, patch("assistant_claude_mcp.PROPOSAL_SECONDS", 0.3):
+            request = pool.submit(rpc, server, "tools/call", {"name": "propose_model_changes", "arguments": CHANGE})
+            edit = self.until(args, "proposal")
+            proposal = dict(**args, turn=turn, proposal=edit["proposal"])
+            # The wall clock is past the proposal's expiry, as after sleep, while the endpoint still waits.
+            with patch("assistant_claude_mcp.time.time", return_value=5_000_000_000):
+                claimed = self.send("claimProposal", **proposal)[0]
+            self.assertEqual((claimed["type"], claimed["expiresAt"]), ("proposal.claimed", 5_000_000_030_000))
+            time.sleep(0.4)
+            self.assertFalse(request.done())
+            self.assertEqual(self.send("poll", **args), [])
+            self.send("resolve", **proposal, decision="accept", revision=3, detail="Applied")
+            result = request.result(timeout=3)[1]["result"]
+            self.assertFalse(result["isError"])
+            self.assertEqual(json.loads(result["content"][0]["text"])["outcome"], "accept")
 
     def test_console_database_results_keep_revision_and_expiry_releases_call(self) -> None:
         self.target["kind"] = "console"
@@ -282,9 +382,11 @@ class ClaudeIntegrationTests(unittest.TestCase):
             with ThreadPoolExecutor(max_workers=1) as pool:
                 proposal = pool.submit(rpc, server, "tools/call", {"name": "propose_model_changes", "arguments": CHANGE})
                 self.until(args, "proposal")
+                started = time.monotonic()
                 closed = self.send("close", **args)
                 self.assertEqual([e["type"] for e in closed], ["turn.completed", "session.closed"])
-                self.assertTrue(proposal.result()[1]["result"]["isError"])
+                self.assertTrue(proposal.result(timeout=1)[1]["result"]["isError"])
+                self.assertLess(time.monotonic() - started, 3)
             with self.assertRaises(OSError):
                 rpc(server, "tools/list", {})
             # No Claude Code process outlives its conversation.

@@ -64,7 +64,7 @@ export class AssistantClient {
     this.pending++;
     const queued = performance.now();
     const run = this.tail.then(async () => {
-      if (!control && performance.now() - queued > 6000) throw new Error('Assistant request expired in queue.');
+      if (!control && op !== 'poll' && op !== 'claimProposal' && op !== 'resolve' && performance.now() - queued > 6000) throw new Error('Assistant request expired in queue.');
       return parseReply(await exchange(frame), id);
     });
     this.tail = run.then(() => undefined, () => undefined);
@@ -101,10 +101,12 @@ export class AssistantClient {
 
 export class BoundSession {
   private readonly stream: SessionStream;
+  readonly requiresProposalClaim: boolean;
   private readonly unsubscribe: () => void;
   private closing?: Promise<void>;
   private readonly args: Commands['close'];
   constructor(private readonly client: AssistantClient, private readonly binding: TargetBinding, opened: AgentEvent) {
+    this.requiresProposalClaim = opened.type === 'session.opened' && opened.provider === 'claude';
     this.stream = new SessionStream(opened.session);
     this.stream.receive(opened);
     this.args = { session: opened.session, target: { ...binding.target } };
@@ -137,6 +139,19 @@ export class BoundSession {
     if (call !== this.stream.call || !this.stream.turn) throw new Error('Unknown assistant call.');
     return this.replay((await this.client.request('toolResult', { ...this.args, turn: this.stream.turn, call, revision, result })).events);
   }
+  hasProposal(proposal: string) {
+    return !this.closing && !!this.stream.turn && this.stream.proposal === proposal;
+  }
+
+  /** Claude's MCP endpoint can time out independently of polling. Reserve the edit before applying it. */
+  async claimProposal(proposal: string) {
+    if (!this.hasProposal(proposal) || !this.stream.turn) return false;
+    const events = this.replay((await this.client.request('claimProposal', { ...this.args, turn: this.stream.turn, proposal })).events);
+    // A suspended webview may resume after even the reserved reporting window.
+    return this.hasProposal(proposal) && events.some(event =>
+      event.type === 'proposal.claimed' && event.proposal === proposal && Date.now() < event.expiresAt);
+  }
+
   /**
    * Reports how the page settled a proposal. An accepted proposal has already been applied at `revision`, the
    * revision it was made against; the document's current revision has moved past it.

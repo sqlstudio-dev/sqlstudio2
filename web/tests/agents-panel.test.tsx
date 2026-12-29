@@ -115,7 +115,7 @@ describe('Agents panel', () => {
   it('keeps a conversation on the document it started on, and a new conversation takes the shown one', async () => {
     const { session, current, orders, customers, sql } = workspace();
     const host = new FakeAgentHost().install()
-      .script('codex', [[read('t', 'c', 0)], [], [], [sqlEdit('t', 'p', 0, 'SELECT 1')], [{ type: 'turn.completed', turn: 't', status: 'completed' }]])
+      .script('codex', [[read('t', 'c', 0)], [], [], [sqlEdit('t', 'p', 0, 'SELECT 1')]])
       .script('codex', [[{ type: 'turn.completed', turn: 't', status: 'completed' }]]);
     const view = panel(current);
     try {
@@ -126,6 +126,8 @@ describe('Agents panel', () => {
       fireEvent.click(await waitFor(() => inPanel(/Codex/).getByRole('button', { name: 'Apply to query' })));
       expect(sql(orders)).toBe('SELECT 1;');
       expect(sql(customers)).toBe('select 2;');
+      await waitFor(() => expect(host.calls('resolve', 'codex')).toHaveLength(1));
+      host.push(host.sessionIds('codex')[0], [{ type: 'turn.completed', turn: 't', status: 'completed' }]);
       expect(inPanel(/Codex/).getByRole('note').textContent).toMatch(/^This conversation is about “Orders.*”\. Switch back to it, or start a new conversation about “Customers”\./);
       fireEvent.change(inPanel(/Codex/).getByLabelText('Message Codex'), { target: { value: 'More' } });
       await waitFor(() => expect(inPanel(/Codex/).getByRole('button', { name: 'Send' })).toHaveProperty('disabled', true));
@@ -616,6 +618,107 @@ describe('actions on completed replies', () => {
     } finally { view.unmount(); session.dispose(); }
   });
 
+  it.each(['claimProposal', 'resolve'] as const)('handles expiry racing %s and accepts the next proposal', async op => {
+    const session = new SqlWorkspaceSession('notebook', connection, 'p', () => undefined);
+    const proposal = { type: 'proposal', turn: 't', proposal: 'p', tool: 'propose_console_input', revision: 0,
+      change: { summary: 'Example', sql: 'SELECT 1' } };
+    const host = new FakeAgentHost().install().script('claude', [[proposal]]);
+    host.expireOn = op;
+    const view = showConsole(session);
+    try {
+      await ask('SQL', 'Claude Code');
+      const button = await screen.findByRole('button', { name: op === 'claimProposal' ? 'Put in console input' : 'Reject' });
+      fireEvent.click(button);
+      fireEvent.click(button);
+      const expired = await screen.findByRole('region', { name: 'Expired proposal' });
+      expect(expired.textContent).toContain('The assistant stopped waiting for your answer. You can still use the SQL below.');
+      expect(screen.getByLabelText('SQL command')).toHaveProperty('value', '');
+      expect(host.calls(op)).toHaveLength(1);
+      expect(host.calls('resolve').map(call => call.args.decision)).toEqual(op === 'resolve' ? ['reject'] : []);
+      host.push(host.sessionIds('claude')[0], [{ ...proposal, proposal: 'second', change: { summary: 'Next', sql: 'SELECT 2' } }]);
+      fireEvent.click(await screen.findByRole('button', { name: 'Put in console input' }));
+      await waitFor(() => expect(screen.getByLabelText('SQL command')).toHaveProperty('value', 'SELECT 2'));
+      await waitFor(() => expect(host.calls('resolve').at(-1)?.args.decision).toBe('accept'));
+      fireEvent.click(within(expired).getByRole('button', { name: /Put in console input/ }));
+      expect(screen.getByLabelText('SQL command')).toHaveProperty('value', 'SELECT 1');
+      expect(sqlApi.execute).not.toHaveBeenCalled();
+    } finally { view.close(); }
+  });
+
+  it.each(['retry', 'expiry'] as const)('does not apply on a confirmation that came too late, then allows a %s', async next => {
+    const session = new SqlWorkspaceSession('notebook', connection, 'p', () => undefined);
+    const host = new FakeAgentHost().install().script('claude', [[{ type: 'proposal', turn: 't', proposal: 'p',
+      tool: 'propose_console_input', revision: 0, change: { summary: 'Example', sql: 'SELECT 1' } }]]);
+    host.claimDeadline = Date.now() - 1;
+    const view = showConsole(session);
+    try {
+      await ask('SQL', 'Claude Code');
+      fireEvent.click(await screen.findByRole('button', { name: 'Put in console input' }));
+      await screen.findByText('Could not confirm the proposal. Try again.');
+      expect(screen.getByLabelText('SQL command')).toHaveProperty('value', '');
+      expect(screen.queryByRole('region', { name: 'Expired proposal' })).toBeNull();
+      host.claimDeadline = undefined;
+      if (next === 'retry') {
+        fireEvent.click(screen.getByRole('button', { name: 'Put in console input' }));
+        await waitFor(() => expect(host.calls('resolve').map(call => call.args.decision)).toEqual(['accept']));
+        expect(screen.getByLabelText('SQL command')).toHaveProperty('value', 'SELECT 1');
+      } else {
+        host.push(host.sessionIds('claude')[0], [{ type: 'proposal.expired', turn: 't', proposal: 'p' }]);
+        await screen.findByRole('region', { name: 'Expired proposal' });
+        expect(screen.getByLabelText('SQL command')).toHaveProperty('value', '');
+        expect(host.calls('resolve')).toHaveLength(0);
+      }
+      expect(screen.queryByText('Could not confirm the proposal. Try again.')).toBeNull();
+    } finally { view.close(); }
+  });
+
+  it('never applies an expired model proposal or offers it as SQL, even with Auto on', async () => {
+    localStorage.setItem('endless.agents.tabs', JSON.stringify({ version: 1, ...DEFAULT_AGENT_PREFS, autoApprove: true }));
+    const apply = vi.fn();
+    const target: AgentTarget = {
+      title: 'Shop', shares: 'Model', read: vi.fn(),
+      binding: { target: { kind: 'model', workspace: 'k', document: 'm1' }, revision: () => 0, subscribe: () => () => undefined },
+      prepare: async () => ({ status: 'ready', review: { kind: 'model', items: [], warnings: [], issues: [], script: '' }, apply }),
+    };
+    const host = new FakeAgentHost().install().script('claude', [[{ type: 'proposal', turn: 't', proposal: 'p',
+      tool: 'propose_model_changes', revision: 0, change: { summary: 'Rename', operations: [{ op: 'rename_table', table: 't1', name: 'new' }] } }]]);
+    host.expireOn = 'claimProposal';
+    const view = panel(fixed(target));
+    try {
+      await ask('Rename', 'Claude Code');
+      const card = await screen.findByRole('region', { name: 'Expired proposal' });
+      expect(card.textContent).toContain('The assistant stopped waiting for your answer.');
+      expect(card.querySelector('button')).toBeNull();
+      expect(apply).not.toHaveBeenCalled();
+      expect(host.calls('resolve')).toHaveLength(0);
+    } finally { view.unmount(); }
+  });
+
+  it('retains expired SQL when a new proposal and the end arrive in sequence', async () => {
+    const { session, current, orders, sql } = workspace();
+    const proposal = { type: 'proposal', turn: 't', proposal: 'p', tool: 'propose_new_query', revision: 0,
+      change: { summary: 'New', title: 'Query', sql: 'SELECT 2' } };
+    const expiry = { type: 'proposal.expired', turn: 't', proposal: 'p' };
+    const host = new FakeAgentHost().install().script('claude', [[proposal]]);
+    const view = panel(current);
+    try {
+      await ask('SQL', 'Claude Code');
+      const stale = await screen.findByRole('button', { name: 'Open as new query' });
+      const id = host.sessionIds('claude')[0];
+      host.push(id, [expiry, { ...proposal, proposal: 'p2', change: { ...proposal.change, summary: 'Next' } }]);
+      await screen.findByText('Next');
+      fireEvent.click(stale);
+      host.push(id, [{ ...expiry, proposal: 'p2' }, done]);
+      await screen.findByRole('button', { name: 'Send again' });
+      expect(screen.getAllByRole('region', { name: 'Expired proposal' })).toHaveLength(2);
+      expect(host.calls('resolve')).toHaveLength(0);
+      expect(sql(orders)).toBe('select 1;');
+      fireEvent.click(screen.getAllByRole('button', { name: /Add to query/ })[0]);
+      expect(sql(orders)).toBe('select 1;\n\nSELECT 2');
+      expect(host.calls('close')).toHaveLength(0);
+    } finally { view.unmount(); session.dispose(); }
+  });
+
   it('makes a pending console proposal stale just like typing in the prompt', async () => {
     const session = new SqlWorkspaceSession('notebook', connection, 'p', () => undefined);
     const host = new FakeAgentHost().install().script('codex', [[delta('```sql\nSELECT 1;\n```'), done],
@@ -676,7 +779,7 @@ describe('database tools in a conversation', () => {
   });
 
   it('requires explicit consent even with Auto, shows exact SQL, and reuses permission across turns without sharing the connection', async () => {
-    localStorage.setItem('endless.agents.tabs', JSON.stringify({ ...DEFAULT_AGENT_PREFS, autoApprove: true }));
+    localStorage.setItem('endless.agents.tabs', JSON.stringify({ version: 1, ...DEFAULT_AGENT_PREFS, autoApprove: true }));
     const host = new FakeAgentHost().install().script('codex', [[query('one')]]);
     const fetch = vi.fn().mockResolvedValueOnce(Response.json({ ...rows, host: 'private-host' }))
       .mockResolvedValueOnce(Response.json({ detail: 'Table not found.' }, { status: 422 }));
@@ -983,6 +1086,29 @@ describe('database tools in a conversation', () => {
       Reflect.deleteProperty(HTMLPreElement.prototype, dimension);
       view.unmount(); session.dispose();
     }
+  });
+
+  it('keeps the session and database consent after proposal expiry at turn end', async () => {
+    const host = new FakeAgentHost().install().script('claude', [[query('one')]]);
+    vi.stubGlobal('fetch', vi.fn().mockImplementation(() => Promise.resolve(Response.json(rows))));
+    const { session, view } = setup();
+    try {
+      await ask('First', 'Claude Code');
+      fireEvent.click(await allow());
+      await waitFor(() => expect(host.calls('toolResult')).toHaveLength(1));
+      const id = host.sessionIds('claude')[0];
+      host.push(id, [{ type: 'proposal', turn: 't', proposal: 'p', tool: 'propose_console_input', revision: 0,
+        change: { summary: 'Replace', sql: 'SELECT 3' } }]);
+      await screen.findByRole('button', { name: 'Reject' });
+      host.push(id, [{ type: 'proposal.expired', turn: 't', proposal: 'p' }, done]);
+      await screen.findByRole('button', { name: 'Send again' });
+      host.push(id, [query('two')]);
+      await ask('Second', 'Claude Code');
+      await waitFor(() => expect(host.calls('toolResult')).toHaveLength(2));
+      expect(host.calls('open')).toHaveLength(1);
+      expect(screen.getByText('First')).toBeTruthy();
+      expect(screen.getByRole('region', { name: 'Expired proposal' })).toBeTruthy();
+    } finally { view.unmount(); session.dispose(); }
   });
 
   it('removes expired Claude permissions while polling and ignores stale clicks', async () => {
