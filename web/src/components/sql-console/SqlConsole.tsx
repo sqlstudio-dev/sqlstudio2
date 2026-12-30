@@ -24,12 +24,14 @@
 
 import { useCallback, useEffect, useRef } from 'react';
 import { ArrowDownToLine, Eraser, Play } from 'lucide-react';
+import { shortcutTitle } from '../../host/shortcuts';
 import { useSqlWorkspace } from '../../hooks/useWorkspaces';
 import { activeQueryDocument } from '../../reducers/sqlWorkspaceReducer';
 import { useSqlKeyboardShortcuts } from '../../hooks/useSqlKeyboardShortcuts';
 import { SqlExecutionHistory } from './SqlExecutionHistory';
 import { SqlPrompt, type SqlPromptHandle } from './SqlPrompt';
 import { ResultTableSkeleton } from '../results/ResultTableSkeleton';
+import { ShortcutText } from '../ui/ShortcutText';
 import { WorkspaceToolbar } from '../workspace/WorkspaceToolbar';
 
 /** Endless Console: a notebook of statements and results on the workspace's own session. */
@@ -56,7 +58,7 @@ export function SqlConsole() {
   return <main className="console-main sql-console">
     <WorkspaceToolbar>
       <button type="button" className="icon-button" aria-label="Clear console" title="Clear history (keeps database session)" disabled={pending} onClick={() => clearExecutions()}><Eraser size={15} /></button>
-      <button type="button" className="run-button" disabled={!canExecute} onClick={runQuery} title="Run SQL (Ctrl+Enter)"><Play size={13} fill="currentColor" /> Run <kbd>Ctrl ↵</kbd></button>
+      <button type="button" className="run-button" disabled={!canExecute} onClick={runQuery} {...shortcutTitle('Run SQL ({Ctrl+Enter})')}><Play size={13} fill="currentColor" /> Run <kbd><ShortcutText keys="Ctrl+Enter" other="Ctrl ↵" /></kbd></button>
     </WorkspaceToolbar>
     <div className="console-scroll">{state.sessionStatus === 'error' && <div className="connection-error" role="alert">{state.sessionError}</div>}
       <div className="notebook-content">
@@ -66,7 +68,7 @@ export function SqlConsole() {
         <SqlExecutionHistory executions={executions} />
         <div className="active-cell" ref={bottomRef}><SqlPrompt ref={promptRef} value={currentSql} disabled={false}
           history={executions.map((execution) => execution.sql)} onChange={(sql) => setSql(sql)} />
-          {!currentSql && !pending && <div className="prompt-hint"><ArrowDownToLine size={12} /> Ctrl/Cmd + Enter to execute · ↑ / ↓ command history · One statement per run</div>}
+          {!currentSql && !pending && <div className="prompt-hint"><ArrowDownToLine size={12} /> <ShortcutText keys="Ctrl+Enter" other="Ctrl/Cmd + Enter" /> to execute · ↑ / ↓ command history · One statement per run</div>}
         </div>
       </div>
     </div>

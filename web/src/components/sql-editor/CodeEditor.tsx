@@ -28,6 +28,7 @@ import { EditorState } from '@codemirror/state';
 import { EditorView } from '@codemirror/view';
 import type { EditorSettings } from '../../editor/persistence';
 import { createCompartments, editorExtensions, loadMinimap, minimapReady, settingsEffects } from '../../editor/sqlEditorExtensions';
+import { isMacOS } from '../../host/shortcuts';
 import type { RunScope } from '../../sql/statements';
 
 export interface CodeEditorHandle {
@@ -82,6 +83,8 @@ export function CodeEditor({ ref, documentId, documentIds, value, label, setting
       { key: 'Mod-Enter', preventDefault: true, run: () => { latest.current.onRun('current'); return true; } },
       { key: 'Shift-Mod-Enter', preventDefault: true, run: () => { latest.current.onRun('all'); return true; } },
       { key: 'Shift-Alt-f', preventDefault: true, run: () => { latest.current.onFormat(); return true; } },
+      // Option+letter types a character on macOS (Ï here), so CodeMirror does not match the binding above there.
+      { any: (_, event) => { if (!isMacOS || event.code !== 'KeyF' || !event.altKey || !event.shiftKey || event.metaKey || event.ctrlKey) return false; latest.current.onFormat(); return true; } },
     ],
     onUpdate: EditorView.updateListener.of((update) => {
       if (update.docChanged) latest.current.onChange(update.state.doc.toString());

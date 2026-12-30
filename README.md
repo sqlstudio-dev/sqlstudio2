@@ -431,8 +431,8 @@ Open http://127.0.0.1:5173. The backend allows Vite on `localhost` or `127.0.0.1
 ### Menu and Settings
 
 A menu bar runs along the top of the window, in the browser and in the desktop hosts:
-- **File:** **New Query** opens a query in the shown SQL Editor. **Save Model** saves the shown model (Ctrl+S in the model view).
-- **Edit:** **Settings…** (Ctrl+, from anywhere) opens the Settings dialog.
+- **File:** **New Query** opens a query in the shown SQL Editor. **Save Model** saves the shown model (Ctrl+S, ⌘S on macOS, in the model view).
+- **Edit:** **Settings…** (Ctrl+, or ⌘, on macOS, from anywhere) opens the Settings dialog.
 - **View:** switches between Connections and Database Modeling, shows or hides the Agents panel, and toggles the SQL editor's Word Wrap, Minimap and Show Whitespace.
 
 Menus work with the mouse or the keyboard: Enter, Space or Down opens a menu, the arrow keys move between items and menus, and Escape closes.
@@ -462,7 +462,7 @@ reasoning is recorded in doc/sql_editor_task/implementation-plan.md.
   instead of being sent in fragments. Cancel stops the running statement where the engine supports it and skips the rest.
 - **Editing**: MySQL highlighting, line numbers, active line, bracket matching, auto-indentation, multiple cursors (Alt+click,
   Alt+drag for rectangles), find/replace (Ctrl/Cmd+F), undo/redo per document, gutter diagnostics for problems detectable without a
-  server (unterminated strings, identifiers and comments, unbalanced parentheses, split stored programs), Format (Shift+Alt+F;
+  server (unterminated strings, identifiers and comments, unbalanced parentheses, split stored programs), Format (Shift+Alt+F, ⌥⇧F on macOS;
   scripts with `DELIMITER` are not formatted). Tab indents; press Escape, then Tab, to move focus out of the editor.
 - **Completion**: keywords and built-ins, plus schemas, the default schema's tables and views, `schema.` objects, `table.`
   columns and the columns of tables the statement mentions, from the tab's metadata cache: each level is fetched once, never per

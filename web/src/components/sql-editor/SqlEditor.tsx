@@ -26,6 +26,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } 
 import { AArrowDown, AArrowUp, AlignLeft, FastForward, Map as MapIcon, Pilcrow, Play, Square, WrapText } from 'lucide-react';
 import { FONT_SIZES, updateEditorSettings, useEditorSettings } from '../../editor/persistence';
 import { formatSql, schemaCompletionSource } from '../../editor/sqlEditorExtensions';
+import { shortcutTitle } from '../../host/shortcuts';
 import { useConnections } from '../../hooks/useConnections';
 import { useSqlWorkspace } from '../../hooks/useWorkspaces';
 import { pluginFor } from '../../reducers/connectionsReducer';
@@ -34,6 +35,7 @@ import { dialectFor } from '../../sql/dialects';
 import type { RunScope } from '../../sql/statements';
 import { SqlExecutionResult } from '../results/SqlExecutionResult';
 import { ResultTableSkeleton } from '../results/ResultTableSkeleton';
+import { ShortcutText } from '../ui/ShortcutText';
 import { WorkspaceToolbar } from '../workspace/WorkspaceToolbar';
 import { CodeEditor, type CodeEditorHandle } from './CodeEditor';
 
@@ -116,14 +118,14 @@ function QueryEditor({ editorRef, document }: { editorRef: RefObject<CodeEditorH
         <button type="button" className="icon-button" aria-label="Larger font" title={`Larger font (${settings.fontSize}px)`}
           disabled={settings.fontSize >= FONT_SIZES.max} onClick={() => updateEditorSettings({ fontSize: settings.fontSize + 1 })}><AArrowUp size={15} /></button>
       </div>
-      <button type="button" className="icon-button" aria-label="Format SQL" title="Format SQL (Shift+Alt+F)" onClick={() => void format()}><AlignLeft size={15} /></button>
+      <button type="button" className="icon-button" aria-label="Format SQL" {...shortcutTitle('Format SQL ({Shift+Alt+F})')} onClick={() => void format()}><AlignLeft size={15} /></button>
       {pending && <button type="button" className="secondary-button" disabled={!canCancel}
         title={canCancel ? 'Cancel the running statement' : 'This engine does not support cancelling a running statement.'}
         onClick={() => void workspace.cancel()}><Square size={12} fill="currentColor" /> Cancel</button>}
-      <button type="button" className="secondary-button" disabled={!canRun} onClick={() => run('all')} title="Run all statements (Ctrl+Shift+Enter)">
+      <button type="button" className="secondary-button" disabled={!canRun} onClick={() => run('all')} {...shortcutTitle('Run all statements ({Ctrl+Shift+Enter})')}>
         <FastForward size={13} /> Run All</button>
-      <button type="button" className="run-button" disabled={!canRun} onClick={() => run('current')} title="Run the selection or the statement at the cursor (Ctrl+Enter)">
-        <Play size={13} fill="currentColor" /> Run <kbd>Ctrl ↵</kbd></button>
+      <button type="button" className="run-button" disabled={!canRun} onClick={() => run('current')} {...shortcutTitle('Run the selection or the statement at the cursor ({Ctrl+Enter})')}>
+        <Play size={13} fill="currentColor" /> Run <kbd><ShortcutText keys="Ctrl+Enter" other="Ctrl ↵" /></kbd></button>
     </WorkspaceToolbar>
     <div className="sql-editor-pane">
       <CodeEditor ref={editorRef} documentId={document.id} documentIds={documentIds} value={document.sql} label={`SQL editor, ${document.title}`}
