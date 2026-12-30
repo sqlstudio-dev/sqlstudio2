@@ -260,6 +260,16 @@ describe('SQL Editor workflow', () => {
     expect([session.getState().documents.map(document => document.title), active()]).toEqual([['Query 1', 'Totals'], 'Query 1']);
     expect(prepared.apply({ focus: true })).toEqual({ ok: true, message: 'Opened Totals.' });
     expect(active()).toBe('Totals');
+    // Shown to a user who waits for the answer only while the query of the message, or one this turn has shown, is in view.
+    const show = { focus: false, show: true };
+    target.pin!();
+    expect(prepared.apply(show)).toMatchObject({ message: 'Opened Totals.' });
+    expect(prepared.apply(show)).toMatchObject({ message: 'Opened Totals.' });
+    session.openDocument('SELECT 2');
+    expect(prepared.apply(show)).toMatchObject({ message: 'Opened Totals in a new tab.' });
+    target.pin!();
+    session.openTableDesign('shop');
+    expect(prepared.apply(show)).toMatchObject({ message: 'Opened Totals in a new tab.' });
     expect(sqlApi.execute).not.toHaveBeenCalled();
   });
 

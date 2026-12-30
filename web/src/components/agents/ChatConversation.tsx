@@ -11,6 +11,7 @@ import { isDatabaseTool, proposalSql, type ProposalChange, type ProposalTool } f
 import { useAgentTarget } from '../../assistant/useAgentTarget';
 import { useDatabaseTools, type DatabaseRecord } from '../../assistant/useDatabaseTools';
 import { visibleText } from '../../assistant/visibleText';
+import { actionOutside, sqlEditorHasKeyboard } from '../../editor/focus';
 import { isCompositionKey } from '../../hooks/composition';
 import { CodeBlock } from '../CodeBlock';
 import { ProposalReview } from '../ProposalReview';
@@ -132,14 +133,25 @@ export function ChatConversation({ provider, workspace, target, first, choice, a
   useEffect(() => { onActivity({ status, active: turnActive }); }, [onActivity, status, turnActive]);
   useEffect(() => () => onActivity({ status: 'idle', active: false }), [onActivity]);
 
+  /** Aborted once the user has moved on since sending the running turn's message, or that turn has ended. */
+  const movedOn = useRef<AbortController | null>(null);
+  useLayoutEffect(() => {
+    const conversation = list.current?.closest('[data-agent-workspace]');
+    if (!turnActive || !conversation) return undefined;
+    const watch = actionOutside(conversation);
+    movedOn.current = watch;
+    return () => watch.abort();
+  }, [turnActive, last?.id]);
+  const waits = useCallback(() => movedOn.current?.signal.aborted === false && !sqlEditorHasKeyboard(), []);
+
   // Auto: a proposal ready for review applies at once, unless that would change what the user's next Run is about; each is tried once.
   const autoApplied = useRef(new Set<string>());
   useEffect(() => {
     if (autoApprove && view?.state === 'ready' && !autoApplied.current.has(view.id)) {
       autoApplied.current.add(view.id);
-      void decide(view.id, 'auto');
+      void decide(view.id, 'auto', waits);
     }
-  }, [autoApprove, view, decide]);
+  }, [autoApprove, view, decide, waits]);
 
   const send = ({ text, query }: Message) => {
     pinned.current = query;
@@ -210,8 +222,10 @@ export function ChatConversation({ provider, workspace, target, first, choice, a
     // Holding the Escape that ended a composition does not go on to stop the answer.
     else if (event.key === 'Escape' && !event.repeat && turnActive) { event.preventDefault(); stop(); }
   };
+  /** Writing the next message is moving on: it would be about the query shown now. */
+  const writing = <T,>(write: (value: T) => void) => (value: T) => { movedOn.current?.abort(); write(value); };
   const props: ComposerProps = {
-    ...composer.props, text, onText: setText, onKeyDown: keys, onSubmit: submit, onStop: stop, running: turnActive,
+    ...composer.props, text, onText: writing(setText), onSnippet: writing(composer.props.onSnippet), onKeyDown: keys, onSubmit: submit, onStop: stop, running: turnActive,
     stopping: phase === 'stopping', canSend, tooLong,
     status: phase === 'starting' ? `Starting ${name}…` : phase === 'stopping' ? 'Stopping…' : turnActive ? 'Answering… (Esc stops)' : '',
   };

@@ -17,6 +17,8 @@ const SNIPPETS: Record<TargetKind, readonly (readonly [string, string])[]> = {
     ['Add a foreign key', 'Add a foreign key that links ']],
 };
 
+const AUTO_WAITS = 'With Auto, an SQL edit still waits for Apply when it would change what Run sends for your current selection or cursor.';
+
 /** A button with a menu that opens above it (the composer sits at the bottom of the panel). Escape, a choice or leaving the menu closes it. */
 function MenuButton({ label, title, button, children, active, disabled = false, onOpen }: {
   label: string; title: string; button: ReactNode; active: boolean; disabled?: boolean; onOpen?: () => void; children: (close: () => void) => ReactNode;
@@ -129,8 +131,8 @@ export function Composer(p: ComposerProps) {
       </MenuButton>
       <span className="composer-spacer" />
       <button type="button" className={`composer-chip${p.autoApprove ? ' on' : ''}`} aria-pressed={p.autoApprove}
-        title={p.autoApprove ? 'Auto: proposed changes apply at once, one undo step each. Click to ask before each change.'
-          : 'Ask before each change. Click to apply proposed changes at once (Undo still restores them).'}
+        title={`${p.autoApprove ? 'Auto: proposed changes apply at once, one undo step each. Click to ask before each change.'
+          : 'Ask before each change. Click to apply proposed changes at once (Undo still restores them).'} ${AUTO_WAITS}`}
         onClick={() => p.onAutoApprove(!p.autoApprove)}><Zap size={14} aria-hidden="true" />Auto</button>
       {p.running
         ? <button type="button" className="composer-send" aria-label="Stop" title="Stop (Esc)" disabled={p.stopping} onClick={p.onStop}>

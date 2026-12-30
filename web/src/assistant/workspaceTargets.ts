@@ -154,9 +154,9 @@ const editHeld = 'Not applied yet, and nothing changed: with your current select
  * selected SQL (or the statement at the caret), the dialect, the default schema and cached schema metadata. Edits replace
  * exactly the SQL last shared, in the document and at the revision it was shared from, as one undoable editor change.
  * It is selected only when the user may be taken there, for Run prefers the selection; otherwise it is held when it would
- * change what the next Run is about (`selectionAfterEdit`). A new query opens as its own document
- * and depends on neither; it is shown at once only when the user may be taken there, for the next Run is for the query that
- * is shown. Applying a proposal never runs SQL.
+ * change what the next Run is about (`selectionAfterEdit`). A new query opens as its own document and depends on neither.
+ * The next Run is for the query that is shown, so it is shown at once only when the user may be taken there, or waits for
+ * the answer with the turn's own query in view. Applying a proposal never runs SQL.
  */
 export function sqlEditorTarget(session: SqlWorkspaceSession, facts: WorkspaceFacts): AgentTarget | null {
   if (session.getState().kind !== 'editor') return null;
@@ -168,6 +168,8 @@ export function sqlEditorTarget(session: SqlWorkspaceSession, facts: WorkspaceFa
   interface Shared { document: string; revision: number; from: number; to: number; text: string }
   // The SQL of the last read: edits replace exactly this range, only in this document and at this revision.
   let shared: Shared | null = null;
+  /** The new query this turn has shown last: another one may follow it. */
+  let opened: string | null = null;
   const closed: Outdated = { decision: 'invalid', detail: `${queryClosed} Nothing was changed.` };
   const closedRead = () => query.pinned() ? null
     : new ReadError('document_closed', `${queryClosed} Use propose_new_query, or answer without it.`);
@@ -178,6 +180,7 @@ export function sqlEditorTarget(session: SqlWorkspaceSession, facts: WorkspaceFa
     closedRead,
     pin() {
       const pinned = query.move();
+      opened = null;
       if (pinned?.moved) shared = null;
       return pinned?.title ?? null;
     },
@@ -225,8 +228,10 @@ export function sqlEditorTarget(session: SqlWorkspaceSession, facts: WorkspaceFa
           const reason = outdated();
           if (reason) return { ok: false, ...reason };
           const title = change.title.trim();
-          const activate = options?.focus ?? false;
-          session.openDocument(change.sql, title, { activate });
+          const shown = session.shownQuery()?.id;
+          const activate = !!options?.focus || (!!options?.show && !!shown && (shown === query.pinned()?.id || shown === opened));
+          const id = session.openDocument(change.sql, title, { activate });
+          if (activate) opened = id;
           return { ok: true, message: activate ? `Opened ${title}.` : `Opened ${title} in a new tab.` };
         } };
       }

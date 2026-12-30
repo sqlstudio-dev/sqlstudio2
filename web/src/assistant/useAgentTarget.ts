@@ -44,7 +44,8 @@ const rowsWithdrawn = { error: 'sharing_changed', message: 'The user stopped sha
  * applied at most once, by Apply or Auto, and only while its target says it still applies: an edit by the user or
  * another agent makes it stale, and closing its query makes it invalid, which the agent hears about at once.
  * `shown` tells whether the conversation is on screen. Applying takes the user to the change only when they pressed Apply
- * there and have done nothing else since.
+ * there and have done nothing else since. Auto never moves the keyboard; it only brings a new query into view, for a user
+ * who still waits for the answer.
  */
 export function useAgentTarget(target: AgentTarget, shown: boolean, onExpired: (id: string, change: ProposalChange) => void) {
   const [view, setView] = useState<ProposalView | null>(null);
@@ -190,7 +191,8 @@ export function useAgentTarget(target: AgentTarget, shown: boolean, onExpired: (
     if (reason) void settle(entry, reason.decision, reason.detail, entry.prepared.review);
   }), [target, settle, drop]);
 
-  const decide = useCallback(async (id: string, decision: 'accept' | 'reject' | 'auto') => {
+  /** `waits`, for Auto: whether the user has only waited for the answer since they sent the message. */
+  const decide = useCallback(async (id: string, decision: 'accept' | 'reject' | 'auto', waits?: () => boolean) => {
     const entry = pending.current;
     if (entry?.id !== id || entry.prepared?.status !== 'ready') return;
     const { review, apply, held } = entry.prepared;
@@ -222,7 +224,7 @@ export function useAgentTarget(target: AgentTarget, shown: boolean, onExpired: (
     // Another read may have withdrawn the permission since the review started.
     const refused = refusal(entry);
     if (refused) { void report(entry, refused.decision, refused.detail, review); return; }
-    const applied = apply({ focus: untouched && untouched() && onScreen.current });
+    const applied = apply({ focus: untouched && untouched() && onScreen.current, show: onScreen.current && !!waits?.() });
     if (applied.ok) void report(entry, 'accept', applied.message, review);
     // Also after a claim: the provider still waits, has heard nothing, and takes another claim.
     else if (applied.decision === 'held') hold(applied.detail);

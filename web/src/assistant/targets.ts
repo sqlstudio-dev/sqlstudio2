@@ -23,8 +23,11 @@ export type Prepared =
   | { status: 'ready'; review: Review; /** Null while the proposal still applies; `apply` checks it again. */ outdated: () => Outdated | null;
       /** Why it cannot be applied now without taking the user to the change, or null; `apply` checks it again. */
       held?: () => string | null;
-      /** `focus`: the user may be taken to the change. Otherwise what they see, and where they type, stays as it is. */
-      apply: (options?: { focus: boolean }) => Applied }
+      /**
+       * `focus`: the user may be taken to the change. `show`: they are waiting for the answer, so a new query may come into
+       * view, but the keyboard stays. Otherwise what they see, and where they type, stays as it is.
+       */
+      apply: (options?: { focus: boolean; show?: boolean }) => Applied }
   | { status: 'stale'; detail: string }
   | { status: 'invalid'; detail: string; review?: Review };
 

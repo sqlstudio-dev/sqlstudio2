@@ -53,7 +53,8 @@ function notebook() {
   return { session, workspace: agentWorkspace(session, connection) };
 }
 
-const panel = (workspace: AgentWorkspace, open = true) => <AgentsPanel open={open} workspaces={[workspace]} shown={workspace.key} onHide={() => undefined} />;
+const panel = (workspace: AgentWorkspace, open = true, shown: string | null = workspace.key) =>
+  <AgentsPanel open={open} workspaces={[workspace]} shown={shown} onHide={() => undefined} />;
 const saved = { state: { status: 'ready' as const, plugins: [], error: null, connections: [connection] },
   reload: vi.fn(), add: vi.fn(), update: vi.fn(), remove: vi.fn(), importXml: vi.fn(), setMcpAccess: vi.fn(), markUsed: vi.fn() };
 /** The console itself beside the panel. */
@@ -627,7 +628,7 @@ describe('beside the console', () => {
 
 const result = { type: 'resultset' as const, columns: [], rows: [], returnedRows: 0, truncated: false, warningCount: 0, executionTimeMs: 1 };
 /** The connected SQL Editor itself beside the panel. */
-const withEditor = async (first?: string) => {
+const withEditor = async (first?: string, strict = false) => {
   vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
   vi.mocked(sqlApi.createSession).mockResolvedValue({ ...connection, sessionId: 'live', connectionId: connection.id });
   vi.mocked(sqlApi.execute).mockResolvedValue(result);
@@ -635,18 +636,19 @@ const withEditor = async (first?: string) => {
   const opened = editor(first);
   await act(async () => opened.session.start());
   const id = newWorkspaceId();
-  const tree = (open: boolean) => <ConnectionsContext.Provider value={saved}>
+  const tree = (open: boolean, shown?: null) => <ConnectionsContext.Provider value={saved}>
     <WorkspaceView session={opened.session} labelledBy="editor" tab={{ id, tool: 'sql-editor', connection, connectionId: connection.id, profileRemoved: false }} />
-    {panel(opened.workspace, open)}
+    {panel(opened.workspace, open, shown)}
   </ConnectionsContext.Provider>;
-  const view = render(tree(true));
+  const view = render(tree(true), { reactStrictMode: strict });
   await screen.findByTestId('sql-code-editor');
   const content = () => screen.getByTestId('sql-code-editor').querySelector<HTMLElement>('.cm-content')!;
   const cm = () => EditorView.findFromDOM(content())!;
   const { session } = opened;
   return { ...opened, content, cm,
     select: (from: number, to = from) => act(() => { content().focus(); cm().dispatch({ selection: { anchor: from, head: to } }); }),
-    show: (open: boolean) => view.rerender(tree(open)),
+    show: (open: boolean, shown?: null) => view.rerender(tree(open, shown)),
+    unmount: view.unmount,
     active: () => session.getState().documents.find(item => item.id === session.getState().activeDocumentId)!.title,
     titles: () => session.getState().documents.map(item => item.title),
     runs: async () => {
@@ -658,7 +660,7 @@ const withEditor = async (first?: string) => {
 
 describe('a proposed new query', () => {
   const fresh = { type: 'proposal', turn: 't', proposal: 'p', tool: 'propose_new_query', revision: 0, change: { summary: 'New', title: 'Fresh', sql: 'SELECT 999;' } };
-  it.each(['hidden', 'shown'])('applied by Auto in a %s conversation leaves the query, the keyboard and what Run executes alone', async where => {
+  it.each(['hidden', 'shown'])('applied by Auto in a %s conversation, once the user went to another query, leaves that query, the keyboard and what Run executes alone', async where => {
     autoApprove();
     const host = new FakeAgentHost().install().script('codex', []);
     const { session, two, content, show, active, titles, runs } = await withEditor();
@@ -701,6 +703,208 @@ describe('a proposed new query', () => {
     expect(titles()).toEqual(['Query 1', 'Query 2', 'Fresh', 'Later']);
     expect(active()).toBe('Query 2');
     expect(await runs()).toEqual(['select 2']);
+  });
+
+  const named = (title: string, proposal = title) => ({ ...fresh, proposal, change: { ...fresh.change, title, sql: `SELECT '${title}';` } });
+  const outcomes = (host: FakeAgentHost) => host.calls('resolve').map(call => call.args.detail);
+  const providers = [['Codex', 'codex1'], ['Claude Code', 'claude1']] as const;
+  /** With Auto, a message about Query 1 is being answered, sent from the message box by Enter or by a click that takes no focus. */
+  const waiting = async (name: Name = 'Codex', how: 'Enter' | 'Send' = 'Enter', { strict = false, from }: { strict?: boolean; from?: () => HTMLElement } = {}) => {
+    autoApprove();
+    const host = new FakeAgentHost().install().script(name === 'Codex' ? 'codex' : 'claude', [[done]]);
+    const opened = await withEditor(undefined, strict);
+    // The first message replaces the message box; the second is sent from one that stays.
+    await ask('Hello', name);
+    await screen.findByRole('button', { name: 'Send again' });
+    const send = async (text: string) => {
+      const before = host.calls('start').length;
+      (from?.() ?? box(name)).focus();
+      fireEvent.change(box(name), { target: { value: text } });
+      if (how === 'Enter') fireEvent.keyDown(box(name), { key: 'Enter' });
+      else { const button = screen.getByRole('button', { name: 'Send' }); fireEvent.pointerDown(button); fireEvent.click(button); }
+      await waitFor(() => expect(host.calls('start')).toHaveLength(before + 1));
+    };
+    await send('Write one');
+    return { ...opened, host, send, push: (...events: Record<string, unknown>[]) => host.push(name === 'Codex' ? 'codex1' : 'claude1', ...events.map(event => [event])) };
+  };
+  type Waiting = Awaited<ReturnType<typeof waiting>>;
+
+  it.each(providers.flatMap(([name]) => [[name, 'Enter'], [name, 'Send']] as const))('is shown by Auto to a user who waits, without the keyboard, and the next message is about it (%s, %s)', async (name, how) => {
+    const { host, push, send, active, titles, content, one, sql } = await waiting(name, how);
+    expect(document.activeElement).toBe(box(name));
+    push(fresh);
+    expect(await within(await screen.findByRole('region', { name: 'Agent proposal' })).findByText('Opened Fresh.')).toBeTruthy();
+    expect([active(), titles(), content().textContent]).toEqual(['Fresh', ['Query 1', 'Query 2', 'Fresh'], 'SELECT 999;']);
+    expect(document.activeElement).toBe(box(name));
+    fireEvent.keyDown(document.activeElement!, { key: 'Enter', ctrlKey: true });
+    // The running turn goes on with the query it is about.
+    push(read('t', 'c', 0));
+    await waitFor(() => expect(host.calls('toolResult')[0]?.args.result).toMatchObject({ document: { title: 'Query 1' }, shared: { sql: 'select 1' } }));
+    push(sqlEdit('t', 'e', 0, 'select 11'));
+    await waitFor(() => expect(outcomes(host)).toHaveLength(2));
+    expect(sql(one)).toBe('select 11;');
+    push(done);
+    expect(active()).toBe('Fresh');
+    await screen.findByRole('button', { name: 'Send again' });
+
+    await send('Explain it');
+    expect(screen.getByText('Explain it').parentElement!.querySelector('.agent-about')?.textContent).toBe('About Fresh');
+    push(read('t', 'c2', 0));
+    await waitFor(() => expect(host.calls('toolResult')[1]?.args.result).toMatchObject({ document: { title: 'Fresh' }, shared: { sql: 'SELECT 999' } }));
+    expect(sqlApi.execute).not.toHaveBeenCalled();
+  });
+
+  it('is shown by Auto for the first message, also when effects run twice', async () => {
+    autoApprove();
+    new FakeAgentHost().install().script('codex', [[fresh]]);
+    const { active } = await withEditor(undefined, true);
+    await ask('Write one');
+    await waitFor(() => expect(active()).toBe('Fresh'));
+  });
+
+  /** Ways to use the conversation while it answers. */
+  const using: Record<string, () => void> = {
+    'selects text in the transcript': () => {
+      const text = screen.getByText('Write one');
+      fireEvent.pointerDown(text);
+      // The browser gives the keyboard to the nearest panel around the text.
+      text.closest<HTMLElement>('[role="tabpanel"]')!.focus();
+      fireEvent.click(text);
+      fireEvent.keyDown(document.activeElement!, { key: 'c', metaKey: true });
+    },
+    'scrolls the transcript': () => {
+      const list = screen.getByText('Write one').closest('.agent-transcript')!;
+      fireEvent.pointerDown(list); fireEvent.wheel(list); fireEvent.scroll(list);
+    },
+    'goes through the panel with Tab': () => { fireEvent.keyDown(box(), { key: 'Tab' }); screen.getByRole('button', { name: 'Stop' }).focus(); },
+    'switches to another application and back': () => { fireEvent.keyDown(box(), { key: 'Meta' }); fireEvent.blur(window); fireEvent.focusIn(box()); },
+    'holds the Enter that sent it': () => { fireEvent.keyDown(box(), { key: 'Enter', repeat: true }); },
+  };
+  it.each(Object.keys(using))('is shown by Auto to a user who only %s', async what => {
+    const { push, active } = await waiting();
+    act(using[what]);
+    push(fresh);
+    await waitFor(() => expect(active()).toBe('Fresh'));
+  });
+
+  it.each(['Allow', "Don't allow"])('is shown by Auto after the user pressed %s', async answer => {
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ columns: [{ name: 'id' }], rows: [[1]], row_count: 1, truncated: false })));
+    const { host, push, active } = await waiting();
+    push(query);
+    const button = await screen.findByRole('button', { name: answer });
+    fireEvent.pointerDown(button);
+    button.focus();
+    fireEvent.click(button);
+    await waitFor(() => expect(host.calls('toolResult')).toHaveLength(1));
+    expect(button.isConnected).toBe(false);
+    push(fresh);
+    await waitFor(() => expect(active()).toBe('Fresh'));
+    expect(outcomes(host)).toEqual(['Opened Fresh.']);
+  });
+
+  it('is shown when the user turns Auto on while it waits for review', async () => {
+    const host = new FakeAgentHost().install().script('codex', [[fresh]]);
+    const { active, titles } = await withEditor();
+    await ask('Write one');
+    await screen.findByRole('button', { name: 'Open as new query' });
+    expect(titles()).not.toContain('Fresh');
+    const auto = screen.getByRole('button', { name: 'Auto' });
+    expect(auto.title).toMatch(/SQL edit still waits for Apply/);
+    fireEvent.pointerDown(auto); fireEvent.click(auto);
+    await waitFor(() => expect(outcomes(host)).toEqual(['Opened Fresh.']));
+    expect(active()).toBe('Fresh');
+  });
+
+  /** Ways to move on, and the query then shown when it is not Query 1. */
+  const leaving: Record<string, { shows?: string; act: (opened: Waiting) => void }> = {
+    'presses in the results': { act: () => { fireEvent.pointerDown(screen.getByRole('region', { name: 'Results' })); } },
+    'activates something with a click alone': { act: () => { fireEvent.click(screen.getByRole('main')); } },
+    'presses a key in the navigator': { act: () => { fireEvent.keyDown(screen.getByRole('tab', { name: 'Schemas' }), { key: 'ArrowRight' }); } },
+    'goes to the editor': { act: ({ content }) => act(() => content().focus()) },
+    'goes to the editor and back to the message box': { act: ({ content }) => act(() => { content().focus(); box().focus(); }) },
+    'looks at another query and comes back': { act: () => {
+      fireEvent.click(screen.getByRole('tab', { name: 'Query 2' })); fireEvent.click(screen.getByRole('tab', { name: 'Query 1' })); box().focus();
+    } },
+    'opens a dialog': { act: () => { fireEvent.click(screen.getByRole('button', { name: 'Close Query 2' })); expect(screen.getByRole('dialog')).toBeTruthy(); } },
+    'writes the next message': { act: () => { fireEvent.change(box(), { target: { value: 'And' } }); } },
+    'writes something and deletes it': { act: () => { fireEvent.change(box(), { target: { value: 'A' } }); fireEvent.change(box(), { target: { value: '' } }); } },
+    'chooses a quick request': { act: () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Add' })); fireEvent.click(screen.getByRole('menuitem', { name: 'Explain this query' }));
+    } },
+    'hides the panel': { act: ({ show }) => show(false) },
+    'shows another workspace': { act: ({ show }) => show(true, null) },
+    'shows the other provider': { act: () => { fireEvent.click(screen.getByRole('tab', { name: /Claude Code/ })); } },
+    // Without any event on the page, as from a native menu.
+    'shows another query': { shows: 'Query 2', act: ({ session, two }) => act(() => session.activateDocument(two)) },
+  };
+  it.each(Object.keys(leaving))('stays in the background with Auto when the user %s', async what => {
+    const opened = await waiting();
+    const { host, push, active, titles, show, content } = opened;
+    leaving[what].act(opened);
+    const keyboard = document.activeElement;
+    push(fresh);
+    await waitFor(() => expect(outcomes(host)).toEqual(['Opened Fresh in a new tab.']));
+    expect(titles()).toEqual(['Query 1', 'Query 2', 'Fresh']);
+    expect(active()).toBe(leaving[what].shows ?? 'Query 1');
+    expect(content().textContent).toBe(leaving[what].shows ? 'select 2;' : 'select 1;');
+    expect(document.activeElement).toBe(keyboard);
+    show(true);
+    fireEvent.click(screen.getByRole('tab', { name: /Codex/ }));
+    expect(within(card()).getByText('Opened Fresh in a new tab.')).toBeTruthy();
+  });
+
+  it('stays in the background with Auto while the keyboard is still in the editor, where Ctrl+Enter runs the user\'s SQL', async () => {
+    let editorContent: HTMLElement | undefined;
+    const { host, push, active, content, runs } = await waiting('Codex', 'Send', { from: () => editorContent ??= screen.getByTestId('sql-code-editor').querySelector<HTMLElement>('.cm-content')! });
+    expect(document.activeElement).toBe(content());
+    push(fresh);
+    await waitFor(() => expect(outcomes(host)).toEqual(['Opened Fresh in a new tab.']));
+    expect(active()).toBe('Query 1');
+    expect(await runs()).toEqual(['select 1']);
+  });
+
+  it('stays in the background when the user moves on while Auto waits for the confirmation', async () => {
+    const { host, push, active, content } = await waiting('Claude Code');
+    const claim = Promise.withResolvers<void>();
+    host.duringClaim = () => claim.promise;
+    push(fresh);
+    await waitFor(() => expect(host.calls('claimProposal')).toHaveLength(1));
+    fireEvent.pointerDown(content());
+    claim.resolve();
+    await waitFor(() => expect(outcomes(host)).toEqual(['Opened Fresh in a new tab.']));
+    expect(active()).toBe('Query 1');
+  });
+
+  it.each(providers)('is followed by the next one of the same turn, until the user moves on; Send again starts anew (%s)', async name => {
+    const { host, push, active, content } = await waiting(name);
+    push(named('A'));
+    await waitFor(() => expect(outcomes(host)).toEqual(['Opened A.']));
+    push(named('B'));
+    await waitFor(() => expect(outcomes(host)).toEqual(['Opened A.', 'Opened B.']));
+    expect([active(), document.activeElement]).toEqual(['B', box(name)]);
+    fireEvent.pointerDown(content());
+    push(named('C'));
+    await waitFor(() => expect(outcomes(host).at(-1)).toBe('Opened C in a new tab.'));
+    push(done);
+    expect(active()).toBe('B');
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Send again' }));
+    push(named('D'));
+    await waitFor(() => expect(outcomes(host).at(-1)).toBe('Opened D.'));
+    expect(active()).toBe('D');
+    expect(sqlApi.execute).not.toHaveBeenCalled();
+  });
+
+  it.each(['the end of the answer', 'Stop', 'closing the panel'])('leaves nothing listening on the page after %s', async how => {
+    const add = vi.spyOn(document, 'addEventListener');
+    const watching = () => add.mock.calls.flatMap(([type, , options]) =>
+      type === 'pointerdown' && typeof options === 'object' && options.signal && !options.signal.aborted ? [type] : []);
+    const { push, unmount } = await waiting();
+    expect(watching()).toHaveLength(1);
+    if (how === 'Stop') fireEvent.click(screen.getByRole('button', { name: 'Stop' }));
+    else if (how === 'closing the panel') unmount();
+    else push(done);
+    await waitFor(() => expect(watching()).toHaveLength(0));
   });
 });
 
