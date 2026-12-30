@@ -1,23 +1,37 @@
-import { EditorView } from '@codemirror/view';
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ModelDocument } from '../src/models/modeling';
+/*
+ * Copyright (c) 2026 dev4fun. All rights reserved.
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License, version 2.0,
+ * as published by the Free Software Foundation.
+ *
+ * This program is designed to work with certain software (including
+ * but not limited to OpenSSL) that is licensed under separate terms, as
+ * designated in a particular file or component or in included license
+ * documentation.  The authors of MySQL hereby grant you an additional
+ * permission to link the program and your derivative works with the
+ * separately licensed software that they have either included with
+ * the program or referenced in the documentation.
+ * This program is distributed in the hope that it will be useful,  but
+ * WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See
+ * the GNU General Public License, version 2.0, for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program; if not, write to the Free Software Foundation, Inc.,
+ * 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+import { cleanup, fireEvent, render, waitFor } from '@testing-library/react';
+import { describe, expect, it, vi } from 'vitest';
 import { shortcutTitle, shownShortcut, spokenShortcut } from '../src/host/shortcuts';
+import { describeShortcutsOn, openEditor, USER_AGENTS } from './support/shortcutsOn';
 
-// CodeMirror reads the platform once, when it loads: its macOS key handling is the one under test here.
-vi.hoisted(() => { if (typeof navigator !== 'undefined') Object.defineProperty(navigator, 'platform', { value: 'MacIntel', configurable: true }); });
-
-// Shared by every load of the app, which each platform loads anew.
-const sqlApi = {
-  listPlugins: vi.fn(), listConnections: vi.fn(), createSession: vi.fn(), execute: vi.fn(), closeSession: vi.fn(), cancel: vi.fn(), metadata: vi.fn(),
-  administrationCatalog: vi.fn(), administrationPage: vi.fn(),
-};
-const modelsApi = { home: vi.fn(), open: vi.fn(), save: vi.fn(), writeRecovery: vi.fn(), discardRecovery: vi.fn(), designerCapabilities: vi.fn() };
-
-const USER_AGENTS = {
-  macOS: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)',
-  Windows: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36 Edg/143.0.0.0',
-};
+// CodeMirror reads the platform once, when it loads: this file is macOS throughout.
+vi.hoisted(() => {
+  Object.defineProperty(navigator, 'platform', { value: 'MacIntel', configurable: true });
+  Object.defineProperty(navigator, 'vendor', { value: 'Apple Computer, Inc.', configurable: true });
+});
 
 describe('shortcut text', () => {
   it.each([
@@ -48,99 +62,68 @@ describe('shortcut text', () => {
   });
 });
 
-const model: ModelDocument = {
-  format: 'endless.sqlmodel', version: 1,
-  model: { id: 'm1', name: 'Shop', description: '', author: '', engine: { plugin: 'mysql', version: 'mysql-8.4' }, defaultSchema: 'shop', settings: {},
-    createdAt: '2026-12-01T10:00:00+00:00', modifiedAt: '2026-12-01T10:00:00+00:00', revision: 0 },
-  schemas: [{ id: 's1', name: 'shop', tables: [] }],
-  diagrams: [{ id: 'd1', name: 'Main diagram', placements: [], viewport: { x: 0, y: 0, zoom: 1 } }],
-};
-const summary = { path: '/models/Shop.sqlmodel', name: 'Shop', engine: 'mysql', engineVersion: 'mysql-8.4', schemaCount: 1, tableCount: 0, diagramCount: 1 };
+describeShortcutsOn('macOS');
 
-/** Loads and mounts the app as the given platform's browser would: the platform is decided once, when the modules load. */
-async function mountOn(platform: keyof typeof USER_AGENTS) {
-  vi.resetModules();
-  vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue(USER_AGENTS[platform]);
-  vi.doMock('../src/api/sqlApi', () => ({ sqlApi }));
-  vi.doMock('../src/api/modelsApi', () => ({ modelsApi }));
-  const { default: App } = await import('../src/App');
-  const { AppProviders } = await import('../src/AppProviders');
-  sqlApi.listPlugins.mockResolvedValue([{ id: 'mysql', name: 'MySQL', defaultPort: 3306, watermark: 'mysql', driver: 'PyMySQL', aliases: [], available: true, unavailableReason: null }]);
-  sqlApi.listConnections.mockResolvedValue([{ id: 'c1', name: 'test', type: 'mysql', host: 'localhost', port: 3306, username: 'root', database: 'shop', default: true, lastConnected: null, options: {} }]);
-  sqlApi.createSession.mockResolvedValue({ sessionId: 's1', connectionId: 'c1', name: 'test', database: 'shop', host: 'localhost', port: 3306, username: 'root', type: 'mysql' });
-  sqlApi.closeSession.mockResolvedValue(undefined);
-  sqlApi.administrationCatalog.mockResolvedValue([]);
-  modelsApi.home.mockResolvedValue({ directory: '/models', engines: [], recents: [{ ...summary, modifiedAt: '2026-12-01T10:00:00+00:00' }] });
-  modelsApi.open.mockResolvedValue({ path: summary.path, document: model, recovery: null, summary });
-  modelsApi.designerCapabilities.mockResolvedValue({ type: 'error', error: { reason: 'unsupported', message: 'Not needed here.' } });
-  render(<AppProviders><App /></AppProviders>);
-  await screen.findByRole('button', { name: 'Open test' });
-}
-async function openTool(tool: 'Endless Console' | 'SQL Editor') {
-  fireEvent.click(screen.getByRole('button', { name: 'Open test' }));
-  fireEvent.click(screen.getByRole('menuitem', { name: `Open in ${tool}` }));
-  fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'pw' } });
-  fireEvent.click(screen.getByRole('button', { name: 'Connect' }));
-  await screen.findByText('CONNECTED');
-}
-const texts = (element: HTMLElement) => ({ title: element.title, description: element.getAttribute('aria-description') });
+const FORMAT = { key: 'Ï', code: 'KeyF', keyCode: 70, shiftKey: true, altKey: true };
 
-beforeEach(() => { localStorage.clear(); Element.prototype.scrollIntoView = vi.fn(); });
-// Unmounting closes sessions on a timer; let that finish before the mocks go.
-afterEach(async () => { cleanup(); await new Promise((resolve) => setTimeout(resolve, 0)); vi.restoreAllMocks(); });
+describe('Option+Shift+F on macOS, where the key types a character', () => {
+  /** An editor of its own; `press` tells whether the character is left to be typed. */
+  async function mountEditor(props: { readOnly?: boolean; onFormat?: () => void }) {
+    vi.resetModules();
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue(USER_AGENTS.macOS);
+    const { CodeEditor } = await import('../src/components/sql-editor/CodeEditor');
+    const { getEditorSettings } = await import('../src/editor/persistence');
+    render(<CodeEditor documentId="d" documentIds={['d']} value="select 1" label="SQL" settings={getEditorSettings()} readOnly={props.readOnly ?? false}
+      completion={() => null} onChange={() => undefined} onRun={() => undefined} onFormat={props.onFormat} onCursor={() => undefined} />);
+    const content = document.querySelector<HTMLElement>('.cm-content')!;
+    return { content, press: (init: object = {}) => fireEvent.keyDown(content, { ...FORMAT, ...init }) };
+  }
 
-describe.each([
-  { platform: 'macOS' as const, kbd: '⌘↵', run: 'Run Command+Enter', hint: '⌘↵ to execute', executes: 'Command+Enter executes.', runs: /^Command\+Enter runs/,
-    save: '⌘S', saveName: /^Save Model ?Command\+S$/, settings: '⌘,',
-    runAll: { title: 'Run all statements (⇧⌘↵)', description: 'Run all statements (Shift+Command+Enter)' },
-    redo: { title: 'Redo (⇧⌘Z)', description: 'Redo (Shift+Command+Z)' } },
-  { platform: 'Windows' as const, kbd: 'Ctrl ↵', run: 'Run Ctrl ↵', hint: 'Ctrl/Cmd + Enter to execute', executes: 'Ctrl or Command plus Enter executes.', runs: /^Ctrl or Command plus Enter runs/,
-    save: 'Ctrl+S', saveName: /^Save Model ?Ctrl\+S$/, settings: 'Ctrl+,',
-    runAll: { title: 'Run all statements (Ctrl+Shift+Enter)', description: null },
-    redo: { title: 'Redo (Ctrl+Shift+Z)', description: null } },
-])('shortcuts shown on $platform', ({ platform, ...expected }) => {
-  it('in the SQL Editor', async () => {
-    await mountOn(platform);
-    await openTool('SQL Editor');
-    const button = await screen.findByRole('button', { name: expected.run });
-    expect(button.querySelector('kbd')!.textContent).toBe(expected.kbd);
-    expect(texts(screen.getByRole('button', { name: /Run All/ }))).toEqual(expected.runAll);
-    await waitFor(() => expect(document.querySelector('.cm-content')?.getAttribute('aria-description')).toMatch(expected.runs));
+  it('formats the SQL Editor', async () => {
+    const view = await openEditor('macOS', 'select 1 from orders');
+    expect(fireEvent.keyDown(view.contentDOM, FORMAT)).toBe(false);
+    await waitFor(() => expect(view.state.doc.toString()).toMatch(/\n/), { timeout: 5000 });
   });
 
-  it('in the console', async () => {
-    await mountOn(platform);
-    await openTool('Endless Console');
-    expect(screen.getByRole('button', { name: expected.run }).querySelector('kbd')!.textContent).toBe(expected.kbd);
-    expect(document.querySelector('.prompt-hint')!.textContent).toContain(expected.hint);
-    expect(screen.getByRole('textbox', { name: 'SQL command' }).getAttribute('aria-description')).toContain(expected.executes);
+  it('formats once while the keys are held, and types nothing', async () => {
+    const onFormat = vi.fn();
+    const { press } = await mountEditor({ onFormat });
+    expect([press(), press({ repeat: true }), press({ repeat: true })]).toEqual([false, false, false]);
+    expect(onFormat).toHaveBeenCalledTimes(1);
   });
 
-  it('in the File and Edit menus', async () => {
-    await mountOn(platform);
-    fireEvent.click(screen.getByRole('menuitem', { name: 'File' }));
-    expect(screen.getByRole('menuitem', { name: expected.saveName }).querySelector('kbd')!.textContent).toBe(expected.save);
-    fireEvent.click(screen.getByRole('menuitem', { name: 'Edit' }));
-    expect(screen.getByRole('menuitem', { name: /Settings/ }).querySelector('kbd')!.textContent).toBe(expected.settings);
+  // The key codes and positions WKWebView reports for these layouts.
+  it('follows the keyboard layout', async () => {
+    const onFormat = vi.fn();
+    const { press } = await mountEditor({ onFormat });
+    expect(press({ key: 'Û', code: 'KeyF', keyCode: 85 })).toBe(true); // Dvorak: U is where F is on a US keyboard
+    expect(onFormat).not.toHaveBeenCalled();
+    expect(press({ code: 'KeyY', keyCode: 70 })).toBe(false); // Dvorak: F
+    expect(onFormat).toHaveBeenCalledTimes(1);
   });
 
-  it('in the modeling toolbar', async () => {
-    await mountOn(platform);
-    fireEvent.click(screen.getByRole('button', { name: 'Database Modeling' }));
-    fireEvent.click(within(await screen.findByRole('article', { name: 'Shop' })).getByTitle('Open Shop'));
-    expect(texts(await screen.findByRole('button', { name: 'Redo' }))).toEqual(expected.redo);
+  it.each([
+    ['Command', { metaKey: true }], ['Control', { ctrlKey: true }], ['no Shift', { shiftKey: false }], ['no Option', { altKey: false }],
+  ])('leaves the key alone with %s', async (_, modifiers) => {
+    const onFormat = vi.fn();
+    const { press } = await mountEditor({ onFormat });
+    press(modifiers);
+    expect(onFormat).not.toHaveBeenCalled();
   });
-});
 
-it('formats with Option+Shift+F on macOS, where the key types a character', async () => {
-  await mountOn('macOS');
-  await openTool('SQL Editor');
-  await waitFor(() => expect(document.querySelector('.cm-editor')).toBeTruthy());
-  const view = EditorView.findFromDOM(document.querySelector<HTMLElement>('.cm-editor')!)!;
-  act(() => view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: 'select 1 from orders' } }));
-  const press = (init: object) => fireEvent.keyDown(view.contentDOM, { key: 'Ï', code: 'KeyF', keyCode: 70, shiftKey: true, altKey: true, ...init });
-  // Not prevented: with Command held it is another shortcut.
-  expect(press({ metaKey: true, key: 'x', code: 'KeyX', keyCode: 88 })).toBe(true);
-  expect(press({})).toBe(false);
-  await waitFor(() => expect(view.state.doc.toString()).toMatch(/\n/), { timeout: 5000 });
+  it('leaves the key to an input method that is composing', async () => {
+    const onFormat = vi.fn();
+    const { content, press } = await mountEditor({ onFormat });
+    fireEvent.compositionStart(content);
+    expect(press({ isComposing: true })).toBe(true);
+    expect(onFormat).not.toHaveBeenCalled();
+  });
+
+  it('types the character where nothing can be formatted', async () => {
+    const onFormat = vi.fn();
+    expect((await mountEditor({ readOnly: true, onFormat })).press()).toBe(true);
+    expect(onFormat).not.toHaveBeenCalled();
+    cleanup();
+    expect((await mountEditor({})).press()).toBe(true);
+  });
 });

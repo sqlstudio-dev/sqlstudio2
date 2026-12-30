@@ -229,7 +229,7 @@ function ReviewDialog({ title, target, warnings, script, statements, dialect, ap
         {warning.severity === 'danger' ? <CircleAlert size={13} /> : <TriangleAlert size={13} />} {warning.message}</li>)}
     </ul>}
     <div className="designer-preview-editor review-editor"><CodeEditor documentId={`${documentId}:review`} documentIds={[`${documentId}:review`]} value={text}
-      label="SQL to run" settings={settings} readOnly={false} completion={noCompletion} onChange={setText} onRun={ignore} onFormat={ignore}
+      label="SQL to run" settings={settings} readOnly={false} completion={noCompletion} onChange={setText} onRun={ignore}
       onCursor={ignore} language={dialect.language} /></div>
     {edited && <p className="designer-warning" role="status">You edited the SQL: it runs exactly as written, not as the design describes.</p>}
     {error && <p className="field-error" role="alert">{error}</p>}

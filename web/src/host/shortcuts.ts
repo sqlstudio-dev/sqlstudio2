@@ -6,6 +6,13 @@
 /** WebKit has no navigator.userAgentData, and navigator.platform is deprecated; every macOS browser and WKWebView says Macintosh. */
 export const isMacOS = typeof navigator !== 'undefined' && /\bMacintosh\b/.test(navigator.userAgent);
 
+/**
+ * Whether this key press is Option+Shift+F on macOS. It types a character there (Ï), so the F is found by its key code, which
+ * follows the keyboard layout as in CodeMirror's own bindings; `code` would be the position of F on a US keyboard.
+ */
+export const isMacFormatKey = (event: KeyboardEvent) => isMacOS && event.keyCode === 70 && event.altKey && event.shiftKey
+  && !event.metaKey && !event.ctrlKey && !event.isComposing;
+
 // In the order macOS writes them.
 const MODIFIERS = [
   { name: 'Alt', symbol: '⌥', word: 'Option' },

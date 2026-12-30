@@ -191,7 +191,7 @@ export function DesignerBody({ documentId, design, capabilities, plan, current, 
       {plan.status === 'ready' && statements.length && current
         ? <div className="designer-preview-editor"><CodeEditor documentId={`${documentId}:preview`} documentIds={[`${documentId}:preview`]}
           value={plan.script} label={`Generated SQL for ${draft.name || 'the table'}`} settings={settings} readOnly
-          completion={noCompletion} onChange={ignore} onRun={ignore} onFormat={ignore} onCursor={ignore} language={dialect.language} /></div>
+          completion={noCompletion} onChange={ignore} onRun={ignore} onCursor={ignore} language={dialect.language} /></div>
         : <p className="sql-editor-empty">{design.created ? 'The table has been created.' : unchanged ? 'Nothing has changed.' : 'Fix the problems above to see the SQL.'}</p>}
     </section>}
     {output}
