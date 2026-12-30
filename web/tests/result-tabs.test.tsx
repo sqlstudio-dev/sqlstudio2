@@ -28,6 +28,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '../src/App';
 import { AppProviders } from '../src/AppProviders';
 import { sqlApi } from '../src/api/sqlApi';
+import { SqlResultTable } from '../src/components/results/SqlResultTable';
 import type { ConnectionProfile, ConnectorPlugin, SqlExecutionResponse, SqlResultSet } from '../src/models/sql';
 
 vi.mock('../src/api/sqlApi', () => ({ sqlApi: {
@@ -73,6 +74,32 @@ beforeEach(() => {
 afterEach(async () => { cleanup(); await new Promise((resolve) => setTimeout(resolve, 0)); });
 
 describe('result tabs', () => {
+  it('measures a result grid when its data changes, not on other renders', async () => {
+    const measured: Element[] = [];
+    const scrollWidth = vi.spyOn(Element.prototype, 'scrollWidth', 'get').mockImplementation(function (this: Element) {
+      if (this.classList.contains('result-grid-wrap')) measured.push(this);
+      return 0;
+    });
+    try {
+      const grid = (result: SqlResultSet) => <SqlResultTable result={result} />;
+      const first = plainResult as SqlResultSet;
+      const view = render(grid(first));
+      expect(measured.length).toBeGreaterThan(0);
+      measured.length = 0;
+      view.rerender(grid(first));
+      expect(measured).toEqual([]);
+      view.rerender(grid({ ...first, rows: [['a much longer name', 'x']] }));
+      expect(measured.length).toBeGreaterThan(0);
+      view.unmount();
+
+      vi.mocked(sqlApi.execute).mockResolvedValueOnce(plainResult);
+      mount(); await openNotebook(); await run('SELECT name, city FROM people');
+      measured.length = 0;
+      fireEvent.change(screen.getByRole('textbox', { name: 'SQL command' }), { target: { value: 'SELECT 2' } });
+      expect(measured).toEqual([]);
+    } finally { scrollWidth.mockRestore(); }
+  });
+
   it.each(['success', 'failure'])('keeps the existing chart visible while a refresh finishes with %s', async (outcome) => {
     let finish!: (value: { sql: string; result: SqlExecutionResponse }) => void;
     let fail!: (error: Error) => void;

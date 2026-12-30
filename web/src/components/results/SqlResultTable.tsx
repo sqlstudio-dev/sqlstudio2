@@ -32,7 +32,7 @@ function displayCell(value: SqlCell): { text: string; kind: string } {
 }
 
 export function SqlResultTable({ result }: { result: SqlResultSet }) {
-  return <ResultGrid><table className="result-grid"><thead><tr>
+  return <ResultGrid data={result}><table className="result-grid"><thead><tr>
     <th className="row-number">#</th>{result.columns.map((column, index) => <th key={`${column.name}-${index}`} title={column.type ? `${column.name} · ${column.type}` : column.name}>
       <span>{column.name}</span>{column.type && <small>{column.type}</small>}
     </th>)}

@@ -53,7 +53,7 @@ export function StatisticsPanel({ dataset, timezone, status, lastUpdated, hidden
         <span className="kpi-meta">Status <b className={`ts-status ts-status-${status}`}>{status.toUpperCase()}</b>{lastUpdated ? ` · updated ${formatTimestamp(lastUpdated, timezone)}` : ''}</span>
       </article>
     </div>
-    <ResultGrid><table className="result-grid ts-stats-table"><thead><tr>
+    <ResultGrid data={stats}><table className="result-grid ts-stats-table"><thead><tr>
       <th>Series</th><th>Latest</th><th>Min</th><th>Max</th><th>Average</th><th>Std dev</th><th>Samples</th><th>Nulls</th><th>First</th><th>Last</th><th>First timestamp</th><th>Last timestamp</th><th>Rate</th>
     </tr></thead><tbody>
       {stats.map((item) => <tr key={item.key} className={item.hidden ? 'ts-hidden-row' : undefined}>
