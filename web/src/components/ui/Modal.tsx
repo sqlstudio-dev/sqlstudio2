@@ -22,7 +22,7 @@
  * 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
-import { useEffect, useId, useRef, type ReactNode } from 'react';
+import { useEffect, useId, useRef, type MouseEvent, type ReactNode } from 'react';
 import { X } from 'lucide-react';
 
 interface ModalProps { title: string; description?: string; onClose: () => void; children: ReactNode; footer?: ReactNode; panelClassName?: string }
@@ -41,7 +41,13 @@ export function Modal({ title, description, onClose, children, footer, panelClas
     document.addEventListener('keydown', onKey);
     return () => { document.removeEventListener('keydown', onKey); previous?.focus?.(); };
   }, []);
-  return <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+  // The rest of a double or triple click that opened the dialog must not dismiss or submit it.
+  const pressed = useRef(false);
+  const dropRepeatClick = (event: MouseEvent) => {
+    if (event.detail < 2) pressed.current = true;
+    else if (!pressed.current) { event.preventDefault(); event.stopPropagation(); }
+  };
+  return <div className="modal-backdrop" onMouseDownCapture={dropRepeatClick} onClickCapture={dropRepeatClick} onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
     <div ref={panelRef} className={`modal-panel ${panelClassName}`} role="dialog" aria-modal="true" aria-labelledby={titleId}>
       <header className="modal-header">
         <div><h2 id={titleId}>{title}</h2>{description && <p>{description}</p>}</div>

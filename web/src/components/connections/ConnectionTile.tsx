@@ -29,20 +29,31 @@ import { connectionEndpoint } from '../../models/connectionFields';
 import { McpBadge, sharingDescription } from './McpBadge';
 import { Watermark } from './Watermark';
 
-interface ConnectionTileProps { connection: ConnectionProfile; plugin?: ConnectorPlugin; onOpen: (event: MouseEvent<HTMLButtonElement>) => void; onRemove: () => void; menuOpen?: boolean }
+interface ConnectionTileProps {
+  connection: ConnectionProfile;
+  plugin?: ConnectorPlugin;
+  /** Every click, with the platform's click count in `detail`; 0 for Enter and Space. */
+  onOpen: (event: MouseEvent<HTMLButtonElement>) => void;
+  onRemove: () => void;
+  menuOpen?: boolean;
+}
 
 const lastUsed = (seconds: number | null) => seconds ? new Date(seconds * 1000).toLocaleDateString() : 'never';
 
 export function ConnectionTile({ connection, plugin, onOpen, onRemove, menuOpen = false }: ConnectionTileProps) {
   const version = typeof connection.options.serverVersion === 'string' ? connection.options.serverVersion : '';
   return <article className={`connection-tile${plugin && !plugin.available ? ' unavailable' : ''}`}>
-    <button type="button" className="tile-open" onClick={onOpen} aria-haspopup="menu" aria-expanded={menuOpen} aria-label={`Open ${connection.name}`} aria-description={sharingDescription(connection)} title={plugin?.unavailableReason ?? `Open ${connection.name}`}>
+    <button type="button" className="tile-open" onClick={onOpen}
+      // A click on the tile leaves its open menu, so it must not take the focus from it either.
+      onMouseDown={(event) => { if (menuOpen) event.preventDefault(); }} aria-haspopup="menu" aria-expanded={menuOpen} aria-label={`Open ${connection.name}`} aria-description={sharingDescription(connection)} title={plugin?.unavailableReason ?? `Open ${connection.name}`}>
       <Watermark kind={plugin?.watermark ?? connection.type} />
       <header><strong>{connection.name}</strong>{connection.default && <em>default</em>}<McpBadge connection={connection} /></header>
       <span className="tile-endpoint">{connection.username ? `${connection.username}@` : ''}{connectionEndpoint(connection)}</span>
       <span className="tile-detail">{connection.port > 0 ? connection.database || 'no default schema' : ''}{version && ` · v${version}`}</span>
       <footer><span>{plugin?.name ?? connection.type}</span><span>last used {lastUsed(connection.lastConnected)}</span></footer>
     </button>
-    <button type="button" className="tile-remove" aria-label={`Remove ${connection.name}`} title="Remove connection" onClick={onRemove}><Trash2 size={13} /></button>
+    <button type="button" className="tile-remove" aria-label={`Remove ${connection.name}`} title="Remove connection"
+      // After a removal the next tile moves under the pointer; a double click must not remove that one too.
+      onClick={(event) => { if (event.detail < 2) onRemove(); }}><Trash2 size={13} /></button>
   </article>;
 }

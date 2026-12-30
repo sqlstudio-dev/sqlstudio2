@@ -209,7 +209,7 @@
 .tile-open:hover .tile-watermark.watermark-mssql { opacity:.55; }
 .tile-open { min-height:136px; }
 .tile-open header,.tile-open footer { position:relative; z-index:1; }
-.tile-remove { position:absolute; top:8px; right:8px; display:grid; width:24px; height:24px; place-items:center; border:0; border-radius:3px; color:var(--c-9d9d9d); background:transparent; opacity:0; cursor:pointer; transition:opacity .12s; }
+.tile-remove { position:absolute; z-index:2; top:8px; right:8px; display:grid; width:24px; height:24px; place-items:center; border:0; border-radius:3px; color:var(--c-9d9d9d); background:transparent; opacity:0; cursor:pointer; transition:opacity .12s; }
 .connection-tile:hover .tile-remove,.tile-remove:focus-visible { opacity:1; }
 .tile-remove:hover { color:#fff; background:#c42b1c; }
 .breadcrumb-link { padding:0; border:0; color:var(--c-9d9d9d); background:transparent; font:inherit; font-size:11px; cursor:pointer; }
