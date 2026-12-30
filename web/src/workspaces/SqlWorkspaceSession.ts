@@ -66,8 +66,9 @@ export interface TextRange { from: number; to: number }
 /**
  * The changed text becomes the selection, from `selectFrom` if given, unless `selection` says what is selected afterwards, or
  * `keepSelection`: the user is not taken to the change. That is what they have selected afterwards, and nothing scrolls.
+ * `unasked`: the assistant's SQL, without `focus`: see `showsUnaskedSql`.
  */
-export interface EditorChangeOptions { focus?: boolean; selectFrom?: number; selection?: TextRange; keepSelection?: TextRange }
+export interface EditorChangeOptions { focus?: boolean; unasked?: boolean; selectFrom?: number; selection?: TextRange; keepSelection?: TextRange }
 type EditorChange = (documentId: string, from: number, to: number, text: string, options: EditorChangeOptions) => boolean;
 export interface TextAndSelection { text: string; selection: TextRange }
 /** What an editor needs to show a document as it was left, with everything that happened to it since. */
@@ -194,6 +195,14 @@ export class SqlWorkspaceSession {
    * document state (the editor records it in that document's history when it is shown again). Never runs anything.
    */
   readonly replaceText = (documentId: string, from: number, to: number, replacement: string, options: EditorChangeOptions = {}): boolean => {
+    const marked = this.#unasked.has(documentId);
+    const revision = this.revisionOf(documentId);
+    const replaced = this.#replace(documentId, from, to, replacement, options);
+    // Set afterwards: an editor reports this change like one the user typed, which takes the mark away.
+    if (!options.focus && (marked || (options.unasked && this.revisionOf(documentId) !== revision))) this.#unasked.add(documentId);
+    return replaced;
+  };
+  readonly #replace = (documentId: string, from: number, to: number, replacement: string, options: EditorChangeOptions): boolean => {
     const text = lines(replacement);
     const document = this.#state.documents.find(item => item.id === documentId);
     if (this.#disposed || document?.kind !== 'query' || from < 0 || to > document.sql.length || from > to) return false;
@@ -227,11 +236,12 @@ export class SqlWorkspaceSession {
     return !this.#disposed && document?.kind === 'query' ? document.editRevision : null;
   };
 
-  // Documents with SQL the assistant has put there without taking the user to it, until the user runs or clears them.
+  // Documents with SQL the assistant has put there without taking the user to it, until the user edits, runs or clears them.
   readonly #unasked = new Set<string>();
-  /** Call it before the SQL is there: from then on only the user gives that document the keyboard. */
-  readonly markUnasked = (documentId: string): void => { this.#unasked.add(documentId); };
-  /** Asks the state as it is now, which may be ahead of what is rendered: an editor that takes the keyboard keeps it when its document changes. */
+  /**
+   * Whether only the user gives the shown document the keyboard. Asks the state as it is now, which may be ahead of what
+   * is rendered: an editor that takes the keyboard keeps it when its document changes.
+   */
   readonly showsUnaskedSql = (): boolean => this.#unasked.has(this.#state.activeDocumentId);
 
   #documentsHidden = false;
@@ -355,21 +365,23 @@ export class SqlWorkspaceSession {
     } finally { this.#executing = false; }
   };
 
+  /** What the editor or the prompt holds now, after an edit there. */
   readonly setSql = (sql: string, documentId = this.#state.activeDocumentId): void => {
     const before = this.#state.documents.find(item => item.id === documentId);
     if (this.#disposed || before?.kind !== 'query') return;
     const after = lines(sql);
+    if (after !== before.sql) this.#unasked.delete(documentId);
     // An editor that made this change reports its own selection next.
     this.setSelection(documentId, movedRange(this.selectionOf(documentId), before.sql, after));
     this.#dispatch({ type: 'SQL_INPUT_CHANGED', documentId, sql: after });
   };
   readonly clearExecutions = (documentId = this.#state.activeDocumentId): void => this.#dispatch({ type: 'CLEAR_EXECUTIONS', documentId });
 
-  /** Opens a new query document with `sql`, and shows it unless told not to; returns its id. `unasked`: see `markUnasked`. */
+  /** Opens a new query document with `sql`, and shows it unless told not to; returns its id. `unasked`: see `showsUnaskedSql`. */
   readonly openDocument = (sql = '', title?: string, { activate = true, unasked = false }: { activate?: boolean; unasked?: boolean } = {}): string => {
     this.#documentNumber += 1;
     const document: SqlDocument = emptyDocument(crypto.randomUUID(), title ?? `Query ${this.#documentNumber}`, lines(sql));
-    if (unasked) this.markUnasked(document.id);
+    if (unasked) this.#unasked.add(document.id);
     this.#dispatch({ type: 'DOCUMENT_OPENED', document, activate });
     return document.id;
   };

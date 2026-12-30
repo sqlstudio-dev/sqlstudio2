@@ -56,12 +56,12 @@ export function SqlConsole() {
   useEffect(() => { activeCellRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' }); }, [executions]);
   // Focus the prompt when the session becomes ready or a run finishes here, not merely because this tab was shown:
   // that would pull keyboard focus out of the tab strip. A user who has moved on to another control keeps it, and SQL the
-  // assistant has put there gets it from the user only.
+  // assistant has put there gets it from the user only, also when it is on the Run button.
   const seen = useRef({ status: state.sessionStatus, executions: executions });
   useEffect(() => {
     const changed = seen.current.status !== state.sessionStatus || seen.current.executions !== executions;
     seen.current = { status: state.sessionStatus, executions: executions };
-    if (changed && state.sessionStatus === 'ready' && focusIsFree(!showsUnaskedSql(), activeCellRef.current, runRef.current)) promptRef.current?.focus();
+    if (changed && state.sessionStatus === 'ready' && !showsUnaskedSql() && focusIsFree(activeCellRef.current, runRef.current)) promptRef.current?.focus();
   }, [executions, state.sessionStatus, showsUnaskedSql]);
 
   return <main className="console-main sql-console">

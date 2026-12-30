@@ -256,8 +256,7 @@ export function sqlEditorTarget(session: SqlWorkspaceSession, facts: WorkspaceFa
         if (late) return { ok: false, ...late };
         const kept = options?.focus ? undefined : keepSelection();
         if (kept === null) return { ok: false, decision: 'held', detail: editHeld };
-        if (kept) session.markUnasked(snapshot.document);
-        if (!session.replaceText(snapshot.document, snapshot.from, snapshot.to, replacement, { keepSelection: kept })) return { ok: false, ...closed };
+        if (!session.replaceText(snapshot.document, snapshot.from, snapshot.to, replacement, { keepSelection: kept, unasked: !!kept })) return { ok: false, ...closed };
         shared = null;
         return { ok: true, message: 'Applied to the query. Undo reverts it.' };
       } };
@@ -311,7 +310,7 @@ export function consoleTarget(session: SqlWorkspaceSession, facts: WorkspaceFact
   };
   const replaceInput = (sql: string, focus: boolean) => {
     const input = activeQueryDocument(session.getState());
-    return input?.id === document.id && session.replaceText(document.id, 0, input.sql.length, sql, { focus });
+    return input?.id === document.id && session.replaceText(document.id, 0, input.sql.length, sql, { focus, unasked: !focus });
   };
   return {
     binding,
@@ -344,7 +343,6 @@ export function consoleTarget(session: SqlWorkspaceSession, facts: WorkspaceFact
       return { status: 'ready', review: { kind: 'console-input', before, after: change.sql }, outdated, apply: (options) => {
         const late = outdated();
         if (late) return { ok: false, ...late };
-        if (!options?.focus) session.markUnasked(document.id);
         if (!replaceInput(change.sql, options?.focus ?? false)) return { ok: false, decision: 'invalid', detail: 'The console was closed.' };
         return { ok: true, message: 'Placed in the console input. Run it with the console when ready.' };
       } };

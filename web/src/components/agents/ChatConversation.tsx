@@ -58,6 +58,8 @@ export interface ChatHandle {
   /** Sends a message about the query shown now; false when it cannot be sent. */
   send: (text: string) => boolean;
   stop: () => void;
+  /** Whether a turn has not ended, also before the page shows it. */
+  busy: () => boolean;
 }
 
 interface Props {
@@ -213,7 +215,7 @@ export function ChatConversation({ ref, provider, workspace, target, first, phas
     withdraw();
   };
 
-  useImperativeHandle(ref, () => ({ send: sendNow, stop }));
+  useImperativeHandle(ref, () => ({ send: sendNow, stop, busy: () => owner.busy }));
   const canStart = sendable && !turnActive;
 
   /** What a proposal card is about: the connection, and for an edit the query it changes. */

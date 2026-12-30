@@ -1,14 +1,17 @@
 /**
- * Whether the keyboard may be moved without the user asking: it is still in one of the `own` elements or, if `nowhere` counts, nowhere.
+ * Whether the keyboard may be moved without the user asking: it is nowhere, or still in one of the `own` elements.
  * Taken from any other control, such as the Agents composer, the keys meant for it would go to SQL and could run it.
  */
-export function focusIsFree(nowhere: boolean, ...own: (Element | null | undefined)[]): boolean {
+export function focusIsFree(...own: (Element | null | undefined)[]): boolean {
   const focused = document.activeElement;
-  return !focused || focused === document.body ? nowhere : own.some(element => element?.contains(focused));
+  return !focused || focused === document.body || own.some(element => element?.contains(focused));
 }
 
 /** Whether the next Ctrl+Enter, or Enter on Run, would go to an SQL Editor. */
 export const sqlEditorHasKeyboard = (): boolean => !!document.activeElement?.closest('.sql-editor');
+
+/** An open dialog hides what is behind it, and gives the keyboard back to where it was when it closes. */
+const dialogOpen = (): boolean => !!document.querySelector('[aria-modal="true"], dialog[open]');
 
 /** Aborts at the user's next action, unless it is one of their `own`. Abort it to stop watching; nothing listens after that. */
 function nextAction(types: readonly string[], own: (event: Event) => boolean): AbortController {
@@ -48,9 +51,10 @@ function withinConversation(event: Event, conversation: Element): boolean {
   if (!(target instanceof Node)) return false;
   if (conversation.contains(target)) return true;
   if (target.contains(conversation)) return type === 'focusin' || (event instanceof KeyboardEvent && type === 'keydown' && usesConversation(event, conversation));
-  if (type === 'click' || (event instanceof KeyboardEvent && (event.key === 'Enter' || event.key === ' '))) return false;
-  return [...conversation.querySelectorAll('[aria-controls]')].some(control =>
+  const inOwnMenu = [...conversation.querySelectorAll('[aria-controls]')].some(control =>
     document.getElementById(control.getAttribute('aria-controls')!)?.contains(target));
+  const activates = type === 'click' || (event instanceof KeyboardEvent && (event.key === 'Enter' || event.key === ' '));
+  return inOwnMenu && !(activates && target instanceof Element && target.closest('[role="menuitem"]:not([aria-disabled="true"])'));
 }
 
 /** Tells whether the user has only waited for an answer, or used its conversation, since they sent the message. */
@@ -59,9 +63,9 @@ export class AnswerWatch {
   /** Call it as the message is accepted: what the user does from then on counts, also before anything has rendered. */
   start(conversation: Element) {
     this.stop();
-    this.moved = nextAction([...ACTIONS, 'wheel'], event => withinConversation(event, conversation));
+    if (!dialogOpen()) this.moved = nextAction([...ACTIONS, 'wheel'], event => withinConversation(event, conversation));
   }
   /** The answer has ended, or the user has moved on in a way no event tells. */
   stop() { this.moved?.abort(); }
-  get waiting(): boolean { return this.moved?.signal.aborted === false; }
+  get waiting(): boolean { return this.moved?.signal.aborted === false && !dialogOpen(); }
 }

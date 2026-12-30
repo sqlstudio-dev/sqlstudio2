@@ -17,8 +17,6 @@ interface Props {
   workspace: AgentWorkspace;
   /** On screen now: the panel is open and shows this provider and this workspace. */
   active: boolean;
-  /** Its conversation has a turn that has not ended: the user must stop it before starting a new one. */
-  turnActive: boolean;
   ready: boolean;
   prefs: AgentPrefs;
   updatePrefs: (change: (prefs: AgentPrefs) => AgentPrefs) => void;
@@ -32,7 +30,7 @@ interface Props {
  * both survive showing another one; closing the workspace unmounts it, which ends the session. Memoized: a streamed event
  * or a status of one conversation does not render the others.
  */
-export const WorkspaceConversation = memo(function WorkspaceConversation({ provider, workspace, active, turnActive, ready, prefs, updatePrefs,
+export const WorkspaceConversation = memo(function WorkspaceConversation({ provider, workspace, active, ready, prefs, updatePrefs,
   models, loadModels, onActivity }: Props) {
   const [conversation, setConversation] = useState<{ id: string; target: AgentTarget; first: Message } | null>(null);
   /** The draft belongs to the provider and the workspace, so it survives a new conversation. */
@@ -63,9 +61,10 @@ export const WorkspaceConversation = memo(function WorkspaceConversation({ provi
     setConversation({ id: crypto.randomUUID(), target, first: { text, query } });
     return true;
   };
-  const newConversation = conversation && !turnActive ? () => setConversation(null) : null;
   const blocked = subject === null ? 'Show a query in this SQL Editor to send a message.' : '';
   const running = phase !== 'idle';
+  // The user stops a turn first. The conversation that owns it sets the phase back and ends the watch, so it stays until then.
+  const newConversation = conversation && !running ? () => { if (!chat.current?.busy()) setConversation(null); } : null;
   const tooLong = [...text].length > MESSAGE_CHARS;
   const canSend = ready && !blocked && !running && !tooLong && !!text.trim();
   const submit = () => {
@@ -82,7 +81,7 @@ export const WorkspaceConversation = memo(function WorkspaceConversation({ provi
   const write = (change: (previous: string) => string) => { watch.stop(); setText(change); };
 
   return <div ref={root} className="agent-conversation" hidden={!active} data-agent-workspace={key}>
-    <ConnectionBar workspace={workspace} turnActive={turnActive} onNewConversation={newConversation} />
+    <ConnectionBar workspace={workspace} turnActive={running} onNewConversation={newConversation} />
     {conversation
       ? <Fragment key={conversation.id}>
         <p className="agent-target" title={conversation.target.shares}>{conversation.target.shares}</p>

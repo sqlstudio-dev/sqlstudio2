@@ -100,7 +100,7 @@ function ProviderPanel({ provider, open, hidden, panelId, info, providers, works
     {!ready && <ProviderSetup provider={provider} info={info} providers={providers} />}
     <OtherConversations workspaces={workspaces.filter(workspace => workspace.key !== shown)} activities={activities} />
     {workspaces.map(workspace => <WorkspaceConversation key={workspace.key} provider={provider} workspace={workspace}
-      active={open && !hidden && workspace.key === shown} turnActive={activities[workspace.key]?.active ?? false} ready={ready}
+      active={open && !hidden && workspace.key === shown} ready={ready}
       prefs={prefs} updatePrefs={updatePrefs} models={models} loadModels={loadModels} onActivity={onActivity} />)}
     {!workspaces.some(workspace => workspace.key === shown) && <div className="agent-transcript agent-intro">
       <p>{`Open a query, a console or a model to work on it with ${names[provider]}.`}</p>
