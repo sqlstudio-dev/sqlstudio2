@@ -109,6 +109,8 @@
 .console-scroll { background:var(--c-1e1e1e); }
 .sql-console .notebook-content,.sql-editor-results .notebook-content { width:90%; padding-inline:0; }
 .result-grid-wrap { background:var(--c-1e1e1e); }
+/* Set by ResultGrid when the columns do not fit: WebKit only makes room for a bar it knows before layout. */
+.result-grid-wrap.wide { overflow-x:scroll; }
 .result-grid th { color:var(--c-d4d4d4); background:var(--c-252526); border-color:var(--c-3f3f46); }
 .result-grid td { border-color:var(--c-333337); }
 .result-grid tbody tr:hover td { background:var(--c-2a2d2e); }
