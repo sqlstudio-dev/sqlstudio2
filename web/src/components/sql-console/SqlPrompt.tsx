@@ -23,6 +23,7 @@
  */
 
 import { useEffect, useImperativeHandle, useRef, type Ref } from 'react';
+import { isMacOS } from '../../host/shortcuts';
 import { useSqlHistory } from '../../hooks/useSqlHistory';
 import { SqlSyntax } from './SqlSyntax';
 
@@ -60,7 +61,7 @@ export function SqlPrompt({ value, history, disabled, onChange, stepEdit, ref }:
     <div className="sql-editor-surface">
     <pre ref={highlightRef} className="sql-editor-highlight" aria-hidden="true"><SqlSyntax sql={value} />{'\n'}</pre>
     <textarea ref={textareaRef} aria-label="SQL command" autoCapitalize="off" autoComplete="off" autoCorrect="off"
-      wrap="off" onScroll={syncScroll} aria-description="Up on the first line recalls older SQL. Down on the last line recalls newer SQL and restores your draft. Ctrl or Command plus Enter executes."
+      wrap="off" onScroll={syncScroll} aria-description={`Up on the first line recalls older SQL. Down on the last line recalls newer SQL and restores your draft. ${isMacOS ? 'Command+Enter' : 'Ctrl or Command plus Enter'} executes.`}
       disabled={disabled} placeholder={disabled ? 'Waiting for query to finish…' : 'Enter a SQL statement'} rows={1}
       spellCheck={false} value={value} onChange={(event) => edit(event.target.value)}
       onKeyDown={(event) => {

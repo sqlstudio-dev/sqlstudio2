@@ -31,6 +31,7 @@ import { EditorView } from '@codemirror/view';
 import { keptRange } from '../../editor/keptRange';
 import type { EditorSettings } from '../../editor/persistence';
 import { createCompartments, editorExtensions, loadMinimap, minimapReady, settingsEffects } from '../../editor/sqlEditorExtensions';
+import { isMacFormatKey } from '../../host/shortcuts';
 import type { RunScope } from '../../sql/statements';
 
 export interface CodeEditorHandle {
@@ -58,7 +59,8 @@ interface CodeEditorProps {
   /** Told with the document the editor holds, which can still be the previous one while another is about to be shown. */
   onChange: (value: string, documentId: string) => void;
   onRun: (scope: RunScope) => void;
-  onFormat: () => void;
+  /** Only for editors that can format; without it the shortcut's character is typed on macOS. */
+  onFormat?: () => void;
   onCursor: (position: { line: number; column: number; from: number; to: number }, documentId: string) => void;
   /** Fixed for the editor's life: highlighting and keywords of the connection's dialect. */
   language?: 'mysql' | 'mssql';
@@ -125,7 +127,13 @@ export function CodeEditor({ ref, documentId, documentIds, value, label, setting
     keys: [
       { key: 'Mod-Enter', preventDefault: true, run: () => { latest.current.onRun('current'); return true; } },
       { key: 'Shift-Mod-Enter', preventDefault: true, run: () => { latest.current.onRun('all'); return true; } },
-      { key: 'Shift-Alt-f', preventDefault: true, run: () => { latest.current.onFormat(); return true; } },
+      { key: 'Shift-Alt-f', preventDefault: true, run: () => { latest.current.onFormat?.(); return true; } },
+      // Option+letter types a character on macOS (Ï here), so CodeMirror does not match the binding above there.
+      { any: ({ state }, event) => {
+        if (!latest.current.onFormat || state.readOnly || !isMacFormatKey(event)) return false;
+        if (!event.repeat) latest.current.onFormat();
+        return true;
+      } },
     ],
     onUpdate: EditorView.updateListener.of((update) => {
       if (update.docChanged) latest.current.onChange(update.state.doc.toString(), shownDocument.current);

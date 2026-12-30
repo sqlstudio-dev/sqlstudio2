@@ -23,6 +23,7 @@
  */
 
 import { Ban, Download, Maximize2, Minimize2, Pause, Play, RefreshCw, Settings2, Square, ZoomOut } from 'lucide-react';
+import { shortcutTitle } from '../../host/shortcuts';
 import type { LiveQueryController } from '../../timeseries/useLiveQuery';
 import { REFRESH_SECONDS, type TimeRange, type VisualizationConfig } from '../../timeseries/model';
 import { formatTimestamp } from '../../timeseries/timestamps';
@@ -67,7 +68,7 @@ export function LiveToolbar({ live, config, onChange, renderedPoints, totalPoint
       {state.skipped > 0 && ` · ${state.skipped} overlapping polls skipped`}
     </span>
     <span className="ts-actions ts-actions-right">
-      {showChartTools && onResetZoom && <button type="button" className="icon-button" aria-label="Reset zoom" title="Reset zoom · drag to zoom, Ctrl+wheel to zoom at cursor, Shift+wheel to pan, double-click to reset" onClick={onResetZoom}><ZoomOut size={14} /></button>}
+      {showChartTools && onResetZoom && <button type="button" className="icon-button" aria-label="Reset zoom" {...shortcutTitle('Reset zoom · drag to zoom, {Ctrl+wheel} to zoom at cursor, {Shift+wheel} to pan, double-click to reset')} onClick={onResetZoom}><ZoomOut size={14} /></button>}
       {showChartTools && onExport && <button type="button" className="icon-button" aria-label="Export chart image" title="Export PNG" onClick={onExport}><Download size={14} /></button>}
       <button type="button" className="icon-button" aria-label={fullscreen ? 'Exit full screen' : 'Full screen'} title="Full screen" onClick={onToggleFullscreen}>{fullscreen ? <Minimize2 size={14} /> : <Maximize2 size={14} />}</button>
       <button type="button" className={`icon-button${configOpen ? ' active' : ''}`} aria-label="Series configuration" aria-pressed={configOpen} title="Configure series" onClick={onToggleConfig}><Settings2 size={14} /></button>

@@ -29,6 +29,7 @@ import {
   Spline, SquarePlus as TablePlusIcon, Star, StickyNote, Tag, Trash2, Undo2,
 } from 'lucide-react';
 import type { ModelDiagram, ModelDocument, ModelEngine } from '../../models/modeling';
+import { shortcutTitle } from '../../host/shortcuts';
 import { useConnections } from '../../hooks/useConnections';
 import { getEditorSettings } from '../../editor/persistence';
 import { useModeling } from '../../modeling/ModelingContext';
@@ -288,8 +289,8 @@ function ModelWorkspace({ tab, engines, onCloseRequest }: { tab: ModelTab; engin
     <header className="console-toolbar"><div className="toolbar-left">
       <div className="connection-label"><strong>{document.model.name}</strong><span>{version?.label ?? document.model.engine.plugin} · offline model</span></div>
       <div className="model-tools" role="group" aria-label="History">
-        <button type="button" className="icon-button" aria-label="Undo" title="Undo (Ctrl+Z)" disabled={!tab.past.length || !undoable} onClick={() => actions.undo(tab.key)}><Undo2 size={15} /></button>
-        <button type="button" className="icon-button" aria-label="Redo" title="Redo (Ctrl+Shift+Z)" disabled={!tab.future.length || !undoable} onClick={() => actions.redo(tab.key)}><Redo2 size={15} /></button>
+        <button type="button" className="icon-button" aria-label="Undo" {...shortcutTitle('Undo ({Ctrl+Z})')} disabled={!tab.past.length || !undoable} onClick={() => actions.undo(tab.key)}><Undo2 size={15} /></button>
+        <button type="button" className="icon-button" aria-label="Redo" {...shortcutTitle('Redo ({Ctrl+Shift+Z})')} disabled={!tab.future.length || !undoable} onClick={() => actions.redo(tab.key)}><Redo2 size={15} /></button>
       </div>
       <div className="model-tools" role="group" aria-label="Diagram tools">
         {toolButton('select', 'Select', 'V', <MousePointer2 size={15} />)}
@@ -320,8 +321,8 @@ function ModelWorkspace({ tab, engines, onCloseRequest }: { tab: ModelTab; engin
     </div><div className="toolbar-actions">
       <button type="button" className={`secondary-button${view === 'overview' ? ' pressed' : ''}`} aria-pressed={view === 'overview'}
         onClick={() => setView((value) => value === 'overview' ? 'diagram' : 'overview')}>Overview</button>
-      <button type="button" className="run-button" disabled={busy} onClick={() => void save()} title="Save (Ctrl+S)"><Save size={13} /> Save</button>
-      <button type="button" className="secondary-button" disabled={busy} onClick={() => setSavingAs(true)} title="Save As (Ctrl+Shift+S)">Save As…</button>
+      <button type="button" className="run-button" disabled={busy} onClick={() => void save()} {...shortcutTitle('Save ({Ctrl+S})')}><Save size={13} /> Save</button>
+      <button type="button" className="secondary-button" disabled={busy} onClick={() => setSavingAs(true)} {...shortcutTitle('Save As ({Ctrl+Shift+S})')}>Save As…</button>
       <button type="button" className="secondary-button" onClick={() => setEngineering('validate')}>Validate</button>
       <button type="button" className="secondary-button" onClick={() => setEngineering('forward')}>Forward Engineer</button>
       <button type="button" className="secondary-button" onClick={() => downloadModel(document)} title="Download this model, including unsaved changes"><Download size={13} /> Export model</button>

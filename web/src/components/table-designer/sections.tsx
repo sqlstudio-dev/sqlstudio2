@@ -314,7 +314,7 @@ export function TriggersSection({ design, capabilities, issues, readOnly, dispat
           {trigger.origin?.unparsed === true && <p className="designer-warning">This trigger's definition could not be split; its full text is shown.</p>}
           <div className="designer-preview-editor"><CodeEditor documentId={editorId(trigger)} documentIds={draft.triggers.map(editorId)} value={trigger.body}
             label={`Body of trigger ${trigger.name}`} settings={settings} readOnly={readOnly} completion={noCompletion} language={language}
-            onChange={(body) => change(trigger, { body })} onRun={ignore} onFormat={ignore} onCursor={ignore} /></div>
+            onChange={(body) => change(trigger, { body })} onRun={ignore} onCursor={ignore} /></div>
           <FieldIssues id={`${trigger.id}-body-issues`} messages={issues.get(`${base}.body`)} />
         </div>
       </fieldset>

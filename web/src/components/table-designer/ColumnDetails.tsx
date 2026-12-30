@@ -23,6 +23,7 @@
  */
 
 import { ArrowDown, ArrowUp, Trash2 } from 'lucide-react';
+import { shortcutTitle } from '../../host/shortcuts';
 import type { ColumnDraft, DefaultKind, ParamValue, TableDesignerCapabilities, TypeParameterDescriptor } from '../../models/tableDesigner';
 import { columnPath, type ColumnPatch, type TableDesignAction } from '../../tableDesigner/design';
 import { AttributeField, Field } from './fields';
@@ -106,9 +107,9 @@ export function ColumnDetails({ column, unique, onUnique, canMove, position, cou
     <header className="column-details-header">
       <h3>{label}</h3>
       <div className="column-details-actions">
-        <button type="button" className="icon-button" aria-label="Move column up" title="Move up (Alt+↑)" disabled={readOnly || position === 0 || !canMove(-1)}
+        <button type="button" className="icon-button" aria-label="Move column up" {...shortcutTitle('Move up ({Alt+↑})')} disabled={readOnly || position === 0 || !canMove(-1)}
           onClick={() => dispatch({ type: 'COLUMN_MOVED', columnId: column.id, offset: -1 })}><ArrowUp size={14} /></button>
-        <button type="button" className="icon-button" aria-label="Move column down" title="Move down (Alt+↓)" disabled={readOnly || position >= count - 1 || !canMove(1)}
+        <button type="button" className="icon-button" aria-label="Move column down" {...shortcutTitle('Move down ({Alt+↓})')} disabled={readOnly || position >= count - 1 || !canMove(1)}
           onClick={() => dispatch({ type: 'COLUMN_MOVED', columnId: column.id, offset: 1 })}><ArrowDown size={14} /></button>
         <button type="button" className="icon-button" aria-label="Delete column" title="Delete column" disabled={readOnly}
           onClick={() => onDelete(column.id)}><Trash2 size={14} /></button>
