@@ -116,6 +116,8 @@
 .console-scroll { background:var(--c-1e1e1e); }
 .sql-console .notebook-content,.sql-editor-results .notebook-content { width:90%; padding-inline:0; }
 .result-grid-wrap { background:var(--c-1e1e1e); }
+/* Set by ResultGrid when the columns do not fit: WebKit only makes room for a bar it knows before layout. */
+.result-grid-wrap.wide { overflow-x:scroll; }
 .result-grid th { color:var(--c-d4d4d4); background:var(--c-252526); border-color:var(--c-3f3f46); }
 .result-grid td { border-color:var(--c-333337); }
 .result-grid tbody tr:hover td { background:var(--c-2a2d2e); }
@@ -312,7 +314,33 @@ button.editor-tab { padding-right:14px; }
 .editor-tab button:focus-visible,button.editor-tab:focus-visible { outline:1px solid var(--st-accent); outline-offset:-1px; }
 
 /* SQL Editor: the SQL buffer above the latest result. */
-.sql-editor-pane { display:flex; flex:0 0 clamp(140px,34%,360px); min-height:120px; border-bottom:1px solid var(--c-333337); background:var(--c-1e1e1e); }
+/* The query gives way first when the window is small (down to its minimum), then the results. */
+.sql-editor-pane { display:flex; flex:0 1000 clamp(140px,34%,360px); min-height:120px; background:var(--c-1e1e1e); }
+.sql-editor-results { display:flex; flex:1 1 120px; flex-direction:column; }
+.sql-editor-results > .notebook-content { flex:none; }
+/* A single long grid takes the height the results part has left and scrolls inside it; in a very small part it keeps a
+   few rows and the part scrolls. Several grids, the other result views and full screen keep their own heights. */
+.sql-editor-results > .fit-grid:has(.result-tabs:not(.fullscreen) > .result-grid-wrap) { display:flex; flex:1 1 0; min-height:0; flex-direction:column; padding-bottom:14px; }
+.fit-grid:has(.result-tabs:not(.fullscreen) > .result-grid-wrap) > * { flex:none; }
+.fit-grid > .execution-output:has(> .result-tabs:not(.fullscreen) > .result-grid-wrap) { display:flex; flex:0 1 auto; min-height:220px; flex-direction:column; }
+.fit-grid > .execution-output > .output-status { flex:none; }
+.fit-grid > .execution-output > .result-tabs:not(.fullscreen):has(> .result-grid-wrap) { flex:0 1 auto; min-height:0; }
+.fit-grid .result-tabs:not(.fullscreen) > .tab-strip { flex:none; }
+.fit-grid .result-tabs:not(.fullscreen) > .result-grid-wrap { flex:0 1 auto; min-height:0; max-height:none; }
+/* A 9px strip of its own around a 1px line, so grabbing it never covers the parts above and below. */
+.row-splitter { position:relative; display:flex; flex:0 0 9px; align-items:center; justify-content:center; background:var(--c-1e1e1e); cursor:row-resize; touch-action:none; user-select:none; }
+.row-splitter::before { position:absolute; inset:4px 0; background:var(--c-333337); content:''; transition:background-color .12s; }
+.row-splitter-grip { position:relative; display:grid; width:30px; height:9px; place-items:center; overflow:hidden; border-radius:5px; color:var(--st-on-accent); background:var(--st-accent); opacity:0; pointer-events:none; transition:opacity .12s; }
+/* The icon's empty margin overflows the grip evenly, which keeps its dots centred. */
+.row-splitter-grip svg { display:block; margin:-2px 0; }
+.row-splitter:hover::before,.row-splitter:focus-visible::before,.row-splitter.dragging::before { background:var(--st-accent); }
+.row-splitter:hover .row-splitter-grip,.row-splitter:focus-visible .row-splitter-grip,.row-splitter.dragging .row-splitter-grip { opacity:1; }
+.row-splitter:focus-visible { outline:none; }
+@media (forced-colors:active) {
+  .row-splitter::before { background:CanvasText; }
+  .row-splitter:hover::before,.row-splitter:focus-visible::before,.row-splitter.dragging::before { background:Highlight; }
+}
+.resizing-rows,.resizing-rows * { cursor:row-resize !important; }
 .sql-editor-input { flex:1; padding:14px 22px; resize:none; border:0; outline:0; color:var(--c-e1e9e4); background:transparent; font:12px/1.7 'IBM Plex Mono',Consolas,monospace; tab-size:2; white-space:pre; }
 .sql-editor-input::placeholder { color:var(--c-6a6a6a); }
 .sql-editor-input:focus-visible { box-shadow:inset 0 0 0 1px var(--st-accent); }

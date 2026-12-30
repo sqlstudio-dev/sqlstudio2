@@ -34,12 +34,25 @@ import { useSqlWorkspace } from '../../hooks/useWorkspaces';
 import { pluginFor } from '../../reducers/connectionsReducer';
 import { activeQueryDocument, isBusy, type QueryDocument } from '../../reducers/sqlWorkspaceReducer';
 import { dialectFor } from '../../sql/dialects';
+import type { SqlExecution } from '../../models/sql';
 import type { RunScope } from '../../sql/statements';
 import { SqlExecutionResult } from '../results/SqlExecutionResult';
 import { ResultTableSkeleton } from '../results/ResultTableSkeleton';
 import { ShortcutText } from '../ui/ShortcutText';
 import { WorkspaceToolbar } from '../workspace/WorkspaceToolbar';
 import { CodeEditor, type CodeEditorHandle } from './CodeEditor';
+import { EditorSplit } from './EditorSplit';
+
+/** Results with fewer rows are shown whole; more rows are taller than the smallest grid console.css allows. */
+const MIN_ROWS_TO_FIT = 6;
+
+/** Whether the execution has one grid, long enough to scroll inside the results part instead of with it. */
+function hasOneLongGrid(execution: SqlExecution | undefined): boolean {
+  const result = execution?.result;
+  const results = result?.type === 'batch' ? result.results : result ? [result] : execution?.partialResults ?? [];
+  const grids = results.filter((item) => item.type === 'resultset');
+  return grids.length === 1 && grids[0].rows.length >= MIN_ROWS_TO_FIT;
+}
 
 /**
  * The query documents of a SQL Editor tab: a CodeMirror editor, Run (selection or current statement), Run All,
@@ -155,21 +168,18 @@ function QueryEditor({ editorRef, document }: { editorRef: RefObject<CodeEditorH
       <button type="button" className="run-button" disabled={!canRun} onClick={() => run('current')} {...shortcutTitle('Run the selection or the statement at the cursor ({Ctrl+Enter})')}>
         <Play size={13} fill="currentColor" /> Run <kbd><ShortcutText keys="Ctrl+Enter" other="Ctrl ↵" /></kbd></button>
     </WorkspaceToolbar>
-    <div className="sql-editor-pane">
-      <CodeEditor ref={editorRef} documentId={document.id} documentIds={documentIds} value={document.sql} label={`SQL editor, ${document.title}`}
+    <EditorSplit busy={pending || state.sessionStatus === 'connecting'}
+      editor={<CodeEditor ref={editorRef} documentId={document.id} documentIds={documentIds} value={document.sql} label={`SQL editor, ${document.title}`}
         settings={settings} readOnly={false} completion={completion} language={dialect.language} memory={memory}
         onChange={workspace.setSql} onRun={run} onFormat={() => void format()}
-        onCursor={(position, id) => { setCursor(position); workspace.setSelection(id, position); }} />
-    </div>
-    <section className="sql-editor-results console-scroll" aria-label="Results" aria-busy={pending || state.sessionStatus === 'connecting'}>
-      <div className="notebook-content">
+        onCursor={(position, id) => { setCursor(position); workspace.setSelection(id, position); }} />}
+      results={<div className={`notebook-content${hasOneLongGrid(latest) ? ' fit-grid' : ''}`}>
         {notice?.documentId === document.id && <div className="connection-error" role="alert">{notice.text}</div>}
         {state.sessionStatus === 'error' && <div className="connection-error" role="alert">{state.sessionError}</div>}
         {state.sessionStatus === 'connecting' && <div className="session-loading" aria-busy="true"><ResultTableSkeleton label="Opening database session" /></div>}
         {ready && !latest && <p className="sql-editor-empty">Run a query to see its results here.</p>}
         {latest && <SqlExecutionResult key={latest.id} execution={latest} />}
-      </div>
-    </section>
+      </div>} />
     <footer className="console-statusbar"><span><i /> {status}</span>
       <span>Ln {cursor.line}, Col {cursor.column}{state.defaultSchema ? ` · ${state.defaultSchema}` : ''} · {latest?.finishedAt ? `Last run ${new Date(latest.finishedAt).toLocaleTimeString()}` : 'Not run yet'}</span></footer>
   </main>;

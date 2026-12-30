@@ -32,7 +32,7 @@ import { AppProviders } from '../src/AppProviders';
 import { reloadEditorSettings } from '../src/editor/persistence';
 import { sqlApi, type AdministrationSample } from '../src/api/sqlApi';
 import { AdministrationContent } from '../src/components/sql-editor/Administration';
-import type { ConnectionProfile, ConnectorPlugin, SqlExecution, SqlExecutionResponse, SqlSession } from '../src/models/sql';
+import type { ConnectionProfile, ConnectorPlugin, SqlExecution, SqlExecutionResponse, SqlSession, SqlSingleResult } from '../src/models/sql';
 import { tabLabels, type WorkspaceId, type WorkspaceTab } from '../src/models/workspace';
 import { connectionsReducer, initialConnectionsState } from '../src/reducers/connectionsReducer';
 import { activeDocument, emptyDocument, initialSqlWorkspaceState, isBusy, sqlWorkspaceReducer } from '../src/reducers/sqlWorkspaceReducer';
@@ -493,6 +493,50 @@ describe('SQL Editor states', () => {
       expect(editorText()).toBe('SELECT 7;');
       expect(sqlApi.execute).not.toHaveBeenCalled();
     } finally { vi.unstubAllGlobals(); }
+  });
+
+  it('keeps one query height across query documents and SQL Editor tabs, and gives the console none', async () => {
+    const heights = () => [...document.querySelectorAll<HTMLElement>('.sql-editor-pane')].map((pane) => pane.style.flexBasis);
+    mount();
+    await openFromTile('SQL Editor');
+    await screen.findByText('CONNECTED');
+    fireEvent.keyDown(screen.getByRole('separator', { name: 'Query and results height' }), { key: 'Home' });
+    expect(heights()).toEqual(['120px']);
+    fireEvent.click(screen.getByRole('button', { name: 'New query' }));
+    expect(heights()).toEqual(['120px']);
+    fireEvent.click(tab('Query 1'));
+    expect(heights()).toEqual(['120px']);
+    await openFromTile('SQL Editor');
+    await waitFor(() => expect(screen.getAllByRole('tab', { name: /^SQL: test/ })).toHaveLength(2));
+    expect(heights()).toEqual(['120px']);
+    fireEvent.doubleClick(screen.getByRole('separator', { name: 'Query and results height' }));
+    expect(heights()).toEqual(['']);
+    fireEvent.click(screen.getAllByRole('tab', { name: /^SQL: test/ })[0]);
+    expect(heights()).toEqual(['']);
+    await openFromTile('Endless Console');
+    await waitFor(() => expect(consoleInput()).toBeTruthy());
+    expect(screen.queryByRole('separator', { name: 'Query and results height' })).toBeNull();
+  });
+
+  it('fits a single long grid to the results part, but not short results or several grids', async () => {
+    const grid = (count: number) => ({ ...rows('s1'), rows: Array.from({ length: count }, (_, index) => [index]), returnedRows: count }) as SqlSingleResult;
+    const command: SqlSingleResult = { type: 'command', affectedRows: 0, warningCount: 0, executionTimeMs: 1 };
+    const fits = async (response: SqlExecutionResponse) => {
+      vi.mocked(sqlApi.execute).mockResolvedValueOnce(response);
+      const runs = vi.mocked(sqlApi.execute).mock.calls.length;
+      runInEditor('SELECT 1');
+      await waitFor(() => expect(vi.mocked(sqlApi.execute).mock.calls).toHaveLength(runs + 1));
+      await waitFor(() => expect(runButton().disabled).toBe(false));
+      return document.querySelector('.sql-editor-results > .notebook-content')!.classList.contains('fit-grid');
+    };
+    mount();
+    await openFromTile('SQL Editor');
+    await screen.findByText('CONNECTED');
+    expect(await fits(grid(50))).toBe(true);
+    expect(await fits(grid(3))).toBe(false);
+    expect(await fits({ type: 'batch', results: [command, grid(50)], executionTimeMs: 1 })).toBe(true);
+    expect(await fits({ type: 'batch', results: [grid(50), grid(50)], executionTimeMs: 1 })).toBe(false);
+    expect(await fits({ type: 'error', error: { message: 'Failed', executionTimeMs: 1 }, partialResults: [grid(50)] })).toBe(true);
   });
 
   it('resizes the navigator using the keyboard within its bounds', async () => {
