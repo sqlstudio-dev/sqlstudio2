@@ -3,6 +3,7 @@ import { chooseModel, effectiveChoice, type AgentActivity, type AgentPrefs, type
 import type { AgentWorkspace } from '../../assistant/agentWorkspaces';
 import type { AgentTarget } from '../../assistant/targets';
 import { visibleText } from '../../assistant/visibleText';
+import { isCompositionKey } from '../../hooks/composition';
 import { engineLogo } from '../connections/Watermark';
 import { ChatConversation, type Message } from './ChatConversation';
 import { Composer } from './Composer';
@@ -105,7 +106,7 @@ function EmptyConversation({ provider, subject, shared, onStart }: {
     if (canSend && onStart(text.trim())) setText('');
   };
   const keys = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); submit(); }
+    if (event.key === 'Enter' && !event.shiftKey && !isCompositionKey(event.nativeEvent)) { event.preventDefault(); submit(); }
   };
   return <>
     <div className="agent-transcript agent-intro">

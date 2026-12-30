@@ -61,11 +61,12 @@ const escape = (init = {}) => {
   document.body.removeEventListener('keydown', seen);
   return seen.mock.calls.length > 0;
 };
+const release = () => fireEvent.keyUp(document.activeElement ?? document.body, { key: 'Escape' });
 const arrow = (key: string) => fireEvent.keyDown(document.activeElement!, { key });
 const blur = () => act(() => (document.activeElement as HTMLElement).blur());
 
-/** The SQL Editor beside a conversation with one finished reply, which has an insert menu. */
-async function setup() {
+/** The SQL Editor beside a conversation with one finished reply, which has an insert menu; or, not `started`, beside an empty one. */
+async function setup(started = true) {
   const host = new FakeAgentHost().install().script('codex', [[{ type: 'text.delta', turn: 't', text: '```sql\nSELECT 7;\n```' }, done]]);
   session = new SqlWorkspaceSession('editor', connection, 'p', () => undefined, [{ kind: 'query', title: 'Query 1', sql: 'select 1;' }]);
   await act(async () => session.start());
@@ -84,8 +85,10 @@ async function setup() {
     await waitFor(() => expect(button('Send').disabled).toBe(false));
     fireEvent.click(button('Send'));
   };
-  await send('Query');
-  await screen.findByRole('button', { name: 'Send again' });
+  if (started) {
+    await send('Query');
+    await screen.findByRole('button', { name: 'Send again' });
+  } else await waitFor(() => expect(box().disabled).toBe(false));
   return { host, view, show: (open: boolean, shown?: string | null) => view.rerender(tree(open, shown)),
     run: async () => { await send('Think'); await screen.findByRole('button', { name: 'Stop' }); } };
 }
@@ -215,6 +218,82 @@ describe.each([ADD, MODEL, TABS])('Escape for the open menu "%s"', name => {
   });
 });
 
+describe.each(MENUS)('the held Escape that closed the menu "%s"', name => {
+  it('reaches nothing else until it is released or pressed again', async () => {
+    await setup();
+    press(button(name));
+    expect(escape()).toBe(false);
+    for (let i = 0; i < 3; i++) expect(escape({ repeat: true })).toBe(false);
+    // Another key, or the focus moving in the page, does not release it.
+    fireEvent.keyDown(document.activeElement!, { key: 'Shift' });
+    act(() => content().focus());
+    expect(escape({ repeat: true })).toBe(false);
+    release();
+    expect(escape({ repeat: true })).toBe(true);
+
+    press(button(name));
+    escape();
+    expect(escape()).toBe(true);
+    expect(escape({ repeat: true })).toBe(true);
+  });
+
+  it('is let go when the window loses the keyboard', async () => {
+    await setup();
+    press(button(name));
+    escape();
+    fireEvent.blur(window);
+    expect(escape({ repeat: true })).toBe(true);
+  });
+
+  it('stays consumed after the menu’s component is gone', async () => {
+    const { view } = await setup();
+    press(button(name));
+    escape();
+    view.unmount();
+    expect(escape({ repeat: true })).toBe(false);
+    release();
+    expect(escape({ repeat: true })).toBe(true);
+  });
+});
+
+// Safari ends the composition before it sends the key, which then has only its key code to tell.
+describe.each([['while composing', { isComposing: true }], ['in Safari', { keyCode: 229 }]])('a key of text composition %s', (_, composing) => {
+  it('as Escape ends the composition only: the next one closes the menu, the one after it stops the answer', async () => {
+    const { host, run } = await setup();
+    await run();
+    box().focus();
+    press(button(MODEL));
+    escape(composing);
+    // Still held: the composition is over, but this is not a new press.
+    expect(escape({ repeat: true })).toBe(false);
+    expect(opened()).toEqual([MODEL]);
+    release();
+    escape();
+    release();
+    expect(opened()).toEqual([]);
+    escape(composing);
+    escape({ repeat: true });
+    release();
+    expect(host.calls('cancel')).toHaveLength(0);
+    expect(button('Stop').disabled).toBe(false);
+    escape();
+    await waitFor(() => expect(host.calls('cancel')).toHaveLength(1));
+  });
+
+  it.each([['an empty', false], ['a started', true]])('as Enter does not send in %s conversation', async (_kind, started) => {
+    const { host } = await setup(started);
+    const enter = (init = {}) => fireEvent.keyDown(box(), { key: 'Enter', ...init });
+    const starts = host.calls('start').length;
+    fireEvent.change(box(), { target: { value: 'にほん' } });
+    await waitFor(() => expect(button('Send').disabled).toBe(false));
+    enter(composing);
+    expect(box().value).toBe('にほん');
+    expect(host.calls('start')).toHaveLength(starts);
+    enter();
+    await waitFor(() => expect(box().value).toBe(''));
+  });
+});
+
 it('keeps the insert menu’s Escape from a running answer', async () => {
   const { host, run } = await setup();
   await run();
@@ -255,8 +334,10 @@ it('removes every listener it added', async () => {
     add(type, listener, options);
   });
   try {
-    for (const name of MENUS) { press(button(name)); escape(); }
-    expect(active.size).toBe(MENUS.length);
+    const ends = [release, () => fireEvent.blur(window), release, () => fireEvent.blur(window)];
+    MENUS.forEach((name, index) => { press(button(name)); escape(); ends[index](); });
+    // One for the open menu and one for the Escape that closed it.
+    expect(active.size).toBe(MENUS.length * 2);
     expect([...active].every(signal => signal.aborted)).toBe(true);
   } finally { spy.mockRestore(); }
 });

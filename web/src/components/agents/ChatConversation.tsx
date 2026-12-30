@@ -11,6 +11,7 @@ import { isDatabaseTool, proposalSql, type ProposalChange, type ProposalTool } f
 import { useAgentTarget } from '../../assistant/useAgentTarget';
 import { useDatabaseTools, type DatabaseRecord } from '../../assistant/useDatabaseTools';
 import { visibleText } from '../../assistant/visibleText';
+import { isCompositionKey } from '../../hooks/composition';
 import { CodeBlock } from '../CodeBlock';
 import { ProposalReview } from '../ProposalReview';
 import { AgentReply, Statement } from './AgentReply';
@@ -204,8 +205,9 @@ export function ChatConversation({ provider, workspace, target, first, choice, a
     if (canSend && sendNow(text.trim())) setText('');
   };
   const keys = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); submit(); }
-    // Holding the Escape that closed a menu does not go on to stop the answer.
+    if (isCompositionKey(event.nativeEvent)) return;
+    if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); submit(); }
+    // Holding the Escape that ended a composition does not go on to stop the answer.
     else if (event.key === 'Escape' && !event.repeat && turnActive) { event.preventDefault(); stop(); }
   };
   const props: ComposerProps = {

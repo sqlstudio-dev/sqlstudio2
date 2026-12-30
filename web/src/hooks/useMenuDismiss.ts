@@ -1,4 +1,25 @@
 import { useEffect, useEffectEvent, type RefObject } from 'react';
+import { isCompositionKey } from './composition';
+
+/** Only the menu gets this key: a running answer, a dialog, the canvas or the editor does not see it. */
+const consume = (event: KeyboardEvent) => { event.preventDefault(); event.stopImmediatePropagation(); };
+
+/**
+ * Keeps the repeats of a held Escape that closed a menu from everything else, until the key is released or pressed again,
+ * or the window loses the keyboard. It belongs to the key and not to the menu, whose component may be gone by then.
+ */
+function consumeHeldEscape() {
+  const held = new AbortController();
+  const { signal } = held;
+  const release = () => held.abort();
+  window.addEventListener('keydown', event => {
+    if (event.key !== 'Escape') return;
+    if (event.repeat) consume(event); else release();
+  }, { capture: true, signal });
+  window.addEventListener('keyup', event => { if (event.key === 'Escape') release(); }, { capture: true, signal });
+  // Not in the capture phase, where the blur of every element would pass too.
+  window.addEventListener('blur', release, { signal });
+}
 
 /**
  * Closes an open menu on Escape, on a press outside, and when the keyboard moves elsewhere; the arrow keys enter and walk
@@ -10,12 +31,13 @@ import { useEffect, useEffectEvent, type RefObject } from 'react';
 export function useMenuDismiss(open: boolean, trigger: RefObject<HTMLElement | null>, menu: RefObject<HTMLElement | null>, onClose: () => void) {
   const isOwn = (node: Node) => !!trigger.current?.contains(node) || !!menu.current?.contains(node);
   const onKey = useEffectEvent((event: KeyboardEvent) => {
-    if (event.isComposing) return;
+    if (isCompositionKey(event)) return;
     const focused = document.activeElement;
     if (event.key === 'Escape') {
-      // Only the menu closes: a running answer, a dialog or the editor does not see this key.
-      event.preventDefault();
-      event.stopImmediatePropagation();
+      consume(event);
+      // Held since before, for example to end a composition: the menu waits for a press of its own.
+      if (event.repeat) return;
+      consumeHeldEscape();
       onClose();
       if (!focused?.matches('[data-agent-composer] textarea')) trigger.current?.focus({ preventScroll: true });
       return;
