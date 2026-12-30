@@ -459,7 +459,7 @@ class StdioTests(unittest.IsolatedAsyncioTestCase):
         result = await self.receive(self.client, 6)
         self.assertEqual(result["structuredContent"]["rows"], [[1]])
         self.assertTrue(result["structuredContent"]["truncated"])
-        self.password.assert_called_once_with(GRANT)
+        self.password.assert_called_once_with(GRANT, self.store.get("private-id"))
         await self.tool(7, "inspect_schema", connection_id=GRANT, schema="main", table="items")
         self.assertEqual((await self.receive(self.client, 7))["structuredContent"]["primary_key"], ["id"])
 

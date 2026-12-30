@@ -159,7 +159,7 @@ class AgentApiTests(unittest.TestCase):
         release = threading.Event()
         reading = threading.Event()
 
-        def password(grant: str) -> str:
+        def password(grant: str, profile: ConnectionProfile) -> str:
             reading.set()
             release.wait(8)
             return "old password"
@@ -185,10 +185,11 @@ class AgentApiTests(unittest.TestCase):
                     results = await asyncio.gather(*calls)
                 self.assertTrue(all(result.status_code == 403 for result in results))
 
+        shared = self.store.get("saved")
         self.password.side_effect = password
         with patch.object(SqliteEngine, "connect") as connect:
             self.client.portal.call(burst)
-            self.password.assert_called_once_with(body["connection_id"])
+            self.password.assert_called_once_with(body["connection_id"], shared)
             connect.assert_not_called()
 
     def test_list_connections_during_slow_queries_with_a_small_default_executor(self) -> None:
@@ -228,7 +229,7 @@ class AgentApiTests(unittest.TestCase):
         running = threading.Event()
         release = threading.Event()
 
-        def block(grant: str) -> str:
+        def block(grant: str, profile: ConnectionProfile) -> str:
             running.set()
             release.wait(5)
             return ""
@@ -433,7 +434,7 @@ class AgentApiTests(unittest.TestCase):
                 self.assertEqual(response.json(), {"detail": COPY_AGAIN})
         self.password.assert_not_called()
         body = self.external_body()
-        self.password.side_effect = lambda _: self.store.set_mcp_access("saved", "none") and ""
+        self.password.side_effect = lambda grant, profile: self.store.set_mcp_access("saved", "none") and ""
         self.assertEqual(self.client.post(EXTERNAL_QUERY, headers=AGENT, json=body).json(), {"detail": COPY_AGAIN})
 
     def test_a_displaced_key_ends_its_queued_running_and_finished_reads(self) -> None:
@@ -552,7 +553,7 @@ class AgentApiTests(unittest.TestCase):
         self.assertEqual(result.json()["rows"], [[1]])
         self.assertTrue(result.json()["truncated"])
         self.assertEqual(result.json()["truncated_reason"], "rows")
-        self.password.assert_called_with(GRANT)
+        self.password.assert_called_with(GRANT, self.store.get("saved"))
         refused = self.post(QUERY, {"sql": "DELETE FROM items"})
         self.assertEqual(refused.status_code, 422)
         self.assertIn("read-only", refused.json()["detail"])

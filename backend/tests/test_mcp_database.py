@@ -37,13 +37,13 @@ from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import call, patch
+from unittest.mock import MagicMock, call, patch
 
 import anyio
 import psycopg
 
 from app.database import mcp_secrets
-from app.database.connection_store import ConnectionStore
+from app.database.connection_store import ConnectionProfile, ConnectionStore, mcp_key_hash
 from app.mcp_db.cancel import CancelToken, run_cancellable
 from app.mcp_db.engine import McpEngine
 from app.mcp_db.errors import UNKNOWN_CONNECTION, McpToolError
@@ -289,7 +289,11 @@ class PasswordSourceTest(StoreCase):
                 raise self.raises
             return self.entries.get((service, account))
 
-        patcher = patch.object(mcp_secrets, "keyring", SimpleNamespace(get_password=get_password))
+        def set_password(service: str, account: str, password: str) -> None:
+            self.entries[(service, account)] = password
+
+        keyring = SimpleNamespace(get_password=get_password, set_password=set_password, get_keyring=object)
+        patcher = patch.object(mcp_secrets, "keyring", keyring)
         patcher.start()
         self.addCleanup(patcher.stop)
         environment = patch.dict(os.environ, {}, clear=False)
@@ -304,9 +308,45 @@ class PasswordSourceTest(StoreCase):
         return engine.passwords[-1]
 
     def test_keychain_wins_over_the_environment(self) -> None:
-        self.entries[("SQLStudio2", GRANT_ID)] = "from-keychain"
+        mcp_secrets.store_password(GRANT_ID, ConnectionProfile.from_json(profile()), "from-keychain")
         os.environ[mcp_secrets.PASSWORD_ENV_PREFIX + GRANT_ID] = "from-env"
         self.assertEqual(self.connect_with(), "from-keychain")
+
+    def test_file_edits_invalidate_both_passwords_before_either_tool_can_connect(self) -> None:
+        key, external = "a" * 64, "f" * 16
+        original = profile(mcpAccess="read", mcpId=external, mcpKeys=[mcp_key_hash(PROFILE_ID, key)],
+                           tls={"caFile": "private-ca"}, parameters={"a": "x", "b": "y"})
+        saved = self.write(original).get(PROFILE_ID)
+        for grant in (GRANT_ID, external):
+            mcp_secrets.store_password(grant, saved, PASSWORD)
+            os.environ[mcp_secrets.PASSWORD_ENV_PREFIX + grant] = "unsafe-fallback"
+        engine = FakeEngine()
+        for field, value in (("id", "copy"), ("type", "postgres"), ("host", "other-host"), ("port", 5433),
+                             ("username", "other-user"), ("database", "other-db"), ("tls", None),
+                             ("tls", {"caFile": "other-ca"}), ("parameters", {"a": "x", "b": "z"})):
+            edited = {**original, field: value}
+            store = self.write(edited)
+            service = McpDatabaseService(store, engines={"postgresql": engine}, plugins=PluginRegistry([FakePlugin()]))
+            # A changed profile ID already invalidates the external client's key.
+            callers = [(str(edited["id"]), None)] if field == "id" else [(PROFILE_ID, None), (external, key)]
+            for connection_id, client_key in callers:
+                for tool in (service.run_query, service.inspect_schema):
+                    with (self.subTest(field=field, external=bool(client_key), tool=tool.__name__),
+                          self.assertNoLogs(level="WARNING"), self.assertRaisesRegex(McpToolError, "AI agent access") as caught):
+                        tool(connection_id, "SELECT 1", mcp_key=client_key)
+                    for sensitive in (PASSWORD, HOST, USER, DATABASE, "other-host", "private-ca", "unsafe-fallback"):
+                        self.assertNotIn(sensitive, str(caught.exception))
+        self.assertEqual(engine.passwords, [])
+        renamed = self.write({**original, "name": "New", "parameters": {"b": "y", "a": "x"}}).get(PROFILE_ID)
+        self.assertEqual(mcp_secrets.resolve_password(GRANT_ID, renamed), PASSWORD)
+
+    def test_legacy_or_empty_entry_never_falls_back_to_environment_or_passwordless_login(self) -> None:
+        for entry in ("", PASSWORD, "v1:bad:secret"):
+            self.entries[("SQLStudio2", GRANT_ID)] = entry
+            for fallback in ("", "unsafe-fallback"):
+                os.environ[mcp_secrets.PASSWORD_ENV_PREFIX + GRANT_ID] = fallback
+                with self.assertRaisesRegex(McpToolError, "AI agent access"):
+                    self.connect_with()
 
     def test_environment_is_used_without_a_keychain_entry(self) -> None:
         os.environ[mcp_secrets.PASSWORD_ENV_PREFIX + GRANT_ID] = "from-env"
@@ -385,6 +425,63 @@ class ErrorMessageTest(ServiceCase):
             message = str(engine.translate_error(error, None, QueryLimits()))
         self.assertIn('column "nope" does not exist', message)
         self.assertLess(len(message), 300)
+
+
+class PostgresRoleCheckTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.engine = PostgresEngine()
+        self.connection = MagicMock()
+        self.check = self.connection.cursor.return_value.__enter__.return_value
+        self.plugin = MagicMock()
+        self.sql = "SELECT 42"
+
+    def test_only_a_positive_verdict_opens_the_user_cursor_on_the_checked_connection(self) -> None:
+        query = MagicMock()
+        query.__enter__.return_value.fetchmany.return_value = []
+        self.connection.cursor.side_effect = [self.connection.cursor.return_value, query]
+        self.check.fetchall.return_value = [("ok",)]
+        self.engine.run_query(self.plugin, self.connection, self.sql, 1)
+        self.check.execute.assert_called_once()
+        self.assertIn("name", self.connection.cursor.call_args.kwargs)
+        query.__enter__.return_value.execute.assert_called_once_with(self.sql)
+
+    def test_refusals_and_unexpected_catalog_results_stop_before_user_sql(self) -> None:
+        for rows, reason in (([("privileged",)], "elevated privileges"), ([("write",)], "modify data"),
+                             ([("dblink",)], "dblink"), ([], "Cannot verify"), ([(None,)], "Cannot verify"),
+                             ([(HOST,)], "Cannot verify"), ([("ok", True)], "Cannot verify"),
+                             ([["ok"]], "Cannot verify"), ([("ok",), ("write",)], "Cannot verify")):
+            with self.subTest(rows=rows):
+                self.connection.reset_mock()
+                self.check.fetchall.return_value = rows
+                with self.assertRaisesRegex(McpToolError, reason) as caught:
+                    self.engine.run_query(self.plugin, self.connection, self.sql, 1)
+                self.assertNotIn(HOST, str(caught.exception))
+                self.connection.cursor.assert_called_once_with()
+                self.check.execute.assert_called_once()
+                self.assertNotIn(self.sql, self.check.execute.call_args.args[0])
+
+    def test_failed_check_hides_diagnostics_and_does_not_disable_inspection(self) -> None:
+        self.check.execute.side_effect = psycopg.errors.UndefinedTable(HOST)
+        with self.assertRaisesRegex(McpToolError, "Cannot verify") as caught:
+            self.engine.run_query(self.plugin, self.connection, self.sql, 1)
+        self.assertNotIn(HOST, str(caught.exception))
+        self.connection.cursor.assert_called_once_with()
+        self.check.execute.side_effect = None
+        self.check.fetchall.return_value = [("public", "orders", "r", None)]
+        self.assertEqual(self.engine.inspect_schema(self.connection, None, None)["object_count"], 1)
+
+    def test_cancel_during_verification_or_server_timeout_stops_before_execution(self) -> None:
+        token = CancelToken()
+        self.check.execute.side_effect = lambda _: token.request("client")
+        self.check.fetchall.return_value = [("ok",)]
+        with self.assertRaisesRegex(McpToolError, "cancelled"):
+            self.engine.run_query(self.plugin, self.connection, self.sql, 1, token)
+        self.check.execute.assert_called_once()
+        self.connection.reset_mock()
+        self.check.execute.side_effect = psycopg.errors.QueryCanceled()
+        with self.assertRaises(psycopg.errors.QueryCanceled):
+            self.engine.run_query(self.plugin, self.connection, self.sql, 1)
+        self.connection.cursor.assert_called_once_with()
 
 
 class PostgresConnectTest(StoreCase):

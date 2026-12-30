@@ -85,9 +85,12 @@ class ConnectionProfile:
     mcpPasswordSaved: bool = False
     assistantPasswordSaved: bool = False
 
+    def endpoint(self) -> tuple[str, str, int, str, str, VerifiedTLS | None, dict[str, str]]:
+        """Fields that invalidate both assistant grants and their saved passwords when changed."""
+        return self.type, self.host, self.port, self.username, self.database, self.tls, self.parameters
+
     def same_endpoint(self, other: ConnectionProfile) -> bool:
-        return (self.type, self.host, self.port, self.username, self.database, self.tls, self.parameters) == (
-            other.type, other.host, other.port, other.username, other.database, other.tls, other.parameters)
+        return self.endpoint() == other.endpoint()
 
     def accepts_mcp_key(self, key: str) -> bool:
         digest = mcp_key_hash(self.id, key)

@@ -157,21 +157,25 @@ def create_connections_router(store: ConnectionStore, plugins: PluginRegistry) -
 
         A kept password is read first, without the lock: the keychain may prompt, and a revoke must not wait for that."""
         password = request.password or None
-        kept_id: str | None = None
+        kept_profile: ConnectionProfile | None = None
         unreadable: mcp_secrets.KeychainUnavailableError | None = None
         if request.keepPassword:
             with store.mcp_lock:
-                _, kept_id, saved = grant_of(checked_profile(connection_id, request, external), external)
+                kept_profile = checked_profile(connection_id, request, external)
+                _, kept_id, saved = grant_of(kept_profile, external)
             # Without any keychain, a grant not known to have a password has nothing to keep.
             if saved or mcp_secrets.usable_backend():
                 try:
-                    password = mcp_secrets.load_password(kept_id) or None
+                    password = mcp_secrets.load_password(kept_id, kept_profile)
+                except mcp_secrets.PasswordBindingError as error:
+                    raise HTTPException(status_code=422, detail=str(error)) from None
                 except mcp_secrets.KeychainUnavailableError as error:
                     unreadable = error
         with store.mcp_lock:
-            _, previous_id, saved = grant_of(checked_profile(connection_id, request, external), external)
-            if kept_id is not None:
-                if previous_id != kept_id:
+            current = checked_profile(connection_id, request, external)
+            _, previous_id, saved = grant_of(current, external)
+            if kept_profile is not None:
+                if previous_id != kept_id or not current.same_endpoint(kept_profile):
                     raise HTTPException(status_code=409, detail=SHARING_CHANGED)
                 if unreadable is not None:
                     raise HTTPException(status_code=503, detail=f"{unreadable} The previous grant is unchanged. "
@@ -184,7 +188,7 @@ def create_connections_router(store: ConnectionStore, plugins: PluginRegistry) -
                 grant_id = secrets.token_hex(8)
                 if password:
                     try:
-                        mcp_secrets.store_password(grant_id, password)
+                        mcp_secrets.store_password(grant_id, current, password)
                     except mcp_secrets.KeychainUnavailableError as error:
                         outcome = ("The previous grant is unchanged." if previous_id
                                    else "The connection was not shared.")

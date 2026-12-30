@@ -25,8 +25,7 @@
 Read-only is enforced by the database, never by inspecting the SQL: the session starts with
 ``default_transaction_read_only=on``, every call runs in a ``READ ONLY`` transaction, and the user's SQL goes through a
 server-side cursor (``DECLARE ... CURSOR``), which PostgreSQL only accepts for one SELECT/VALUES style statement. The
-session setting alone is not a boundary (a client can undo it), so a dedicated role with SELECT-only grants is strongly
-advised (see README, "Assistant database access").
+session setting alone is not a boundary. Check the login and its roles before opening the cursor.
 """
 
 from __future__ import annotations
@@ -49,6 +48,60 @@ RELATION_KINDS = {"r": "table", "p": "table", "v": "view", "m": "materialized vi
 #: SQLSTATE classes whose server message only talks about the agent's own SQL: syntax, undefined names, data errors.
 SQL_ERROR_CLASSES = ("42", "22", "21", "0A", "25")
 MESSAGE_CHARS = 200
+
+UNVERIFIED_ACCOUNT_MESSAGE = ("Cannot verify that this connection's database user is read-only, so queries are disabled. "
+                              "Share a read-only user to enable them.")
+ROLE_REFUSALS = {
+    "privileged": "This connection's database user has elevated privileges. Share a restricted read-only user to enable queries.",
+    "write": "This connection's database user can modify data. Share a read-only user to enable queries.",
+    "dblink": "This connection's database user can execute dblink functions. Revoke that access to enable queries.",
+}
+
+# MEMBER includes indirect and NOINHERIT memberships. Include an already active role too. Qualify even
+# operators and types so a schema before pg_catalog cannot change the verdict. Never change search_path.
+# Only one verdict crosses the wire. EXISTS stops at the first violation, including on partitioned tables.
+ROLE_CHECK_SQL = """
+WITH roles AS (
+    SELECT oid, rolname, rolsuper, rolcreaterole, rolreplication, rolbypassrls
+    FROM pg_catalog.pg_roles
+    WHERE pg_catalog.pg_has_role(SESSION_USER, oid, 'MEMBER')
+       OR rolname OPERATOR(pg_catalog.=) CURRENT_USER
+)
+SELECT CASE
+    WHEN NOT EXISTS (SELECT FROM roles WHERE rolname OPERATOR(pg_catalog.=) SESSION_USER)
+      OR NOT EXISTS (SELECT FROM roles WHERE rolname OPERATOR(pg_catalog.=) CURRENT_USER) THEN NULL
+    WHEN EXISTS (
+        SELECT FROM roles
+        WHERE rolsuper OR rolcreaterole OR rolreplication OR rolbypassrls
+           OR rolname OPERATOR(pg_catalog.=) ANY (ARRAY[
+               'pg_read_server_files', 'pg_write_server_files', 'pg_execute_server_program',
+               'pg_write_all_data', 'pg_read_all_data', 'pg_signal_backend', 'pg_monitor', 'pg_read_all_stats'
+           ]::pg_catalog.name[])
+    ) THEN 'privileged'
+    WHEN EXISTS (
+        SELECT FROM pg_catalog.pg_extension e
+        JOIN pg_catalog.pg_depend d ON d.refobjid OPERATOR(pg_catalog.=) e.oid
+        CROSS JOIN roles r
+        WHERE e.extname OPERATOR(pg_catalog.=) 'dblink'
+          AND d.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_extension'::pg_catalog.regclass
+          AND d.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_proc'::pg_catalog.regclass
+          AND d.deptype OPERATOR(pg_catalog.=) 'e'
+          AND pg_catalog.has_function_privilege(r.oid, d.objid, 'EXECUTE') IS NOT FALSE
+    ) THEN 'dblink'
+    WHEN EXISTS (
+        SELECT FROM pg_catalog.pg_class c
+        JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace
+        CROSS JOIN roles r
+        WHERE c.relkind OPERATOR(pg_catalog.=) ANY (ARRAY['r','p','v','f']::pg_catalog."char"[])
+          AND c.relpersistence OPERATOR(pg_catalog.<>) 't'
+          AND n.nspname OPERATOR(pg_catalog.<>) ALL (ARRAY['pg_catalog','information_schema','pg_toast']::pg_catalog.name[])
+          AND (c.relowner OPERATOR(pg_catalog.=) r.oid
+               OR pg_catalog.has_table_privilege(r.oid, c.oid, 'INSERT,UPDATE,DELETE,TRUNCATE') IS NOT FALSE
+               OR pg_catalog.has_any_column_privilege(r.oid, c.oid, 'INSERT,UPDATE') IS NOT FALSE)
+    ) THEN 'write'
+    ELSE 'ok'
+END
+"""
 
 # A relation is listed only when the login may read it, as information_schema does (which lacks materialized views).
 _READABLE = "(has_table_privilege(c.oid, 'SELECT') OR has_any_column_privilege(c.oid, 'SELECT'))"
@@ -114,6 +167,9 @@ class PostgresEngine(McpEngine):
 
     def run_query(self, plugin: ConnectorPlugin, connection: Any, sql: str, max_rows: int,
                   token: CancelToken | None = None) -> dict[str, Any]:
+        if token is not None:
+            token.raise_if_cancelled()
+        self._check_roles(connection, token)
         # A named cursor sends DECLARE through the extended protocol, so a second statement is a syntax error.
         with connection.cursor(name=f"mcp_{uuid4().hex}") as cursor:
             if token is not None:
@@ -122,6 +178,24 @@ class PostgresEngine(McpEngine):
             columns = [{"name": column["name"], "type": column["type"]} for column in plugin.describe_columns(cursor.description)]
             result = collect_rows(cursor.fetchmany, max_rows)
         return {"columns": columns, **result}
+
+    @staticmethod
+    def _check_roles(connection: Any, token: CancelToken | None) -> None:
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute(ROLE_CHECK_SQL)
+                rows = cursor.fetchall()
+        except Exception as error:  # Catalog diagnostics must never be shown as user SQL errors.
+            if (token is not None and token.reason) or (psycopg is not None and isinstance(error, psycopg.errors.QueryCanceled)):
+                raise  # Let the service translate cancellation and statement timeouts.
+            raise McpToolError(UNVERIFIED_ACCOUNT_MESSAGE) from None
+        if rows == [("ok",)]:
+            return
+        match rows:
+            case [(str(verdict),)]:
+                raise McpToolError(ROLE_REFUSALS.get(verdict, UNVERIFIED_ACCOUNT_MESSAGE))
+            case _:
+                raise McpToolError(UNVERIFIED_ACCOUNT_MESSAGE)
 
     def inspect_schema(self, connection: Any, schema: str | None, table: str | None) -> dict[str, Any]:
         with connection.cursor() as cursor:

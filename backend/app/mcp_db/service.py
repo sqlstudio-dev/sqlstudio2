@@ -31,7 +31,7 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from app.database.connection_store import ConnectionProfile, ConnectionStore
-from app.database.mcp_secrets import resolve_password
+from app.database.mcp_secrets import PasswordBindingError, resolve_password
 from app.mcp_db.access import find_configured_profile, find_live_shared_profile, sharing_problem
 from app.mcp_db.cancel import CancelToken
 from app.mcp_db.engine import McpEngine, UnsupportedEngineError
@@ -57,7 +57,7 @@ def default_engines() -> dict[str, McpEngine]:
 
 class McpDatabaseService:
     def __init__(self, store: ConnectionStore, *, plugins: PluginRegistry, limits: QueryLimits | None = None,
-                 engines: Mapping[str, McpEngine] | None = None, password_source: Callable[[str], str] = resolve_password,
+                 engines: Mapping[str, McpEngine] | None = None, password_source: Callable[[str], str] | None = None,
                  max_concurrent_calls: int = MAX_CONCURRENT_CALLS) -> None:
         self._store = store
         self.limits = limits or QueryLimits()
@@ -134,7 +134,11 @@ class McpDatabaseService:
                 raise McpToolError(problem)
             engine, plugin = self._engine_for(profile)
             token.raise_if_cancelled()
-            password = self._password_source(grant_id)
+            try:
+                password = (resolve_password(grant_id, profile) if self._password_source is None
+                            else self._password_source(grant_id))
+            except PasswordBindingError as error:
+                raise McpToolError(str(error)) from None
             with self._store.mcp_lock:
                 check_grant()
             token.raise_if_cancelled()

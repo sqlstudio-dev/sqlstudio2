@@ -101,7 +101,8 @@ class McpSharingTests(McpSharingBase):
         profile = first.json()
         self.assertEqual((profile["mcpAccess"], profile["mcpLabel"]), ("read", "sqlite connection"))
         self.assertRegex(profile["mcpId"], r"[0-9a-f]{16}")
-        self.assertEqual(self.keyring.entries, {("SQLStudio2", profile["mcpId"]): PASSWORD})
+        self.assertEqual(self.accounts(), {profile["mcpId"]})
+        self.assertEqual(mcp_secrets.resolve_password(profile["mcpId"], self.store.get(self.connection_id)), PASSWORD)
         self.assertEqual(self.store.get(self.connection_id).mcpId, profile["mcpId"])
         second = self.share(password=PASSWORD).json()
         self.assertNotEqual(second["mcpId"], profile["mcpId"])
@@ -117,8 +118,8 @@ class McpSharingTests(McpSharingBase):
         self.assertEqual(external["assistantId"], first)
         other = external["mcpId"]
         self.assertNotEqual(first, other)
-        self.assertEqual(mcp_secrets.resolve_password(first), "inside")
-        self.assertEqual(mcp_secrets.resolve_password(other), PASSWORD)
+        self.assertEqual(mcp_secrets.resolve_password(first, self.store.get(self.connection_id)), "inside")
+        self.assertEqual(mcp_secrets.resolve_password(other, self.store.get(self.connection_id)), PASSWORD)
         self.client.put(url + "/assistant", json={"access": "none"})
         self.assertEqual(self.accounts(), {other})
         self.assertEqual(self.store.load()[0].mcpId, other)
@@ -141,6 +142,18 @@ class McpSharingTests(McpSharingBase):
     def test_passwordless_grant_stores_nothing(self) -> None:
         self.assertEqual(self.share().json()["mcpAccess"], "read")
         self.assertEqual(self.keyring.entries, {})
+
+    def test_windows_credential_size_counts_utf16_and_is_independent_of_endpoint_length(self) -> None:
+        profile = ConnectionProfile("saved", "Test", "postgresql", "host", 5432, database="x" * 4096)
+        password = "🔒:" + "x" * 1200
+        with patch.object(mcp_secrets.sys, "platform", "win32"):
+            mcp_secrets.store_password("grant", profile, password)
+            entry = self.keyring.get_password("SQLStudio2", "grant")
+            self.assertLessEqual(len(entry.encode("utf-16-le")), 2560)
+            self.assertEqual(mcp_secrets.resolve_password("grant", profile), password)
+            with self.assertRaisesRegex(mcp_secrets.KeychainUnavailableError, "too long"):
+                mcp_secrets.store_password("grant", profile, "🔒" * 640)
+            self.assertEqual(self.keyring.get_password("SQLStudio2", "grant"), entry)
 
     def test_revoke_clears_profile_and_entry(self) -> None:
         self.share(password=PASSWORD)
@@ -577,16 +590,40 @@ class KeepPasswordTests(McpSharingBase):
                 self.assertNotEqual(kept[id_field], old[id_field])
                 self.assertTrue(kept[flag])
                 self.assertNotIn(old[id_field], self.accounts())
-                self.assertEqual(mcp_secrets.resolve_password(kept[id_field]), PASSWORD)
+                self.assertEqual(mcp_secrets.resolve_password(kept[id_field], self.store.get(self.connection_id)), PASSWORD)
                 self.assertNotIn(PASSWORD, response.text + self.store.path.read_text(encoding="utf-8"))
 
     def test_new_password_replaces_and_an_explicit_drop_removes(self) -> None:
         self.grant("mcp", password=PASSWORD)
         replaced = self.grant("mcp", password="second").json()
-        self.assertEqual(self.keyring.entries, {("SQLStudio2", replaced["mcpId"]): "second"})
+        self.assertEqual(self.accounts(), {replaced["mcpId"]})
+        self.assertEqual(mcp_secrets.resolve_password(replaced["mcpId"], self.store.get(self.connection_id)), "second")
         dropped = self.grant("mcp", keepPassword=False).json()
         self.assertEqual((dropped["mcpAccess"], dropped["mcpPasswordSaved"]), ("read", False))
         self.assertEqual(self.keyring.entries, {})
+
+    def test_keep_refuses_a_reloaded_endpoint_or_legacy_entry_without_rebinding(self) -> None:
+        for target, _, _ in self.TARGETS:
+            self.grant(target, password=PASSWORD)
+        data = json.loads(self.store.path.read_text(encoding="utf-8"))
+        for legacy in (False, True):
+            data["connections"][0]["database"] = self.db if legacy else self.db + ".redirected"
+            self.store.path.write_text(json.dumps(data), encoding="utf-8")
+            before = self.store.load()[0]
+            if legacy:
+                for account in self.keyring.entries:
+                    self.keyring.entries[account] = PASSWORD
+            entries = dict(self.keyring.entries)
+            for target, _, _ in self.TARGETS:
+                with self.subTest(target=target, legacy=legacy), self.assertNoLogs(level="WARNING"):
+                    response = self.grant(target, expected={**self.expected, "database": before.database}, keepPassword=True)
+                    self.assertEqual(response.status_code, 422)
+                    self.assertIn("AI agent access", response.json()["detail"])
+                    self.assertNotIn(PASSWORD, response.text)
+                    self.assertNotIn(self.db, response.text)
+                    self.assertEqual(before, self.store.get(self.connection_id))
+                    self.assertEqual(entries, self.keyring.entries)
+        self.assertEqual(self.grant("mcp", password="fresh").status_code, 200)
 
     def test_ambiguous_or_contradictory_requests_change_nothing(self) -> None:
         self.assertEqual(self.grant("mcp", keepPassword=True).status_code, 409)  # nothing to keep: revoked meanwhile
@@ -646,7 +683,7 @@ class KeepPasswordTests(McpSharingBase):
         self.assertFalse(self.client.get("/api/connections").json()[0]["mcpPasswordSaved"])
         kept = self.grant("mcp", keepPassword=True).json()
         self.assertTrue(kept["mcpPasswordSaved"])
-        self.assertEqual(mcp_secrets.resolve_password(kept["mcpId"]), PASSWORD)
+        self.assertEqual(mcp_secrets.resolve_password(kept["mcpId"], self.store.get(self.connection_id)), PASSWORD)
 
     def test_passwordless_grant_can_be_saved_again(self) -> None:
         self.grant("mcp")
@@ -697,7 +734,7 @@ class KeepPasswordTests(McpSharingBase):
                     response = self.grant("mcp", keepPassword=True)
                 self.assertEqual(response.status_code, 409)
                 self.assertEqual(after, [([200], self.store.get(self.connection_id), self.keyring.entries)])
-                self.assertNotIn(PASSWORD, self.keyring.entries.values())
+                self.assertFalse(any(PASSWORD in entry for entry in self.keyring.entries.values()))
 
 
 class SavedGrantTests(unittest.TestCase):
