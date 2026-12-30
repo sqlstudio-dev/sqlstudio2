@@ -132,8 +132,9 @@ export const sqlApi = {
   updateConnection: (id: string, input: ConnectionInput) => request<ConnectionProfile>('/api/connections/' + encodeURIComponent(id), { method: 'PUT', body: JSON.stringify(input) }),
   setMcpAccess: (id: string, { target, ...input }: McpAccessInput) => request<ConnectionProfile>(
     '/api/connections/' + encodeURIComponent(id) + '/' + target, { method: 'PUT', body: JSON.stringify(input) }),
-  mcpClientConfig: (id: string) => request<{ mcpServers: Record<string, { command: string; args: string[]; env?: { ENDLESS_DATA_DIR: string } }> }>(
-    '/api/connections/' + encodeURIComponent(id) + '/mcp/client-config'),
+  /** Every call creates a new secret key, which only this response contains. */
+  createMcpClientConfig: (id: string) => request<{ mcpServers: Record<string, { command: string; args: string[]; env: Record<string, string> }> }>(
+    '/api/connections/' + encodeURIComponent(id) + '/mcp/client-config', { method: 'POST' }),
   deleteConnection: (id: string) => request<void>('/api/connections/' + encodeURIComponent(id), { method: 'DELETE' }),
   importConnections: (xml: string) => request<ConnectionImportResult>('/api/connections/import', { method: 'POST', body: JSON.stringify({ xml }) }),
   createSession: (connectionId: string, password: string, profile?: ConnectionProfile) => request<SqlSession>('/api/sessions', {

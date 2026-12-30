@@ -149,7 +149,7 @@ function useAccessSection(connection: ConnectionProfile, expected: McpExpectedEn
     setError(null);
   };
   return {
-    connectionId: connection.id, savedEnabled: saved.enabled,
+    connectionId: connection.id,
     external, enabled, toggle, label, setLabel, passwordInput, setHasPassword, needsPassword, changed, save, message, warn, error,
     savedPassword: saved.password, keepsPassword: emptyWithSaved && !restarted, removesPassword: emptyWithSaved && restarted,
   };
@@ -197,7 +197,7 @@ function AccessSection({ section, saving }: { section: ReturnType<typeof useAcce
             ? 'Saving removes the saved password. Enter a password to use one.'
             : 'Each grant uses a separate system keychain entry.'}</p>
       </>}
-      {external && <CopyConfiguration connectionId={section.connectionId} available={section.savedEnabled} />}
+      {external && <CopyConfiguration connectionId={section.connectionId} />}
       {message && !changed && <p className="form-note" role="status">{message}</p>}
       {warn && !changed && <p className="form-note warning-text" role="note">Saved without a password. Reads may fail if the server requires one.</p>}
       {error && <p className="form-error" role="alert">
@@ -208,24 +208,39 @@ function AccessSection({ section, saving }: { section: ReturnType<typeof useAcce
   );
 }
 
-function CopyConfiguration({ connectionId, available }: { connectionId: string; available: boolean }) {
+function CopyConfiguration({ connectionId }: { connectionId: string }) {
+  const connection = useConnections().state.connections.find(item => item.id === connectionId);
+  const available = (connection?.mcpAccess ?? 'none') !== 'none';
+  const grant = connection?.mcpId;
   const note = useId();
-  const [copied, setCopied] = useState<boolean | null>(null);
+  const copying = useRef(false);
+  const [result, setResult] = useState<{ grant?: string; error?: string } | null>(null);
+  // "Copied" must not outlive the grant that the copy belongs to.
+  const shown = available && result?.grant === grant ? result : null;
+
   const copy = async () => {
+    if (copying.current) return;
+    copying.current = true;
+    setResult(null);
     try {
-      const config = await sqlApi.mcpClientConfig(connectionId);
-      setCopied(await copyText(JSON.stringify(config, null, 2)));
-    } catch { setCopied(false); }
+      const config = await sqlApi.createMcpClientConfig(connectionId);
+      const copied = await copyText(JSON.stringify(config, null, 2));
+      setResult({ grant, ...(!copied && { error: 'Could not copy the configuration.' }) });
+    } catch (cause) {
+      setResult({ grant, error: cause instanceof Error ? cause.message : 'Could not copy the configuration.' });
+    } finally { copying.current = false; }
   };
   return <>
     <p id={note} className="form-note">
-      The client configuration works only for this connection. Each database needs its own.
-      {!available && ' To copy it, turn on external access and save.'}
+      Each copy is separate and works only for this connection. Turning access off and saving ends all copies.
+      {!available && ' To copy a configuration, turn on external access and save.'}
     </p>
     <div className="dialog-actions">
-      {available && copied === false && <span role="alert">Could not copy the configuration.</span>}
-      {available && copied && <span role="status">Copied</span>}
-      <button type="button" className="secondary-button" disabled={!available} aria-describedby={note} onClick={copy}>Copy client configuration</button>
+      {shown?.error && <span role="alert">{shown.error}</span>}
+      {shown && !shown.error && <span role="status">Copied</span>}
+      {/* Each copy is a new key, so the later clicks of a double click (detail 2 and up) must not create more. */}
+      <button type="button" className="secondary-button" disabled={!available} aria-describedby={note}
+        onClick={event => { if (event.detail < 2) void copy(); }}>Copy client configuration</button>
     </div>
   </>;
 }

@@ -21,6 +21,7 @@
 # 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
 
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -35,11 +36,15 @@ from keyring.errors import PasswordDeleteError
 
 from app.api.connections import create_connections_router
 from app.database import mcp_secrets
-from app.database.connection_store import ConnectionProfile, ConnectionStore
-from app.mcp_channel import connection_scope
+from app.database.connection_store import MAX_MCP_KEYS, ConnectionProfile, ConnectionStore, mcp_key_hash
+from app.desktop_credential import HEADER, require_credential
+from app.mcp_db.access import configured_connection
+from app.mcp_db.errors import McpToolError
 from app.plugins.loader import load_plugins
 
 PASSWORD = "s3cret-pw-value"
+PAGE = {HEADER: "page-credential-" * 3}
+AGENT = {HEADER: "f" * 64}
 
 
 class FakeKeyring:
@@ -75,7 +80,7 @@ class McpSharingBase(unittest.TestCase):
         self.db = str(Path(directory.name) / "demo.sqlite")
         app = FastAPI()
         app.include_router(create_connections_router(self.store, load_plugins()))
-        self.client = TestClient(app)
+        self.client = TestClient(require_credential(app, PAGE[HEADER], mcp_token=AGENT[HEADER]), headers=PAGE)
         self.addCleanup(self.client.close)
         self.payload = dict(name="demo", type="sqlite", database=self.db, host="localhost", port=0, username="")
         self.connection_id = self.client.post("/api/connections", json=self.payload).json()["id"]
@@ -132,56 +137,6 @@ class McpSharingTests(McpSharingBase):
         self.assertEqual(len(self.accounts()), 2)
         self.assertEqual(self.client.delete(url).status_code, 204)
         self.assertEqual(self.accounts(), set())
-
-    def client_config(self, connection_id: str) -> tuple[str, dict[str, object]]:
-        response = self.client.get(f"/api/connections/{connection_id}/mcp/client-config")
-        self.assertEqual(response.status_code, 200, response.text)
-        [(name, config)] = response.json()["mcpServers"].items()
-        return name, config
-
-    def test_client_configuration_is_paths_and_an_opaque_scope_only(self) -> None:
-        import sys
-        script = Path(__file__).resolve().parents[1] / "mcp_server.py"
-        self.share(password=PASSWORD)
-        for folder in ("", str(self.store.path.parent)):
-            with patch.dict("os.environ", {"ENDLESS_DATA_DIR": folder, "ENDLESS_CONNECTIONS_FILE": "secret",
-                                           "SQLSTUDIO_PASSWORD_dummy": PASSWORD}):
-                name, config = self.client_config(self.connection_id)
-            scope = connection_scope(self.connection_id)
-            expected = {"command": sys.executable, "args": ["-I", str(script), "--connection", scope]}
-            if folder:
-                expected["env"] = {"ENDLESS_DATA_DIR": str(Path(folder).resolve())}
-            self.assertEqual((name, config), (f"sqlstudio2-sqlite-connection-{scope[:8]}", expected))
-        self.assertEqual(self.client.get("/api/connections/missing/mcp/client-config").status_code, 404)
-        self.assertEqual(self.client.get("/api/mcp/client-config").status_code, 404)
-
-    def test_client_configuration_hides_an_imported_id_that_contains_the_host(self) -> None:
-        self.store.add(ConnectionProfile("mysql-db.internal-3306", "Payroll", "mysql", "db.internal", 3306, "admin", "hr"))
-        text = json.dumps(self.client_config("mysql-db.internal-3306"))
-        for private in ("internal", "Payroll", "payroll", "admin", "hr\""):
-            self.assertNotIn(private, text)
-
-    def test_client_configuration_survives_every_change_of_sharing(self) -> None:
-        self.share(label="First", password=PASSWORD)
-        before = self.client_config(self.connection_id)[1]
-        self.share(label="Second", password="other")
-        self.assertEqual(self.client_config(self.connection_id)[1], before)
-        self.client.put(f"/api/connections/{self.connection_id}/mcp", json={"access": "none"})
-        self.assertEqual(self.client_config(self.connection_id)[1], before)
-        self.share()
-        self.assertEqual(self.client_config(self.connection_id)[1], before)
-
-    def test_configuration_keys_are_distinct_and_valid_for_equal_and_unusual_labels(self) -> None:
-        other = self.client.post("/api/connections", json={**self.payload, "database": self.db + ".other"}).json()["id"]
-        for label, readable in (("Sales & Reports", "sales-reports"), ("", "sqlite-connection"), ("販売", "sqlite"),
-                                ("x" * 120, "x" * 20)):
-            with self.subTest(label=label):
-                for connection_id in (self.connection_id, other):
-                    self.store.set_mcp_access(connection_id, "read", label)
-                names = [self.client_config(connection_id)[0] for connection_id in (self.connection_id, other)]
-                self.assertNotEqual(*names)
-                for name in names:
-                    self.assertRegex(name, rf"^sqlstudio2-{readable}-[0-9a-f]{{8}}$")
 
     def test_passwordless_grant_stores_nothing(self) -> None:
         self.assertEqual(self.share().json()["mcpAccess"], "read")
@@ -377,6 +332,186 @@ class McpSharingTests(McpSharingBase):
             self.store.set_mcp_access(self.connection_id, "write")
         self.assertIsNone(self.store.set_mcp_access("nope", "read"))
         self.assertIsInstance(self.store.get(self.connection_id), ConnectionProfile)
+
+
+class ClientConfigurationTests(McpSharingBase):
+    """Every copied configuration has its own random key, and the app keeps only hashes of them."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.url = f"/api/connections/{self.connection_id}"
+
+    def copy(self, connection_id: str | None = None) -> tuple[str, dict[str, object]]:
+        response = self.client.post(f"/api/connections/{connection_id or self.connection_id}/mcp/client-config")
+        self.assertEqual(response.status_code, 200, response.text)
+        [(name, config)] = response.json()["mcpServers"].items()
+        return name, config
+
+    def copied_key(self, connection_id: str | None = None) -> str:
+        return self.copy(connection_id)[1]["env"]["ENDLESS_MCP_KEY"]
+
+    def reached(self, key: str, store: ConnectionStore | None = None) -> str | None:
+        """The grant ID a key reaches."""
+        try:
+            [connection] = configured_connection(store or self.store, key)["connections"]
+        except McpToolError:
+            return None
+        return connection["id"]
+
+    def works(self, key: str) -> bool:
+        """In the running app and after a restart."""
+        live, restarted = self.reached(key), self.reached(key, ConnectionStore(self.store.path))
+        self.assertEqual(live, restarted)
+        return live is not None
+
+    def test_configuration_has_paths_and_a_new_key_outside_the_arguments(self) -> None:
+        script = Path(__file__).resolve().parents[1] / "mcp_server.py"
+        self.share(password=PASSWORD)
+        keys, names = set(), set()
+        for folder in ("", str(self.store.path.parent)):
+            with patch.dict("os.environ", {"ENDLESS_DATA_DIR": folder, "ENDLESS_CONNECTIONS_FILE": "secret",
+                                           "SQLSTUDIO_PASSWORD_dummy": PASSWORD}):
+                name, config = self.copy()
+            key = config["env"].pop("ENDLESS_MCP_KEY")
+            self.assertRegex(key, r"^[0-9a-f]{64}$")
+            self.assertEqual(config, {"command": sys.executable, "args": ["-I", str(script)],
+                                      "env": {"ENDLESS_DATA_DIR": str(Path(folder).resolve())} if folder else {}})
+            self.assertNotIn(name.rpartition("-")[2], key)
+            keys.add(key)
+            names.add(name)
+        self.assertEqual((len(keys), len(names)), (2, 2))
+        self.assertTrue(all(self.works(key) for key in keys))
+
+    def test_configuration_hides_an_imported_id_that_contains_the_host(self) -> None:
+        self.store.add(ConnectionProfile("mysql-db.internal-3306", "Payroll", "mysql", "db.internal", 3306, "admin", "hr"))
+        self.store.set_mcp_access("mysql-db.internal-3306", "read")
+        text = json.dumps(self.copy("mysql-db.internal-3306"))
+        for private in ("internal", "Payroll", "payroll", "admin", "hr\""):
+            self.assertNotIn(private, text)
+
+    def test_server_names_are_readable_unique_and_short_enough_for_clients(self) -> None:
+        for label, readable in (("Sales & Reports", "sales-reports"), ("", "sqlite-connectio"), ("販売", "sqlite"), ("x" * 120, "x" * 16)):
+            with self.subTest(label=label):
+                self.store.set_mcp_access(self.connection_id, "read", label)
+                names = {self.copy()[0] for _ in range(3)}
+                self.assertEqual(len(names), 3)
+                for name in names:
+                    self.assertRegex(name, rf"^sqlstudio2-{readable}-[0-9a-f]{{12}}$")
+                    self.assertLessEqual(len(f"mcp__{name}__list_connections"), 64)
+
+    def test_creating_a_key_needs_saved_external_access_and_the_page_credential(self) -> None:
+        url = self.url + "/mcp/client-config"
+        self.client.put(self.url + "/assistant", json={"access": "read", "expected": self.expected})
+        self.assertEqual(self.client.post(url).status_code, 409)
+        self.assertEqual(self.client.post("/api/connections/missing/mcp/client-config").status_code, 404)
+        self.share()
+        for headers in ({HEADER: ""}, AGENT):
+            self.assertEqual(self.client.post(url, headers=headers).status_code, 401)
+        self.assertEqual(self.client.get(url).status_code, 405)
+        standalone = FastAPI()  # the development API has no guard
+        standalone.include_router(create_connections_router(self.store, load_plugins()))
+        with TestClient(standalone) as unguarded:
+            self.assertEqual(unguarded.post(url).status_code, 401)
+        self.assertEqual(self.store.get(self.connection_id).mcpKeys, ())
+        self.copy()
+        self.client.put(self.url + "/mcp", json={"access": "none"})
+        self.assertEqual(self.client.post(url).status_code, 409)
+
+    def test_only_hashes_are_stored_and_no_other_response_or_log_has_them(self) -> None:
+        with self.assertLogs(level="DEBUG") as logs:
+            self.share(password=PASSWORD)
+            keys = [self.copied_key(), self.copied_key()]
+            responses = [self.share(label="Other", keepPassword=True), self.client.get("/api/connections"),
+                         self.client.put(self.url, json={**self.payload, "name": "renamed"})]
+        hashes = [mcp_key_hash(self.connection_id, key) for key in keys]
+        file = self.store.path.read_text(encoding="utf-8")
+        self.assertEqual(json.loads(file)["connections"][0]["mcpKeys"], hashes)
+        elsewhere = "".join(response.text for response in responses) + str(logs.output) + repr(self.store.list())
+        for key, digest in zip(keys, hashes, strict=True):
+            for folder_file in self.store.path.parent.iterdir():
+                self.assertNotIn(key.encode(), folder_file.read_bytes())
+            self.assertNotIn(key, elsewhere)
+            self.assertNotIn(digest, elsewhere)
+            self.assertIsNone(self.reached(digest))
+
+    def test_copies_work_side_by_side_until_access_is_turned_off_for_good(self) -> None:
+        self.share(password=PASSWORD)
+        keys = [self.copied_key(), self.copied_key()]
+        self.share(label="Renamed", keepPassword=True)
+        self.share(label="Renamed", password="other")
+        self.client.put(self.url, json={**self.payload, "name": "renamed"})
+        self.store.touch(self.connection_id)
+        with patch.object(self.keyring, "set_password", side_effect=KeyringError("locked")):
+            self.assertEqual(self.share(password="x").status_code, 503)
+        self.assertEqual([self.works(key) for key in keys], [True, True])
+        self.client.put(self.url + "/mcp", json={"access": "none"})
+        self.assertEqual([self.works(key) for key in keys], [False, False])
+        self.assertNotIn(mcp_key_hash(self.connection_id, keys[0]), self.store.path.read_text(encoding="utf-8"))
+        self.share()
+        self.assertEqual([self.works(key) for key in keys], [False, False])
+        self.assertTrue(self.works(self.copied_key()))
+
+    def test_endpoint_edit_ends_all_copies(self) -> None:
+        self.share()
+        key = self.copied_key()
+        self.client.put(self.url, json={**self.payload, "database": self.db + ".new"})
+        self.client.put(self.url, json=self.payload)
+        self.share()
+        self.assertFalse(self.works(key))
+
+    def test_a_deleted_and_reimported_connection_does_not_accept_old_keys(self) -> None:
+        xml = """<data><value type="list"><value type="object" struct-name="db.mgmt.Connection" id="{SAME-ID}">
+            <link type="object" key="driver">com.mysql.rdbms.mysql.driver.native</link>
+            <value type="string" key="name">Imported</value>
+            <value type="list" key="mcpKeys">%s</value>
+            <value type="dict" key="parameterValues"><value type="string" key="hostName">db.internal</value>
+            <value type="string" key="mcpKeys">%s</value></value></value></value></data>"""
+        key = "0" * 64
+        for _ in range(2):
+            stored = mcp_key_hash("same-id", key)
+            imported = self.client.post("/api/connections/import", json={"xml": xml % (stored, stored)})
+            self.assertEqual(imported.json()["imported"], 1, imported.text)
+            self.assertEqual(self.store.get("same-id").mcpKeys, ())
+            self.store.set_mcp_access("same-id", "read")
+            self.assertFalse(self.works(key))
+            key = self.copied_key("same-id")
+            self.assertTrue(self.works(key))
+            self.assertEqual(self.client.delete("/api/connections/same-id").status_code, 204)
+            self.assertFalse(self.works(key))
+
+    def test_the_oldest_copy_gives_way_beyond_the_bound(self) -> None:
+        self.share()
+        keys = [self.copied_key() for _ in range(MAX_MCP_KEYS + 1)]
+        self.assertEqual([self.works(key) for key in keys], [False] + [True] * MAX_MCP_KEYS)
+        self.assertEqual(len(self.store.get(self.connection_id).mcpKeys), MAX_MCP_KEYS)
+
+    def test_a_failed_save_creates_no_key(self) -> None:
+        self.share()
+        key = self.copied_key()
+        with patch.object(self.store, "save", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            self.copy()
+        self.assertEqual(self.store.get(self.connection_id).mcpKeys, (mcp_key_hash(self.connection_id, key),))
+
+    def test_a_copied_file_entry_does_not_accept_the_original_key(self) -> None:
+        self.share()
+        key = self.copied_key()
+        data = json.loads(self.store.path.read_text(encoding="utf-8"))
+        data["connections"].append({**data["connections"][0], "id": "copy", "mcpId": "e" * 16})
+        self.store.path.write_text(json.dumps(data), encoding="utf-8")
+        self.store.load()
+        self.assertEqual(self.reached(key), self.store.get(self.connection_id).mcpId)
+        self.client.put(self.url + "/mcp", json={"access": "none"})
+        self.assertFalse(self.works(key))
+
+    def test_malformed_stored_hashes_are_dropped(self) -> None:
+        good = "a" * 64
+        entry = {"id": "c", "type": "sqlite", "mcpAccess": "read", "mcpId": "1" * 16}
+        for stored, kept in (([good, 5, None, "x", "A" * 64, good + "\n"], (good,)), (good, ()), ({good: 1}, ()), (None, ()),
+                             ([good] * 50, (good,) * MAX_MCP_KEYS)):
+            with self.subTest(stored=stored):
+                self.assertEqual(ConnectionProfile.from_json({**entry, "mcpKeys": stored}).mcpKeys, kept)
+        for change in ({"mcpAccess": "none"}, {"id": 7}):
+            self.assertEqual(ConnectionProfile.from_json({**entry, "mcpKeys": [good], **change}).mcpKeys, ())
 
 
 class KeepPasswordTests(McpSharingBase):

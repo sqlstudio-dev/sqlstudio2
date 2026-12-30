@@ -44,19 +44,20 @@ from unittest.mock import Mock, patch
 import httpx2
 import uvicorn
 
-from app.database.connection_store import ConnectionProfile, ConnectionStore
+from app.database.connection_store import ConnectionProfile, ConnectionStore, mcp_key_hash
 from app.desktop_credential import HEADER, require_credential
-from app.mcp_channel import COPY_AGAIN, PROOF_PATH, channel_file, connection_scope, publish_channel, read_channel, remove_channel
-from app.mcp_db.access import shared_connections
+from app.mcp_channel import COPY_AGAIN, KEY_VARIABLE, PROOF_PATH, channel_file, publish_channel, read_channel, remove_channel
+from app.mcp_db.access import configured_connection
 from app.mcp_db.consent import Consent, DECLINED, EXPIRED, NO_WINDOW, RECONNECT_SECONDS
 from app.mcp_db.errors import UNKNOWN_CONNECTION, McpToolError
 from app.mcp_db.service import McpDatabaseService
 from app.mcp_db.sqlite import SqliteEngine
 from app.plugins.loader import load_plugins
-from mcp_server import NOT_RUNNING, call
+from mcp_server import NOT_RUNNING, call, take_client_key
 
 SERVER = Path(__file__).resolve().parents[1] / "mcp_server.py"
 GRANT = "0123456789abcdef"
+KEY = "5a" * 32
 SQL = "SELECT id FROM items ORDER BY id /* private_statement */"
 CONSENT = "/api/mcp/consent"
 
@@ -86,12 +87,24 @@ class ChannelTests(unittest.TestCase):
             {"assistantAccess": "read", "assistantId": "d" * 16},
         ]):
             store.add(ConnectionProfile.from_json({"id": f"private-{index}", "type": "mysql", "host": "hidden",
-                                                   "name": "mysql @ hidden", **fields}))
-        self.assertEqual([shared_connections(store, connection_scope(f"private-{i}"))["connections"] for i in range(7)], [
+                                                   "name": "mysql @ hidden",
+                                                   "mcpKeys": [mcp_key_hash(f"private-{index}", f"{index}" * 64)], **fields}))
+        self.assertEqual([configured_connection(store, f"{i}" * 64)["connections"] for i in range(2)], [
             [{"id": GRANT, "name": "Reporting", "type": "mysql"}],
             [{"id": "a" * 16, "name": "mysql connection", "type": "mysql"}],
-            [], [], [], [], [],
         ])
+        for index in range(2, 7):
+            with self.subTest(index), self.assertRaisesRegex(McpToolError, COPY_AGAIN):
+                configured_connection(store, f"{index}" * 64)
+
+
+class ClientKeyTests(unittest.TestCase):
+    def test_the_key_is_removed_from_the_inherited_environment(self) -> None:
+        for value, expected in ((KEY, KEY), ("bad\r\nX: y", "")):
+            with patch.dict(os.environ, {KEY_VARIABLE: value}):
+                self.assertEqual(take_client_key(), expected)
+                self.assertNotIn(KEY_VARIABLE, os.environ)
+        self.assertEqual(take_client_key(), "")
 
 
 class TransportTests(unittest.IsolatedAsyncioTestCase):
@@ -251,12 +264,13 @@ class StdioTests(unittest.IsolatedAsyncioTestCase):
         self.token = secrets.token_hex(32)
         self.client = await self.start_client()
 
-    async def start_client(self, *arguments: str) -> asyncio.subprocess.Process:
-        """Without arguments, as the configuration of the connection that ``serve`` shares."""
-        arguments = arguments or ("-I", str(SERVER), "--connection", connection_scope("private-id"))
+    async def start_client(self, *arguments: str, key: str | None = KEY) -> asyncio.subprocess.Process:
+        """By default as a configuration of the connection that ``serve`` shares."""
+        environment = {**os.environ, **({} if key is None else {KEY_VARIABLE: key})}
+        arguments = arguments or ("-I", str(SERVER))
         process = await asyncio.create_subprocess_exec(
             sys.executable, *arguments, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE, cwd=self.folder)
+            stderr=asyncio.subprocess.PIPE, cwd=self.folder, env=environment)
         self.addAsyncCleanup(self.stop_client, process)
         await self.send(process, 1, "initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
                                                    "clientInfo": {"name": "Test\u202e" + "x" * 200, "version": "1"}})
@@ -312,7 +326,8 @@ class StdioTests(unittest.IsolatedAsyncioTestCase):
             db.executescript("CREATE TABLE items(id INTEGER PRIMARY KEY); INSERT INTO items VALUES (1), (2);")
         store = ConnectionStore(self.folder / "connection.json")
         store.add(ConnectionProfile("private-id", "private-name", "sqlite", "private-host", 0, "private-user", str(path),
-                                    mcpAccess="read", mcpId=GRANT, mcpLabel="Reports"))
+                                    mcpAccess="read", mcpId=GRANT, mcpLabel="Reports",
+                                    mcpKeys=(mcp_key_hash("private-id", KEY),)))
         plugins = load_plugins(only={"sqlite_connector.py"})
         with (patch("app.plugins.loader.load_plugins", return_value=plugins),
               patch("app.mcp_db.service.McpDatabaseService", partial(McpDatabaseService, max_concurrent_calls=1))):
@@ -345,10 +360,10 @@ class StdioTests(unittest.IsolatedAsyncioTestCase):
                                                              timeout=8, trust_env=False))
 
     async def configured_client(self, page: httpx2.AsyncClient, connection_id: str) -> asyncio.subprocess.Process:
-        response = await page.get(f"/api/connections/{connection_id}/mcp/client-config")
+        response = await page.post(f"/api/connections/{connection_id}/mcp/client-config")
         [config] = response.json()["mcpServers"].values()
         self.assertEqual((config["command"], config["env"]["ENDLESS_DATA_DIR"]), (sys.executable, str(self.folder.resolve())))
-        return await self.start_client(*config["args"])
+        return await self.start_client(*config["args"], key=config["env"][KEY_VARIABLE])
 
     async def listed(self, number: int, process: asyncio.subprocess.Process) -> list[dict[str, str]]:
         await self.tool(number, "list_connections", process)
@@ -384,32 +399,32 @@ class StdioTests(unittest.IsolatedAsyncioTestCase):
         await self.tool(10, "run_query", second, connection_id=GRANT, sql=SQL)
         await self.error(10, UNKNOWN_CONNECTION, second)
 
+        twin = await self.configured_client(page, "private-id")
+        for process in (first, twin):
+            self.assertEqual(await self.listed(11, process), [{"id": GRANT, "name": "Reports", "type": "sqlite"}])
+
         with patch("app.database.mcp_secrets.delete_password"):
             await page.put("/api/connections/private-id/mcp", json={"access": "none"})
-            self.assertEqual(await self.listed(11, first), [])
-            await self.tool(12, "run_query", first, connection_id=GRANT, sql=SQL)
-            await self.error(12, UNKNOWN_CONNECTION, first)
             self.store.set_mcp_access("private-id", "read", "Again")
-            [again] = await self.listed(13, first)
-            self.assertEqual(again["name"], "Again")
-            await page.get(CONSENT, params={"current": "sync"})
-            await self.tool(14, "run_query", first, connection_id=again["id"], sql=SQL)
-            prompt = (await page.get(CONSENT)).json()
-            await page.post(CONSENT, json={"id": prompt["id"], "allow": True})
-            self.assertEqual((await self.receive(first, 14))["structuredContent"]["rows"], [[1], [2]])
+            grant = self.store.get("private-id").mcpId
+            again = await self.configured_client(page, "private-id")
+            for process in (first, twin):  # both sessions are still running
+                for number, (tool, body) in enumerate((("list_connections", {}), ("run_query", {"connection_id": grant, "sql": SQL}),
+                                                       ("inspect_schema", {"connection_id": GRANT})), 12):
+                    await self.tool(number, tool, process, **body)
+                    await self.error(number, COPY_AGAIN, process)
+            self.assertEqual(await self.listed(15, again), [{"id": grant, "name": "Again", "type": "sqlite"}])
             self.assertEqual((await page.delete("/api/connections/private-id")).status_code, 204)
-        self.assertEqual(await self.listed(15, first), [])
-        await self.tool(16, "inspect_schema", first, connection_id=again["id"])
-        await self.error(16, UNKNOWN_CONNECTION, first)
+        await self.tool(16, "inspect_schema", again, connection_id=grant)
+        await self.error(16, COPY_AGAIN, again)
         self.assertEqual(len(await self.listed(17, second)), 1)
 
-    async def test_a_configuration_without_a_valid_scope_starts_and_asks_to_copy_it_again(self) -> None:
+    async def test_a_configuration_without_a_valid_key_starts_and_asks_to_copy_it_again(self) -> None:
         await self.serve()
-        scope = connection_scope("private-id")
-        for arguments in ([], ["--connection"], ["--connection", ""], ["--connection", "private-id"], ["--connection", GRANT],
-                          ["--connection", scope.upper()], ["--connection", scope, "extra"], ["--other", scope], ["--help"]):
-            with self.subTest(arguments=arguments):
-                process = await self.start_client("-I", str(SERVER), *arguments)
+        for arguments, key in (((), None), ((), ""), ((), "private-id"), ((), GRANT), ((), KEY.upper()), ((), KEY + "0"),
+                               ((), mcp_key_hash("private-id", KEY)), (("--connection", "a" * 32), None), (("--help",), None)):
+            with self.subTest(arguments=arguments, key=key):
+                process = await self.start_client("-I", str(SERVER), *arguments, key=key)
                 await self.send(process, 2, "tools/list", {})
                 self.assertEqual(len((await self.receive(process, 2))["tools"]), 3)
                 for number, (tool, body) in enumerate((("list_connections", {}), ("inspect_schema", {"connection_id": GRANT}),
@@ -495,10 +510,12 @@ class StdioTests(unittest.IsolatedAsyncioTestCase):
         prompt = (await page.get(CONSENT)).json()
         self.store.set_mcp_access("private-id", "none")
         await page.post(CONSENT, json={"id": prompt["id"], "allow": True})
-        await self.error(4, "sharing")
+        await self.error(4, COPY_AGAIN)
         self.password.assert_not_called()
         grant = self.store.set_mcp_access("private-id", "read").mcpId
-        await self.tool(5, "run_query", connection_id=grant, sql=SQL)
+        client = await self.configured_client(page, "private-id")
+        await self.tool(5, "run_query", client, connection_id=grant, sql=SQL)
         prompt = (await page.get(CONSENT)).json()
-        self.client.stdin.close()
+        self.assertNotIn(KEY, json.dumps(prompt))
+        client.stdin.close()
         self.assertIsNone((await page.get(CONSENT, params={"current": prompt["id"]})).json())

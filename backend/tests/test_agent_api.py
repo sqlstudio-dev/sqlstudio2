@@ -46,10 +46,11 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.api.agent import create_agent_router
-from app.database.connection_store import ConnectionProfile
+from app.database.connection_store import MAX_MCP_KEYS, ConnectionProfile
 from app.desktop_credential import HEADER, require_credential
-from app.mcp_channel import COPY_AGAIN, PROOF_PATH, channel_proof, connection_scope
+from app.mcp_channel import COPY_AGAIN, PROOF_PATH, channel_proof
 from app.mcp_db.cancel import CancelToken
+from app.mcp_db.errors import UNKNOWN_CONNECTION
 from app.mcp_db.limits import MAX_EXTERNAL_CALLS, MAX_ROWS
 from app.mcp_db.service import McpDatabaseService
 from app.mcp_db.sqlite import SqliteEngine
@@ -65,7 +66,6 @@ GRANT = "0123456789abcdef"
 AGENT = {HEADER: "f" * 64}
 EXTERNAL_QUERY = "/api/mcp/agent/run_query"
 LIST = "/api/mcp/agent/list_connections"
-SCOPE = {"scope": connection_scope("saved")}
 
 
 class AgentApiTests(unittest.TestCase):
@@ -110,7 +110,7 @@ class AgentApiTests(unittest.TestCase):
             self.assertEqual(self.client.post(path, headers={**external, "Origin": "https://evil.example"}).status_code, 403)
             self.assertEqual(self.client.post(path, headers={**external, "Host": "evil.example"}).status_code, 400)
         path = "/api/mcp/agent/list_connections"
-        self.assertEqual(self.client.post(path, headers=external, json=SCOPE).json(), {"connections": []})
+        self.assertEqual(self.client.post(path, headers=external, json={}).json(), {"detail": COPY_AGAIN})
         for pair in ((CREDENTIAL, AGENT[HEADER]), (AGENT[HEADER], CREDENTIAL)):
             self.assertEqual(self.client.post(path, headers=[(HEADER, value) for value in pair]).status_code, 401)
 
@@ -151,7 +151,8 @@ class AgentApiTests(unittest.TestCase):
         grant = self.store.set_mcp_access("saved", "read").mcpId
         self.enterContext(patch("app.mcp_db.consent.Consent.request"))
         self.enterContext(patch("app.database.mcp_secrets.delete_password"))
-        return {**SCOPE, "session": "a" * 32, "connection_id": grant, "client": "client", "sql": "SELECT 42"}
+        return {"key": self.store.add_mcp_key("saved"), "session": "a" * 32, "connection_id": grant, "client": "client",
+                "sql": "SELECT 42"}
 
     def test_external_overload_leaves_page_and_revoke_responsive_even_during_password_read(self) -> None:
         body = self.external_body()
@@ -174,7 +175,7 @@ class AgentApiTests(unittest.TestCase):
                             await asyncio.sleep(0.01)
                         extra = [client.post(EXTERNAL_QUERY, json=body) for _ in range(60)]
                         *errors, page, revoke = await asyncio.gather(
-                            *extra, client.post(LIST, json=SCOPE), client.get("/api/connections", headers={HEADER: CREDENTIAL}),
+                            *extra, client.post(LIST, json={"key": body["key"]}), client.get("/api/connections", headers={HEADER: CREDENTIAL}),
                             client.put("/api/connections/saved/mcp", json={"access": "none"}, headers={HEADER: CREDENTIAL}))
                         self.assertEqual((page.status_code, revoke.status_code), (200, 200))
                         for error in errors:
@@ -214,7 +215,7 @@ class AgentApiTests(unittest.TestCase):
                                 running.clear()
                                 calls.append(asyncio.create_task(client.post(EXTERNAL_QUERY, json=body)))
                                 await running.wait()
-                            result = await client.post(LIST, json=SCOPE)
+                            result = await client.post(LIST, json={"key": body["key"]})
                             self.assertEqual(result.json()["connections"][0]["id"], body["connection_id"])
                     finally:
                         release.set()
@@ -238,7 +239,7 @@ class AgentApiTests(unittest.TestCase):
                 status = self.client.portal.call(interrupt_query, self.app, EXTERNAL_QUERY, body,
                                                  lambda: self.assertTrue(running.wait(2)), AGENT[HEADER])
                 self.assertEqual(status, 499)
-                for path, request in ((LIST, SCOPE), (EXTERNAL_QUERY, body)):
+                for path, request in ((LIST, {"key": body["key"]}), (EXTERNAL_QUERY, body)):
                     response = self.client.post(path, headers=AGENT, json=request)
                     self.assertIn("Too many database calls", response.json()["detail"])
             finally:
@@ -247,7 +248,7 @@ class AgentApiTests(unittest.TestCase):
 
     def wait_for_external_capacity(self) -> None:
         deadline = time.monotonic() + 2
-        while self.client.post(LIST, headers=AGENT, json=SCOPE).status_code != 200:
+        while "Too many" in self.client.post(LIST, headers=AGENT, json={}).text:
             self.assertLess(time.monotonic(), deadline)
             time.sleep(0.01)
 
@@ -304,7 +305,7 @@ class AgentApiTests(unittest.TestCase):
                 self.assertTrue(cancelled.wait(2))
                 # The sole database slot is free again, but the driver cancel is still blocked.
                 self.assertEqual(self.post(SCHEMA, {}).status_code, 200)
-                self.assertIn("Too many database calls", self.client.post(LIST, headers=AGENT, json=SCOPE).json()["detail"])
+                self.assertIn("Too many database calls", self.client.post(LIST, headers=AGENT, json={}).json()["detail"])
             finally:
                 release.set()
             self.wait_for_external_capacity()
@@ -347,7 +348,7 @@ class AgentApiTests(unittest.TestCase):
                         if action == "revoke":
                             page = pool.submit(self.post, SCHEMA, {})
                             self.assertEqual(page.result(timeout=2).status_code, 200)
-                            self.assertIn("Too many database calls", self.client.post(LIST, headers=AGENT, json=SCOPE).json()["detail"])
+                            self.assertIn("Too many database calls", self.client.post(LIST, headers=AGENT, json={}).json()["detail"])
                     finally:
                         release.set()
                     response = result.result(timeout=2)
@@ -369,33 +370,78 @@ class AgentApiTests(unittest.TestCase):
 
     def test_grant_ids_cannot_be_exchanged(self) -> None:
         external = self.store.set_mcp_access("saved", "read").mcpId
+        key = self.store.add_mcp_key("saved")
         self.assertEqual(self.post(SCHEMA, {"assistant_id": external}).status_code, 403)
         for invalid in ("saved", GRANT):
             response = self.client.post("/api/mcp/agent/inspect_schema", headers={HEADER: "f" * 64},
-                                        json={**SCOPE, "session": "a" * 32, "client": "client", "connection_id": invalid})
+                                        json={"key": key, "session": "a" * 32, "client": "client", "connection_id": invalid})
             self.assertEqual(response.status_code, 403)
             self.assertIn("Unknown", response.json()["detail"])
         self.password.assert_not_called()
 
-    def test_external_calls_without_a_valid_scope_reach_nothing(self) -> None:
+    def test_external_calls_without_a_valid_key_reach_nothing_and_look_the_same(self) -> None:
+        self.store.set_mcp_access("saved", "read")
+        withdrawn = self.store.add_mcp_key("saved")
+        self.store.set_mcp_access("saved", "none")
         grant = self.store.set_mcp_access("saved", "read").mcpId
+        key = self.store.add_mcp_key("saved")
+        [stored] = self.store.get("saved").mcpKeys
         call = {"session": "a" * 32, "client": "client", "connection_id": grant}
         with patch("app.mcp_db.consent.Consent.request") as consent:
-            for scope in ({}, {"scope": ""}, {"scope": "saved"}, {"scope": grant}, {"scope": SCOPE["scope"].upper()},
-                          {"scope": SCOPE["scope"] + "\n"}):
+            for invalid in ({}, {"key": ""}, {"key": "saved"}, {"key": grant}, {"key": key.upper()}, {"key": key + "\n"},
+                            {"key": key[:-1]}, {"key": "0" * 64}, {"key": stored}, {"key": withdrawn}):
                 for tool, body in (("list_connections", {}), ("inspect_schema", call), ("run_query", {**call, "sql": "SELECT 1"})):
-                    with self.subTest(scope=scope, tool=tool):
-                        response = self.client.post("/api/mcp/agent/" + tool, headers=AGENT, json={**body, **scope})
+                    with self.subTest(invalid=invalid, tool=tool):
+                        response = self.client.post("/api/mcp/agent/" + tool, headers=AGENT, json={**body, **invalid})
                         self.assertEqual((response.status_code, response.json()), (403, {"detail": COPY_AGAIN}))
-            self.assertEqual(self.client.post(LIST, headers=AGENT, json={"scope": None}).status_code, 422)
+            refused = self.client.post(LIST, headers=AGENT, json={"key": key, "extra": 1})
+            self.assertEqual(refused.status_code, 422)
+            self.assertNotIn(key, refused.text)
         consent.assert_not_called()
         self.password.assert_not_called()
+        self.assertEqual(self.client.post(LIST, headers=AGENT, json={"key": key}).json()["connections"][0]["id"], grant)
+
+    def test_two_keys_in_one_session_need_consent_for_each_connection(self) -> None:
+        other = replace(self.profile, id="other", assistantAccess="none", assistantId="")
+        self.store.add(other)
+        grants = {name: self.store.set_mcp_access(name, "read").mcpId for name in ("saved", "other")}
+        keys = {name: self.store.add_mcp_key(name) for name in grants}
+
+        def query(key: str, grant: str) -> Any:
+            return self.client.post(EXTERNAL_QUERY, headers=AGENT, json={
+                "key": keys[key], "session": "a" * 32, "client": "client", "connection_id": grants[grant], "sql": "SELECT 1"})
+
+        with patch("app.mcp_db.consent.Consent.request") as consent:
+            for own, foreign in (("saved", "other"), ("other", "saved")):
+                self.assertEqual(query(own, own).status_code, 200)
+                session, grant, details = consent.await_args.args
+                self.assertEqual((session, grant), ("a" * 32, grants[own]))
+                self.assertNotIn(keys[own], json.dumps(details))
+                consent.reset_mock()
+                self.assertEqual(query(own, foreign).json(), {"detail": UNKNOWN_CONNECTION})
+                consent.assert_not_called()
+
+    def test_a_key_withdrawn_while_the_user_decides_or_during_the_read_reaches_nothing(self) -> None:
+        for name, end in (("access off", lambda: self.store.set_mcp_access("saved", "none")),
+                          ("displaced", lambda: [self.store.add_mcp_key("saved") for _ in range(MAX_MCP_KEYS)])):
+            with self.subTest(name):
+                grant = self.store.set_mcp_access("saved", "read").mcpId
+                body = {"key": self.store.add_mcp_key("saved"), "session": "a" * 32, "client": "client",
+                        "connection_id": grant, "sql": "SELECT 1"}
+                with patch("app.mcp_db.consent.Consent.request", side_effect=lambda *_: end()):
+                    response = self.client.post(EXTERNAL_QUERY, headers=AGENT, json=body)
+                self.assertEqual(response.json(), {"detail": COPY_AGAIN})
+        self.password.assert_not_called()
+        body = self.external_body()
+        self.password.side_effect = lambda _: self.store.set_mcp_access("saved", "none") and ""
+        self.assertEqual(self.client.post(EXTERNAL_QUERY, headers=AGENT, json=body).json(), {"detail": COPY_AGAIN})
 
     def test_external_failure_and_late_revocation_do_not_expose_secrets(self) -> None:
         grant = self.store.set_mcp_access("saved", "read").mcpId
         sql = "SELECT 'private_statement'"
         token = "f" * 64
-        body = {**SCOPE, "session": "a" * 32, "connection_id": grant, "client": "private_client", "sql": sql}
+        key = self.store.add_mcp_key("saved")
+        body = {"key": key, "session": "a" * 32, "connection_id": grant, "client": "private_client", "sql": sql}
 
         def query() -> Any:
             return self.client.post("/api/mcp/agent/run_query", headers={HEADER: token}, json=body)
@@ -404,7 +450,7 @@ class AgentApiTests(unittest.TestCase):
         with patch("app.mcp_db.consent.Consent.request"), self.assertLogs("app.api.agent") as logs:
             reply = query()
         self.assertEqual(reply.status_code, 500)
-        for secret in (token, sql, "private_", grant):
+        for secret in (token, sql, "private_", grant, key):
             self.assertNotIn(secret, reply.text + str(logs.output))
         self.password.reset_mock()
 

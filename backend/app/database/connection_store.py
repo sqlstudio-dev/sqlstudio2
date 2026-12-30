@@ -24,8 +24,11 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
+import re
 import secrets
 import time
 from dataclasses import asdict, dataclass, field, replace
@@ -44,6 +47,13 @@ STORE_VERSION = 1
 MCP_ACCESS_LEVELS = ("none", "read", "write")
 #: Levels the app can grant today; "write" comes with the write tools.
 MCP_GRANTABLE_LEVELS = ("none", "read")
+#: Copied client configurations that work at the same time per connection; the oldest gives way to a new one.
+MAX_MCP_KEYS = 20
+
+
+def mcp_key_hash(connection_id: str, key: str) -> str:
+    """A plain hash is enough for a random 256-bit key. The ID makes it worthless in a copied entry."""
+    return hashlib.sha256(f"SQLStudio2 MCP key v1\0{connection_id}\0{key}".encode()).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -66,6 +76,8 @@ class ConnectionProfile:
     mcpLabel: str = ""
     #: Random per-grant keychain id (16 hex chars), cleared with the grant.
     mcpId: str = ""
+    #: Hashes of the keys in copied client configurations, oldest first. They end with the grant and never leave the file.
+    mcpKeys: tuple[str, ...] = field(default=(), repr=False)
     assistantAccess: str = "none"
     assistantId: str = ""
     #: Whether a password was stored in the system keychain with the grant; nothing else about it is kept.
@@ -76,6 +88,10 @@ class ConnectionProfile:
     def same_endpoint(self, other: ConnectionProfile) -> bool:
         return (self.type, self.host, self.port, self.username, self.database, self.tls, self.parameters) == (
             other.type, other.host, other.port, other.username, other.database, other.tls, other.parameters)
+
+    def accepts_mcp_key(self, key: str) -> bool:
+        digest = mcp_key_hash(self.id, key)
+        return any([hmac.compare_digest(stored, digest) for stored in self.mcpKeys])
 
     def transport_kwargs(self, plugin: ConnectorPlugin) -> dict[str, Any]:
         kwargs: dict[str, Any] = plugin.driver_options(self.parameters) if self.parameters else {}
@@ -102,16 +118,28 @@ class ConnectionProfile:
             mcpAccess=_mcp_access(data.get("mcpAccess")) if readable else "none",
             mcpLabel=_text_or_empty(data.get("mcpLabel")) if readable else "",
             mcpId=_text_or_empty(data.get("mcpId")) if readable else "",
+            mcpKeys=_mcp_keys(data) if readable else (),
             mcpPasswordSaved=readable and _password_saved(data, "mcp"),
             assistantPasswordSaved=readable and _password_saved(data, "assistant"),
         )
 
     def to_json(self) -> dict[str, Any]:
-        return asdict(self)
+        """For API responses; only the file needs the key hashes."""
+        data = asdict(self)
+        del data["mcpKeys"]
+        return data
 
 
 def _mcp_access(value: Any) -> str:
     return value if value in MCP_ACCESS_LEVELS else "none"
+
+
+def _mcp_keys(data: dict[str, Any]) -> tuple[str, ...]:
+    """Only an active grant has keys; anything that is not a hash is dropped."""
+    stored = data.get("mcpKeys")
+    if _mcp_access(data.get("mcpAccess")) == "none" or not isinstance(stored, list):
+        return ()
+    return tuple(h for h in stored if isinstance(h, str) and re.fullmatch(r"[0-9a-f]{64}", h))[-MAX_MCP_KEYS:]
 
 
 def _password_saved(data: dict[str, Any], target: str) -> bool:
@@ -169,7 +197,7 @@ class ConnectionStore:
     def save(self) -> None:
         with self._lock:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            payload = {"version": STORE_VERSION, "connections": [c.to_json() for c in self._connections]}
+            payload = {"version": STORE_VERSION, "connections": [asdict(c) for c in self._connections]}
             temporary = self.path.with_suffix(self.path.suffix + ".tmp")
             temporary.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
             os.replace(temporary, self.path)
@@ -219,7 +247,7 @@ class ConnectionStore:
                     # mcpAccess is deliberately not editable here: sharing is changed by its own explicit action.
                     # A grant never follows a connection to a different endpoint or identity.
                     if not updated.same_endpoint(current):
-                        updated = replace(updated, mcpAccess="none", mcpLabel="", mcpId="", mcpPasswordSaved=False,
+                        updated = replace(updated, mcpAccess="none", mcpLabel="", mcpId="", mcpKeys=(), mcpPasswordSaved=False,
                                           assistantAccess="none", assistantId="", assistantPasswordSaved=False)
                     if current.type != profile.type:
                         raise ValueError("The engine of an existing profile cannot be changed.")
@@ -258,7 +286,8 @@ class ConnectionStore:
                     cleaned = label.strip()[:120].strip() if grant else ""
                     if grant and not cleaned:
                         cleaned = f"{current.type} connection"
-                    updated = replace(current, mcpAccess=access, mcpId=grant, mcpLabel=cleaned, mcpPasswordSaved=saved)
+                    updated = replace(current, mcpAccess=access, mcpId=grant, mcpLabel=cleaned, mcpPasswordSaved=saved,
+                                      mcpKeys=current.mcpKeys if grant else ())
                 self._connections[index] = updated
                 try:
                     self.save()
@@ -267,6 +296,23 @@ class ConnectionStore:
                     raise
                 self.grants_changed.notify_all()
                 return updated
+            return None
+
+    def add_mcp_key(self, connection_id: str) -> str | None:
+        """Create the key of one client configuration and keep only its hash. None unless external access is on."""
+        with self._lock:
+            for index, current in enumerate(self.list()):
+                if current.id != connection_id or current.mcpAccess == "none":
+                    continue
+                key = secrets.token_hex(32)
+                keys = (*current.mcpKeys, mcp_key_hash(connection_id, key))[-MAX_MCP_KEYS:]
+                self._connections[index] = replace(current, mcpKeys=keys)
+                try:
+                    self.save()
+                except OSError:
+                    self._connections[index] = current
+                    raise
+                return key
             return None
 
     def remove(self, connection_id: str) -> bool:

@@ -32,7 +32,7 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
 
 from app.database.connection_store import ConnectionStore
-from app.mcp_db.access import find_scoped_profile, shared_connections, sharing_problem
+from app.mcp_db.access import configured_connection, find_configured_profile, sharing_problem
 from app.mcp_db.cancel import CancelToken
 from app.mcp_db.consent import Consent
 from app.mcp_db.errors import McpToolError
@@ -43,13 +43,13 @@ Watched = Callable[[Request, Callable[[], Awaitable[Response]]], Awaitable[Respo
 Execute = Callable[[Callable[[CancelToken], dict[str, Any]], CancelToken], JSONResponse]
 
 
-class ScopedCall(BaseModel):
+class ConfiguredCall(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    #: From the client configuration. Absent in configurations copied before it existed, which reach nothing.
-    scope: str = ""
+    #: The secret key of the client configuration. Without a valid one a call reaches nothing.
+    key: str = Field(default="", repr=False)
 
 
-class ExternalCall(ScopedCall):
+class ExternalCall(ConfiguredCall):
     session: str = Field(pattern=r"^[0-9a-f]{32}$")
     client: str = Field(max_length=120)
     connection_id: str = Field(max_length=256)
@@ -130,9 +130,9 @@ def create_mcp_router(database: McpDatabaseService, store: ConnectionStore, watc
         return Response(status_code=204 if consent.decide(body.id, body.allow) else 409)
 
     @agent.post("/list_connections")
-    async def list_connections(body: ScopedCall) -> JSONResponse:
+    async def list_connections(body: ConfiguredCall) -> JSONResponse:
         try:
-            return await external_work(lambda: JSONResponse(shared_connections(store, body.scope)))
+            return await external_work(lambda: JSONResponse(configured_connection(store, body.key)))
         except McpToolError as error:
             return JSONResponse({"detail": str(error)}, status_code=403)
 
@@ -144,18 +144,26 @@ def create_mcp_router(database: McpDatabaseService, store: ConnectionStore, watc
                 return database.run_query(grant, body.sql, body.max_rows, token, external=True)
             return database.inspect_schema(grant, body.schema_name, body.table, token, external=True)
 
+        def read(token: CancelToken) -> JSONResponse:
+            # The key may have been withdrawn while the user was deciding, or during a read that was then refused.
+            find_configured_profile(store, body.key, grant)
+            response = execute(call, token)
+            if response.status_code == 403:
+                find_configured_profile(store, body.key, grant)
+            return response
+
         try:
-            profile = await external_work(lambda: find_scoped_profile(store, body.scope, grant))
+            profile = await external_work(lambda: find_configured_profile(store, body.key, grant))
             if problem := sharing_problem(profile):
                 raise McpToolError(problem)
             await consent.request(body.session, grant, {
                 "client": body.client, "name": profile.name, "type": profile.type, "host": profile.host,
                 "port": profile.port, "username": profile.username, "database": profile.database,
                 "tool": "run_query" if isinstance(body, Query) else "inspect_schema",
-                "input": body.model_dump(by_alias=True, exclude={"scope", "session", "client", "connection_id"}),
+                "input": body.model_dump(by_alias=True, exclude={"key", "session", "client", "connection_id"}),
             })
             token = CancelToken()
-            return await external_work(lambda: execute(call, token), token)
+            return await external_work(lambda: read(token), token)
         except McpToolError as error:
             return JSONResponse({"detail": str(error)}, status_code=403)
 

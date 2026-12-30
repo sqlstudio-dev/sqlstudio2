@@ -28,7 +28,7 @@ import re
 from collections import Counter
 
 from app.database.connection_store import ConnectionProfile, ConnectionStore
-from app.mcp_channel import COPY_AGAIN, connection_scope, is_scope
+from app.mcp_channel import COPY_AGAIN, is_client_key
 from app.mcp_db.errors import McpToolError, UnknownConnectionError
 
 _MCP_ID = re.compile(r"[0-9a-f]{16}")
@@ -64,22 +64,26 @@ def find_live_shared_profile(store: ConnectionStore, connection_id: str, *, exte
     raise UnknownConnectionError()
 
 
-def scoped_profiles(store: ConnectionStore, scope: str) -> list[ConnectionProfile]:
-    """What one client configuration reaches: the connection it was copied from while that is shared, otherwise nothing."""
-    if not is_scope(scope):
-        raise McpToolError(COPY_AGAIN)
-    return [p for p in shared_profiles(store, external=True) if connection_scope(p.id) == scope]
+def configured_profile(store: ConnectionStore, key: str) -> ConnectionProfile:
+    """The connection whose client configuration holds this key, while it is shared.
+
+    Every other key gets the same answer, so it says nothing about any connection."""
+    if is_client_key(key):
+        for profile in shared_profiles(store, external=True):
+            if profile.accepts_mcp_key(key):
+                return profile
+    raise McpToolError(COPY_AGAIN)
 
 
-def find_scoped_profile(store: ConnectionStore, scope: str, grant_id: str) -> ConnectionProfile:
+def find_configured_profile(store: ConnectionStore, key: str, grant_id: str) -> ConnectionProfile:
     """Another connection's grant is refused exactly like an unknown one."""
-    for profile in scoped_profiles(store, scope):
-        if profile.mcpId == grant_id:
-            return profile
-    raise UnknownConnectionError()
+    profile = configured_profile(store, key)
+    if profile.mcpId != grant_id:
+        raise UnknownConnectionError()
+    return profile
 
 
-def shared_connections(store: ConnectionStore, scope: str) -> dict[str, list[dict[str, str]]]:
-    """Only user-approved labels or neutral names may leave the app."""
-    return {"connections": [{"id": p.mcpId, "name": p.mcpLabel or f"{p.type} connection", "type": p.type}
-                            for p in scoped_profiles(store, scope)]}
+def configured_connection(store: ConnectionStore, key: str) -> dict[str, list[dict[str, str]]]:
+    """Only a user-approved label or a neutral name may leave the app."""
+    profile = configured_profile(store, key)
+    return {"connections": [{"id": profile.mcpId, "name": profile.mcpLabel or f"{profile.type} connection", "type": profile.type}]}

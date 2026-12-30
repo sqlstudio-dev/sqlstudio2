@@ -24,13 +24,14 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { setMcpAccess as setMcpAccessAction } from '../src/actions/connectionsActions';
+import { useState } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { sqlApi } from '../src/api/sqlApi';
 import { McpAccessDialog } from '../src/components/connections/McpAccessDialog';
 import { ConnectionTile } from '../src/components/connections/ConnectionTile';
 import { ConnectionsContext, type ConnectionsContextValue } from '../src/context/ConnectionsContext';
 import { initialConnectionsState } from '../src/reducers/connectionsReducer';
-import type { ConnectionProfile } from '../src/models/sql';
+import type { ConnectionProfile, McpAccessInput } from '../src/models/sql';
 
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
@@ -345,9 +346,9 @@ describe('AI agent access dialog', () => {
   });
 
   it('copies just the client configuration, independent of the password and label inputs', async () => {
-    const config = { mcpServers: { 'sqlstudio2-reports-01234567': { command: '/bin/python', args: ['-I', '/app/mcp_server.py'],
-      env: { ENDLESS_DATA_DIR: '/data' } } } };
-    const read = vi.spyOn(sqlApi, 'mcpClientConfig').mockResolvedValue(config);
+    const config = { mcpServers: { 'sqlstudio2-reports-0123456789ab': { command: '/bin/python', args: ['-I', '/app/mcp_server.py'],
+      env: { ENDLESS_MCP_KEY: 'ab'.repeat(32), ENDLESS_DATA_DIR: '/data' } } } };
+    const read = vi.spyOn(sqlApi, 'createMcpClientConfig').mockResolvedValue(config);
     const writeText = vi.fn().mockResolvedValue(undefined);
     vi.stubGlobal('navigator', { clipboard: { writeText } });
     try {
@@ -360,35 +361,93 @@ describe('AI agent access dialog', () => {
     } finally { vi.unstubAllGlobals(); }
   });
 
-  it('offers the client configuration only while external access is saved as on, and says why not', async () => {
-    renderDialog({ ...profile, assistantAccess: 'read' },
-      vi.fn().mockResolvedValueOnce({ ...profile, mcpAccess: 'read', mcpLabel: 'Reports' }).mockResolvedValue(profile));
-    const copy = () => screen.getByRole<HTMLButtonElement>('button', { name: 'Copy client configuration' });
-    const note = () => document.getElementById(copy().getAttribute('aria-describedby')!)!.textContent;
-    const reason = 'To copy it, turn on external access and save.';
-    expect(copy().disabled).toBe(true);
-    expect(note()).toContain('works only for this connection. Each database needs its own.');
-    expect(note()).toContain(reason);
-    toggle(external);
-    expect(copy().disabled).toBe(true); // not saved yet
-    const label = screen.getByLabelText('Client-visible label');
-    expect(document.getElementById(label.getAttribute('aria-describedby')!)!.textContent).toContain('does not limit who has access');
-    fireEvent.click(save());
-    await section(external).findByRole('status');
-    expect(copy().disabled).toBe(false);
-    expect(note()).not.toContain(reason);
-    toggle(external);
-    expect(copy().disabled).toBe(false); // still shared until saved
-    fireEvent.click(save());
-    await waitFor(() => expect(section(external).getByRole('status').textContent).toBe('Sharing is off.'));
-    expect(copy().disabled).toBe(true);
-    expect(note()).toContain(reason);
+  const copyButton = () => screen.getByRole<HTMLButtonElement>('button', { name: 'Copy client configuration' });
+  const emptyConfig = { mcpServers: {} };
+
+  it('offers the client configuration only while the connection store has external access on, and says why not', async () => {
+    // The store answers a save, and can also change without this dialog.
+    let publish!: (connection: ConnectionProfile) => void;
+    const Stateful = () => {
+      const [connection, setConnection] = useState<ConnectionProfile>({ ...profile, assistantAccess: 'read' });
+      publish = setConnection;
+      const setMcpAccess = async (_: string, input: McpAccessInput) => {
+        const updated: ConnectionProfile = input.access === 'read'
+          ? { ...connection, mcpAccess: 'read', mcpLabel: 'Reports', mcpId: 'a'.repeat(16) }
+          : { ...connection, mcpAccess: 'none', mcpLabel: '', mcpId: '' };
+        setConnection(updated);
+        return updated;
+      };
+      const value = { state: { ...initialConnectionsState, status: 'ready', connections: [connection] }, setMcpAccess } as unknown as ConnectionsContextValue;
+      return <ConnectionsContext.Provider value={value}><McpAccessDialog connectionId="c1" onClose={vi.fn()} /></ConnectionsContext.Provider>;
+    };
+    vi.spyOn(sqlApi, 'createMcpClientConfig').mockResolvedValue(emptyConfig);
+    vi.stubGlobal('navigator', { clipboard: { writeText: vi.fn().mockResolvedValue(undefined) } });
+    try {
+      render(<Stateful />);
+      const note = () => document.getElementById(copyButton().getAttribute('aria-describedby')!)!.textContent;
+      const reason = 'To copy a configuration, turn on external access and save.';
+      expect(copyButton().disabled).toBe(true);
+      expect(note()).toContain('Each copy is separate and works only for this connection. Turning access off and saving ends all copies.');
+      expect(note()).toContain(reason);
+      toggle(external);
+      expect(copyButton().disabled).toBe(true); // not saved yet
+      const label = screen.getByLabelText('Client-visible label');
+      expect(document.getElementById(label.getAttribute('aria-describedby')!)!.textContent).toContain('does not limit who has access');
+      fireEvent.click(save());
+      await section(external).findByText(/External access saved/);
+      expect(copyButton().disabled).toBe(false);
+      expect(note()).not.toContain(reason);
+      fireEvent.click(copyButton());
+      await screen.findByText('Copied');
+      toggle(external);
+      expect(copyButton().disabled).toBe(false); // still shared until saved
+      fireEvent.click(save());
+      await section(external).findByText('Sharing is off.');
+      expect(copyButton().disabled).toBe(true);
+      expect(note()).toContain(reason);
+      expect(screen.queryByText('Copied')).toBeNull();
+      act(() => publish({ ...profile, mcpAccess: 'read', mcpId: 'b'.repeat(16) }));
+      expect(copyButton().disabled).toBe(false);
+      expect(screen.queryByText('Copied')).toBeNull(); // that copy ended with the earlier grant
+      act(() => publish(profile));
+      expect(copyButton().disabled).toBe(true);
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it('creates one key for a double click and another for a later press', async () => {
+    let finish!: (value: typeof emptyConfig) => void;
+    const create = vi.spyOn(sqlApi, 'createMcpClientConfig')
+      .mockReturnValueOnce(new Promise(resolve => { finish = resolve; })).mockResolvedValue(emptyConfig);
+    vi.stubGlobal('navigator', { clipboard: { writeText: vi.fn().mockResolvedValue(undefined) } });
+    try {
+      renderDialog(shared);
+      fireEvent.click(copyButton(), { detail: 1 });
+      fireEvent.click(copyButton(), { detail: 1 }); // the first is still pending
+      expect(create).toHaveBeenCalledTimes(1);
+      await act(async () => { finish(emptyConfig); });
+      expect(screen.getByText('Copied')).toBeTruthy();
+      fireEvent.click(copyButton(), { detail: 2 }); // the rest of a double click after a quick answer
+      expect(create).toHaveBeenCalledTimes(1);
+      await act(async () => { fireEvent.click(copyButton()); });
+      expect(create).toHaveBeenCalledTimes(2);
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it('shows why the backend refused a configuration and allows another try', async () => {
+    const create = vi.spyOn(sqlApi, 'createMcpClientConfig').mockRejectedValue(new Error('External access is off.'));
+    renderDialog(shared);
+    fireEvent.click(copyButton());
+    expect((await section(external).findByRole('alert')).textContent).toBe('External access is off.');
+    expect(screen.queryByText('Copied')).toBeNull();
+    await act(async () => { fireEvent.click(copyButton()); });
+    expect(create).toHaveBeenCalledTimes(2);
   });
 
   it('requests the configuration of the given connection', async () => {
     const fetched = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{"mcpServers":{}}', { headers: { 'Content-Type': 'application/json' } }));
-    await sqlApi.mcpClientConfig('a b');
+    await sqlApi.createMcpClientConfig('a b');
     expect(String(fetched.mock.calls[0][0])).toMatch(/\/api\/connections\/a%20b\/mcp\/client-config$/);
+    expect(fetched.mock.calls[0][1]?.method).toBe('POST');
   });
 
   it('clears a failed password and can still revoke with only the access level', async () => {

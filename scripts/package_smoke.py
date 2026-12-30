@@ -163,7 +163,7 @@ def check_api(backend: Path, scratch: Path) -> None:
         mcp = f"/api/connections/{profile['id']}/mcp"
         shared = call("PUT", mcp, {"access": "read", "label": "Smoke", "expected": {
             key: profile[key] for key in ("host", "port", "username", "database", "parameters")}})
-        asyncio.run(check_mcp(backend, call("GET", mcp + "/client-config"),
+        asyncio.run(check_mcp(backend, call("POST", mcp + "/client-config"),
                               {"id": shared["mcpId"], "name": "Smoke", "type": "duckdb"}))
         session = call("POST", "/api/sessions", {"connectionId": profile["id"]})
         result = call("POST", f"/api/sessions/{session['sessionId']}/execute", {"sql": "select 40 + 2 as answer"})

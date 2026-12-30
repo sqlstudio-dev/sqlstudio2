@@ -27,14 +27,15 @@ import sys
 from pathlib import Path
 from uuid import uuid4
 
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
 
+from app.api.mcp import require_page
 from app.database import mcp_secrets
 from app.database.connection_import import ConnectionImportError, parse_connections_xml
 from app.database.connection_store import ConnectionProfile, ConnectionStore
-from app.mcp_channel import SCOPE_ARGUMENT, connection_scope
+from app.mcp_channel import KEY_VARIABLE
 from app.mcp_db.access import shared_profiles, sharing_problem
 from app.models.responses import ConnectionCreateRequest, ConnectionImportRequest, McpAccessRequest, McpExpectedEndpoint
 from app.plugins.loader import PluginRegistry
@@ -45,8 +46,8 @@ REENTER_PASSWORD = "Enter it again, or switch access off and back on to save wit
 
 
 def _slug(text: str) -> str:
-    """MCP clients accept only short ASCII server names."""
-    return re.sub(r"[^a-z0-9]+", "-", text.lower())[:20].strip("-")
+    """Short ASCII. Clients join server and tool names and accept at most 64 characters in all."""
+    return re.sub(r"[^a-z0-9]+", "-", text.lower())[:16].strip("-")
 
 
 def create_connections_router(store: ConnectionStore, plugins: PluginRegistry) -> APIRouter:
@@ -226,19 +227,25 @@ def create_connections_router(store: ConnectionStore, plugins: PluginRegistry) -
     async def set_assistant_access(connection_id: str, http_request: Request) -> dict[str, object]:
         return await set_access(connection_id, http_request, external=False)
 
-    @router.get("/connections/{connection_id}/mcp/client-config")
-    def mcp_client_config(connection_id: str) -> dict[str, object]:
-        profile = store.get(connection_id)
-        if profile is None:
-            raise HTTPException(status_code=404, detail="Connection not found.")
-        scope = connection_scope(profile.id)
-        script = Path(__file__).resolve().parents[2] / "mcp_server.py"
-        config: dict[str, object] = {"command": sys.executable, "args": ["-I", str(script), SCOPE_ARGUMENT, scope]}
+    @router.post("/connections/{connection_id}/mcp/client-config", dependencies=[Depends(require_page)])
+    def create_mcp_client_config(connection_id: str) -> dict[str, object]:
+        """A new configuration with its own key, which only this response contains."""
+        with store.mcp_lock:
+            profile = store.get(connection_id)
+            if profile is None:
+                raise HTTPException(status_code=404, detail="Connection not found.")
+            usable = any(p.id == connection_id for p in shared_profiles(store, external=True))
+            key = store.add_mcp_key(connection_id) if usable else None
+        if key is None:
+            raise HTTPException(status_code=409, detail="External access is off. Turn it on and save, then copy the configuration.")
+        environment = {KEY_VARIABLE: key}
         if folder := os.getenv("ENDLESS_DATA_DIR"):
-            config["env"] = {"ENDLESS_DATA_DIR": str(Path(folder).resolve())}
-        # The scope keeps the key distinct when labels are equal.
+            environment["ENDLESS_DATA_DIR"] = str(Path(folder).resolve())
+        script = Path(__file__).resolve().parents[2] / "mcp_server.py"
         name = _slug(profile.mcpLabel) or _slug(profile.type) or "connection"
-        return {"mcpServers": {f"sqlstudio2-{name}-{scope[:8]}": config}}
+        # The suffix is unrelated to the key, because clients show and log server names.
+        return {"mcpServers": {f"sqlstudio2-{name}-{secrets.token_hex(6)}": {
+            "command": sys.executable, "args": ["-I", str(script)], "env": environment}}}
 
     @router.delete("/connections/{connection_id}", status_code=204)
     async def remove_connection(connection_id: str) -> Response:
