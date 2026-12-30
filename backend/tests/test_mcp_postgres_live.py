@@ -274,7 +274,7 @@ class McpPostgresLiveTest(unittest.TestCase):
                 finally:
                     self.admin.execute(f"ALTER ROLE {READER} NO{attribute}")
         for role in ("pg_read_server_files", "pg_write_server_files", "pg_execute_server_program", "pg_write_all_data",
-                     "pg_read_all_data", "pg_signal_backend", "pg_monitor", "pg_read_all_stats"):
+                     "pg_read_all_data", "pg_signal_backend", "pg_monitor", "pg_read_all_stats", "pg_read_all_settings"):
             with self.subTest(role=role):
                 if not self.admin.execute("SELECT FROM pg_roles WHERE rolname = %s", (role,)).fetchall():
                     continue
@@ -284,6 +284,57 @@ class McpPostgresLiveTest(unittest.TestCase):
                         self.query("SELECT 1")
                 finally:
                     self.admin.execute(f"REVOKE {role} FROM {READER}")
+
+    def assert_server_file_grants_refused(self, signatures: tuple[str, ...]) -> None:
+        # Check the untouched defaults first, including any PUBLIC grants. Never call a file function.
+        self.assertEqual(self.query(f"SELECT count(*) FROM {SCHEMA}.orders")["rows"], [[3]])
+        for signature in signatures:
+            with self.subTest(signature=signature):
+                function = f"pg_catalog.{signature}"
+                row = self.admin.execute(
+                    "SELECT has_function_privilege(%s, oid, 'EXECUTE') FROM pg_proc WHERE oid = to_regprocedure(%s)",
+                    (READER, function),
+                ).fetchone()
+                if row is None:  # Some overloads and directory listings are version-specific.
+                    continue
+                self.assertEqual(row, (False,))
+                self.admin.execute(f"GRANT EXECUTE ON FUNCTION {function} TO {READER}")
+                try:
+                    with self.assertRaisesRegex(McpToolError, "elevated privileges"):
+                        self.query("SELECT 1")
+                finally:
+                    self.admin.execute(f"REVOKE EXECUTE ON FUNCTION {function} FROM {READER}")
+
+    def test_server_file_functions_and_select_only_defaults(self) -> None:
+        self.assert_server_file_grants_refused((
+            "pg_read_file(text)", "pg_read_file(text,boolean)", "pg_read_file(text,bigint,bigint)",
+            "pg_read_file(text,bigint,bigint,boolean)", "pg_read_binary_file(text)", "pg_read_binary_file(text,boolean)",
+            "pg_read_binary_file(text,bigint,bigint)", "pg_read_binary_file(text,bigint,bigint,boolean)",
+            "pg_stat_file(text)", "pg_stat_file(text,boolean)", "lo_import(text)", "lo_import(text,oid)", "lo_export(oid,text)",
+            "pg_ls_dir(text)", "pg_ls_dir(text,boolean,boolean)", "pg_ls_logdir()", "pg_ls_waldir()", "pg_ls_archive_statusdir()",
+            "pg_ls_tmpdir()", "pg_ls_tmpdir(oid)", "pg_ls_logicalsnapdir()", "pg_ls_logicalmapdir()", "pg_ls_replslotdir(text)",
+        ))
+
+    def test_adminpack_file_functions_and_select_only_defaults(self) -> None:
+        available = self.admin.execute("SELECT installed_version FROM pg_available_extensions WHERE name = 'adminpack'").fetchone()
+        if not available or available[0] is not None:
+            self.skipTest("Requires adminpack available for a fresh installation")
+        self.admin.execute("CREATE EXTENSION adminpack")
+        self.addCleanup(self.admin.execute, "DROP EXTENSION adminpack")
+        self.assert_server_file_grants_refused((
+            "pg_file_write(text,text,boolean)", "pg_file_rename(text,text,text)", "pg_file_unlink(text)", "pg_file_sync(text)",
+        ))
+
+    def test_noinherit_membership_with_a_server_file_grant(self) -> None:
+        self.admin.execute(f"GRANT EXECUTE ON FUNCTION pg_catalog.pg_read_file(text) TO {ROLE}")
+        self.addCleanup(self.admin.execute, f"REVOKE EXECUTE ON FUNCTION pg_catalog.pg_read_file(text) FROM {ROLE}")
+        self.admin.execute(f"GRANT {ROLE} TO {READER}")
+        self.addCleanup(self.admin.execute, f"REVOKE {ROLE} FROM {READER}")
+        self.assertFalse(self.admin.execute(
+            "SELECT has_function_privilege(%s, 'pg_catalog.pg_read_file(text)', 'EXECUTE')", (READER,)
+        ).fetchone()[0])
+        with self.assertRaisesRegex(McpToolError, "elevated privileges"):
+            self.query("SELECT 1")
 
     def test_noinherit_membership_with_a_column_update_grant(self) -> None:
         self.admin.execute(f"GRANT UPDATE (b) ON {SCHEMA}.colgrant TO {ROLE}")

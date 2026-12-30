@@ -462,9 +462,12 @@ class PostgresRoleCheckTest(unittest.TestCase):
 
     def test_failed_check_hides_diagnostics_and_does_not_disable_inspection(self) -> None:
         self.check.execute.side_effect = psycopg.errors.UndefinedTable(HOST)
-        with self.assertRaisesRegex(McpToolError, "Cannot verify") as caught:
+        with self.assertLogs("app.mcp_db.postgres", "WARNING") as logs, self.assertRaisesRegex(McpToolError, "Cannot verify") as caught:
             self.engine.run_query(self.plugin, self.connection, self.sql, 1)
         self.assertNotIn(HOST, str(caught.exception))
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("UndefinedTable", logs.output[0])
+        self.assertNotIn(HOST, logs.output[0])
         self.connection.cursor.assert_called_once_with()
         self.check.execute.side_effect = None
         self.check.fetchall.return_value = [("public", "orders", "r", None)]
@@ -479,8 +482,16 @@ class PostgresRoleCheckTest(unittest.TestCase):
         self.check.execute.assert_called_once()
         self.connection.reset_mock()
         self.check.execute.side_effect = psycopg.errors.QueryCanceled()
-        with self.assertRaises(psycopg.errors.QueryCanceled):
+        with self.assertNoLogs("app.mcp_db.postgres"), self.assertRaises(psycopg.errors.QueryCanceled):
             self.engine.run_query(self.plugin, self.connection, self.sql, 1)
+        self.connection.cursor.assert_called_once_with()
+
+    def test_driver_error_during_pending_cancel_reaches_the_cancellation_handler(self) -> None:
+        token = CancelToken()
+        self.check.execute.side_effect = lambda _: token.request("client")
+        self.check.fetchall.side_effect = psycopg.OperationalError(HOST)
+        with self.assertNoLogs("app.mcp_db.postgres"), self.assertRaises(psycopg.OperationalError):
+            self.engine.run_query(self.plugin, self.connection, self.sql, 1, token)
         self.connection.cursor.assert_called_once_with()
 
 
