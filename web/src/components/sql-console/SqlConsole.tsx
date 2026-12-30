@@ -35,7 +35,7 @@ import { WorkspaceToolbar } from '../workspace/WorkspaceToolbar';
 
 /** Endless Console: a notebook of statements and results on the workspace's own session. */
 export function SqlConsole() {
-  const { state, execute, setSql, clearExecutions, attachEditor, stepPromptEdit } = useSqlWorkspace();
+  const { state, execute, setSql, clearExecutions, attachEditor, stepPromptEdit, showsUnaskedSql } = useSqlWorkspace();
   // The console has a single query document: its prompt and history.
   const { sql: currentSql, executions } = activeQueryDocument(state) ?? { sql: '', executions: [] };
   const promptRef = useRef<SqlPromptHandle>(null);
@@ -55,13 +55,14 @@ export function SqlConsole() {
   useSqlKeyboardShortcuts(runRef, runQuery);
   useEffect(() => { activeCellRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' }); }, [executions]);
   // Focus the prompt when the session becomes ready or a run finishes here, not merely because this tab was shown:
-  // that would pull keyboard focus out of the tab strip. A user who has moved on to another control keeps it.
+  // that would pull keyboard focus out of the tab strip. A user who has moved on to another control keeps it, and SQL the
+  // assistant has put there gets it from the user only.
   const seen = useRef({ status: state.sessionStatus, executions: executions });
   useEffect(() => {
     const changed = seen.current.status !== state.sessionStatus || seen.current.executions !== executions;
     seen.current = { status: state.sessionStatus, executions: executions };
-    if (changed && state.sessionStatus === 'ready' && focusIsFree(activeCellRef.current, runRef.current)) promptRef.current?.focus();
-  }, [executions, state.sessionStatus]);
+    if (changed && state.sessionStatus === 'ready' && focusIsFree(!showsUnaskedSql(), activeCellRef.current, runRef.current)) promptRef.current?.focus();
+  }, [executions, state.sessionStatus, showsUnaskedSql]);
 
   return <main className="console-main sql-console">
     <WorkspaceToolbar>

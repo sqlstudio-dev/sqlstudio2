@@ -227,6 +227,13 @@ export class SqlWorkspaceSession {
     return !this.#disposed && document?.kind === 'query' ? document.editRevision : null;
   };
 
+  // Documents with SQL the assistant has put there without taking the user to it, until the user runs or clears them.
+  readonly #unasked = new Set<string>();
+  /** Call it before the SQL is there: from then on only the user gives that document the keyboard. */
+  readonly markUnasked = (documentId: string): void => { this.#unasked.add(documentId); };
+  /** Asks the state as it is now, which may be ahead of what is rendered: an editor that takes the keyboard keeps it when its document changes. */
+  readonly showsUnaskedSql = (): boolean => this.#unasked.has(this.#state.activeDocumentId);
+
   #documentsHidden = false;
   /** The SQL Editor reports when an administration page covers its documents. */
   readonly setDocumentsHidden = (hidden: boolean): void => {
@@ -255,6 +262,7 @@ export class SqlWorkspaceSession {
     if (action.type === 'EXECUTE_SQL_REQUEST' || action.type === 'CLEAR_EXECUTIONS') {
       this.#promptEdits = [];
       this.#promptIndex = 0;
+      this.#unasked.delete(action.documentId);
     }
     this.#state = next;
     for (const listener of [...this.#listeners]) listener();
@@ -357,10 +365,11 @@ export class SqlWorkspaceSession {
   };
   readonly clearExecutions = (documentId = this.#state.activeDocumentId): void => this.#dispatch({ type: 'CLEAR_EXECUTIONS', documentId });
 
-  /** Opens a new query document with `sql`, and shows it unless told not to; returns its id. */
-  readonly openDocument = (sql = '', title?: string, { activate = true }: { activate?: boolean } = {}): string => {
+  /** Opens a new query document with `sql`, and shows it unless told not to; returns its id. `unasked`: see `markUnasked`. */
+  readonly openDocument = (sql = '', title?: string, { activate = true, unasked = false }: { activate?: boolean; unasked?: boolean } = {}): string => {
     this.#documentNumber += 1;
     const document: SqlDocument = emptyDocument(crypto.randomUUID(), title ?? `Query ${this.#documentNumber}`, lines(sql));
+    if (unasked) this.markUnasked(document.id);
     this.#dispatch({ type: 'DOCUMENT_OPENED', document, activate });
     return document.id;
   };
@@ -385,6 +394,7 @@ export class SqlWorkspaceSession {
     this.#dispatch({ type: 'DOCUMENT_CLOSED', documentId, replacement });
     if (this.#state !== before) {
       this.#selections.delete(documentId);
+      this.#unasked.delete(documentId);
       this.#missedEdits.delete(documentId);
       this.#editorStates.delete(documentId);
     }

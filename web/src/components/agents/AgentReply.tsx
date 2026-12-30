@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { memo, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { ArrowLeftToLine, Check, ChevronDown, FilePlus2 } from 'lucide-react';
 import { isSqlFence, looksLikeSql, parseReply, replyStatements, type ReplyCode, type ReplyTail } from '../../assistant/reply';
@@ -39,6 +39,7 @@ export function Statement({ sql, action, destination, disabled, proposedEdit = f
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
   const more = useRef<HTMLButtonElement>(null);
   const popup = useRef<HTMLDivElement>(null);
+  const menuId = useId();
   useEffect(() => {
     if (!outcome?.ok) return;
     const timer = setTimeout(() => setOutcome(null), 1800);
@@ -72,6 +73,7 @@ export function Statement({ sql, action, destination, disabled, proposedEdit = f
       </button>
       {action.kind === 'append-query' && <button ref={more} type="button" className="icon-button agent-insert-more" disabled={disabled}
         title="More ways to insert this SQL" aria-label="More ways to insert this SQL" aria-haspopup="menu" aria-expanded={!!menu}
+        aria-controls={menu ? menuId : undefined}
         // A press outside closes an open menu. On its own button, the click that follows closes it instead of opening it again.
         onPointerDown={event => { if (menu) event.stopPropagation(); }}
         onClick={event => {
@@ -82,8 +84,8 @@ export function Statement({ sql, action, destination, disabled, proposedEdit = f
         <ChevronDown size={12} aria-hidden="true" />
       </button>}
     </div>
-    {/* Outside the panel, so neither its scrolling nor the reply's list styles affect the menu. */}
-    {menu && usable && createPortal(<div ref={popup}><ContextMenu label="More ways to insert this SQL" x={menu.x} y={menu.y}
+    {/* Outside the panel, so neither its scrolling nor the reply's list styles affect the menu. `aria-controls` tells whose it is. */}
+    {menu && usable && createPortal(<div ref={popup} id={menuId}><ContextMenu label="More ways to insert this SQL" x={menu.x} y={menu.y}
       items={[{ id: 'add', label, icon: <ArrowLeftToLine size={14} aria-hidden="true" /> },
         { id: 'new', label: 'Open in a new tab', icon: <FilePlus2 size={14} aria-hidden="true" /> }]}
       // A press outside keeps the focus the user gives it.

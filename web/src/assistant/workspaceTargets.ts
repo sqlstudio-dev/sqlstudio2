@@ -230,7 +230,7 @@ export function sqlEditorTarget(session: SqlWorkspaceSession, facts: WorkspaceFa
           const title = change.title.trim();
           const shown = session.shownQuery()?.id;
           const activate = !!options?.focus || (!!options?.show && !!shown && (shown === query.pinned()?.id || shown === opened));
-          const id = session.openDocument(change.sql, title, { activate });
+          const id = session.openDocument(change.sql, title, { activate, unasked: !options?.focus });
           if (activate) opened = id;
           return { ok: true, message: activate ? `Opened ${title}.` : `Opened ${title} in a new tab.` };
         } };
@@ -256,6 +256,7 @@ export function sqlEditorTarget(session: SqlWorkspaceSession, facts: WorkspaceFa
         if (late) return { ok: false, ...late };
         const kept = options?.focus ? undefined : keepSelection();
         if (kept === null) return { ok: false, decision: 'held', detail: editHeld };
+        if (kept) session.markUnasked(snapshot.document);
         if (!session.replaceText(snapshot.document, snapshot.from, snapshot.to, replacement, { keepSelection: kept })) return { ok: false, ...closed };
         shared = null;
         return { ok: true, message: 'Applied to the query. Undo reverts it.' };
@@ -343,6 +344,7 @@ export function consoleTarget(session: SqlWorkspaceSession, facts: WorkspaceFact
       return { status: 'ready', review: { kind: 'console-input', before, after: change.sql }, outdated, apply: (options) => {
         const late = outdated();
         if (late) return { ok: false, ...late };
+        if (!options?.focus) session.markUnasked(document.id);
         if (!replaceInput(change.sql, options?.focus ?? false)) return { ok: false, decision: 'invalid', detail: 'The console was closed.' };
         return { ok: true, message: 'Placed in the console input. Run it with the console when ready.' };
       } };

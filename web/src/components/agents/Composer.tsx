@@ -1,4 +1,4 @@
-import { useId, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
+import { useId, useRef, useState, type KeyboardEvent, type ReactNode, type SubmitEvent } from 'react';
 import { ArrowUp, Check, ChevronDown, Plus, Zap } from 'lucide-react';
 import type { ModelList } from '../../assistant/agentTabs';
 import type { ModelInfo } from '../../assistant/contract';
@@ -17,11 +17,11 @@ const SNIPPETS: Record<TargetKind, readonly (readonly [string, string])[]> = {
     ['Add a foreign key', 'Add a foreign key that links ']],
 };
 
-const AUTO_WAITS = 'With Auto, an SQL edit still waits for Apply when it would change what Run sends for your current selection or cursor.';
+const AUTO_WAITS = 'An SQL edit waits for Apply if Run could then switch to another statement or reach beyond your selection.';
 
 /** A button with a menu that opens above it (the composer sits at the bottom of the panel). Escape, a choice or leaving the menu closes it. */
 function MenuButton({ label, title, button, children, active, disabled = false, onOpen }: {
-  label: string; title: string; button: ReactNode; active: boolean; disabled?: boolean; onOpen?: () => void; children: (close: () => void) => ReactNode;
+  label: string; title: string; button: ReactNode; active: boolean; disabled?: boolean; onOpen?: () => void; children: (close: (focus?: HTMLElement | null) => void) => ReactNode;
 }) {
   const [open, setOpen] = useState(false);
   const menuId = useId();
@@ -30,7 +30,7 @@ function MenuButton({ label, title, button, children, active, disabled = false, 
   const usable = active && !disabled;
   if (open && !usable) setOpen(false);
   useMenuDismiss(open && usable, trigger, menu, () => setOpen(false));
-  const close = () => { setOpen(false); trigger.current?.focus(); };
+  const close = (focus: HTMLElement | null = trigger.current) => { setOpen(false); focus?.focus(); };
   return <div className="composer-menu">
     <button ref={trigger} type="button" className="composer-chip" aria-label={label} title={title} aria-haspopup="menu" aria-expanded={open}
       aria-controls={open ? menuId : undefined} disabled={disabled} onClick={() => { if (!open) onOpen?.(); setOpen(!open); }}>{button}</button>
@@ -80,9 +80,21 @@ export interface ComposerProps {
 export function Composer(p: ComposerProps) {
   const modelLabel = p.models === 'loading' ? 'Loading models…' : p.model ? p.model.name : 'Default model';
   const efforts = p.model?.efforts ?? [];
-  return <form className="agent-composer" data-agent-composer onSubmit={event => { event.preventDefault(); p.onSubmit(); }}>
+  const box = useRef<HTMLTextAreaElement>(null);
+  /**
+   * The Send button was pressed; Enter in the box does not come here. The user types on in the box, unless the keyboard is
+   * in another control, such as the SQL editor: WebKit leaves it there at a click.
+   */
+  const submit = (event: SubmitEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    p.onSubmit();
+    const form = event.currentTarget;
+    const focused = document.activeElement;
+    if (!focused || focused.contains(form) || form.contains(focused)) box.current?.focus();
+  };
+  return <form className="agent-composer" data-agent-composer onSubmit={submit}>
     <label htmlFor={p.inputId} className="sr-only">{`Message ${p.providerName}`}</label>
-    <textarea id={p.inputId} rows={3} value={p.text} disabled={!p.ready} maxLength={p.maxLength}
+    <textarea ref={box} id={p.inputId} rows={3} value={p.text} disabled={!p.ready} maxLength={p.maxLength}
       placeholder={p.ready ? `Ask about ${p.about}… (Enter sends, Shift+Enter new line)` : `${p.providerName} is not ready`}
       onChange={event => p.onText(event.target.value)} onKeyDown={p.onKeyDown} />
     {(p.status || p.tooLong || p.blocked) && <div className="composer-status" role="status">
@@ -91,7 +103,7 @@ export function Composer(p: ComposerProps) {
       <MenuButton label="Add" active={p.active} title="Add a request, or start a new conversation" button={<Plus size={15} aria-hidden="true" />}>
         {close => <>
           {SNIPPETS[p.kind].map(([label, snippet]) => <button key={label} type="button" role="menuitem" className="composer-item"
-            disabled={!p.ready} onClick={() => { p.onSnippet(snippet); close(); }}>{label}</button>)}
+            disabled={!p.ready} onClick={() => { p.onSnippet(snippet); close(box.current); }}>{label}</button>)}
           <div role="separator" className="menu-separator" />
           <button type="button" role="menuitem" className="composer-item" aria-disabled={!p.onNewConversation}
             title={p.running ? 'Stop the answer, or let it finish, before starting a new conversation.' : undefined}

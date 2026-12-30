@@ -54,11 +54,13 @@ export function useAgentTarget(target: AgentTarget, shown: boolean, onExpired: (
   const [activity, setActivity] = useState<string | null>(null);
   const pending = useRef<Pending | null>(null);
   const settled = useRef(new Set<string>());
+  /** Watches what the user does after they pressed Apply, until that is applied or given up. */
+  const press = useRef<AbortController | null>(null);
   const [grant] = useState(() => new DocumentGrant());
   const mounted = useRef(true);
   const onScreen = useRef(shown);
   useLayoutEffect(() => { onScreen.current = shown; }, [shown]);
-  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; press.current?.abort(); }; }, []);
 
   /** Takes a proposal out of review exactly once; later clicks, retries and edits find it claimed. */
   const claim = useCallback((entry: Pending) => {
@@ -69,6 +71,7 @@ export function useAgentTarget(target: AgentTarget, shown: boolean, onExpired: (
 
   const expire = useCallback((entry: Pending) => {
     if (pending.current !== entry || !mounted.current) return;
+    press.current?.abort();
     pending.current = null;
     settled.current.add(entry.id);
     setError('');
@@ -86,6 +89,7 @@ export function useAgentTarget(target: AgentTarget, shown: boolean, onExpired: (
   const drop = useCallback(() => {
     const entry = pending.current;
     if (!entry) return;
+    press.current?.abort();
     pending.current = null;
     settled.current.add(entry.id);
     setError('');
@@ -205,30 +209,33 @@ export function useAgentTarget(target: AgentTarget, shown: boolean, onExpired: (
     };
     const reason = decision === 'auto' ? held?.() : null;
     if (reason) { hold(reason); return; }
-    const untouched = decision === 'accept' && untouchedSince();
     if (decision === 'reject') { void report(entry, 'reject', 'The user rejected the proposal.', review); return; }
-    if (entry.session.requiresProposalClaim) {
-      const claimed = await entry.session.claimProposal(entry.id).catch(() => false);
-      if (!claimed) {
-        // Without an expiry from the helper Claude may still be waiting, so the user can decide again.
-        if (!entry.session.hasProposal(entry.id)) expire(entry);
-        else if (mounted.current && pending.current === entry) {
-          settled.current.delete(entry.id);
-          setError('Could not confirm the proposal. Try again.');
+    const untouched = decision === 'accept' ? untouchedSince() : null;
+    press.current = untouched;
+    try {
+      if (entry.session.requiresProposalClaim) {
+        const claimed = await entry.session.claimProposal(entry.id).catch(() => false);
+        if (!claimed) {
+          // Without an expiry from the helper Claude may still be waiting, so the user can decide again.
+          if (!entry.session.hasProposal(entry.id)) expire(entry);
+          else if (mounted.current && pending.current === entry) {
+            settled.current.delete(entry.id);
+            setError('Could not confirm the proposal. Try again.');
+          }
+          return;
         }
-        return;
+        setError('');
       }
-      setError('');
-    }
-    if (!mounted.current || pending.current !== entry || !entry.session.hasProposal(entry.id)) return;
-    // Another read may have withdrawn the permission since the review started.
-    const refused = refusal(entry);
-    if (refused) { void report(entry, refused.decision, refused.detail, review); return; }
-    const applied = apply({ focus: untouched && untouched() && onScreen.current, show: onScreen.current && !!waits?.() });
-    if (applied.ok) void report(entry, 'accept', applied.message, review);
-    // Also after a claim: the provider still waits, has heard nothing, and takes another claim.
-    else if (applied.decision === 'held') hold(applied.detail);
-    else void report(entry, applied.decision, applied.detail, review);
+      if (!mounted.current || pending.current !== entry || !entry.session.hasProposal(entry.id)) return;
+      // Another read may have withdrawn the permission since the review started.
+      const refused = refusal(entry);
+      if (refused) { void report(entry, refused.decision, refused.detail, review); return; }
+      const applied = apply({ focus: untouched?.signal.aborted === false && onScreen.current, show: onScreen.current && !!waits?.() });
+      if (applied.ok) void report(entry, 'accept', applied.message, review);
+      // Also after a claim: the provider still waits, has heard nothing, and takes another claim.
+      else if (applied.decision === 'held') hold(applied.detail);
+      else void report(entry, applied.decision, applied.detail, review);
+    } finally { untouched?.abort(); }
   }, [refusal, claim, report, expire]);
 
   /** Takes a settled proposal off the screen, with what was said about it. */

@@ -78,13 +78,15 @@ function QueryEditor({ editorRef, document }: { editorRef: RefObject<CodeEditorH
   useEffect(() => attachEditor((id, from, to, text, options) => editorRef.current?.applyChange(id, from, to, text, options) ?? false), [attachEditor, editorRef]);
 
   // Focus the editor when its session becomes ready, not merely because this tab was shown, nor when the user has moved on.
+  // SQL the assistant has put there gets the keyboard from the user only.
   const main = useRef<HTMLElement>(null);
+  const { showsUnaskedSql } = workspace;
   const seenStatus = useRef(state.sessionStatus);
   useEffect(() => {
     const changed = seenStatus.current !== state.sessionStatus;
     seenStatus.current = state.sessionStatus;
-    if (changed && ready && focusIsFree(main.current)) editorRef.current?.focus();
-  }, [state.sessionStatus, ready, editorRef]);
+    if (changed && ready && focusIsFree(!showsUnaskedSql(), main.current)) editorRef.current?.focus();
+  }, [state.sessionStatus, ready, editorRef, showsUnaskedSql]);
 
   const say = (text: string) => setNotice({ documentId: document.id, text });
   const run = (scope: RunScope) => {

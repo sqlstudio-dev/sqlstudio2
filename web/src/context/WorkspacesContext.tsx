@@ -68,6 +68,7 @@ export interface SqlWorkspace {
   keepEditorState: SqlWorkspaceSession['keepEditorState'];
   replaceText: SqlWorkspaceSession['replaceText'];
   revisionOf: SqlWorkspaceSession['revisionOf'];
+  showsUnaskedSql: SqlWorkspaceSession['showsUnaskedSql'];
   stepPromptEdit: SqlWorkspaceSession['stepPromptEdit'];
   setDocumentsHidden: SqlWorkspaceSession['setDocumentsHidden'];
   clearExecutions: (documentId?: string) => void;

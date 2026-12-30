@@ -1,13 +1,15 @@
-import { Fragment, memo, useCallback, useId, useState, useSyncExternalStore, type KeyboardEvent } from 'react';
+import { Fragment, memo, useCallback, useEffect, useId, useRef, useState, useSyncExternalStore, type KeyboardEvent } from 'react';
 import { chooseModel, effectiveChoice, type AgentActivity, type AgentPrefs, type AgentProvider, type ModelList } from '../../assistant/agentTabs';
 import type { AgentWorkspace } from '../../assistant/agentWorkspaces';
 import type { AgentTarget } from '../../assistant/targets';
+import type { Phase } from '../../assistant/turnOwner';
 import { visibleText } from '../../assistant/visibleText';
+import { AnswerWatch } from '../../editor/focus';
 import { isCompositionKey } from '../../hooks/composition';
 import { engineLogo } from '../connections/Watermark';
-import { ChatConversation, type Message } from './ChatConversation';
+import { ChatConversation, type ChatHandle, type Message } from './ChatConversation';
 import { Composer } from './Composer';
-import { MESSAGE_CHARS, type SharedComposer } from './composerShared';
+import { MESSAGE_CHARS } from './composerShared';
 import { accounts, names } from './providers';
 
 interface Props {
@@ -33,7 +35,16 @@ interface Props {
 export const WorkspaceConversation = memo(function WorkspaceConversation({ provider, workspace, active, turnActive, ready, prefs, updatePrefs,
   models, loadModels, onActivity }: Props) {
   const [conversation, setConversation] = useState<{ id: string; target: AgentTarget; first: Message } | null>(null);
+  /** The draft belongs to the provider and the workspace, so it survives a new conversation. */
   const [text, setText] = useState('');
+  /** Of the conversation's turn; idle without one. */
+  const [phase, setPhase] = useState<Phase>('idle');
+  const chat = useRef<ChatHandle>(null);
+  const root = useRef<HTMLDivElement>(null);
+  // Here and not in the conversation, which a first message has yet to mount.
+  const [watch] = useState(() => new AnswerWatch());
+  useEffect(() => () => watch.stop(), [watch]);
+  const startWatch = () => { if (root.current) watch.start(root.current); };
   const inputId = useId();
   const subject = useSyncExternalStore(workspace.subscribe, workspace.subject);
   const { key } = workspace;
@@ -47,35 +58,52 @@ export const WorkspaceConversation = memo(function WorkspaceConversation({ provi
     // Pinned here, as the message is sent: another query may be shown by the time the conversation mounts.
     const query = target.pin?.() ?? null;
     if (target.pin && query === null) return false;
+    startWatch();
+    setPhase('starting');
     setConversation({ id: crypto.randomUUID(), target, first: { text, query } });
     return true;
   };
   const newConversation = conversation && !turnActive ? () => setConversation(null) : null;
-  const shared: SharedComposer = {
-    text, setText,
-    props: {
-      inputId, active, maxLength: MESSAGE_CHARS * 2, providerName: names[provider], about: visibleText(workspace.name), kind: workspace.kind, ready,
-      blocked: subject === null ? 'Show a query in this SQL Editor to send a message.' : '',
-      models, model: choice.model, effort: choice.effort,
-      onChooseModel: (model, effort) => updatePrefs(p => chooseModel(p, provider, { model, ...(effort && { effort }) })),
-      onChooseEffort: effort => updatePrefs(p => chooseModel(p, provider, { ...p.choices[provider], ...(choice.model && { model: choice.model.id }), effort })),
-      onRetryModels: () => loadModels(provider),
-      autoApprove: prefs.autoApprove, onAutoApprove: on => updatePrefs(p => ({ ...p, autoApprove: on })),
-      onNewConversation: newConversation,
-      onSnippet: snippet => setText(previous => previous.trim() ? `${previous.trimEnd()} ${snippet}` : snippet),
-    },
+  const blocked = subject === null ? 'Show a query in this SQL Editor to send a message.' : '';
+  const running = phase !== 'idle';
+  const tooLong = [...text].length > MESSAGE_CHARS;
+  const canSend = ready && !blocked && !running && !tooLong && !!text.trim();
+  const submit = () => {
+    if (canSend && (conversation ? chat.current?.send(text.trim()) : begin(text.trim()))) setText('');
   };
+  const keys = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (isCompositionKey(event.nativeEvent)) return;
+    // A held Enter does not send: it may have been pressed for something else, such as a quick request.
+    if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); if (!event.repeat) submit(); }
+    // Holding the Escape that ended a composition does not go on to stop the answer.
+    else if (event.key === 'Escape' && !event.repeat && running) { event.preventDefault(); chat.current?.stop(); }
+  };
+  /** Writing the next message is moving on: it would be about the query shown now. */
+  const write = (change: (previous: string) => string) => { watch.stop(); setText(change); };
 
-  return <div className="agent-conversation" hidden={!active} data-agent-workspace={key}>
+  return <div ref={root} className="agent-conversation" hidden={!active} data-agent-workspace={key}>
     <ConnectionBar workspace={workspace} turnActive={turnActive} onNewConversation={newConversation} />
     {conversation
       ? <Fragment key={conversation.id}>
         <p className="agent-target" title={conversation.target.shares}>{conversation.target.shares}</p>
         {conversation.target.sample && <SampleToggle sample={conversation.target.sample} />}
-        <ChatConversation provider={provider} workspace={workspace} target={conversation.target} first={conversation.first}
-          choice={choice.send} autoApprove={prefs.autoApprove} active={active} composer={shared} onActivity={report} />
+        <ChatConversation ref={chat} provider={provider} workspace={workspace} target={conversation.target} first={conversation.first}
+          phase={phase} onPhase={setPhase} watch={watch} onAccepted={startWatch} choice={choice.send} autoApprove={prefs.autoApprove}
+          active={active} sendable={ready && !blocked} onActivity={report} />
       </Fragment>
-      : <EmptyConversation provider={provider} subject={subject} shared={shared} onStart={begin} />}
+      : <Introduction provider={provider} subject={subject} model={workspace.kind === 'model'} />}
+    {/* The same box before and after the first message, so that the user can type on: a new one would have no focus, caret or input method. */}
+    <Composer inputId={inputId} active={active} maxLength={MESSAGE_CHARS * 2} providerName={names[provider]} about={visibleText(workspace.name)}
+      kind={workspace.kind} ready={ready} blocked={blocked} text={text} onText={next => write(() => next)}
+      onSnippet={snippet => write(previous => previous.trim() ? `${previous.trimEnd()} ${snippet}` : snippet)}
+      onKeyDown={keys} onSubmit={submit} onStop={() => chat.current?.stop()} running={running} stopping={phase === 'stopping'} canSend={canSend} tooLong={tooLong}
+      status={phase === 'starting' ? `Starting ${names[provider]}…` : phase === 'stopping' ? 'Stopping…' : running ? 'Answering… (Esc stops)' : ''}
+      models={models} model={choice.model} effort={choice.effort}
+      onChooseModel={(model, effort) => updatePrefs(p => chooseModel(p, provider, { model, ...(effort && { effort }) }))}
+      onChooseEffort={effort => updatePrefs(p => chooseModel(p, provider, { ...p.choices[provider], ...(choice.model && { model: choice.model.id }), effort }))}
+      onRetryModels={() => loadModels(provider)}
+      autoApprove={prefs.autoApprove} onAutoApprove={on => updatePrefs(p => ({ ...p, autoApprove: on }))}
+      onNewConversation={newConversation} />
   </div>;
 });
 
@@ -95,29 +123,14 @@ function ConnectionBar({ workspace, turnActive, onNewConversation }: { workspace
   </div>;
 }
 
-/** A workspace without a conversation: what the agent does with it, and a composer that starts one. */
-function EmptyConversation({ provider, subject, shared, onStart }: {
-  provider: AgentProvider; subject: string | null; shared: SharedComposer; onStart: (first: string) => boolean;
-}) {
-  const { text, setText, props } = shared;
-  const tooLong = [...text].length > MESSAGE_CHARS;
-  const canSend = props.ready && !props.blocked && !tooLong && !!text.trim();
-  const submit = () => {
-    if (canSend && onStart(text.trim())) setText('');
-  };
-  const keys = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.key === 'Enter' && !event.shiftKey && !isCompositionKey(event.nativeEvent)) { event.preventDefault(); submit(); }
-  };
-  return <>
-    <div className="agent-transcript agent-intro">
-      {subject !== null && <p>Ask about <strong>{visibleText(subject)}</strong>, for example: {props.kind === 'model'
-        ? '“Add a table for invoices”, “Check this model”.' : '“Explain this query”, “Add an index for the slow join”.'}</p>}
-      <p>Your messages, and the details {names[provider]} reads from the document to answer, are sent to {names[provider]} with your own {accounts[provider]} account.
-        {' '}{props.kind !== 'model' && 'Database reads need your permission, even with Auto on. '}Auto applies document proposals without asking.</p>
-    </div>
-    <Composer {...props} text={text} onText={setText} onKeyDown={keys} onSubmit={submit} onStop={() => undefined}
-      running={false} stopping={false} canSend={canSend} tooLong={tooLong} status="" />
-  </>;
+/** A workspace without a conversation: what the agent does with it. */
+function Introduction({ provider, subject, model }: { provider: AgentProvider; subject: string | null; model: boolean }) {
+  return <div className="agent-transcript agent-intro">
+    {subject !== null && <p>Ask about <strong>{visibleText(subject)}</strong>, for example: {model
+      ? '“Add a table for invoices”, “Check this model”.' : '“Explain this query”, “Add an index for the slow join”.'}</p>}
+    <p>Your messages, and the details {names[provider]} reads from the document to answer, are sent to {names[provider]} with your own {accounts[provider]} account.
+      {' '}{!model && 'Database reads need your permission, even with Auto on. '}Auto applies document proposals without asking.</p>
+  </div>;
 }
 
 function SampleToggle({ sample }: { sample: NonNullable<AgentTarget['sample']> }) {
