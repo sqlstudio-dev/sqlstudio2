@@ -492,6 +492,19 @@ class ClientConfigurationTests(McpSharingBase):
             self.copy()
         self.assertEqual(self.store.get(self.connection_id).mcpKeys, (mcp_key_hash(self.connection_id, key),))
 
+    def test_a_failed_deletion_keeps_the_connection_its_password_and_its_keys(self) -> None:
+        self.share(password=PASSWORD)
+        key = self.copied_key()
+        before = self.store.list()
+        with patch.object(self.store, "save", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            self.client.delete(self.url)
+        self.assertEqual(self.store.list(), before)
+        self.assertEqual(self.store.load(), before)
+        self.assertEqual(self.accounts(), {before[0].mcpId})
+        self.assertTrue(self.works(key))
+        self.assertEqual(self.client.delete(self.url).status_code, 204)
+        self.assertFalse(self.works(key))
+
     def test_a_copied_file_entry_does_not_accept_the_original_key(self) -> None:
         self.share()
         key = self.copied_key()

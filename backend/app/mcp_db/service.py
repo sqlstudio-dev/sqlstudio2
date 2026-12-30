@@ -32,7 +32,7 @@ from typing import Any
 
 from app.database.connection_store import ConnectionProfile, ConnectionStore
 from app.database.mcp_secrets import resolve_password
-from app.mcp_db.access import find_live_shared_profile, sharing_problem
+from app.mcp_db.access import find_configured_profile, find_live_shared_profile, sharing_problem
 from app.mcp_db.cancel import CancelToken
 from app.mcp_db.engine import McpEngine, UnsupportedEngineError
 from app.mcp_db.errors import McpToolError, UnknownConnectionError
@@ -69,15 +69,15 @@ class McpDatabaseService:
 
     def inspect_schema(self, connection_id: str, schema: str | None = None, table: str | None = None,
                        token: CancelToken | None = None, *, approved_grant: str | None = None,
-                       default_schema: str | None = None, external: bool = False) -> dict[str, Any]:
+                       default_schema: str | None = None, mcp_key: str | None = None) -> dict[str, Any]:
         def operation(engine: McpEngine, plugin: ConnectorPlugin, connection: Any) -> dict[str, Any]:
             return engine.inspect_schema(connection, schema, table)
 
         return self._execute("inspect_schema", connection_id, token, operation,
-                             lambda: self._check_names(schema, table, default_schema), approved_grant, default_schema, external)
+                             lambda: self._check_names(schema, table, default_schema), approved_grant, default_schema, mcp_key)
 
     def run_query(self, connection_id: str, sql: str, max_rows: int | None = None, token: CancelToken | None = None, *,
-                  approved_grant: str | None = None, default_schema: str | None = None, external: bool = False) -> dict[str, Any]:
+                  approved_grant: str | None = None, default_schema: str | None = None, mcp_key: str | None = None) -> dict[str, Any]:
         token = token or CancelToken()
         limit = 0
 
@@ -93,7 +93,7 @@ class McpDatabaseService:
         def operation(engine: McpEngine, plugin: ConnectorPlugin, connection: Any) -> dict[str, Any]:
             return engine.run_query(plugin, connection, sql, limit, token)
 
-        return self._execute("run_query", connection_id, token, operation, validate, approved_grant, default_schema, external)
+        return self._execute("run_query", connection_id, token, operation, validate, approved_grant, default_schema, mcp_key)
 
     @staticmethod
     def _check_names(*names: str | None) -> None:
@@ -102,15 +102,22 @@ class McpDatabaseService:
                 raise McpToolError("schema and table must be non-empty names.")
 
     def _execute(self, tool: str, connection_id: str, token: CancelToken | None, operation: Callable[[McpEngine, ConnectorPlugin, Any], dict[str, Any]],
-                 validate: Callable[[], None], approved_grant: str | None, default_schema: str | None, external: bool) -> dict[str, Any]:
+                 validate: Callable[[], None], approved_grant: str | None, default_schema: str | None, mcp_key: str | None) -> dict[str, Any]:
+        external = mcp_key is not None  # an external client brings the key of its configuration, the page none
+
+        def find_profile() -> ConnectionProfile:
+            if mcp_key is not None:
+                return find_configured_profile(self._store, mcp_key, connection_id)
+            return find_live_shared_profile(self._store, connection_id)
+
         # The grant is checked before anything else, so every refusal of an unusable id looks the same.
-        profile = find_live_shared_profile(self._store, connection_id, external=external)
+        profile = find_profile()
         grant_id = profile.mcpId if external else profile.assistantId
         if approved_grant is not None and approved_grant != grant_id:
             raise UnknownConnectionError()  # the user allowed reads for an earlier grant of this connection
 
         def check_grant() -> None:
-            current = find_live_shared_profile(self._store, connection_id, external=external)
+            current = find_profile()
             current_grant = current.mcpId if external else current.assistantId
             if current_grant != grant_id or current.id != profile.id or not current.same_endpoint(profile):
                 raise UnknownConnectionError()
@@ -131,7 +138,7 @@ class McpDatabaseService:
             with self._store.mcp_lock:
                 check_grant()
             token.raise_if_cancelled()
-            result = self._run_on_connection(tool, profile, engine, plugin, password, token, operation, default_schema, grant_id)
+            result = self._run_on_connection(tool, profile, engine, plugin, password, token, operation, default_schema, grant_id, mcp_key)
             # A revoke can race even successful completion, including connection cleanup.
             check_grant()
             return result
@@ -153,7 +160,7 @@ class McpDatabaseService:
 
     def _run_on_connection(self, tool: str, profile: ConnectionProfile, engine: McpEngine, plugin: ConnectorPlugin, password: str,
                            token: CancelToken, operation: Callable[[McpEngine, ConnectorPlugin, Any], dict[str, Any]],
-                           default_schema: str | None, grant_id: str) -> dict[str, Any]:
+                           default_schema: str | None, grant_id: str, mcp_key: str | None) -> dict[str, Any]:
         changed = self._store.grants_changed
         finished = False
 
@@ -161,7 +168,8 @@ class McpDatabaseService:
             if finished:
                 return True
             current = self._store.get(profile.id)
-            return current is None or grant_id not in (current.mcpId, current.assistantId)
+            return (current is None or grant_id not in (current.mcpId, current.assistantId)
+                    or (mcp_key is not None and not current.accepts_mcp_key(mcp_key)))
 
         def watch() -> None:
             deadline = time.monotonic() + self.limits.watchdog_seconds

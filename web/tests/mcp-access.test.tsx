@@ -433,6 +433,20 @@ describe('AI agent access dialog', () => {
     } finally { vi.unstubAllGlobals(); }
   });
 
+  it('leaves the clipboard alone when the dialog closes before the configuration arrives', async () => {
+    let finish!: (value: typeof emptyConfig) => void;
+    vi.spyOn(sqlApi, 'createMcpClientConfig').mockReturnValue(new Promise(resolve => { finish = resolve; }));
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal('navigator', { clipboard: { writeText } });
+    try {
+      renderDialog(shared);
+      fireEvent.click(copyButton());
+      cleanup();
+      await act(async () => { finish(emptyConfig); });
+      expect(writeText).not.toHaveBeenCalled();
+    } finally { vi.unstubAllGlobals(); }
+  });
+
   it('shows why the backend refused a configuration and allows another try', async () => {
     const create = vi.spyOn(sqlApi, 'createMcpClientConfig').mockRejectedValue(new Error('External access is off.'));
     renderDialog(shared);

@@ -141,15 +141,13 @@ def create_mcp_router(database: McpDatabaseService, store: ConnectionStore, watc
 
         def call(token: CancelToken) -> dict[str, Any]:
             if isinstance(body, Query):
-                return database.run_query(grant, body.sql, body.max_rows, token, external=True)
-            return database.inspect_schema(grant, body.schema_name, body.table, token, external=True)
+                return database.run_query(grant, body.sql, body.max_rows, token, mcp_key=body.key)
+            return database.inspect_schema(grant, body.schema_name, body.table, token, mcp_key=body.key)
 
         def read(token: CancelToken) -> JSONResponse:
-            # The key may have been withdrawn while the user was deciding, or during a read that was then refused.
-            find_configured_profile(store, body.key, grant)
             response = execute(call, token)
-            if response.status_code == 403:
-                find_configured_profile(store, body.key, grant)
+            # A withdrawn key gets the same answer whether its read was refused, cancelled or finished.
+            find_configured_profile(store, body.key, grant)
             return response
 
         try:

@@ -56,10 +56,10 @@ def shared_profiles(store: ConnectionStore, *, external: bool) -> list[Connectio
     return shared
 
 
-def find_live_shared_profile(store: ConnectionStore, connection_id: str, *, external: bool = False) -> ConnectionProfile:
-    """The page uses its saved profile ID. External clients only know the random grant ID."""
-    for profile in shared_profiles(store, external=external):
-        if (profile.mcpId if external else profile.id) == connection_id:
+def find_live_shared_profile(store: ConnectionStore, connection_id: str) -> ConnectionProfile:
+    """The page uses its saved profile ID. External clients go through ``find_configured_profile``."""
+    for profile in shared_profiles(store, external=False):
+        if profile.id == connection_id:
             return profile
     raise UnknownConnectionError()
 

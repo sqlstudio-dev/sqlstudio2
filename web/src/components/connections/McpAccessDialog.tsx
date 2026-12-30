@@ -22,7 +22,7 @@
  * 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
-import { useId, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import { sqlApi } from '../../api/sqlApi';
 import { endpointText } from '../../assistant/databaseTools';
 import { visibleText } from '../../assistant/visibleText';
@@ -214,6 +214,11 @@ function CopyConfiguration({ connectionId }: { connectionId: string }) {
   const grant = connection?.mcpId;
   const note = useId();
   const copying = useRef(false);
+  const open = useRef(false);
+  useEffect(() => {
+    open.current = true;
+    return () => { open.current = false; };
+  }, []);
   const [result, setResult] = useState<{ grant?: string; error?: string } | null>(null);
   // "Copied" must not outlive the grant that the copy belongs to.
   const shown = available && result?.grant === grant ? result : null;
@@ -224,6 +229,8 @@ function CopyConfiguration({ connectionId }: { connectionId: string }) {
     setResult(null);
     try {
       const config = await sqlApi.createMcpClientConfig(connectionId);
+      // The clipboard may already hold something newer, such as another connection's configuration.
+      if (!open.current) return;
       const copied = await copyText(JSON.stringify(config, null, 2));
       setResult({ grant, ...(!copied && { error: 'Could not copy the configuration.' }) });
     } catch (cause) {

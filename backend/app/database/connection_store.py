@@ -312,18 +312,24 @@ class ConnectionStore:
                 except OSError:
                     self._connections[index] = current
                     raise
+                self.grants_changed.notify_all()  # the oldest key may have given way
                 return key
             return None
 
     def remove(self, connection_id: str) -> bool:
         with self._lock:
-            before = len(self.list())
-            self._connections = [c for c in self._connections if c.id != connection_id]
-            if len(self._connections) != before:
+            previous = self.list()
+            remaining = [c for c in previous if c.id != connection_id]
+            if len(remaining) == len(previous):
+                return False
+            self._connections = remaining
+            try:
                 self.save()
-                self.grants_changed.notify_all()
-                return True
-            return False
+            except OSError:
+                self._connections = previous
+                raise
+            self.grants_changed.notify_all()
+            return True
 
     def touch(self, connection_id: str) -> None:
         with self._lock:

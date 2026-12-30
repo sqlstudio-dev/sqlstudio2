@@ -436,6 +436,54 @@ class AgentApiTests(unittest.TestCase):
         self.password.side_effect = lambda _: self.store.set_mcp_access("saved", "none") and ""
         self.assertEqual(self.client.post(EXTERNAL_QUERY, headers=AGENT, json=body).json(), {"detail": COPY_AGAIN})
 
+    def test_a_displaced_key_ends_its_queued_running_and_finished_reads(self) -> None:
+        acquire, finish = McpDatabaseService._acquire_slot, SqliteEngine.finish
+        cancelled = threading.Event()
+
+        def displace() -> None:
+            for _ in range(MAX_MCP_KEYS):
+                self.store.add_mcp_key("saved")
+
+        def queued(service: McpDatabaseService, token: CancelToken) -> None:
+            displace()
+            acquire(service, token)
+
+        def running(*args: object) -> dict[str, object]:
+            displace()
+            cancelled.wait(5)
+            return {"rows": [["private result"]]}
+
+        def finished(engine: SqliteEngine, plugin: Any, connection: sqlite3.Connection) -> None:
+            finish(engine, plugin, connection)
+            displace()
+
+        for name, change in (("queued", patch.object(McpDatabaseService, "_acquire_slot", queued)),
+                             ("running", patch.object(SqliteEngine, "run_query", side_effect=running)),
+                             ("finished", patch.object(SqliteEngine, "finish", finished))):
+            with self.subTest(name):
+                body = self.external_body()
+                self.password.reset_mock()
+                with change, patch.object(SqliteEngine, "cancel_action", return_value=cancelled.set):
+                    response = self.client.post(EXTERNAL_QUERY, headers=AGENT, json=body)
+                self.assertEqual((response.status_code, response.json()), (403, {"detail": COPY_AGAIN}))
+                self.assertEqual(self.password.called, name != "queued")
+                if name == "running":
+                    self.assertTrue(cancelled.is_set())
+
+    def test_a_new_copy_does_not_disturb_the_read_of_a_valid_key(self) -> None:
+        body = self.external_body()
+        cancelled = threading.Event()
+
+        def query(*args: object) -> dict[str, object]:
+            self.store.add_mcp_key("saved")
+            self.assertFalse(cancelled.wait(0.3))
+            return {"rows": [[1]]}
+
+        with (patch.object(SqliteEngine, "run_query", side_effect=query),
+              patch.object(SqliteEngine, "cancel_action", return_value=cancelled.set)):
+            response = self.client.post(EXTERNAL_QUERY, headers=AGENT, json=body)
+        self.assertEqual((response.status_code, response.json()), (200, {"rows": [[1]]}))
+
     def test_external_failure_and_late_revocation_do_not_expose_secrets(self) -> None:
         grant = self.store.set_mcp_access("saved", "read").mcpId
         sql = "SELECT 'private_statement'"
