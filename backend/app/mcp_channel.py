@@ -22,6 +22,7 @@
 
 """Per-launch rendezvous for the desktop backend and the isolated stdio process."""
 
+import hashlib
 import hmac
 import json
 import logging
@@ -34,6 +35,19 @@ from app.user_data import user_data_dir
 
 logger = logging.getLogger(__name__)
 PROOF_PATH = "/api/mcp/proof"
+SCOPE_ARGUMENT = "--connection"
+COPY_AGAIN = "Copy the client configuration again from the connection's AI agent access dialog in SQL Studio 2."
+
+
+def connection_scope(connection_id: str) -> str:
+    """Name one saved connection in a client configuration, for as long as the connection exists.
+
+    A digest, because the ID of an imported connection can contain its host."""
+    return hashlib.sha256(b"SQLStudio2 MCP scope v1\0" + connection_id.encode("utf-8")).hexdigest()[:32]
+
+
+def is_scope(value: str) -> bool:
+    return re.fullmatch(r"[0-9a-f]{32}", value) is not None
 
 
 def channel_proof(token: bytes, nonce: bytes) -> bytes:

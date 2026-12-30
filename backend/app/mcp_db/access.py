@@ -28,7 +28,8 @@ import re
 from collections import Counter
 
 from app.database.connection_store import ConnectionProfile, ConnectionStore
-from app.mcp_db.errors import UnknownConnectionError
+from app.mcp_channel import COPY_AGAIN, connection_scope, is_scope
+from app.mcp_db.errors import McpToolError, UnknownConnectionError
 
 _MCP_ID = re.compile(r"[0-9a-f]{16}")
 
@@ -63,12 +64,22 @@ def find_live_shared_profile(store: ConnectionStore, connection_id: str, *, exte
     raise UnknownConnectionError()
 
 
-def shared_connections(store: ConnectionStore) -> dict[str, list[dict[str, str]]]:
+def scoped_profiles(store: ConnectionStore, scope: str) -> list[ConnectionProfile]:
+    """What one client configuration reaches: the connection it was copied from while that is shared, otherwise nothing."""
+    if not is_scope(scope):
+        raise McpToolError(COPY_AGAIN)
+    return [p for p in shared_profiles(store, external=True) if connection_scope(p.id) == scope]
+
+
+def find_scoped_profile(store: ConnectionStore, scope: str, grant_id: str) -> ConnectionProfile:
+    """Another connection's grant is refused exactly like an unknown one."""
+    for profile in scoped_profiles(store, scope):
+        if profile.mcpId == grant_id:
+            return profile
+    raise UnknownConnectionError()
+
+
+def shared_connections(store: ConnectionStore, scope: str) -> dict[str, list[dict[str, str]]]:
     """Only user-approved labels or neutral names may leave the app."""
-    counts: Counter[str] = Counter()
-    rows = []
-    for profile in shared_profiles(store, external=True):
-        counts[profile.type] += 1
-        label = profile.mcpLabel or f"{profile.type} connection {counts[profile.type]}"
-        rows.append({"id": profile.mcpId, "name": label, "type": profile.type})
-    return {"connections": rows}
+    return {"connections": [{"id": p.mcpId, "name": p.mcpLabel or f"{p.type} connection", "type": p.type}
+                            for p in scoped_profiles(store, scope)]}

@@ -38,7 +38,7 @@ from mcp.types import CallToolResult, TextContent
 
 # -I excludes the script directory. These modules depend only on the standard library.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from app.mcp_channel import PROOF_PATH, channel_proof, read_channel
+from app.mcp_channel import COPY_AGAIN, PROOF_PATH, SCOPE_ARGUMENT, channel_proof, is_scope, read_channel
 from app.mcp_db.limits import DEFAULT_ROWS, MAX_ROWS
 
 REQUEST_TIMEOUT_SECONDS = 200
@@ -120,29 +120,41 @@ READ_ONLY_NOTE = ("PostgreSQL: the database enforces read-only access, but a ded
                   "SQLite and DuckDB: the file is opened read-only and cannot reach other files.")
 
 
-def create_server() -> MCPServer:
+def configured_scope(arguments: list[str]) -> str:
+    """The connection this configuration was copied from, or "" so that the server still starts and can explain."""
+    if len(arguments) == 2 and arguments[0] == SCOPE_ARGUMENT and is_scope(arguments[1]):
+        return arguments[1]
+    return ""
+
+
+def create_server(scope: str) -> MCPServer:
     server = MCPServer("sqlstudio2-mcp")
     session = secrets.token_hex(16)
+
+    async def scoped_call(tool: str, body: dict[str, object]) -> CallToolResult:
+        # The backend enforces the scope; without one there is nothing to ask it.
+        return await call(tool, {**body, "scope": scope}) if scope else failure(COPY_AGAIN)
 
     def identity(ctx: Context) -> dict[str, str]:
         params = ctx.request_context.session.client_params
         client = params.client_info.name if params else ""
         return {"session": session, "client": client[:119] + "…" if len(client) > 120 else client}
 
-    @server.tool(description="List the database connections the user has shared with AI agents (id, name, connector type). "
-                             "Pass an id as connection_id to the other tools.")
+    @server.tool(description="List the one database connection this server was configured for (id, name, connector type). "
+                             "The list is empty while the user does not share it. Pass its id as connection_id to the other tools; "
+                             "the id changes when the user shares the connection again.")
     async def list_connections() -> Annotated[CallToolResult, dict[str, list[dict[str, str]]]]:
-        return await call("list_connections", {})
+        return await scoped_call("list_connections", {})
 
-    @server.tool(description="Inspect the schema of a shared connection (PostgreSQL, MySQL, MariaDB, SQLite, DuckDB; SQLite has one schema, main). Without schema and table: "
+    @server.tool(description="Inspect the schema of the shared connection (PostgreSQL, MySQL, MariaDB, SQLite, DuckDB; SQLite has one schema, main). Without schema and table: "
                              "the readable tables and views of every non-system schema (at most 500, with a truncated flag). "
                              "With schema only: that schema's tables. With schema and table: the columns (name, type, nullable, "
                              "default) and primary key.")
     async def inspect_schema(ctx: Context, connection_id: str, schema: str | None = None, table: str | None = None) -> Annotated[CallToolResult, dict[str, Any]]:
         """connection_id: the id from list_connections. schema/table: exact names as stored (case-sensitive)."""
-        return await call("inspect_schema", {**identity(ctx), "connection_id": connection_id, "schema": schema, "table": table})
+        return await scoped_call("inspect_schema", {**identity(ctx), "connection_id": connection_id, "schema": schema, "table": table})
 
-    @server.tool(description="Run one read-only SQL statement (SELECT, VALUES or WITH ... SELECT) on a shared connection "
+    @server.tool(description="Run one read-only SQL statement (SELECT, VALUES or WITH ... SELECT) on the shared connection "
                              "(PostgreSQL, MySQL, MariaDB, SQLite, DuckDB). " + READ_ONLY_NOTE + f" Results are bounded: at most {DEFAULT_ROWS} rows by "
                              f"default (max_rows up to {MAX_ROWS}), about 256 KB of data, long text cut at 4096 characters, 30 s per query. "
                              "Returns columns (name, type), rows, row_count and truncated (with truncated_reason 'rows' or 'bytes'); "
@@ -150,7 +162,7 @@ def create_server() -> MCPServer:
                              "text, json or binary values. Inspect the schema first.")
     async def run_query(ctx: Context, connection_id: str, sql: str, max_rows: int | None = None) -> Annotated[CallToolResult, dict[str, Any]]:
         """connection_id: the id from list_connections. sql: a single statement. max_rows: optional row cap."""
-        return await call("run_query", {**identity(ctx), "connection_id": connection_id, "sql": sql, "max_rows": max_rows})
+        return await scoped_call("run_query", {**identity(ctx), "connection_id": connection_id, "sql": sql, "max_rows": max_rows})
 
     return server
 
@@ -158,4 +170,4 @@ def create_server() -> MCPServer:
 if __name__ == "__main__":
     # SDK diagnostics can quote invalid input, including a complete SQL statement.
     logging.disable(logging.CRITICAL)
-    create_server().run("stdio")
+    create_server(configured_scope(sys.argv[1:])).run("stdio")

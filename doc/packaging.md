@@ -142,7 +142,8 @@ The backend logs to `logs/backend.log` in the per-user data folder.
   CORS preflights pass to the CORS middleware, which adds its headers to refusals as well.
 - **External assistants.** At readiness the desktop backend writes a private `mcp-channel.json` in the user data
   folder with the port and an independent per-launch token for `/api/mcp/agent/` only. The stdio program reads it
-  on each tool call. Decisions at `/api/mcp/consent` require the page credential.
+  on each tool call and passes the scope from its client configuration (`--connection`), and the backend limits the
+  call to that one connection. Decisions at `/api/mcp/consent` require the page credential.
 - **Bridge.** The hosts already accept bridge messages (assistant, theme, splash) only from the trusted page.
   Navigation anywhere else is blocked or sent to the system browser.
 
@@ -251,7 +252,8 @@ per-user state folder are outside the package and have spaces in their names. It
 - the backend starts as a host starts it (`desktop_backend.py`), moves past an occupied saved port and saves the port
   it chose, answers `/api/health`, `/api/models` and `/api/migrations`, creates a DuckDB connection in the scratch
   folder, runs `select 40 + 2` and shuts down when its lifeline closes;
-- the bundled MCP bridge answers `list_connections` over stdio through that running backend;
+- the bundled MCP bridge, started with the client configuration of that connection, lists only it over stdio through
+  the running backend;
 - `connection.json` is written into the per-user folder, not the package;
 - the assistant helper starts on the bundled interpreter and answers a request.
 

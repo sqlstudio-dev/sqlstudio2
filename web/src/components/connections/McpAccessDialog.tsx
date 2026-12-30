@@ -149,6 +149,7 @@ function useAccessSection(connection: ConnectionProfile, expected: McpExpectedEn
     setError(null);
   };
   return {
+    connectionId: connection.id, savedEnabled: saved.enabled,
     external, enabled, toggle, label, setLabel, passwordInput, setHasPassword, needsPassword, changed, save, message, warn, error,
     savedPassword: saved.password, keepsPassword: emptyWithSaved && !restarted, removesPassword: emptyWithSaved && restarted,
   };
@@ -162,6 +163,7 @@ function AccessSection({ section, saving }: { section: ReturnType<typeof useAcce
   const { external, enabled, toggle, label, setLabel, passwordInput, setHasPassword, changed, message, warn, error,
     keepsPassword, removesPassword } = section;
   const passwordNote = useId();
+  const labelNote = useId();
   const title = external ? 'External AI assistants (MCP)' : 'Assistant in this app';
   return (
     <fieldset className="mcp-access-options" disabled={saving}>
@@ -171,12 +173,16 @@ function AccessSection({ section, saving }: { section: ReturnType<typeof useAcce
           onChange={event => toggle(event.currentTarget.checked)} />Read only
       </label>
       <p className="form-note">{external
-        ? 'The app asks before the first read in each MCP session. Clients can list shared labels and engine types immediately.'
+        ? 'The app asks before the first read in each MCP session. Clients can see the label and engine type immediately.'
         : 'In SQL Editor and Endless Console the assistant asks before the first database read in each conversation.'}</p>
       {enabled && <>
-        {external && <label>Client-visible label
-          <input value={label} maxLength={120} placeholder="Leave blank for a neutral label" onChange={event => setLabel(event.currentTarget.value)} />
-        </label>}
+        {external && <>
+          <label>Client-visible label
+            <input value={label} maxLength={120} placeholder="Leave blank for a neutral label" aria-describedby={labelNote}
+              onChange={event => setLabel(event.currentTarget.value)} />
+          </label>
+          <p id={labelNote} className="form-note">Only the name clients see for this connection. It does not limit who has access.</p>
+        </>}
         <div className="saved-password-field">
           <label>Password (optional)
             <input ref={passwordInput} type="password" autoComplete="off" aria-describedby={passwordNote}
@@ -191,7 +197,7 @@ function AccessSection({ section, saving }: { section: ReturnType<typeof useAcce
             ? 'Saving removes the saved password. Enter a password to use one.'
             : 'Each grant uses a separate system keychain entry.'}</p>
       </>}
-      {external && <div className="dialog-actions"><CopyConfiguration /></div>}
+      {external && <CopyConfiguration connectionId={section.connectionId} available={section.savedEnabled} />}
       {message && !changed && <p className="form-note" role="status">{message}</p>}
       {warn && !changed && <p className="form-note warning-text" role="note">Saved without a password. Reads may fail if the server requires one.</p>}
       {error && <p className="form-error" role="alert">
@@ -202,17 +208,24 @@ function AccessSection({ section, saving }: { section: ReturnType<typeof useAcce
   );
 }
 
-function CopyConfiguration() {
+function CopyConfiguration({ connectionId, available }: { connectionId: string; available: boolean }) {
+  const note = useId();
   const [copied, setCopied] = useState<boolean | null>(null);
   const copy = async () => {
     try {
-      const config = await sqlApi.mcpClientConfig();
+      const config = await sqlApi.mcpClientConfig(connectionId);
       setCopied(await copyText(JSON.stringify(config, null, 2)));
     } catch { setCopied(false); }
   };
   return <>
-    {copied === false && <span role="alert">Could not copy the configuration.</span>}
-    {copied && <span role="status">Copied</span>}
-    <button type="button" className="secondary-button" onClick={copy}>Copy client configuration</button>
+    <p id={note} className="form-note">
+      The client configuration works only for this connection. Each database needs its own.
+      {!available && ' To copy it, turn on external access and save.'}
+    </p>
+    <div className="dialog-actions">
+      {available && copied === false && <span role="alert">Could not copy the configuration.</span>}
+      {available && copied && <span role="status">Copied</span>}
+      <button type="button" className="secondary-button" disabled={!available} aria-describedby={note} onClick={copy}>Copy client configuration</button>
+    </div>
   </>;
 }

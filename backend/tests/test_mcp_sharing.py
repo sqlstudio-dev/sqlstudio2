@@ -36,6 +36,7 @@ from keyring.errors import PasswordDeleteError
 from app.api.connections import create_connections_router
 from app.database import mcp_secrets
 from app.database.connection_store import ConnectionProfile, ConnectionStore
+from app.mcp_channel import connection_scope
 from app.plugins.loader import load_plugins
 
 PASSWORD = "s3cret-pw-value"
@@ -93,13 +94,13 @@ class McpSharingTests(McpSharingBase):
         first = self.share(password=PASSWORD)
         self.assertEqual(first.status_code, 200, first.text)
         profile = first.json()
-        self.assertEqual((profile["mcpAccess"], profile["mcpLabel"]), ("read", "sqlite connection 1"))
+        self.assertEqual((profile["mcpAccess"], profile["mcpLabel"]), ("read", "sqlite connection"))
         self.assertRegex(profile["mcpId"], r"[0-9a-f]{16}")
         self.assertEqual(self.keyring.entries, {("SQLStudio2", profile["mcpId"]): PASSWORD})
         self.assertEqual(self.store.get(self.connection_id).mcpId, profile["mcpId"])
         second = self.share(password=PASSWORD).json()
         self.assertNotEqual(second["mcpId"], profile["mcpId"])
-        self.assertEqual(second["mcpLabel"], "sqlite connection 1")
+        self.assertEqual(second["mcpLabel"], "sqlite connection")
         self.assertEqual(self.accounts(), {second["mcpId"]})
 
     def test_independent_credentials_and_endpoint_cleanup(self) -> None:
@@ -132,18 +133,55 @@ class McpSharingTests(McpSharingBase):
         self.assertEqual(self.client.delete(url).status_code, 204)
         self.assertEqual(self.accounts(), set())
 
-    def test_client_configuration_is_paths_only(self) -> None:
+    def client_config(self, connection_id: str) -> tuple[str, dict[str, object]]:
+        response = self.client.get(f"/api/connections/{connection_id}/mcp/client-config")
+        self.assertEqual(response.status_code, 200, response.text)
+        [(name, config)] = response.json()["mcpServers"].items()
+        return name, config
+
+    def test_client_configuration_is_paths_and_an_opaque_scope_only(self) -> None:
         import sys
         script = Path(__file__).resolve().parents[1] / "mcp_server.py"
         self.share(password=PASSWORD)
         for folder in ("", str(self.store.path.parent)):
             with patch.dict("os.environ", {"ENDLESS_DATA_DIR": folder, "ENDLESS_CONNECTIONS_FILE": "secret",
                                            "SQLSTUDIO_PASSWORD_dummy": PASSWORD}):
-                config = self.client.get("/api/mcp/client-config").json()
-            expected = {"command": sys.executable, "args": ["-I", str(script)]}
+                name, config = self.client_config(self.connection_id)
+            scope = connection_scope(self.connection_id)
+            expected = {"command": sys.executable, "args": ["-I", str(script), "--connection", scope]}
             if folder:
                 expected["env"] = {"ENDLESS_DATA_DIR": str(Path(folder).resolve())}
-            self.assertEqual(config, {"mcpServers": {"sqlstudio2": expected}})
+            self.assertEqual((name, config), (f"sqlstudio2-sqlite-connection-{scope[:8]}", expected))
+        self.assertEqual(self.client.get("/api/connections/missing/mcp/client-config").status_code, 404)
+        self.assertEqual(self.client.get("/api/mcp/client-config").status_code, 404)
+
+    def test_client_configuration_hides_an_imported_id_that_contains_the_host(self) -> None:
+        self.store.add(ConnectionProfile("mysql-db.internal-3306", "Payroll", "mysql", "db.internal", 3306, "admin", "hr"))
+        text = json.dumps(self.client_config("mysql-db.internal-3306"))
+        for private in ("internal", "Payroll", "payroll", "admin", "hr\""):
+            self.assertNotIn(private, text)
+
+    def test_client_configuration_survives_every_change_of_sharing(self) -> None:
+        self.share(label="First", password=PASSWORD)
+        before = self.client_config(self.connection_id)[1]
+        self.share(label="Second", password="other")
+        self.assertEqual(self.client_config(self.connection_id)[1], before)
+        self.client.put(f"/api/connections/{self.connection_id}/mcp", json={"access": "none"})
+        self.assertEqual(self.client_config(self.connection_id)[1], before)
+        self.share()
+        self.assertEqual(self.client_config(self.connection_id)[1], before)
+
+    def test_configuration_keys_are_distinct_and_valid_for_equal_and_unusual_labels(self) -> None:
+        other = self.client.post("/api/connections", json={**self.payload, "database": self.db + ".other"}).json()["id"]
+        for label, readable in (("Sales & Reports", "sales-reports"), ("", "sqlite-connection"), ("販売", "sqlite"),
+                                ("x" * 120, "x" * 20)):
+            with self.subTest(label=label):
+                for connection_id in (self.connection_id, other):
+                    self.store.set_mcp_access(connection_id, "read", label)
+                names = [self.client_config(connection_id)[0] for connection_id in (self.connection_id, other)]
+                self.assertNotEqual(*names)
+                for name in names:
+                    self.assertRegex(name, rf"^sqlstudio2-{readable}-[0-9a-f]{{8}}$")
 
     def test_passwordless_grant_stores_nothing(self) -> None:
         self.assertEqual(self.share().json()["mcpAccess"], "read")

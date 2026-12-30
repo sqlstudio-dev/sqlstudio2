@@ -345,19 +345,50 @@ describe('AI agent access dialog', () => {
   });
 
   it('copies just the client configuration, independent of the password and label inputs', async () => {
-    const config = { mcpServers: { sqlstudio2: { command: '/bin/python', args: ['-I', '/app/mcp_server.py'],
+    const config = { mcpServers: { 'sqlstudio2-reports-01234567': { command: '/bin/python', args: ['-I', '/app/mcp_server.py'],
       env: { ENDLESS_DATA_DIR: '/data' } } } };
-    vi.spyOn(sqlApi, 'mcpClientConfig').mockResolvedValue(config);
+    const read = vi.spyOn(sqlApi, 'mcpClientConfig').mockResolvedValue(config);
     const writeText = vi.fn().mockResolvedValue(undefined);
     vi.stubGlobal('navigator', { clipboard: { writeText } });
     try {
-      renderDialog(profile);
-      toggle(external);
+      renderDialog(shared);
       fireEvent.input(section(external).getByLabelText('Password (optional)'), { target: { value: 'private' } });
       fireEvent.click(screen.getByRole('button', { name: 'Copy client configuration' }));
       await screen.findByText('Copied');
+      expect(read).toHaveBeenCalledWith('c1');
       expect(writeText).toHaveBeenCalledWith(JSON.stringify(config, null, 2));
     } finally { vi.unstubAllGlobals(); }
+  });
+
+  it('offers the client configuration only while external access is saved as on, and says why not', async () => {
+    renderDialog({ ...profile, assistantAccess: 'read' },
+      vi.fn().mockResolvedValueOnce({ ...profile, mcpAccess: 'read', mcpLabel: 'Reports' }).mockResolvedValue(profile));
+    const copy = () => screen.getByRole<HTMLButtonElement>('button', { name: 'Copy client configuration' });
+    const note = () => document.getElementById(copy().getAttribute('aria-describedby')!)!.textContent;
+    const reason = 'To copy it, turn on external access and save.';
+    expect(copy().disabled).toBe(true);
+    expect(note()).toContain('works only for this connection. Each database needs its own.');
+    expect(note()).toContain(reason);
+    toggle(external);
+    expect(copy().disabled).toBe(true); // not saved yet
+    const label = screen.getByLabelText('Client-visible label');
+    expect(document.getElementById(label.getAttribute('aria-describedby')!)!.textContent).toContain('does not limit who has access');
+    fireEvent.click(save());
+    await section(external).findByRole('status');
+    expect(copy().disabled).toBe(false);
+    expect(note()).not.toContain(reason);
+    toggle(external);
+    expect(copy().disabled).toBe(false); // still shared until saved
+    fireEvent.click(save());
+    await waitFor(() => expect(section(external).getByRole('status').textContent).toBe('Sharing is off.'));
+    expect(copy().disabled).toBe(true);
+    expect(note()).toContain(reason);
+  });
+
+  it('requests the configuration of the given connection', async () => {
+    const fetched = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{"mcpServers":{}}', { headers: { 'Content-Type': 'application/json' } }));
+    await sqlApi.mcpClientConfig('a b');
+    expect(String(fetched.mock.calls[0][0])).toMatch(/\/api\/connections\/a%20b\/mcp\/client-config$/);
   });
 
   it('clears a failed password and can still revoke with only the access level', async () => {

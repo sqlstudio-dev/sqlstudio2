@@ -21,6 +21,7 @@
 # 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
 
 import os
+import re
 import secrets
 import sys
 from pathlib import Path
@@ -33,6 +34,7 @@ from starlette.concurrency import run_in_threadpool
 from app.database import mcp_secrets
 from app.database.connection_import import ConnectionImportError, parse_connections_xml
 from app.database.connection_store import ConnectionProfile, ConnectionStore
+from app.mcp_channel import SCOPE_ARGUMENT, connection_scope
 from app.mcp_db.access import shared_profiles, sharing_problem
 from app.models.responses import ConnectionCreateRequest, ConnectionImportRequest, McpAccessRequest, McpExpectedEndpoint
 from app.plugins.loader import PluginRegistry
@@ -40,6 +42,11 @@ from app.plugins.tls import VerifiedTLS
 
 SHARING_CHANGED = "Sharing of this connection changed; reopen the dialog."
 REENTER_PASSWORD = "Enter it again, or switch access off and back on to save without one."
+
+
+def _slug(text: str) -> str:
+    """MCP clients accept only short ASCII server names."""
+    return re.sub(r"[^a-z0-9]+", "-", text.lower())[:20].strip("-")
 
 
 def create_connections_router(store: ConnectionStore, plugins: PluginRegistry) -> APIRouter:
@@ -219,13 +226,19 @@ def create_connections_router(store: ConnectionStore, plugins: PluginRegistry) -
     async def set_assistant_access(connection_id: str, http_request: Request) -> dict[str, object]:
         return await set_access(connection_id, http_request, external=False)
 
-    @router.get("/mcp/client-config")
-    def mcp_client_config() -> dict[str, object]:
+    @router.get("/connections/{connection_id}/mcp/client-config")
+    def mcp_client_config(connection_id: str) -> dict[str, object]:
+        profile = store.get(connection_id)
+        if profile is None:
+            raise HTTPException(status_code=404, detail="Connection not found.")
+        scope = connection_scope(profile.id)
         script = Path(__file__).resolve().parents[2] / "mcp_server.py"
-        config: dict[str, object] = {"command": sys.executable, "args": ["-I", str(script)]}
+        config: dict[str, object] = {"command": sys.executable, "args": ["-I", str(script), SCOPE_ARGUMENT, scope]}
         if folder := os.getenv("ENDLESS_DATA_DIR"):
             config["env"] = {"ENDLESS_DATA_DIR": str(Path(folder).resolve())}
-        return {"mcpServers": {"sqlstudio2": config}}
+        # The scope keeps the key distinct when labels are equal.
+        name = _slug(profile.mcpLabel) or _slug(profile.type) or "connection"
+        return {"mcpServers": {f"sqlstudio2-{name}-{scope[:8]}": config}}
 
     @router.delete("/connections/{connection_id}", status_code=204)
     async def remove_connection(connection_id: str) -> Response:

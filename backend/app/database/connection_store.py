@@ -29,7 +29,6 @@ import os
 import secrets
 import time
 from dataclasses import asdict, dataclass, field, replace
-from itertools import count
 from pathlib import Path
 from threading import Condition, RLock
 from typing import Any
@@ -244,7 +243,7 @@ class ConnectionStore:
 
     def _set_access(self, connection_id: str, access: str, grant_id: str | None, *, label: str | None,
                     password_saved: bool) -> ConnectionProfile | None:
-        """Only external grants have a label. A blank label gets a stable, neutral name."""
+        """Only external grants have a label. A blank label gets a neutral name, which must not count other connections."""
         if access not in MCP_GRANTABLE_LEVELS:
             raise ValueError(f"Assistant access '{access}' cannot be granted.")
         with self._lock:
@@ -258,8 +257,7 @@ class ConnectionStore:
                 else:
                     cleaned = label.strip()[:120].strip() if grant else ""
                     if grant and not cleaned:
-                        taken = {c.mcpLabel for c in self._connections if c.id != connection_id}
-                        cleaned = next(name for n in count(1) if (name := f"{current.type} connection {n}") not in taken)
+                        cleaned = f"{current.type} connection"
                     updated = replace(current, mcpAccess=access, mcpId=grant, mcpLabel=cleaned, mcpPasswordSaved=saved)
                 self._connections[index] = updated
                 try:

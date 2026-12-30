@@ -30,6 +30,7 @@ FIXTURES = Path(__file__).resolve().parent / "fixtures"
 sys.path.insert(0, str(BACKEND))
 
 import desktop_backend  # noqa: E402
+from app.mcp_channel import connection_scope  # noqa: E402
 from app.user_data import DataDirInUse, claim_data_dir  # noqa: E402
 
 READY_TIMEOUT = 60
@@ -488,7 +489,7 @@ class ExternalCallShutdownTests(LauncherTestCase):
         consent = "/api/mcp/consent"
         call(port, launch.credential, "GET", consent + "?current=sync")
         with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as client:
-            body = {"session": "a" * 32, "client": "test", "connection_id": grant, "sql": "SELECT 1"}
+            body = {"scope": connection_scope("saved"), "session": "a" * 32, "client": "test", "connection_id": grant, "sql": "SELECT 1"}
             client.request("POST", "/api/mcp/agent/run_query", json.dumps(body),
                            {"Content-Type": "application/json", "X-Endless-Credential": token})
             prompt = get_json(port, consent, launch.credential)
@@ -593,7 +594,8 @@ class InstalledLayoutTests(LauncherTestCase):
         record = json.loads(channel.read_text(encoding="utf-8"))
         self.assertEqual((record["version"], record["port"]), (1, port))
         self.assertNotEqual(record["token"], credential)
-        self.assertEqual(call(port, record["token"], "POST", "/api/mcp/agent/list_connections", {}), {"connections": []})
+        self.assertEqual(call(port, record["token"], "POST", "/api/mcp/agent/list_connections",
+                              {"scope": connection_scope("missing")}), {"connections": []})
         plugins = {plugin["id"] for plugin in call(port, credential, "GET", "/api/plugins")}
         self.assertTrue({"duckdb", "sqlite", "postgresql", "mysql"} <= plugins, plugins)
         self.assertIn("42", json.dumps(run_query(port, credential, self.folder / "fixture database.duckdb")))
