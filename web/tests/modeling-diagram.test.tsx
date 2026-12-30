@@ -247,7 +247,7 @@ describe('Model diagram workspace', () => {
     const name = within(again).getByRole('textbox', { name: 'Name of new column' });
     act(() => name.focus());
     fireEvent.change(name, { target: { value: 'id' } });
-    await within(again).findByText('Ready to apply to the model', {}, { timeout: 2000 });
+    await within(again).findByText('Ready to apply to the model');
     fireEvent.click(within(again).getByRole('button', { name: /Apply/ }));
     expect(screen.queryByRole('region', { name: 'New table' })).toBeNull();
     expect(await onCanvas('items')).toBeTruthy();
@@ -268,7 +268,7 @@ describe('Model diagram workspace', () => {
     expect(await within(designer).findByText('shop already has a table named customers.')).toBeTruthy();
     expect(within(designer).getByRole('button', { name: /Apply/ })).toHaveProperty('disabled', true);
     fireEvent.change(tableName, { target: { value: 'purchases' } });
-    await within(designer).findByText('Ready to apply to the model', {}, { timeout: 2000 });
+    await within(designer).findByText('Ready to apply to the model');
     fireEvent.click(within(designer).getByRole('button', { name: /Apply/ }));
     expect(await onCanvas('purchases')).toBeTruthy();
     const saved = await savedModel();

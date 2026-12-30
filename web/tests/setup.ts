@@ -22,6 +22,13 @@
  * 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
+import { configure } from '@testing-library/react';
+
+// How long findBy and waitFor keep looking. The desktop helper is asked at real intervals of 100 ms, so an answer is on
+// screen after about half a second; on a busy machine that passes the default limit of one second. Below `testTimeout`,
+// so that a state that never comes is still reported as such.
+configure({ asyncUtilTimeout: 10_000 });
+
 // jsdom lacks the browser APIs the canvas chart relies on; provide inert stand-ins.
 if (typeof window !== 'undefined') {
   if (!window.matchMedia) {

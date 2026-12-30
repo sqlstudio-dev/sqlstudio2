@@ -58,8 +58,8 @@ export interface ChatHandle {
   /** Sends a message about the query shown now; false when it cannot be sent. */
   send: (text: string) => boolean;
   stop: () => void;
-  /** Whether a turn has not ended, also before the page shows it. */
-  busy: () => boolean;
+  /** Lets go of the conversation, which takes no message from then on; false while a turn has not ended, also before the page shows it. */
+  leave: () => boolean;
 }
 
 interface Props {
@@ -166,9 +166,11 @@ export function ChatConversation({ ref, provider, workspace, target, first, phas
     setTurns(previous => [...previous, { id: (previous.at(-1)?.id ?? 0) + 1, prompt: text, query, answer: { text: '' }, reads: [], expired: [], status: 'running' as const }].slice(-MAX_TURNS));
     void owner.run(wanted => assistantClient.open(provider, target.binding, choice, wanted), session => session.start(text, choice));
   };
+  /** A new conversation is about to take the place of this one. */
+  const left = useRef(false);
   /** Pins the query shown now, before the session opens or starts: its revision is the pinned query's. */
   const sendNow = (text: string) => {
-    if (owner.busy) return false;
+    if (owner.busy || left.current) return false;
     const query = target.pin?.() ?? null;
     if (target.pin && query === null) return false;
     onAccepted();
@@ -215,7 +217,12 @@ export function ChatConversation({ ref, provider, workspace, target, first, phas
     withdraw();
   };
 
-  useImperativeHandle(ref, () => ({ send: sendNow, stop, busy: () => owner.busy }));
+  const leave = () => {
+    if (!owner.busy) left.current = true;
+    return left.current;
+  };
+
+  useImperativeHandle(ref, () => ({ send: sendNow, stop, leave }));
   const canStart = sendable && !turnActive;
 
   /** What a proposal card is about: the connection, and for an edit the query it changes. */

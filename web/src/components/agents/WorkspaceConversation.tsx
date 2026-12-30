@@ -64,7 +64,7 @@ export const WorkspaceConversation = memo(function WorkspaceConversation({ provi
   const blocked = subject === null ? 'Show a query in this SQL Editor to send a message.' : '';
   const running = phase !== 'idle';
   // The user stops a turn first. The conversation that owns it sets the phase back and ends the watch, so it stays until then.
-  const newConversation = conversation && !running ? () => { if (!chat.current?.busy()) setConversation(null); } : null;
+  const newConversation = conversation && !running ? () => { if (chat.current?.leave() ?? true) setConversation(null); } : null;
   const tooLong = [...text].length > MESSAGE_CHARS;
   const canSend = ready && !blocked && !running && !tooLong && !!text.trim();
   const submit = () => {

@@ -102,8 +102,8 @@ describe('Agents panel', () => {
       fireEvent.click(inPanel(/Codex/).getByRole('button', { name: 'Apply to query' }));
       expect(sql(orders)).toBe('SELECT 1;');
       await waitFor(() => expect(host.calls('resolve', 'claude').map(call => call.args.decision)).toEqual(['stale']));
-      expect(host.calls('resolve', 'codex').map(call => call.args)).toEqual([expect.objectContaining({ decision: 'accept', revision: 0 })]);
-      expect(inPanel(/Claude Code/).getByText(/Outdated: the document changed/, { ignore: 'script' })).toBeTruthy();
+      await waitFor(() => expect(host.calls('resolve', 'codex').map(call => call.args)).toEqual([expect.objectContaining({ decision: 'accept', revision: 0 })]));
+      expect(await inPanel(/Claude Code/).findByText(/Outdated: the document changed/, { ignore: 'script' })).toBeTruthy();
       expect(sqlApi.execute).not.toHaveBeenCalled();
     } finally { view.unmount(); }
   });
@@ -169,6 +169,7 @@ describe('Agents panel', () => {
       expect(host.calls('close')).toHaveLength(0);
       fireEvent.click(inPanel(/Codex/).getByRole('button', { name: 'Stop', hidden: true }));
       await inPanel(/Codex/).findByText('Stopped.');
+      await waitFor(() => expect(screen.getByRole('button', { name: 'Close the Codex tab' }).getAttribute('aria-disabled')).toBe('false'));
       closedElsewhere();
       expect(screen.getAllByRole('tab')).toHaveLength(1);
       await waitFor(() => expect(host.calls('close')).toHaveLength(1));
@@ -378,6 +379,8 @@ describe('Agents panel', () => {
     try {
       const picker = await waitFor(() => { const button = inPanel(/Codex/).getByRole('button', { name: 'Model and reasoning effort' }); expect(button.textContent).toBe('Default model'); return button; });
       await waitFor(() => expect(host.calls('models', 'codex')).toHaveLength(1));
+      // Not "Loading models…" any more: only then does the picker ask again.
+      await waitFor(() => expect(picker.textContent).toBe('Default model'));
       host.models.codex = [{ id: 'gpt-c', name: 'GPT C' }];
       fireEvent.click(picker);
       await waitFor(() => expect(picker.textContent).toBe('GPT C'));
@@ -1070,7 +1073,7 @@ describe('database tools in a conversation', () => {
       expect(fetch).toHaveBeenCalledTimes(2);
       expect(fetch.mock.calls[1][0]).toMatch(/\/private-id\/schema$/);
       expect(screen.getByText('run_query · shop · max_rows 2 · 2 rows · truncated')).toBeTruthy();
-      expect(screen.getByText('inspect_schema · shop · Table not found.')).toBeTruthy();
+      expect(await screen.findByText('inspect_schema · shop · Table not found.')).toBeTruthy();
       expect(view.container.querySelector('.agent-database pre')?.textContent).toBe(sql);
       expect(JSON.stringify(host.requests)).not.toMatch(/private-|0123456789abcdef|Prod/);
     } finally { view.unmount(); session.dispose(); }
@@ -1289,8 +1292,8 @@ describe('database tools in a conversation', () => {
       await waitFor(() => expect(host.calls('toolResult')).toHaveLength(2));
       expect(screen.queryByRole('button', { name: 'Allow' })).toBeNull();
       expect(fetch.mock.calls.map(call => JSON.parse(call[1].body).default_schema)).toEqual(['żółć', 'archive']);
-      expect(screen.getByText('run_query · żółć · max_rows 2 · 2 rows · truncated')).toBeTruthy();
-      expect(screen.getByText('run_query · archive · max_rows 2 · 2 rows · truncated')).toBeTruthy();
+      expect(await screen.findByText('run_query · żółć · max_rows 2 · 2 rows · truncated')).toBeTruthy();
+      expect(await screen.findByText('run_query · archive · max_rows 2 · 2 rows · truncated')).toBeTruthy();
     } finally { view.unmount(); session.dispose(); }
   });
 
@@ -1317,7 +1320,7 @@ describe('database tools in a conversation', () => {
       await ask('Read');
       await waitFor(() => expect(host.calls('toolResult')[0]?.args.result).toMatchObject({ message: expect.stringContaining('Set the database') }));
       expect(screen.queryByRole('button', { name: 'Allow' })).toBeNull();
-      expect(view.container.textContent).toContain('Set the database');
+      await waitFor(() => expect(view.container.textContent).toContain('Set the database'));
     } finally { view.unmount(); session.dispose(); }
   });
 
@@ -1366,7 +1369,7 @@ describe('database tools in a conversation', () => {
       fireEvent.click(await allow());
       await waitFor(() => expect(host.calls('toolResult')).toHaveLength(2));
       expect(host.calls('toolResult')[1].args.result).toMatchObject({ error: 'too_large' });
-      expect(screen.getByText(/run_query · shop · max_rows 2 · The result is too large/)).toBeTruthy();
+      expect(await screen.findByText(/run_query · shop · max_rows 2 · The result is too large/)).toBeTruthy();
       expect(view.container.querySelectorAll('.agent-database')).toHaveLength(1);
       expect(host.calls('close')).toHaveLength(0);
       expect(screen.queryByRole('alert')).toBeNull();

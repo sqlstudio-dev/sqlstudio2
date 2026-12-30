@@ -30,6 +30,7 @@ import { useSqlWorkspace } from '../../hooks/useWorkspaces';
 import { pluginFor } from '../../reducers/connectionsReducer';
 import { activeDocument, activeQueryDocument, hasUnsavedWork, type SqlDocument } from '../../reducers/sqlWorkspaceReducer';
 import { sqlApi } from '../../api/sqlApi';
+import { sqlEditorHasKeyboard } from '../../editor/focus';
 import { dialectFor } from '../../sql/dialects';
 import { SchemaExplorer, type ExplorerActions, type RevealRequest } from '../schema/SchemaExplorer';
 import { Modal } from '../ui/Modal';
@@ -100,6 +101,16 @@ export function SqlEditorWorkspace() {
   const containerRef = useRef<HTMLDivElement>(null);
   const queryTabRef = useRef<HTMLButtonElement>(null);
   const showQuery = () => { if (layout.view !== 'query') dispatch({ type: 'show-query' }); };
+  // The editor and its Run button stay for the next query when the shown one closes, and so would the keyboard, also when the
+  // confirmation hands it back. SQL the assistant has put there gets it from the user only. An effect runs after that handover.
+  const { showsUnaskedSql } = workspace;
+  const shownDocument = useRef(active.id);
+  useEffect(() => {
+    const before = shownDocument.current;
+    shownDocument.current = active.id;
+    const closed = !state.documents.some((document) => document.id === before);
+    if (closed && showsUnaskedSql() && sqlEditorHasKeyboard()) queryTabRef.current?.focus();
+  }, [active.id, state.documents, showsUnaskedSql]);
   const designerActions = (sessionId: string): Partial<ExplorerActions> => ({
     designTable: (schema) => { workspace.openTableDesign(schema); showQuery(); },
     alterTable: async (schema, table) => {

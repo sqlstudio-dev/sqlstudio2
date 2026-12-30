@@ -168,11 +168,11 @@ describe('Altering tables', () => {
     await expandTables();
     await tableMenu('Alter Table…');
     expect(await screen.findByRole('tab', { name: /people — Alter Table/ })).toBeTruthy();
-    expect(await screen.findByText('No changes', {}, { timeout: 2000 })).toBeTruthy();
+    expect(await screen.findByText('No changes')).toBeTruthy();
     expect(vi.mocked(sqlApi.tableDefinition).mock.calls[0].slice(1)).toEqual(['app', 'people']);
 
     fireEvent.click(screen.getByRole('button', { name: 'Delete email' }));
-    expect(await screen.findByText(/Ready to apply 2 statements/, {}, { timeout: 2000 })).toBeTruthy();
+    expect(await screen.findByText(/Ready to apply 2 statements/)).toBeTruthy();
     expect(screen.getByRole('tab', { name: /people — Alter Table/ }).textContent).toContain('•');
     fireEvent.click(screen.getByRole('button', { name: /Apply/ }));
     const dialog = screen.getByRole('dialog', { name: 'Apply changes to people?' });
@@ -186,7 +186,7 @@ describe('Altering tables', () => {
     expect(await screen.findByText('Table people was altered.')).toBeTruthy();
     expect(executed()).toEqual(['ALTER TABLE `app`.`people`\n  DROP COLUMN `email`;', 'ALTER TABLE `app`.`people` COMMENT=\'x\';']);
     expect(vi.mocked(sqlApi.tableDefinition)).toHaveBeenCalledTimes(2);
-    expect(await screen.findByText('No changes', {}, { timeout: 2000 })).toBeTruthy();
+    expect(await screen.findByText('No changes')).toBeTruthy();
   });
 
   it('runs edited SQL exactly as written, split by the dialect', async () => {
@@ -195,7 +195,7 @@ describe('Altering tables', () => {
     await expandTables();
     await tableMenu('Alter Table…');
     fireEvent.change(await screen.findByRole('textbox', { name: 'Name of email' }), { target: { value: 'mail' } });
-    await screen.findByText(/Ready to apply 1 statement/, {}, { timeout: 2000 });
+    await screen.findByText(/Ready to apply 1 statement/);
     fireEvent.click(screen.getByRole('button', { name: /Apply/ }));
     const dialog = screen.getByRole('dialog');
     const view = editorIn(dialog);
@@ -307,11 +307,11 @@ describe('Altering tables', () => {
     mount();
     await openEditor('mysql-db');
     fireEvent.click(await screen.findByRole('tab', { name: /people — Alter Table/ }));
-    expect((await screen.findByRole('alert', {}, { timeout: 2000 })).textContent).toContain('The table changed on the server since this design was saved.');
+    expect((await screen.findByRole('alert')).textContent).toContain('The table changed on the server since this design was saved.');
     expect(within(screen.getByRole('region', { name: 'Table' })).getByRole('textbox', { name: 'Comment' })).toHaveProperty('value', 'mine');
     expect(screen.getByRole('button', { name: /Apply/ })).toHaveProperty('disabled', true);
     fireEvent.click(screen.getByRole('button', { name: 'Keep my changes' }));
-    await waitFor(() => expect(screen.getByRole('button', { name: /Apply/ })).toHaveProperty('disabled', false), { timeout: 2000 });
+    await waitFor(() => expect(screen.getByRole('button', { name: /Apply/ })).toHaveProperty('disabled', false));
     expect(vi.mocked(sqlApi.planTable).mock.calls.at(-1)![3]).toMatchObject({ comment: 'theirs' });
     expect(sqlApi.execute).not.toHaveBeenCalled();
   });
