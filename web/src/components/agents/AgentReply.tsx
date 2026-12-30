@@ -4,6 +4,7 @@ import { ArrowLeftToLine, Check, ChevronDown, FilePlus2 } from 'lucide-react';
 import { isSqlFence, looksLikeSql, parseReply, replyStatements, type ReplyCode, type ReplyTail } from '../../assistant/reply';
 import type { ReplySql } from '../../assistant/targets';
 import { visibleText } from '../../assistant/visibleText';
+import { useMenuDismiss } from '../../hooks/useMenuDismiss';
 import { CodeBlock } from '../CodeBlock';
 import { ContextMenu } from '../ui/ContextMenu';
 
@@ -37,12 +38,15 @@ export function Statement({ sql, action, destination, disabled, proposedEdit = f
   const [outcome, setOutcome] = useState<{ ok: boolean; text: string } | null>(null);
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
   const more = useRef<HTMLButtonElement>(null);
+  const popup = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!outcome?.ok) return;
     const timer = setTimeout(() => setOutcome(null), 1800);
     return () => clearTimeout(timer);
   }, [outcome]);
-  if (menu && disabled) setMenu(null);
+  const usable = !disabled && action.kind === 'append-query';
+  if (menu && !usable) setMenu(null);
+  useMenuDismiss(!!menu && usable, more, popup, () => setMenu(null));
 
   const title = visibleText(destination ?? 'query');
   const label = action.kind === 'console-input' ? 'Put in console input' : proposedEdit ? `Add the proposed SQL to ${title}` : `Add to ${title}`;
@@ -79,12 +83,13 @@ export function Statement({ sql, action, destination, disabled, proposedEdit = f
       </button>}
     </div>
     {/* Outside the panel, so neither its scrolling nor the reply's list styles affect the menu. */}
-    {menu && !disabled && action.kind === 'append-query' && createPortal(<ContextMenu label="More ways to insert this SQL" x={menu.x} y={menu.y}
+    {menu && usable && createPortal(<div ref={popup}><ContextMenu label="More ways to insert this SQL" x={menu.x} y={menu.y}
       items={[{ id: 'add', label, icon: <ArrowLeftToLine size={14} aria-hidden="true" /> },
         { id: 'new', label: 'Open in a new tab', icon: <FilePlus2 size={14} aria-hidden="true" /> }]}
-      onClose={closeMenu}
+      // A press outside keeps the focus the user gives it.
+      onClose={press => { if (press) setMenu(null); else closeMenu(); }}
       // Focus returns first: adding to the query then moves it to the editor.
-      onChoose={id => { closeMenu(); if (id === 'add') insert(); else run(action.openNew, 'Opened in a new tab.'); }} />, document.body)}
+      onChoose={id => { closeMenu(); if (id === 'add') insert(); else run(action.openNew, 'Opened in a new tab.'); }} /></div>, document.body)}
     <span role="status" className="sr-only">{outcome?.ok ? outcome.text : ''}</span>
     {outcome && !outcome.ok && <p className="agent-error" role="alert">{outcome.text}</p>}
   </div>;

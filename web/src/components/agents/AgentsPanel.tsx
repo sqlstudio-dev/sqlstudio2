@@ -8,6 +8,7 @@ import type { AgentWorkspace } from '../../assistant/agentWorkspaces';
 import { assistantClient } from '../../assistant/client';
 import { providerLabels, type ProviderInfo } from '../../assistant/contract';
 import { visibleText } from '../../assistant/visibleText';
+import { useMenuDismiss } from '../../hooks/useMenuDismiss';
 import { accounts, names } from './providers';
 import { WorkspaceConversation } from './WorkspaceConversation';
 
@@ -65,7 +66,7 @@ export function AgentsPanel({ open, workspaces, shown, onHide }: {
   return <aside id="agents-panel" className="agents-panel" aria-label="Agents" hidden={!open} style={{ width }}>
     <PanelResizer width={width} onChange={setWidth} />
     <div className="agents-body">
-      <ProviderTabs shown={tabs} current={current} activities={activities} panelId={panelId} onHide={onHide}
+      <ProviderTabs open={open} shown={tabs} current={current} activities={activities} panelId={panelId} onHide={onHide}
         onChoose={id => updatePrefs(p => chooseTab(p, id))} onClose={id => updatePrefs(p => closeTab(p, id))} onReopen={id => updatePrefs(p => reopenTab(p, id))} />
       {providers.desktop === false ? <div className="agents-empty" data-agent-state="no-host">
         <p className="agent-strong">Local agents require the desktop app.</p>
@@ -131,6 +132,8 @@ function OtherConversations({ workspaces, activities }: { workspaces: readonly A
 }
 
 interface TabProps {
+  /** The panel is on screen. */
+  open: boolean;
   shown: readonly AgentProvider[]; current: AgentProvider; activities: Record<AgentProvider, Activities>; panelId: string;
   onChoose: (id: AgentProvider) => void; onClose: (id: AgentProvider) => void; onReopen: (id: AgentProvider) => void; onHide: () => void;
 }
@@ -140,9 +143,15 @@ interface TabProps {
  * (not the last one, nor one with a turn that has not ended), + reopens a closed one. A dot sums up the tab's conversations:
  * it shows the most urgent status.
  */
-function ProviderTabs({ shown, current, activities, panelId, onChoose, onClose, onReopen, onHide }: TabProps) {
+function ProviderTabs({ open, shown, current, activities, panelId, onChoose, onClose, onReopen, onHide }: TabProps) {
   const [menu, setMenu] = useState(false);
   const closed = AGENT_PROVIDERS.filter(id => !shown.includes(id));
+  const trigger = useRef<HTMLButtonElement>(null);
+  const list = useRef<HTMLDivElement>(null);
+  // Another window can reopen the last closed tab, which takes the + and its menu away.
+  const usable = open && closed.length > 0;
+  if (menu && !usable) setMenu(false);
+  useMenuDismiss(menu && usable, trigger, list, () => setMenu(false));
   const strip = useRef<HTMLDivElement>(null);
   const closable = shown.length > 1;
   const canClose = (id: AgentProvider) => closable && !hasActiveTurn(activities[id]);
@@ -178,14 +187,12 @@ function ProviderTabs({ shown, current, activities, panelId, onChoose, onClose, 
         </div>;
       })}
     </div>
-    {closed.length > 0 && <div className="agent-open-menu" onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) setMenu(false); }}>
-      <button type="button" className="icon-button" aria-label="Open an agent tab" title="Open an agent tab" aria-haspopup="menu" aria-expanded={menu}
-        onClick={() => setMenu(value => !value)}
-        onKeyDown={event => { if (event.key === 'Escape' && menu) { event.preventDefault(); event.stopPropagation(); setMenu(false); } }}>+</button>
-      {menu && <div role="menu" aria-label="Closed agent tabs" className="menu-list">
+    {closed.length > 0 && <div className="agent-open-menu">
+      <button ref={trigger} type="button" className="icon-button" aria-label="Open an agent tab" title="Open an agent tab" aria-haspopup="menu" aria-expanded={menu}
+        onClick={() => setMenu(value => !value)}>+</button>
+      {menu && <div ref={list} role="menu" aria-label="Closed agent tabs" className="menu-list">
         {closed.map(id => <button key={id} type="button" role="menuitem" className="menu-item"
-          onClick={() => { setMenu(false); onReopen(id); }}
-          onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); setMenu(false); } }}>
+          onClick={() => { setMenu(false); onReopen(id); }}>
           <span className="menu-label">{names[id]}</span></button>)}
       </div>}
     </div>}

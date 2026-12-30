@@ -205,7 +205,8 @@ export function ChatConversation({ provider, workspace, target, first, choice, a
   };
   const keys = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); submit(); }
-    else if (event.key === 'Escape' && turnActive) { event.preventDefault(); stop(); }
+    // Holding the Escape that closed a menu does not go on to stop the answer.
+    else if (event.key === 'Escape' && !event.repeat && turnActive) { event.preventDefault(); stop(); }
   };
   const props: ComposerProps = {
     ...composer.props, text, onText: setText, onKeyDown: keys, onSubmit: submit, onStop: stop, running: turnActive,

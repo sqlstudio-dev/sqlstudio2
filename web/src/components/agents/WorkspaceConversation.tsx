@@ -53,7 +53,7 @@ export const WorkspaceConversation = memo(function WorkspaceConversation({ provi
   const shared: SharedComposer = {
     text, setText,
     props: {
-      inputId, maxLength: MESSAGE_CHARS * 2, providerName: names[provider], about: visibleText(workspace.name), kind: workspace.kind, ready,
+      inputId, active, maxLength: MESSAGE_CHARS * 2, providerName: names[provider], about: visibleText(workspace.name), kind: workspace.kind, ready,
       blocked: subject === null ? 'Show a query in this SQL Editor to send a message.' : '',
       models, model: choice.model, effort: choice.effort,
       onChooseModel: (model, effort) => updatePrefs(p => chooseModel(p, provider, { model, ...(effort && { effort }) })),

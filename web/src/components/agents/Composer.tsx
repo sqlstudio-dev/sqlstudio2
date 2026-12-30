@@ -3,6 +3,7 @@ import { ArrowUp, Check, ChevronDown, Plus, Zap } from 'lucide-react';
 import type { ModelList } from '../../assistant/agentTabs';
 import type { ModelInfo } from '../../assistant/contract';
 import type { TargetKind } from '../../assistant/tools';
+import { useMenuDismiss } from '../../hooks/useMenuDismiss';
 
 const EFFORT_NAMES: Record<string, string> = { none: 'None', minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Max', ultra: 'Ultra' };
 export const effortName = (effort: string) => EFFORT_NAMES[effort] ?? effort[0].toUpperCase() + effort.slice(1);
@@ -17,30 +18,28 @@ const SNIPPETS: Record<TargetKind, readonly (readonly [string, string])[]> = {
 };
 
 /** A button with a menu that opens above it (the composer sits at the bottom of the panel). Escape, a choice or leaving the menu closes it. */
-function MenuButton({ label, title, button, children, disabled, onOpen }: {
-  label: string; title: string; button: ReactNode; disabled?: boolean; onOpen?: () => void; children: (close: () => void) => ReactNode;
+function MenuButton({ label, title, button, children, active, disabled = false, onOpen }: {
+  label: string; title: string; button: ReactNode; active: boolean; disabled?: boolean; onOpen?: () => void; children: (close: () => void) => ReactNode;
 }) {
   const [open, setOpen] = useState(false);
   const menuId = useId();
   const trigger = useRef<HTMLButtonElement>(null);
+  const menu = useRef<HTMLDivElement>(null);
+  const usable = active && !disabled;
+  if (open && !usable) setOpen(false);
+  useMenuDismiss(open && usable, trigger, menu, () => setOpen(false));
   const close = () => { setOpen(false); trigger.current?.focus(); };
-  return <div className="composer-menu" onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false); }}
-    onKeyDown={event => {
-      if (event.key === 'Escape' && open) { event.preventDefault(); event.stopPropagation(); close(); return; }
-      if (!open || (event.key !== 'ArrowDown' && event.key !== 'ArrowUp')) return;
-      event.preventDefault();
-      const items = [...event.currentTarget.querySelectorAll<HTMLElement>('[role^="menuitem"]:not([aria-disabled="true"]):not(:disabled)')];
-      const at = items.indexOf(document.activeElement as HTMLElement);
-      items[(at + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length]?.focus();
-    }}>
+  return <div className="composer-menu">
     <button ref={trigger} type="button" className="composer-chip" aria-label={label} title={title} aria-haspopup="menu" aria-expanded={open}
       aria-controls={open ? menuId : undefined} disabled={disabled} onClick={() => { if (!open) onOpen?.(); setOpen(!open); }}>{button}</button>
-    {open && <div id={menuId} role="menu" aria-label={label} className="composer-popup">{children(close)}</div>}
+    {open && <div ref={menu} id={menuId} role="menu" aria-label={label} className="composer-popup">{children(close)}</div>}
   </div>;
 }
 
 export interface ComposerProps {
   inputId: string;
+  /** On screen now; a menu does not stay open in a hidden message box. */
+  active: boolean;
   text: string;
   onText: (text: string) => void;
   onKeyDown: (event: KeyboardEvent<HTMLTextAreaElement>) => void;
@@ -87,7 +86,7 @@ export function Composer(p: ComposerProps) {
     {(p.status || p.tooLong || p.blocked) && <div className="composer-status" role="status">
       {p.tooLong ? <span className="agent-error">The message is too long.</span> : p.status || p.blocked}</div>}
     <div className="composer-bar">
-      <MenuButton label="Add" title="Add a request, or start a new conversation" button={<Plus size={15} aria-hidden="true" />}>
+      <MenuButton label="Add" active={p.active} title="Add a request, or start a new conversation" button={<Plus size={15} aria-hidden="true" />}>
         {close => <>
           {SNIPPETS[p.kind].map(([label, snippet]) => <button key={label} type="button" role="menuitem" className="composer-item"
             disabled={!p.ready} onClick={() => { p.onSnippet(snippet); close(); }}>{label}</button>)}
@@ -97,7 +96,7 @@ export function Composer(p: ComposerProps) {
             onClick={() => { if (p.onNewConversation) { p.onNewConversation(); close(); } }}>New conversation</button>
         </>}
       </MenuButton>
-      <MenuButton label="Model and reasoning effort" title={p.model?.description ?? `The model ${p.providerName} answers with`} disabled={!p.ready}
+      <MenuButton label="Model and reasoning effort" title={p.model?.description ?? `The model ${p.providerName} answers with`} active={p.active} disabled={!p.ready}
         // Opening the picker asks the provider for its models whenever there is no list yet (or the last try failed).
         onOpen={() => { if (!Array.isArray(p.models) && p.models !== 'loading') p.onRetryModels(); }}
         button={<>
