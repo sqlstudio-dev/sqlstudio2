@@ -135,7 +135,6 @@ export default function App() {
     <MenuBar menus={MENUS} commands={commands} />
     {notice && <div className="app-notice" role="alert"><span>{notice}</span>
       <button type="button" className="secondary-button" onClick={() => setNotice(null)}>Dismiss</button></div>}
-    {settingsOpen && <SettingsDialog onClose={() => setSettingsOpen(false)} />}
     <div className="app-shell">
     <aside className="activity-rail" aria-label="Workspace">
       <div className="app-brand" role="img" aria-label="Endless Editor" title="Endless Editor"><InfinityIcon size={24} strokeWidth={2.25} aria-hidden="true" /></div>
@@ -179,6 +178,7 @@ export default function App() {
     {agents !== 'never' && <AgentsPanel open={agents === 'shown'} workspaces={agentWorkspaces} shown={agentWorkspace ?? null} onHide={() => setAgents('hidden')} />}
     </div>
   </div>
+  {settingsOpen && <SettingsDialog onClose={() => setSettingsOpen(false)} />}
   <McpConsent />
   <SplashScreen loading={starting} status="Connecting to the backend and loading connections…" />
   </>;

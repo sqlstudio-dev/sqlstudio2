@@ -115,6 +115,19 @@ beforeEach(() => {
 afterEach(async () => { cleanup(); await new Promise((resolve) => setTimeout(resolve, 0)); });
 
 describe('Shared connections', () => {
+  it('opens Settings above Add connection and dismisses only Settings on Escape', async () => {
+    mount();
+    await tile('test');
+    fireEvent.click(screen.getByRole('button', { name: 'Add connection' }));
+    const connection = screen.getByRole('dialog', { name: 'Add connection' });
+    fireEvent.keyDown(connection, { key: ',', ctrlKey: true });
+    const settings = await screen.findByRole('dialog', { name: 'Settings' });
+    expect(screen.getAllByRole('dialog').at(-1)).toBe(settings);
+    fireEvent.keyDown(settings, { key: 'Escape' });
+    expect(settings.isConnected).toBe(false);
+    expect(connection.isConnected).toBe(true);
+  });
+
   it('reflects adds, imports and deletions in the shared connection tiles', async () => {
     mount();
     await tile('test');

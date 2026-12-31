@@ -81,8 +81,11 @@ describe('read-only user help', () => {
     expect(help.closest('form')).toBeNull();
     expect(help.querySelector('bdi')?.textContent).toBe('app');
     if (action === 'Escape') fireEvent.keyDown(document, { key: 'Escape' });
-    else if (action === 'outside') fireEvent.mouseDown(help.parentElement!);
-    else fireEvent.click(within(help).getByRole('button', { name: 'Close' }));
+    else if (action === 'outside') {
+      const backdrop = help.parentElement!;
+      expect(fireEvent.mouseDown(help)).toBe(true);
+      expect(fireEvent.mouseDown(backdrop)).toBe(false);
+    } else fireEvent.click(within(help).getByRole('button', { name: 'Close' }));
     expect(help.isConnected).toBe(false);
     expect(close).not.toHaveBeenCalled();
     expect(update).not.toHaveBeenCalled();

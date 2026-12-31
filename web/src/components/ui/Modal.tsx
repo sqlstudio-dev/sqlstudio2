@@ -65,7 +65,11 @@ export function Modal({ title, description, onClose, children, footer, panelClas
     if (event.detail < 2) pressed.current = true;
     else if (!pressed.current) { event.preventDefault(); event.stopPropagation(); }
   };
-  return <div className="modal-backdrop" onMouseDownCapture={dropRepeatClick} onClickCapture={dropRepeatClick} onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+  return <div className="modal-backdrop" onMouseDownCapture={dropRepeatClick} onClickCapture={dropRepeatClick} onMouseDown={(event) => {
+    if (event.target !== event.currentTarget) return;
+    event.preventDefault();
+    onClose();
+  }}>
     <div ref={panelRef} className={`modal-panel ${panelClassName}`} role="dialog" aria-modal="true" aria-labelledby={titleId}>
       <header className="modal-header">
         <div><h2 id={titleId}>{title}</h2>{description && <p>{description}</p>}</div>
