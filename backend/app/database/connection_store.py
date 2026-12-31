@@ -47,6 +47,7 @@ STORE_VERSION = 1
 MCP_ACCESS_LEVELS = ("none", "read", "write")
 #: Levels the app can grant today; "write" comes with the write tools.
 MCP_GRANTABLE_LEVELS = ("none", "read")
+GRANT_USER_ENGINES = ("postgresql", "postgres", "mysql", "mariadb")
 #: Copied client configurations that work at the same time per connection; the oldest gives way to a new one.
 MAX_MCP_KEYS = 20
 
@@ -54,6 +55,12 @@ MAX_MCP_KEYS = 20
 def mcp_key_hash(connection_id: str, key: str) -> str:
     """A plain hash is enough for a random 256-bit key. The ID makes it worthless in a copied entry."""
     return hashlib.sha256(f"SQLStudio2 MCP key v1\0{connection_id}\0{key}".encode()).hexdigest()
+
+
+def valid_grant_username(value: object) -> bool:
+    """Reject controls (including at the edges) and lone surrogates before trimming."""
+    return (isinstance(value, str) and len(value) <= 128
+            and not re.search(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]", value))
 
 
 @dataclass(frozen=True)
@@ -84,6 +91,14 @@ class ConnectionProfile:
     #: Absent in older files, which means unknown and reads as False.
     mcpPasswordSaved: bool = False
     assistantPasswordSaved: bool = False
+    assistantUsername: str = field(default="", repr=False)
+    mcpUsername: str = field(default="", repr=False)
+
+    def for_grant(self, *, external: bool, username: str | None = None) -> ConnectionProfile:
+        """Login for a saved grant, or for a proposed grant when username is supplied."""
+        if username is None:
+            username = self.mcpUsername if external else self.assistantUsername
+        return replace(self, username=username) if username else self
 
     def endpoint(self) -> tuple[str, str, int, str, str, VerifiedTLS | None, dict[str, str]]:
         """Fields that invalidate both assistant grants and their saved passwords when changed."""
@@ -107,23 +122,35 @@ class ConnectionProfile:
         # Ids and types keep their historical str() form; only an entry whose raw id and type are both non-empty
         # UTF-8 strings may carry a sharing grant.
         readable = _is_readable_entry(data)
+        engine = str(data.get("type") or "mysql").lower()
+
+        def grant_readable(target: str) -> bool:
+            # Only a missing field or an explicit empty string may select the connection's user.
+            user = data.get(f"{target}Username", "")
+            return (readable and valid_grant_username(user) and user == user.strip()
+                    and (not user or engine in GRANT_USER_ENGINES))
+
+        assistant = grant_readable("assistant")
+        external = grant_readable("mcp")
         return cls(
             id=str(data.get("id") or uuid4()), name=str(data.get("name") or "Connection"),
-            type=str(data.get("type") or "mysql").lower(), host=str(data.get("host") or "127.0.0.1"),
+            type=engine, host=str(data.get("host") or "127.0.0.1"),
             port=int(data.get("port") or 0), username=str(data.get("username") or ""),
             database=str(data.get("database") or ""), default=bool(data.get("default", False)),
             lastConnected=int(data["lastConnected"]) if data.get("lastConnected") else None,
             options={k: v for k, v in dict(data.get("options") or {}).items() if "password" not in k.lower()},
             tls=VerifiedTLS(**data["tls"]) if data.get("tls") is not None else None,
             parameters=data.get("parameters", {}),
-            assistantAccess=_mcp_access(data.get("assistantAccess")) if readable else "none",
-            assistantId=_text_or_empty(data.get("assistantId")) if readable else "",
-            mcpAccess=_mcp_access(data.get("mcpAccess")) if readable else "none",
-            mcpLabel=_text_or_empty(data.get("mcpLabel")) if readable else "",
-            mcpId=_text_or_empty(data.get("mcpId")) if readable else "",
-            mcpKeys=_mcp_keys(data) if readable else (),
-            mcpPasswordSaved=readable and _password_saved(data, "mcp"),
-            assistantPasswordSaved=readable and _password_saved(data, "assistant"),
+            assistantAccess=_mcp_access(data.get("assistantAccess")) if assistant else "none",
+            assistantId=_text_or_empty(data.get("assistantId")) if assistant else "",
+            assistantUsername=data.get("assistantUsername", "") if assistant else "",
+            mcpAccess=_mcp_access(data.get("mcpAccess")) if external else "none",
+            mcpLabel=_text_or_empty(data.get("mcpLabel")) if external else "",
+            mcpId=_text_or_empty(data.get("mcpId")) if external else "",
+            mcpUsername=data.get("mcpUsername", "") if external else "",
+            mcpKeys=_mcp_keys(data) if external else (),
+            mcpPasswordSaved=external and _password_saved(data, "mcp"),
+            assistantPasswordSaved=assistant and _password_saved(data, "assistant"),
         )
 
     def to_json(self) -> dict[str, Any]:
@@ -250,7 +277,8 @@ class ConnectionStore:
                     # mcpAccess is deliberately not editable here: sharing is changed by its own explicit action.
                     # A grant never follows a connection to a different endpoint or identity.
                     if not updated.same_endpoint(current):
-                        updated = replace(updated, mcpAccess="none", mcpLabel="", mcpId="", mcpKeys=(), mcpPasswordSaved=False,
+                        updated = replace(updated, mcpUsername="", assistantUsername="",
+                                          mcpAccess="none", mcpLabel="", mcpId="", mcpKeys=(), mcpPasswordSaved=False,
                                           assistantAccess="none", assistantId="", assistantPasswordSaved=False)
                     if current.type != profile.type:
                         raise ValueError("The engine of an existing profile cannot be changed.")
@@ -265,15 +293,15 @@ class ConnectionStore:
             return None
 
     def set_mcp_access(self, connection_id: str, access: str, label: str = "",
-                       mcp_id: str | None = None, *, password_saved: bool = False) -> ConnectionProfile | None:
-        return self._set_access(connection_id, access, mcp_id, label=label, password_saved=password_saved)
+                       mcp_id: str | None = None, *, password_saved: bool = False, username: str = "") -> ConnectionProfile | None:
+        return self._set_access(connection_id, access, mcp_id, label=label, password_saved=password_saved, username=username)
 
     def set_assistant_access(self, connection_id: str, access: str, *, assistant_id: str | None = None,
-                             password_saved: bool = False) -> ConnectionProfile | None:
-        return self._set_access(connection_id, access, assistant_id, label=None, password_saved=password_saved)
+                             password_saved: bool = False, username: str = "") -> ConnectionProfile | None:
+        return self._set_access(connection_id, access, assistant_id, label=None, password_saved=password_saved, username=username)
 
     def _set_access(self, connection_id: str, access: str, grant_id: str | None, *, label: str | None,
-                    password_saved: bool) -> ConnectionProfile | None:
+                    password_saved: bool, username: str) -> ConnectionProfile | None:
         """Only external grants have a label. A blank label gets a neutral name, which must not count other connections."""
         if access not in MCP_GRANTABLE_LEVELS:
             raise ValueError(f"Assistant access '{access}' cannot be granted.")
@@ -284,13 +312,14 @@ class ConnectionStore:
                 grant = "" if access == "none" else grant_id or secrets.token_hex(8)
                 saved = bool(grant) and password_saved
                 if label is None:
-                    updated = replace(current, assistantAccess=access, assistantId=grant, assistantPasswordSaved=saved)
+                    updated = replace(current, assistantAccess=access, assistantId=grant, assistantPasswordSaved=saved,
+                                      assistantUsername=username if grant else "")
                 else:
                     cleaned = label.strip()[:120].strip() if grant else ""
                     if grant and not cleaned:
                         cleaned = f"{current.type} connection"
                     updated = replace(current, mcpAccess=access, mcpId=grant, mcpLabel=cleaned, mcpPasswordSaved=saved,
-                                      mcpKeys=current.mcpKeys if grant else ())
+                                      mcpUsername=username if grant else "", mcpKeys=current.mcpKeys if grant else ())
                 self._connections[index] = updated
                 try:
                     self.save()

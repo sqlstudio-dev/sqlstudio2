@@ -241,6 +241,7 @@ export function ChatConversation({ ref, provider, workspace, target, first, phas
       <p className="agent-user">{turn.prompt}</p>
       {turn.query !== null && <p className="agent-about"><span className="sr-only">About </span>{visibleText(turn.query)}</p>}
       {turn.reads.map(read => <div key={read.call} className="agent-database">
+        {read.endpoint && <p className="agent-note">{visibleText(read.endpoint)}</p>}
         {read.tool === 'run_query' && insert && read.statement.trim()
           ? <Statement sql={read.statement} {...insert} />
           : <CodeBlock text={read.statement} />}

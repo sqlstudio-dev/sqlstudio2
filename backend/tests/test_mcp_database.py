@@ -312,6 +312,29 @@ class PasswordSourceTest(StoreCase):
         os.environ[mcp_secrets.PASSWORD_ENV_PREFIX + GRANT_ID] = "from-env"
         self.assertEqual(self.connect_with(), "from-keychain")
 
+    def test_keychain_connect_and_cancel_use_the_same_grant_login(self) -> None:
+        key, external = "a" * 64, "f" * 16
+        store = self.write(profile(assistantUsername="inside", mcpUsername="outside", mcpAccess="read",
+                                   mcpId=external, mcpKeys=[mcp_key_hash(PROFILE_ID, key)]))
+        engine, plugin = FakeEngine(), FakePlugin()
+        service = McpDatabaseService(store, engines={"postgresql": engine}, plugins=PluginRegistry([plugin]))
+        for grant, user, client_key in ((GRANT_ID, "inside", None), (external, "outside", key)):
+            password = f"password-{user}"
+            mcp_secrets.store_password(grant, ConnectionProfile.from_json(profile(username=user)), password)
+            token = CancelToken()
+            connection = FakeConnection()
+
+            def connect(plugin: FakePlugin, login: ConnectionProfile, secret: str, limits: QueryLimits) -> FakeConnection:
+                self.assertEqual((login.username, secret), (user, password))
+                token.request("client")
+                return connection
+
+            with (patch.object(engine, "connect", side_effect=connect), patch.object(plugin, "cancel") as cancel,
+                  self.assertRaisesRegex(McpToolError, "cancelled")):
+                service.run_query(grant if client_key else PROFILE_ID, "select 1", token=token, mcp_key=client_key)
+            cancel.assert_called_once_with(connection, HOST, 5432, user, password)
+            self.assertEqual(store.get(PROFILE_ID).username, USER)
+
     def test_file_edits_invalidate_both_passwords_before_either_tool_can_connect(self) -> None:
         key, external = "a" * 64, "f" * 16
         original = profile(mcpAccess="read", mcpId=external, mcpKeys=[mcp_key_hash(PROFILE_ID, key)],
@@ -455,6 +478,7 @@ class PostgresRoleCheckTest(unittest.TestCase):
                 self.check.fetchall.return_value = rows
                 with self.assertRaisesRegex(McpToolError, reason) as caught:
                     self.engine.run_query(self.plugin, self.connection, self.sql, 1)
+                self.assertIn("Set a read-only database user in AI agent access", str(caught.exception))
                 self.assertNotIn(HOST, str(caught.exception))
                 self.connection.cursor.assert_called_once_with()
                 self.check.execute.assert_called_once()

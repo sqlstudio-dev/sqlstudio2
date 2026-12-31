@@ -485,6 +485,22 @@ class AgentApiTests(unittest.TestCase):
             response = self.client.post(EXTERNAL_QUERY, headers=AGENT, json=body)
         self.assertEqual((response.status_code, response.json()), (200, {"rows": [[1]]}))
 
+    def test_external_login_is_shown_in_consent_and_hidden_from_listing_connection_errors_and_logs(self) -> None:
+        self.store.add(ConnectionProfile("pg", "Local", "postgresql", "localhost", 5432, "writer", "main"))
+        user = "private_reader"
+        grant = self.store.set_mcp_access("pg", "read", username=user).mcpId
+        key = self.store.add_mcp_key("pg")
+        listed = self.client.post(LIST, headers=AGENT, json={"key": key})
+        self.assertEqual(listed.json(), {"connections": [{"id": grant, "name": "postgresql connection", "type": "postgresql"}]})
+        body = {"key": key, "session": "a" * 32, "connection_id": grant, "client": "client", "sql": "SELECT 1"}
+        with (patch("app.mcp_db.consent.Consent.request") as consent,
+              patch("app.mcp_db.postgres.PostgresEngine.connect", side_effect=psycopg.OperationalError(user)),
+              self.assertLogs("app.mcp_db.service") as logs):
+            reply = self.client.post(EXTERNAL_QUERY, headers=AGENT, json=body)
+        self.assertEqual(consent.await_args.args[2]["username"], user)
+        self.assertEqual(reply.status_code, 422)
+        self.assertNotIn(user, reply.text + str(logs.output))
+
     def test_external_failure_and_late_revocation_do_not_expose_secrets(self) -> None:
         grant = self.store.set_mcp_access("saved", "read").mcpId
         sql = "SELECT 'private_statement'"

@@ -18,8 +18,8 @@ export function sameEndpoint(tab: ConnectionProfile, saved: ConnectionProfile): 
 }
 
 /** Endpoint and login as the sharing dialog shows them. */
-export const endpointText = (profile: Pick<ConnectionProfile, 'type' | 'database' | 'host' | 'port' | 'username'>) =>
-  `${connectionEndpoint(profile)}${profile.username ? ` as ${profile.username}` : ''}`;
+export const endpointText = (profile: Pick<ConnectionProfile, 'type' | 'database' | 'host' | 'port' | 'username'>,
+  username = profile.username) => `${connectionEndpoint(profile)}${username ? ` as ${username}` : ''}`;
 
 /**
  * Where the agent's unqualified names resolve, mirroring the backend: MySQL and MariaDB open the tab's default schema,

@@ -1028,20 +1028,26 @@ describe('database tools in a conversation', () => {
     const fetch = vi.fn(() => pending.promise);
     vi.stubGlobal('fetch', fetch);
     const { session, current } = workspace();
-    const renderPanel = (grant: string) => <ConnectionsContext.Provider value={{
-      state: { status: 'ready', plugins: [], error: null, connections: [{ ...profile, id: connection.id, assistantId: grant }] },
+    const renderPanel = (grant: string, assistantUsername: string) => <ConnectionsContext.Provider value={{
+      state: { status: 'ready', plugins: [], error: null, connections: [
+        { ...profile, id: connection.id, assistantId: grant, assistantUsername, mcpUsername: 'external_reader' },
+      ] },
       reload: vi.fn(), add: vi.fn(), update: vi.fn(), remove: vi.fn(), importXml: vi.fn(), setMcpAccess: vi.fn(), markUsed: vi.fn(),
     }}>{agents(current)}</ConnectionsContext.Provider>;
-    const view = render(renderPanel('0123456789abcdef'));
+    const view = render(renderPanel('0123456789abcdef', 'app_reader'));
     try {
       await ask('Check');
       fireEvent.click(await allow());
+      expect(screen.getByRole('region', { name: 'Database access' }).textContent).toContain('db:3306 as app_reader');
       act(() => session.setSql('SELECT 2'));
       pending.resolve(Response.json(rows));
       await waitFor(() => expect(host.calls('toolResult')[0]?.args).toMatchObject({ result: rows, revision: 0 }));
-      view.rerender(renderPanel('fedcba9876543210'));
+      view.rerender(renderPanel('fedcba9876543210', 'new_reader'));
       turn(host, query('two'));
       expect(await allow()).toBeTruthy();
+      expect(screen.getByRole('region', { name: 'Database access' }).textContent).toContain('db:3306 as new_reader');
+      expect(view.container.querySelector('.agent-database')?.textContent).toContain('db:3306 as app_reader');
+      expect(JSON.stringify(host.requests)).not.toContain('app_reader');
       expect(fetch).toHaveBeenCalledOnce();
     } finally { view.unmount(); session.dispose(); }
   });
@@ -1058,6 +1064,7 @@ describe('database tools in a conversation', () => {
       const button = await allow();
       const confirmation = screen.getByRole('region', { name: 'Database access' });
       expect(confirmation.textContent).toContain('run_query · Prod');
+      expect(confirmation.textContent).toContain('db:3306 as u');
       expect(confirmation.textContent).toContain('sent to the model provider');
       expect(confirmation.querySelector('pre')?.textContent).toBe(sql);
       expect(fetch).not.toHaveBeenCalled();

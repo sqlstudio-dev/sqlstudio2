@@ -351,10 +351,10 @@ class McpMysqlLiveTest(unittest.TestCase):
         self.assert_no_sessions()
 
     def test_an_account_that_can_modify_data_is_refused_by_name_of_its_privileges_not_by_the_sql(self) -> None:
-        writer = "This connection's database user can modify data; share a read-only user to enable queries."
-        restricted = "This connection's database user has privileges the assistant may not use."
-        broad = ("This connection's database user can read every database or a system schema (mysql, performance_schema, sys); "
-                 "share a user limited to the databases it needs to enable queries.")
+        hint = "Set a read-only database user in AI agent access."
+        writer = f"The database user can modify data. {hint}"
+        restricted = f"The database user has privileges the assistant may not use. {hint}"
+        broad = f"The database user can read every database or a system schema. {hint} Limit access to the databases it needs."
         for account, message in (("mcp_live_rw", writer), ("mcp_live_exec", restricted), ("mcp_live_grant", restricted),
                                  ("mcp_live_rolew", writer), ("mcp_live_nestedw", writer), ("mcp_live_process", restricted),
                                  ("mcp_live_global", broad), ("mcp_live_mysqlschema", broad), ("mcp_live_perfschema", broad)):

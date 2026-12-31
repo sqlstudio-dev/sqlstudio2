@@ -24,6 +24,7 @@ import json
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 import threading
 from unittest.mock import patch
@@ -161,6 +162,15 @@ class McpSharingTests(McpSharingBase):
         profile = response.json()
         self.assertEqual((profile["mcpAccess"], profile["mcpLabel"], profile["mcpId"]), ("none", "", ""))
         self.assertEqual(self.keyring.entries, {})
+
+    def test_revoke_ignores_a_username_on_a_file_engine(self) -> None:
+        for username in ("reader", "bad\nname", "a" * 129, None):
+            with self.subTest(username=username):
+                self.assertEqual(self.share(password=PASSWORD).status_code, 200)
+                response = self.share(access="none", username=username)
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(response.json()["mcpAccess"], "none")
+                self.assertFalse(self.accounts())
 
     def test_endpoint_edit_and_delete_remove_entry(self) -> None:
         self.share(password=PASSWORD)
@@ -540,6 +550,95 @@ class ClientConfigurationTests(McpSharingBase):
             self.assertEqual(ConnectionProfile.from_json({**entry, "mcpKeys": [good], **change}).mcpKeys, ())
 
 
+class GrantUsernameTests(McpSharingBase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.expected = dict(host="localhost", port=5432, database="main", username="writer")
+        self.payload = dict(name="Reports", type="postgresql", **self.expected)
+        self.connection_id = self.client.post("/api/connections", json=self.payload).json()["id"]
+        self.url = f"/api/connections/{self.connection_id}"
+
+    def test_two_logins_survive_reload_and_clear_on_revoke_or_endpoint_edit(self) -> None:
+        inside = dict(access="read", expected=self.expected, username=" inside ", password="app-only")
+        self.client.put(self.url + "/assistant", json=inside)
+        shared = self.share(username="outside", password=PASSWORD).json()
+        self.assertEqual((shared["username"], shared["assistantUsername"], shared["mcpUsername"]),
+                         ("writer", "inside", "outside"))
+        profile = ConnectionStore(self.store.path).get(self.connection_id)
+        for grant, user, secret in ((profile.assistantId, "inside", "app-only"), (profile.mcpId, "outside", PASSWORD)):
+            self.assertEqual(mcp_secrets.resolve_password(grant, replace(profile, username=user)), secret)
+            with self.assertRaises(mcp_secrets.PasswordBindingError):
+                mcp_secrets.resolve_password(grant, profile)
+        self.client.put(self.url + "/assistant", json={"access": "none"})
+        self.store.load()
+        saved = self.store.get(self.connection_id)
+        self.assertEqual((saved.assistantUsername, saved.mcpUsername), ("", "outside"))
+        self.client.put(self.url + "/assistant", json=inside)
+        self.assertEqual(self.share(access="none").json()["mcpUsername"], "")
+        self.share(username="outside", password=PASSWORD)
+        edited = self.client.put(self.url, json={**self.payload, "username": "other"}).json()
+        self.assertEqual((edited["assistantUsername"], edited["mcpUsername"]), ("", ""))
+        self.assertFalse(self.accounts())
+
+    def test_only_the_same_effective_user_can_keep_a_password(self) -> None:
+        first = self.share(username="reader", password=PASSWORD).json()
+        key = self.store.add_mcp_key(self.connection_id)
+        for username in ("writer", "", "another"):
+            self.assertEqual(self.share(username=username, keepPassword=True).status_code, 409)
+        self.assertEqual(self.accounts(), {first["mcpId"]})
+        stale = self.share(username="reader", expected={**self.expected, "username": "reader"}, keepPassword=True)
+        self.assertEqual(stale.status_code, 409)
+        kept = self.share(username=" reader ", label="Reports", keepPassword=True).json()
+        self.assertNotEqual(first["mcpId"], kept["mcpId"])
+        self.assertEqual(mcp_secrets.resolve_password(kept["mcpId"], replace(self.store.get(self.connection_id),
+                                                                             username="reader")), PASSWORD)
+        updated = self.share(username="writer", keepPassword=False).json()
+        self.assertFalse(self.accounts())
+        self.assertNotEqual(kept["mcpId"], updated["mcpId"])
+        self.assertEqual(configured_connection(self.store, key)["connections"],
+                         [{"id": updated["mcpId"], "name": "postgresql connection", "type": "postgresql"}])
+        self.share(username="writer", password=PASSWORD)
+        self.assertTrue(self.share(keepPassword=True).json()["mcpPasswordSaved"])
+
+    def test_user_change_during_keychain_read_without_id_change(self) -> None:
+        grant = self.share(username="reader", password=PASSWORD).json()["mcpId"]
+        original = self.keyring.get_password
+
+        def change_user(service: str, account: str) -> str | None:
+            self.store.set_mcp_access(self.connection_id, "read", mcp_id=grant, username="other")
+            return original(service, account)
+
+        with patch.object(self.keyring, "get_password", change_user):
+            response = self.share(username="reader", keepPassword=True)
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(self.store.get(self.connection_id).mcpUsername, "other")
+        self.assertEqual(self.accounts(), {grant})
+
+    def test_rejects_bad_names_and_unsupported_engines(self) -> None:
+        for user in ("a\n", "\tuser", "a\x00b", "u\x7f", "u\x85", "x" * 129, None, 7):
+            with self.subTest(user=user):
+                self.assertEqual(self.share(username=user, password=PASSWORD).status_code, 422)
+        for engine in ("sqlite", "duckdb", "clickhouse"):
+            self.store.add(ConnectionProfile(engine, engine, engine, **self.expected))
+            response = self.client.put(f"/api/connections/{engine}/assistant", json={
+                "access": "read", "expected": self.expected, "username": "reader", "password": PASSWORD})
+            self.assertEqual(response.status_code, 422)
+        self.assertFalse(self.accounts())
+
+    def test_legacy_grant_and_empty_user_keep_the_original_binding(self) -> None:
+        initial = self.share(password=PASSWORD).json()
+        payload = json.loads(self.store.path.read_text(encoding="utf-8"))
+        for entry in payload["connections"]:
+            del entry["mcpUsername"], entry["assistantUsername"]
+        self.store.path.write_text(json.dumps(payload), encoding="utf-8")
+        self.store.load()
+        legacy = self.store.get(self.connection_id)
+        self.assertEqual((legacy.mcpUsername, legacy.assistantUsername), ("", ""))
+        self.assertEqual(mcp_secrets.resolve_password(initial["mcpId"], legacy), PASSWORD)
+        kept = self.share(username="   ", keepPassword=True).json()
+        self.assertEqual(mcp_secrets.resolve_password(kept["mcpId"], legacy), PASSWORD)
+
+
 class KeepPasswordTests(McpSharingBase):
     """The saved flag of both grants, and saves that carry the stored password over to the new grant id."""
 
@@ -742,6 +841,20 @@ class SavedGrantTests(unittest.TestCase):
         self.path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "connection.json"
         self.profile = ConnectionProfile("saved", "Reporting", "postgresql", "db.internal.example", 5432,
                                          mcpAccess="write", mcpId="1" * 16, mcpLabel="Legacy")
+
+    def test_malformed_login_disables_only_its_grant(self) -> None:
+        entry = {**self.profile.to_json(), "username": "writer", "assistantAccess": "read", "assistantId": "2" * 16,
+                 "mcpKeys": ["a" * 64], "mcpPasswordSaved": True, "assistantPasswordSaved": True,
+                 "assistantUsername": "inside", "mcpUsername": "outside"}
+        for target, other in (("mcp", "assistant"), ("assistant", "mcp")):
+            for value in (None, 42, False, [], {}, "\ud800", "u\x00", "x\n", " ", " padded ", "x" * 129):
+                with self.subTest(target=target, value=value):
+                    saved = ConnectionProfile.from_json({**entry, target + "Username": value})
+                    result = saved.to_json()
+                    for field, cleared in (("Access", "none"), ("Username", ""), ("Id", ""), ("PasswordSaved", False)):
+                        self.assertEqual(result[target + field], cleared)
+                        self.assertEqual(result[other + field], entry[other + field])
+                    self.assertEqual(bool(saved.mcpKeys), target != "mcp")
 
     def test_policy_defaults_to_none_survives_edit_and_roundtrip(self) -> None:
         self.path.write_text(json.dumps({"connections": [{"id": "old"}, {"id": "b", "type": "mysql", "mcpAccess": "read"}]}),

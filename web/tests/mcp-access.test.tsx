@@ -52,34 +52,53 @@ const inside = 'Assistant in this app';
 const external = 'External AI assistants (MCP)';
 const section = (name: string) => within(screen.getByRole('group', { name }));
 const toggle = (name: string) => fireEvent.click(screen.getByRole('switch', { name }));
+const userLabel = 'Database user (optional)';
+const userField = (name: string) => section(name).getByLabelText<HTMLInputElement>(userLabel);
+const changeUser = (name: string, value: string) => fireEvent.change(userField(name), { target: { value } });
 const passwordField = (name: string) => section(name).getByLabelText<HTMLInputElement>('Password (optional)');
 const save = () => screen.getByRole<HTMLButtonElement>('button', { name: 'Save' });
 
 describe('read-only user help', () => {
   const name = 'How to create a read-only user';
-  const trigger = () => screen.getByRole('button', { name });
+  const trigger = (target = inside) => section(target).getByRole('button', { name });
 
   it.each(['postgres', 'postgresql', 'mysql', 'MariaDB', 'sqlite', 'duckdb', 'other'])('checks support for %s', type => {
     renderDialog({ ...profile, type });
+    expect(screen.queryByRole('button', { name })).toBeNull();
+    expect(screen.queryByLabelText(userLabel)).toBeNull();
+    toggle(inside);
+    toggle(external);
     if (['sqlite', 'duckdb', 'other'].includes(type)) {
       expect(screen.queryByRole('button', { name })).toBeNull();
+      expect(screen.queryByLabelText(userLabel)).toBeNull();
       return;
+    }
+    for (const target of [inside, external]) {
+      const field = userField(target);
+      expect(field.autocomplete).toBe('off');
+      expect(field.maxLength).toBe(128);
+      expect(field.value).toBe('');
+      expect(document.getElementById(field.getAttribute('aria-describedby')!)?.textContent).toContain('connection’s user (app)');
+      expect(field.compareDocumentPosition(passwordField(target)) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     }
     expect(trigger().title).toBe(name);
     fireEvent.click(trigger());
     expect(screen.getByLabelText('Read-only user SQL').textContent).toContain(type.startsWith('postgres') ? 'CREATE ROLE' : 'CREATE USER');
   });
 
-  it.each(['Escape', 'outside', 'Close'])('dismisses only help with %s and restores focus', action => {
+  it.each([['Escape', inside], ['outside', external], ['Close', inside]])('dismisses only help with %s and restores focus to %s', (action, target) => {
     const close = vi.fn();
     const update = renderDialog(profile, vi.fn(), close);
     toggle(inside);
+    toggle(external);
     fireEvent.input(passwordField(inside), { target: { value: 'keep me' } });
-    const button = trigger();
+    const button = trigger(target);
     fireEvent.click(button);
     const help = screen.getByRole('dialog', { name });
     expect(help.closest('form')).toBeNull();
     expect(help.querySelector('bdi')?.textContent).toBe('app');
+    expect(help.textContent).toContain('enter ai_reader and its password in AI agent access');
+    expect(help.textContent).toContain('Your own work keeps using the connection’s user');
     if (action === 'Escape') fireEvent.keyDown(document, { key: 'Escape' });
     else if (action === 'outside') {
       const backdrop = help.parentElement!;
@@ -308,6 +327,67 @@ describe('AI agent access dialog', () => {
     mcpAccess: 'read', mcpLabel: 'Old', mcpPasswordSaved: true };
   const dots = (name: string) => section(name).queryByText('••••••••');
   const rename = (label: string) => fireEvent.change(screen.getByLabelText('Client-visible label'), { target: { value: label } });
+
+  it('restores a saved login when an edit is undone and keeps the sections independent', async () => {
+    const saved = { ...shared, assistantUsername: 'app_reader', mcpUsername: 'client_reader' };
+    const update = renderDialog(saved, vi.fn().mockResolvedValue({ ...saved, mcpLabel: 'New' }));
+    expect(userField(inside).value).toBe('app_reader');
+    expect(userField(external).value).toBe('client_reader');
+    changeUser(external, 'other');
+    expect(save().disabled).toBe(false);
+    expect(dots(inside)).toBeTruthy();
+    expect(dots(external)).toBeNull();
+    expect(section(external).getByText(/Enter the password for this database user/)).toBeTruthy();
+    changeUser(external, ' client_reader ');
+    expect(dots(external)).toBeTruthy();
+    expect(save().disabled).toBe(true);
+    rename('New');
+    fireEvent.click(save());
+    await section(external).findByRole('status');
+    expect(update.mock.calls).toEqual([['c1', { target: 'mcp', access: 'read', label: 'New', username: 'client_reader',
+      keepPassword: true, expected }]]);
+  });
+
+  it('saves different logins, dropping a password only for the user changed without a replacement', async () => {
+    const saved = { ...shared, mcpUsername: 'previous' };
+    const updated = { ...shared, assistantUsername: 'reader', mcpUsername: 'reports', mcpPasswordSaved: false };
+    const update = renderDialog(saved, vi.fn().mockResolvedValue(updated));
+    changeUser(inside, ' reader ');
+    changeUser(external, 'reports');
+    fireEvent.input(passwordField(inside), { target: { value: 'replacement' } });
+    fireEvent.click(save());
+    await section(external).findByRole('status');
+    expect(update.mock.calls).toEqual([
+      ['c1', { target: 'assistant', access: 'read', username: 'reader', password: 'replacement', expected }],
+      ['c1', { target: 'mcp', access: 'read', label: 'Old', username: 'reports', keepPassword: false, expected }],
+    ]);
+    expect(userField(inside).value).toBe('reader');
+    expect(dots(inside)).toBeTruthy();
+    expect(dots(external)).toBeNull();
+    expect(save().disabled).toBe(true);
+    changeUser(inside, '');
+    fireEvent.click(save());
+    await waitFor(() => expect(update).toHaveBeenLastCalledWith('c1', {
+      target: 'assistant', access: 'read', username: '', keepPassword: false, expected,
+    }));
+  });
+
+  it('can keep a password when entering the current connection user explicitly', async () => {
+    const update = renderDialog(shared, vi.fn().mockResolvedValue({ ...shared, assistantUsername: 'app' }));
+    changeUser(inside, 'app');
+    expect(dots(inside)).toBeTruthy();
+    fireEvent.click(save());
+    await section(inside).findByRole('status');
+    expect(update).toHaveBeenCalledWith('c1', { target: 'assistant', access: 'read', username: 'app', keepPassword: true, expected });
+  });
+
+  it.each(['assistant', 'mcp'] as const)('sends the %s user separately from the expected endpoint', async target => {
+    const fetched = vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json(profile));
+    const input = { access: 'read', username: 'reader', expected, keepPassword: false } as const;
+    await sqlApi.setMcpAccess('c1', { target, ...input });
+    expect(String(fetched.mock.calls[0][0])).toMatch(new RegExp('/api/connections/c1/' + target + '$'));
+    expect(JSON.parse(String(fetched.mock.calls[0][1]?.body))).toEqual(input);
+  });
 
   it('shows a saved password as dots that are never a value and describes it in words', () => {
     renderDialog({ ...shared, mcpPasswordSaved: undefined });

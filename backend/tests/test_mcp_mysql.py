@@ -223,7 +223,7 @@ class AccountCheckTest(unittest.TestCase):
         return message, log.getvalue(), connection
 
     RO = ["GRANT USAGE ON *.* TO `ro`@`%`", "GRANT SELECT ON `app`.* TO `ro`@`%`"]
-    WRITER = "This connection's database user can modify data; share a read-only user to enable queries."
+    WRITER = "The database user can modify data. Set a read-only database user in AI agent access."
 
     def test_a_read_only_account_passes_without_further_queries_when_it_has_no_roles(self) -> None:
         message, _, connection = self.check(MySqlEngine(), {"SHOW GRANTS": self.RO, "SELECT @@GLOBAL.mandatory_roles": [""]})

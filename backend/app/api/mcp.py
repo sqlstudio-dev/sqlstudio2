@@ -156,7 +156,7 @@ def create_mcp_router(database: McpDatabaseService, store: ConnectionStore, watc
                 raise McpToolError(problem)
             await consent.request(body.session, grant, {
                 "client": body.client, "name": profile.name, "type": profile.type, "host": profile.host,
-                "port": profile.port, "username": profile.username, "database": profile.database,
+                "port": profile.port, "username": profile.for_grant(external=True).username, "database": profile.database,
                 "tool": "run_query" if isinstance(body, Query) else "inspect_schema",
                 "input": body.model_dump(by_alias=True, exclude={"key", "session", "client", "connection_id"}),
             })

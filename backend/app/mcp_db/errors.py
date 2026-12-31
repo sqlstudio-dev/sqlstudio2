@@ -23,6 +23,8 @@
 """Errors that reach the assistant."""
 
 UNKNOWN_CONNECTION = "Unknown or unshared connection."
+READ_ONLY_USER_HINT = "Set a read-only database user in AI agent access."
+UNVERIFIED_ACCOUNT_MESSAGE = f"Cannot verify that the database user is read-only. {READ_ONLY_USER_HINT}"
 
 
 class McpToolError(Exception):

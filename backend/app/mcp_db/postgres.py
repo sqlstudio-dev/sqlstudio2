@@ -37,7 +37,7 @@ from uuid import uuid4
 from app.database.connection_store import ConnectionProfile
 from app.mcp_db.cancel import CancelToken
 from app.mcp_db.engine import McpEngine
-from app.mcp_db.errors import McpToolError
+from app.mcp_db.errors import READ_ONLY_USER_HINT, UNVERIFIED_ACCOUNT_MESSAGE, McpToolError
 from app.mcp_db.limits import SCHEMA_OBJECTS, TABLE_COLUMNS, QueryLimits
 from app.mcp_db.results import collect_rows
 from app.plugins.base import ConnectorPlugin
@@ -52,12 +52,10 @@ RELATION_KINDS = {"r": "table", "p": "table", "v": "view", "m": "materialized vi
 SQL_ERROR_CLASSES = ("42", "22", "21", "0A", "25")
 MESSAGE_CHARS = 200
 
-UNVERIFIED_ACCOUNT_MESSAGE = ("Cannot verify that this connection's database user is read-only, so queries are disabled. "
-                              "Share a read-only user to enable them.")
 ROLE_REFUSALS = {
-    "privileged": "This connection's database user has elevated privileges. Share a restricted read-only user to enable queries.",
-    "write": "This connection's database user can modify data. Share a read-only user to enable queries.",
-    "dblink": "This connection's database user can execute dblink functions. Revoke that access to enable queries.",
+    "privileged": f"The database user has elevated privileges. {READ_ONLY_USER_HINT}",
+    "write": f"The database user can modify data. {READ_ONLY_USER_HINT}",
+    "dblink": f"The database user can execute dblink functions. Revoke that access. {READ_ONLY_USER_HINT}",
 }
 
 # MEMBER includes indirect and NOINHERIT memberships. Include an already active role too. Qualify even

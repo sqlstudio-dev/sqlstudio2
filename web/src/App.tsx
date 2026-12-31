@@ -178,7 +178,7 @@ export default function App() {
     {agents !== 'never' && <AgentsPanel open={agents === 'shown'} workspaces={agentWorkspaces} shown={agentWorkspace ?? null} onHide={() => setAgents('hidden')} />}
     </div>
   </div>
-  {settingsOpen && <SettingsDialog onClose={() => setSettingsOpen(false)} />}
+  {settingsOpen && <div inert={starting}><SettingsDialog onClose={() => setSettingsOpen(false)} /></div>}
   <McpConsent />
   <SplashScreen loading={starting} status="Connecting to the backend and loading connections…" />
   </>;

@@ -6,9 +6,9 @@ import { databaseRead, databaseUsed, endpointText, notShared, rejectedAsTooLarge
 import type { AgentTarget } from './targets';
 import { callProblem, isDatabaseTool, type DatabaseTool, type JsonObject } from './tools';
 
-interface RequestInfo { call: string; tool: DatabaseTool; statement: string; database: string | null; maxRows: number | null }
+interface RequestInfo { call: string; tool: DatabaseTool; statement: string; endpoint: string; database: string | null; maxRows: number | null }
 export interface DatabaseRecord extends RequestInfo { outcome: string; failed: boolean }
-interface DatabaseView extends RequestInfo { name: string; endpoint: string; decide?: (allow: boolean) => void }
+interface DatabaseView extends RequestInfo { name: string; decide?: (allow: boolean) => void }
 type Request = Extract<AgentEvent, { type: 'tool.request' }>;
 const declined = { error: 'declined', message: 'The user declined database access for this turn.' };
 const expired = { error: 'expired', message: 'The database request expired.' };
@@ -66,6 +66,7 @@ export function useDatabaseTools(target: AgentTarget, record: (entry: DatabaseRe
     const mysql = source?.type === 'mysql' || source?.type === 'mariadb';
     const defaultSchema = mysql && target.defaultSchema ? target.defaultSchema() : null;
     const info = { call, tool, statement, database: source && defaultSchema !== undefined ? databaseUsed(source, defaultSchema) : null,
+      endpoint: source ? endpointText(source, source.assistantUsername || source.username) : '',
       maxRows: typeof input.max_rows === 'number' ? input.max_rows : null };
     const outdated = () => {
       const tab = target.connection?.();
@@ -147,7 +148,7 @@ export function useDatabaseTools(target: AgentTarget, record: (entry: DatabaseRe
       return finish({ error: 'database_error', message: 'Set the database in the PostgreSQL connection before sharing it with the assistant.' });
     }
     if (Date.now() >= deadline) return finish(expired);
-    const prompt = { ...info, name: source.name, endpoint: endpointText(source) };
+    const prompt = { ...info, name: source.name };
     const scope = { id: source.id, grant: source.assistantId, defaultSchema, database: info.database };
     const decide = (allow: boolean) => {
       if (active.current?.finish !== finish || running) return;

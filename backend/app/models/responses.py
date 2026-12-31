@@ -25,8 +25,9 @@ from decimal import Decimal
 from math import isfinite
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
+from app.database.connection_store import valid_grant_username
 from app.plugins.table_designer import (ColumnDraft, Computed, DefaultValue, ForeignKeyColumn, ForeignKeyDraft, IndexColumn, IndexDraft,
                                         PartitionDefinition, PartitioningDraft, TableDraft, TriggerDraft)
 
@@ -86,10 +87,20 @@ class McpAccessRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     access: Literal["none", "read", "write"]
     label: str = Field(default="", max_length=4096)
+    username: str = Field(default="", max_length=128, repr=False)
     expected: McpExpectedEndpoint | None = None
     password: str | None = Field(default=None, max_length=4096, repr=False)
     #: Required without a new password when the grant exists: carry its saved password over (True) or drop it (False).
     keepPassword: bool | None = None
+
+    @field_validator("username", mode="before")
+    @classmethod
+    def clean_username(cls, value: object, info: ValidationInfo) -> str:
+        if info.data.get("access") == "none":
+            return ""
+        if not isinstance(value, str) or not valid_grant_username(value):
+            raise ValueError("Invalid database user.")
+        return value.strip()
 
     @model_validator(mode="after")
     def keep_or_replace(self) -> "McpAccessRequest":

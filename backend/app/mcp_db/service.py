@@ -112,6 +112,7 @@ class McpDatabaseService:
 
         # The grant is checked before anything else, so every refusal of an unusable id looks the same.
         profile = find_profile()
+        login = profile.for_grant(external=external)
         grant_id = profile.mcpId if external else profile.assistantId
         if approved_grant is not None and approved_grant != grant_id:
             raise UnknownConnectionError()  # the user allowed reads for an earlier grant of this connection
@@ -119,7 +120,8 @@ class McpDatabaseService:
         def check_grant() -> None:
             current = find_profile()
             current_grant = current.mcpId if external else current.assistantId
-            if current_grant != grant_id or current.id != profile.id or not current.same_endpoint(profile):
+            if (current_grant != grant_id or current.id != profile.id or not current.same_endpoint(profile)
+                    or current.for_grant(external=external).username != login.username):
                 raise UnknownConnectionError()
 
         validate()
@@ -135,14 +137,14 @@ class McpDatabaseService:
             engine, plugin = self._engine_for(profile)
             token.raise_if_cancelled()
             try:
-                password = (resolve_password(grant_id, profile) if self._password_source is None
+                password = (resolve_password(grant_id, login) if self._password_source is None
                             else self._password_source(grant_id))
             except PasswordBindingError as error:
                 raise McpToolError(str(error)) from None
             with self._store.mcp_lock:
                 check_grant()
             token.raise_if_cancelled()
-            result = self._run_on_connection(tool, profile, engine, plugin, password, token, operation, default_schema, grant_id, mcp_key)
+            result = self._run_on_connection(tool, login, engine, plugin, password, token, operation, default_schema, grant_id, mcp_key)
             # A revoke can race even successful completion, including connection cleanup.
             check_grant()
             return result

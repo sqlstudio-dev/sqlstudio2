@@ -22,7 +22,7 @@
  * 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
-import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import App from '../src/App';
 import { AppProviders } from '../src/AppProviders';
@@ -49,6 +49,18 @@ function slowBackend() {
 }
 
 describe('start-up splash', () => {
+  it('keeps Settings opened with the keyboard inert until startup finishes', async () => {
+    vi.spyOn(performance, 'now').mockReturnValue(SPLASH_MINIMUM_MS + 1);
+    const release = slowBackend();
+    render(<AppProviders><App /></AppProviders>);
+    fireEvent.keyDown(window, { key: ',', ctrlKey: true });
+    const dialog = screen.getByRole('dialog', { name: 'Settings' });
+    expect(dialog.closest('[inert]')).toBeTruthy();
+    await release();
+    expect(dialog.isConnected).toBe(true);
+    expect(dialog.closest('[inert]')).toBeNull();
+  });
+
   it('blurs the inert app under the splash until the connections are loaded and the minimum time has passed', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
     const release = slowBackend();

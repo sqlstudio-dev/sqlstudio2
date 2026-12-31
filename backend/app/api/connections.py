@@ -34,7 +34,7 @@ from starlette.concurrency import run_in_threadpool
 from app.api.mcp import require_page
 from app.database import mcp_secrets
 from app.database.connection_import import ConnectionImportError, parse_connections_xml
-from app.database.connection_store import ConnectionProfile, ConnectionStore
+from app.database.connection_store import GRANT_USER_ENGINES, ConnectionProfile, ConnectionStore
 from app.mcp_channel import KEY_VARIABLE
 from app.mcp_db.access import shared_profiles, sharing_problem
 from app.models.responses import ConnectionCreateRequest, ConnectionImportRequest, McpAccessRequest, McpExpectedEndpoint
@@ -138,6 +138,8 @@ def create_connections_router(store: ConnectionStore, plugins: PluginRegistry) -
             raise HTTPException(status_code=404, detail="Connection not found.")
         if request.access != "read":
             return profile
+        if request.username and profile.type.lower() not in GRANT_USER_ENGINES:
+            raise HTTPException(status_code=422, detail="This engine does not support a separate AI database user.")
         if request.expected is None or not endpoint_matches(profile, request.expected):
             raise HTTPException(status_code=409, detail="The connection changed; reopen the dialog.")
         if problem := sharing_problem(profile):
@@ -146,6 +148,10 @@ def create_connections_router(store: ConnectionStore, plugins: PluginRegistry) -
         # A missing password must never silently mean "keep" or "drop".
         if (shared and not request.password and request.keepPassword is None) or (request.keepPassword and not shared):
             raise HTTPException(status_code=409, detail=SHARING_CHANGED)
+        if request.keepPassword:
+            proposed = profile.for_grant(external=external, username=request.username)
+            if proposed.username != profile.for_grant(external=external).username:
+                raise HTTPException(status_code=409, detail="The database user changed. Enter that user's password.")
         # A damaged or copied grant is unusable, and its password may belong to another endpoint.
         if request.keepPassword and all(p.id != connection_id for p in shared_profiles(store, external=external)):
             raise HTTPException(status_code=422, detail=f"The saved password cannot be kept. {REENTER_PASSWORD}")
@@ -166,7 +172,7 @@ def create_connections_router(store: ConnectionStore, plugins: PluginRegistry) -
             # Without any keychain, a grant not known to have a password has nothing to keep.
             if saved or mcp_secrets.usable_backend():
                 try:
-                    password = mcp_secrets.load_password(kept_id, kept_profile)
+                    password = mcp_secrets.load_password(kept_id, kept_profile.for_grant(external=external))
                 except mcp_secrets.PasswordBindingError as error:
                     raise HTTPException(status_code=422, detail=str(error)) from None
                 except mcp_secrets.KeychainUnavailableError as error:
@@ -188,7 +194,8 @@ def create_connections_router(store: ConnectionStore, plugins: PluginRegistry) -
                 grant_id = secrets.token_hex(8)
                 if password:
                     try:
-                        mcp_secrets.store_password(grant_id, current, password)
+                        login = current.for_grant(external=external, username=request.username)
+                        mcp_secrets.store_password(grant_id, login, password)
                     except mcp_secrets.KeychainUnavailableError as error:
                         outcome = ("The previous grant is unchanged." if previous_id
                                    else "The connection was not shared.")
@@ -196,10 +203,10 @@ def create_connections_router(store: ConnectionStore, plugins: PluginRegistry) -
             try:
                 if external:
                     profile = store.set_mcp_access(connection_id, request.access, request.label, grant_id,
-                                                   password_saved=password is not None)
+                                                   password_saved=password is not None, username=request.username)
                 else:
                     profile = store.set_assistant_access(connection_id, request.access, assistant_id=grant_id,
-                                                         password_saved=password is not None)
+                                                         password_saved=password is not None, username=request.username)
             except BaseException:
                 if grant_id and password:
                     mcp_secrets.delete_password(grant_id)

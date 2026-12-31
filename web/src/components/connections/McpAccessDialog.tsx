@@ -52,6 +52,7 @@ function AccessForm({ opened, onClose }: { opened: ConnectionProfile; onClose: (
   const [saving, setSaving] = useState(false);
   const [script, setScript] = useState<string | null>(null);
   const engine = readOnlyUserEngine(opened.type);
+  const showHelp = engine ? () => setScript(readOnlyUserScript(engine, opened.database)) : undefined;
   const closeButton = useRef<HTMLButtonElement>(null);
   const saveButton = useRef<HTMLButtonElement>(null);
   const { host, port, username, database, tls, parameters } = opened;
@@ -82,20 +83,13 @@ function AccessForm({ opened, onClose }: { opened: ConnectionProfile; onClose: (
   return <>
     <Modal title="AI agent access" onClose={onClose} panelClassName="mcp-access"
       description="Grant read-only access separately. Schema details and query results go to the selected assistant.">
-      <div className="mcp-endpoint">
-        <p className="form-note" aria-label="Shared endpoint">
-          {visibleText(opened.name)} · {visibleText(endpointText(opened))}
-          {isFileEngine(opened.type) || !database ? '' : ` (database ${visibleText(database)})`}
-        </p>
-        {engine && <button type="button" className="icon-button" title={helpTitle} aria-label={helpTitle}
-          aria-haspopup="dialog" onClick={event => {
-            event.currentTarget.focus();
-            setScript(readOnlyUserScript(engine, database));
-          }}><CircleHelp size={16} /></button>}
-      </div>
+      <p className="form-note" aria-label="Shared endpoint">
+        {visibleText(opened.name)} · {visibleText(endpointText(opened))}
+        {isFileEngine(opened.type) || !database ? '' : ` (database ${visibleText(database)})`}
+      </p>
       <form className="dialog-form" onSubmit={submit}>
-        <AccessSection section={assistant} saving={saving} />
-        <AccessSection section={external} saving={saving} />
+        <AccessSection section={assistant} saving={saving} showHelp={showHelp} />
+        <AccessSection section={external} saving={saving} showHelp={showHelp} />
         <div className="dialog-actions">
           <button ref={closeButton} type="button" className="secondary-button" onClick={onClose}>Close</button>
           <button ref={saveButton} type="submit" className="run-button" disabled={saving || !changed.length}>Save</button>
@@ -112,8 +106,8 @@ function ReadOnlyUserHelp({ script, username, onClose }: { script: string; usern
     <p>Run this script as a database administrator. The app never runs it.
       If <code>ai_reader</code> already exists, skip the first statement and keep its current password.</p>
     <CodeBlock text={script} label="Read-only user SQL" />
-    <p>The assistant signs in with the connection’s user{username && <> (<bdi>{visibleText(username)}</bdi>)</>}.
-      Add a connection as <code>ai_reader</code> and turn on AI agent access there with that user’s password.</p>
+    <p>After running the script, enter <code>ai_reader</code> and its password in AI agent access.
+      Your own work keeps using the connection’s user{username && <> (<bdi>{visibleText(username)}</bdi>)</>}.</p>
     <div className="dialog-actions">
       {copied === true && <span role="status">Copied</span>}
       {copied === false && <span role="alert">Could not copy the script.</span>}
@@ -129,10 +123,12 @@ function useAccessSection(connection: ConnectionProfile, expected: McpExpectedEn
   const [saved, setSaved] = useState({
     enabled: ((external ? connection.mcpAccess : connection.assistantAccess) ?? 'none') !== 'none',
     label: external ? connection.mcpLabel ?? '' : '',
+    username: (external ? connection.mcpUsername : connection.assistantUsername) ?? '',
     password: passwordSaved(connection, external),
   });
   const [enabled, setEnabled] = useState(saved.enabled);
   const [label, setLabel] = useState(saved.label);
+  const [username, setUsername] = useState(saved.username);
   // Passwords live only in their individual inputs and are cleared after every save attempt.
   const passwordInput = useRef<HTMLInputElement>(null);
   const [hasPassword, setHasPassword] = useState(false);
@@ -142,9 +138,21 @@ function useAccessSection(connection: ConnectionProfile, expected: McpExpectedEn
   // Switching a saved section off and on again starts over without its password.
   const [restarted, setRestarted] = useState(false);
   const needsPassword = enabled && !!error?.passwordCleared && !hasPassword;
-  const dropsPassword = restarted && saved.password;
-  const changed = !needsPassword && (enabled !== saved.enabled || (enabled && (hasPassword || dropsPassword || label !== saved.label)));
-  const emptyWithSaved = enabled && saved.password && !hasPassword && !needsPassword;
+  const user = username.trim();
+  const loginChanged = (user || connection.username) !== (saved.username || connection.username);
+  const canKeepPassword = !restarted && !loginChanged;
+  const dropsPassword = !canKeepPassword && saved.password;
+  const changed = !needsPassword && (enabled !== saved.enabled ||
+    (enabled && (hasPassword || dropsPassword || label !== saved.label || user !== saved.username)));
+  const keepsPassword = saved.password && canKeepPassword && !hasPassword && !needsPassword;
+  let passwordHint = 'Each grant uses a separate system keychain entry.';
+  if (loginChanged && !hasPassword) {
+    passwordHint = 'Enter the password for this database user. A saved password cannot be transferred.';
+  } else if (keepsPassword) {
+    passwordHint = 'A password is saved in the system keychain. Leave this empty to keep it.';
+  } else if (dropsPassword && !hasPassword && !needsPassword) {
+    passwordHint = 'Saving removes the saved password. Enter a password to use one.';
+  }
 
   const save = async () => {
     const password = passwordInput.current?.value ?? '';
@@ -154,12 +162,15 @@ function useAccessSection(connection: ConnectionProfile, expected: McpExpectedEn
     try {
       const updated = await setMcpAccess(connection.id, enabled
         ? { target, access: 'read', expected, ...(external && { label }),
-          ...(password ? { password } : saved.enabled && { keepPassword: !restarted }) }
+          ...((user || saved.username) && { username: user }),
+          ...(password ? { password } : (saved.enabled || loginChanged) && { keepPassword: canKeepPassword }) }
         : { target, access: 'none' });
       const storedLabel = external ? updated.mcpLabel ?? '' : '';
       setLabel(storedLabel);
+      const storedUser = (external ? updated.mcpUsername : updated.assistantUsername) ?? '';
+      setUsername(storedUser);
       const storedPassword = passwordSaved(updated, external);
-      setSaved({ enabled, label: storedLabel, password: storedPassword });
+      setSaved({ enabled, label: storedLabel, username: storedUser, password: storedPassword });
       setRestarted(false);
       setWarn(enabled && !password && !storedPassword && !isFileEngine(connection.type));
       setMessage(!enabled ? 'Sharing is off.' : external
@@ -184,8 +195,9 @@ function useAccessSection(connection: ConnectionProfile, expected: McpExpectedEn
   };
   return {
     connectionId: connection.id,
+    connectionUser: connection.username, username, setUsername,
     external, enabled, toggle, label, setLabel, passwordInput, setHasPassword, needsPassword, changed, save, message, warn, error,
-    savedPassword: saved.password, keepsPassword: emptyWithSaved && !restarted, removesPassword: emptyWithSaved && restarted,
+    savedPassword: saved.password, keepsPassword, passwordHint,
   };
 }
 
@@ -193,11 +205,14 @@ function passwordSaved(connection: ConnectionProfile, external: boolean): boolea
   return (external ? connection.mcpPasswordSaved : connection.assistantPasswordSaved) ?? false;
 }
 
-function AccessSection({ section, saving }: { section: ReturnType<typeof useAccessSection>; saving: boolean }) {
+function AccessSection({ section, saving, showHelp }: {
+  section: ReturnType<typeof useAccessSection>; saving: boolean; showHelp?: () => void;
+}) {
   const { external, enabled, toggle, label, setLabel, passwordInput, setHasPassword, changed, message, warn, error,
-    keepsPassword, removesPassword } = section;
+    keepsPassword, passwordHint } = section;
   const passwordNote = useId();
   const labelNote = useId();
+  const userNote = useId();
   const title = external ? 'External AI assistants (MCP)' : 'Assistant in this app';
   return (
     <fieldset className="mcp-access-options" disabled={saving}>
@@ -217,6 +232,21 @@ function AccessSection({ section, saving }: { section: ReturnType<typeof useAcce
           </label>
           <p id={labelNote} className="form-note">Only the name clients see for this connection. It does not limit who has access.</p>
         </>}
+        {showHelp && <>
+          <div className="mcp-user-field">
+            <label>Database user (optional)
+              <input value={section.username} maxLength={128} autoComplete="off" aria-describedby={userNote}
+                onChange={event => section.setUsername(event.currentTarget.value)} />
+            </label>
+            <button type="button" className="icon-button" title={helpTitle} aria-label={helpTitle}
+              aria-haspopup="dialog" onClick={event => {
+                event.currentTarget.focus();
+                showHelp();
+              }}><CircleHelp size={16} /></button>
+          </div>
+          <p id={userNote} className="form-note">Leave empty to use the connection’s user{
+            section.connectionUser && <> (<bdi>{visibleText(section.connectionUser)}</bdi>)</>}.</p>
+        </>}
         <div className="saved-password-field">
           <label>Password (optional)
             <input ref={passwordInput} type="password" autoComplete="off" aria-describedby={passwordNote}
@@ -225,11 +255,7 @@ function AccessSection({ section, saving }: { section: ReturnType<typeof useAcce
           {/* Not a placeholder attribute: screen readers would read the dots instead of the note. */}
           {keepsPassword && <span className="saved-password-dots" aria-hidden="true">••••••••</span>}
         </div>
-        <p id={passwordNote} className="form-note">{keepsPassword
-          ? 'A password is saved in the system keychain. Leave this empty to keep it.'
-          : removesPassword
-            ? 'Saving removes the saved password. Enter a password to use one.'
-            : 'Each grant uses a separate system keychain entry.'}</p>
+        <p id={passwordNote} className="form-note">{passwordHint}</p>
       </>}
       {external && <CopyConfiguration connectionId={section.connectionId} />}
       {message && !changed && <p className="form-note" role="status">{message}</p>}

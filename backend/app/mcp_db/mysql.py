@@ -40,7 +40,7 @@ from typing import Any
 from app.database.connection_store import ConnectionProfile
 from app.mcp_db.cancel import CancelToken
 from app.mcp_db.engine import McpEngine
-from app.mcp_db.errors import McpToolError
+from app.mcp_db.errors import READ_ONLY_USER_HINT, UNVERIFIED_ACCOUNT_MESSAGE, McpToolError
 from app.mcp_db.grants import (
     GRANT_OPTION, OBJECT_READ_PRIVILEGES, PROTECTED_SCHEMAS, Role, UnreadableGrantError, parse_grant, parse_role_list, unsafe_privileges,
 )
@@ -67,12 +67,10 @@ WRITE_PRIVILEGES = {"INSERT", "UPDATE", "DELETE", "CREATE", "DROP", "ALTER", "IN
 BROAD_READS = {f"{name} ON {scope}" for name in OBJECT_READ_PRIVILEGES
                for scope in ("*.*", *(f"the {schema} schema" for schema in PROTECTED_SCHEMAS))}
 KNOWN_UNSAFE = WRITE_PRIVILEGES | BROAD_READS | {"PROCESS", "EXECUTE", GRANT_OPTION, "FILE", "SUPER", "TRIGGER", "EVENT"}
-DISALLOWED_ACCOUNT_MESSAGE = "This connection's database user has privileges the assistant may not use."
-READ_ONLY_ACCOUNT_MESSAGE = "This connection's database user can modify data; share a read-only user to enable queries."
-BROAD_READ_ACCOUNT_MESSAGE = ("This connection's database user can read every database or a system schema (mysql, "
-                              "performance_schema, sys); share a user limited to the databases it needs to enable queries.")
-UNVERIFIED_ACCOUNT_MESSAGE = ("Cannot verify that this connection's database user is read-only, so queries are disabled. "
-                              "Share a read-only user to enable them.")
+DISALLOWED_ACCOUNT_MESSAGE = f"The database user has privileges the assistant may not use. {READ_ONLY_USER_HINT}"
+READ_ONLY_ACCOUNT_MESSAGE = f"The database user can modify data. {READ_ONLY_USER_HINT}"
+BROAD_READ_ACCOUNT_MESSAGE = (f"The database user can read every database or a system schema. {READ_ONLY_USER_HINT} "
+                              "Limit access to the databases it needs.")
 STATEMENT_MESSAGE = ("run_query takes one read-only statement that starts with {keywords} "
                      "(EXPLAIN ANALYZE is not allowed).")
 SHOW_MESSAGE = ("SHOW is limited to TABLES, FULL TABLES, COLUMNS, FULL COLUMNS, INDEX, CREATE TABLE, CREATE VIEW, "
