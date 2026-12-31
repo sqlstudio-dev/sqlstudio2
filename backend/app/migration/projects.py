@@ -23,6 +23,8 @@ from threading import RLock
 from typing import Any
 from uuid import uuid4
 
+from app.user_data import user_data_dir
+
 log = logging.getLogger(__name__)
 
 FORMAT = "endless.migration"
@@ -42,7 +44,7 @@ class ProjectError(Exception):
 
 def default_projects_dir() -> Path:
     override = os.getenv("ENDLESS_MIGRATIONS_DIR")
-    return Path(override) if override else Path(__file__).resolve().parents[2] / "migration-projects"
+    return Path(override) if override else user_data_dir() / "migration-projects"
 
 
 def now() -> str:

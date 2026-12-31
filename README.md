@@ -73,7 +73,7 @@ pwsh ./scripts/build.ps1 -InstallDependencies
 
 The script works from any current directory when invoked by its path. It runs `npm ci` automatically if `web/node_modules` is absent, checks required build tools, and stops on a failed command. `All` means React plus the native host for the current OS, not cross-compiling three operating systems. Use separate Windows/macOS/Linux machines or CI runners to build all three hosts. Native prerequisites are listed below.
 
-With `-Start`, builds finish first, then `scripts/start-dev.ps1` starts Vite at `http://127.0.0.1:5173`, waits for a successful response, and opens the native host. An existing notebook development server is reused. A different app occupying the port or a startup failure stops the launch. The host receives `ENDLESS_CONTROL_WEB_URL` and loads the development server with hot reload instead of its static bundle. All three native hosts support this environment variable; without it they load the built files as before. `-Target Native -Start` skips rebuilding React and opens the native app against Vite; `-Target React -Start` starts only Vite. The SQL API and database must be started separately.
+With `-Start`, builds finish first, then `scripts/start-dev.ps1` starts Vite at `http://127.0.0.1:5173`, waits for a successful response, and opens the native host. An existing notebook development server is reused. A different app occupying the port or a startup failure stops the launch. The host receives `ENDLESS_CONTROL_WEB_URL` and loads the development server with hot reload instead of its static bundle. All three native hosts support this environment variable; without it they load the built files as before. The native host starts and owns the repository's backend (`ENDLESS_BACKEND_DIR`, on the `backend/.venv` interpreter), on the port saved in `config.json` or the next free one, and gives the page its address and credential; see [doc/packaging.md](doc/packaging.md#backend-start-up). `-Target Native -Start` skips rebuilding React and opens the native app against Vite. `-Target React -Start` starts the backend on port 8000 and Vite, for a browser. The database must be started separately.
 
 The React server runs in the background and remains available after closing the native window. New server logs are written to `build/logs/vite.log` and `build/logs/vite-error.log`; the script prints its PID, which you can stop with `Stop-Process -Id <PID>`. Windows build and development startup were verified; macOS/Linux require verification on their respective operating systems.
 
@@ -178,7 +178,11 @@ dotnet run --project hosts/windows/WindowsHost.csproj
 
 The project copies `web/dist` into the app output directory. WebView2 NuGet references provide the host SDK; the Evergreen WebView2 Runtime must be installed on the machine running the app.
 
-Host unit tests (window geometry on changing displays and `workspace.json` handling):
+Host tests: window geometry on changing displays, `workspace.json`, the assistant pipes, the owned backend, and the
+desktop app end to end (a test build of the host in a read-only install, driven through WebView2 and UI
+Automation). See [doc/packaging.md](doc/packaging.md#regression-tests). They need `backend/.venv`
+(`pwsh ./build.ps1 -Target Backend`), `web/dist` and an interactive desktop with the WebView2 runtime; set
+`ENDLESS_SKIP_DESKTOP_TESTS=1` to leave out the desktop app tests.
 
 ```powershell
 dotnet run --project hosts/windows.tests/HostTests.csproj
@@ -210,32 +214,46 @@ All three hosts behave the same way:
 
 - **Trusted page only.** The web view shows the packaged app, or the development server named by `ENDLESS_CONTROL_WEB_URL`, which must be an HTTP(S) URL on this computer (`localhost`, `127.0.0.1` or `::1`). Navigation to any other page is blocked; `https` links and links that would open a new window go to the system browser.
 - **Remembered window.** The main window's place, size and maximized/full-screen state are saved to the `mainWindow` section of `workspace.json` and restored on the next launch. A window saved on a display that is no longer connected moves onto a remaining one. Linux keeps only size and state, because GTK 4 does not let applications position windows.
-  - Windows: `%APPDATA%\EndlessControl\workspace.json`
-  - macOS: `~/Library/Application Support/EndlessControl/workspace.json`
-  - Linux: `$XDG_CONFIG_HOME/endless-control/workspace.json` (usually `~/.config`)
+  - Windows: `%APPDATA%\SQLStudio2\workspace.json`
+  - macOS: `~/Library/Application Support/SQLStudio2/workspace.json`
+  - Linux: `$XDG_CONFIG_HOME/sqlstudio2/workspace.json` (usually `~/.config`)
+  - Earlier builds used `EndlessControl` (`endless-control` on Linux); that file is read until the new one exists.
 - **Dark chrome.** The title bar and the web view background match the app's dark theme, so the window does not flash white while it loads.
 
 ## Development
 
-### Continuous integration
+### Branching and releases
 
-[CI](.github/workflows/ci.yml) runs on pull requests into and pushes to `develop` and `main`, and can also be started manually. It typechecks, tests, and builds the web app with Node 24, runs the Python 3.12 backend suite on Linux, Windows, and macOS, and uses the same web bundle to build all three native hosts. It also runs the Windows host tests. **CI result** requires these checks to pass. The Linux Python 3.14 run is advisory, and live tests are opt-in.
+- `develop` holds the next release and `main` holds released versions. Both require an approving review and a passing **CI result**. Use merge commits only for pull requests into either branch to keep their histories connected through releases and hotfixes. Start `feature/*` and `bugfix/*` from `develop`, open their pull requests back into `develop`, and delete each branch after merging.
+- Start `release/X.Y.Z` from `develop` and set its version first with `python scripts/version.py set X.Y.Z`. Start `hotfix/X.Y.Z` from `main`. Open pull requests from each branch into both `main` and `develop`. In each case, merge into `main` before resolving conflicts in the other pull request, since fixes on the shared source branch also change the `main` pull request. Delete the branch after both merges. The **PR source branch** check on `main` accepts only these branches from this repository, with a plain SemVer version.
+- If an unreleased `release/X.Y.Z` branch exists when you make a hotfix, open the hotfix pull requests into `main` and into that release branch instead of `develop`. Keep the release version when resolving the version conflict. The release back-merge brings the fix into `develop`.
+- Use optional `support/*` branches for long-lived maintenance of older releases. Open maintenance pull requests into the applicable support branch.
+
+CI runs on pushes and pull requests targeting `develop`, `main`, and `support/*`. It typechecks, tests, and builds the web app with Node 24, runs the Python 3.12 backend suite and builds the native hosts on Linux, Windows, and macOS, and runs the Windows host tests. **CI result** aggregates these checks. The Linux Python 3.14 run is advisory, and live database tests are opt-in. See the [CI workflow](.github/workflows/ci.yml).
+
+The [Release workflow](.github/workflows/release.yml) packages and installs a Windows x64 MSI, macOS arm64 DMG and Ubuntu amd64 deb on fresh runners. Pushes to `develop`, `release/*` and `hotfix/*` run these checks. For a dry run, select **Actions → Release → Run workflow** on any branch. Manual runs use the same [signing settings](doc/packaging.md#signing) and never create or update a release.
+
+Download all three installers and `SHA256SUMS` from `release-<version>` after the checks pass. The `installer-<runner>` artifacts include individual hashes and build details. See `acceptance-<runner>` for logs. Test artifacts are kept for 14 days.
+
+To repeat the checks locally, run `pwsh ./build.ps1 -Target Package` (add `-AcceptWixEula` on Windows after reviewing the [WiX terms](doc/packaging.md#commands)). Install the result from `build/release/`, close the app and run the [acceptance script for your OS](doc/release-acceptance.md#automated-installer-checks).
+
+CI checks that `VERSION` matches the release or hotfix branch name on pull requests into `main` and during release test builds.
+
+Set the version with `python scripts/version.py set X.Y.Z`. The tool supports SemVer prereleases such as `1.1.0-rc.1`. Each major, minor, and patch component must be at most 65534 to fit in Windows assembly metadata.
+
+Tag official releases `vX.Y.Z` on `main` or on the applicable `support/*` branch for an older release. Only a pushed tag matching `VERSION` creates a production build and a draft GitHub release. Protect version tags against updates and deletion. Rerun a failed tag workflow to refresh the assets while the release is still a draft. Publish it manually after all three installer checks pass and you have reviewed the draft. The workflow refuses to replace assets on a published release.
+
+Cleanup removes caches from closed pull requests and artifacts from superseded CI pull request builds. Manual runs default to dry-run mode. See the [Cleanup workflow](.github/workflows/cleanup.yml).
+
+### Local checks
 
 From the repository root, run `pwsh ./build.ps1 -Target Test` for the web and backend suites and, on Windows with .NET 10 installed, the host tests. The local Windows host tests also require `python.exe` (Python 3.12 or newer) on `PATH` or `ENDLESS_ASSISTANT_PYTHON` set to the path of a Python 3.12 or newer interpreter. Run `pwsh ./build.ps1 -Target React` followed by `pwsh ./build.ps1 -Target Native -Configuration Release` to build the bundle and the host for your OS. To run the suites directly, use `npm ci`, `npm run typecheck`, `npm test`, and `npm run build` in `web/`, or run `python -m unittest discover -s tests -v` from `backend/` in a Python 3.12 venv with `requirements-dev.txt` installed.
-
-### Releases
-
-`VERSION` is the release version source. Run `python scripts/version.py set X.Y.Z` from the repository root to bump it and update the app's version declarations. SemVer prereleases such as `1.1.0-rc.1` are supported. Each major, minor, and patch component must be at most 65534 to fit in Windows assembly metadata.
-
-In GitHub Actions, run **Release** manually for a dry run and download `release-<version>` from the run. Pushing a matching tag such as `v1.1.0` creates a draft GitHub release with the preview archives and `SHA256SUMS`. To retry a failed tag run, rerun the workflow to replace existing draft assets of the same name. Publish the draft only after the release run and any retries finish. Use a GitHub tag ruleset to protect version tags against updates and deletion.
-
-The archives use the current build outputs. The bundled Python runtime, installers, and signing are tracked in #7 and #8.
 
 ### Debug the desktop app in VS Code (Windows)
 
 Open the repository root in VS Code, install the recommended extensions (C#, Python, Python Debugger), and start **SQLStudio2: debug desktop (native + web + backend)** from Run and Debug (F5). It creates `backend/.venv` if needed, builds the Windows host in Debug, then starts and attaches to:
 
-- the FastAPI backend under debugpy (port 8000),
+- the FastAPI backend under debugpy (port 8000; the debugged host owns no backend of its own, so the page uses port 8000 without a credential),
 - the Vite dev server (port 5173),
 - the native host (C#), loading Vite through `ENDLESS_CONTROL_WEB_URL`,
 - the page inside WebView2 (TypeScript breakpoints, through remote debugging port 9222).
@@ -302,9 +320,85 @@ The MySQL CLI equivalent is `mysql --ssl-mode=VERIFY_IDENTITY --ssl-ca=company-c
 | DuckDB | `read_only`, `threads` | `read_only`, plus `threads` and `memory_limit` in the `config` dictionary | [DuckDB Python API](https://duckdb.org/docs/stable/clients/python/dbapi) |
 | Microsoft Access | `timeout`, `readonly` | pyodbc connection options include `timeout`, `readonly` and `autocommit`. The Access ODBC driver handles the file path (`DBQ`) and optional database password (`PWD`). | [pyodbc](https://github.com/mkleehammer/pyodbc/wiki/The-pyodbc-Module) |
 
-- **connection.json** (default `backend/connection.json`, override with `ENDLESS_CONNECTIONS_FILE`; gitignored) stores `{ "version": 1, "connections": [...] }` with id, name, type, host, port, username, database, default flag, lastConnected, and non-secret options such as serverVersion/useSSL. **Passwords are never written**; they are requested when a tile is opened and held in memory only for that session's reconnects.
+- **connection.json** (in the per-user data folder, see [doc/packaging.md](doc/packaging.md#per-user-state); override with `ENDLESS_CONNECTIONS_FILE`) stores `{ "version": 1, "connections": [...] }` with id, name, type, host, port, username, database, default flag, lastConnected, and non-secret options such as serverVersion/useSSL. **Passwords are never written**; they are requested when a tile is opened and held in memory only for that session's reconnects.
 - **First start**: when connection.json does not exist the backend imports SqlStudio's `connections.xml` from `%APPDATA%\MySQL\SqlStudio` (Windows), `~/Library/Application Support/MySQL/SqlStudio` (macOS) or `~/.config/MySQL/SqlStudio` (Linux), or the path in `SQLSTUDIO_CONNECTIONS_XML`. If nothing is found it seeds one "Local development" entry from the DB_* environment variables below. Imports keep the GRT connection id, so re-importing the same file never duplicates entries; `password` parameters are dropped and unknown drivers are skipped.
 - API: `GET /api/plugins`, `GET/POST /api/connections`, `DELETE /api/connections/{id}`, `POST /api/connections/import` (`{ "xml": "..." }`), and `POST /api/sessions` now takes `{ "connectionId", "password" }`. Connection failures return 503 with the driver's message (for example *Access denied*), unknown ids 404, unsupported engines 400.
+
+### MCP server (AI agents)
+
+`backend/mcp_server.py` is a separate local stdio MCP server. An MCP client (Claude Code, Claude Desktop, Cursor, …) launches it, so it works with the desktop app closed. It never listens on a network port. stdout carries only MCP messages; diagnostics go to stderr, never with passwords, hosts or users. It offers three tools:
+
+| Tool | What it does |
+|---|---|
+| `list_connections` | The connections you shared: `id`, label and connector type, nothing else. |
+| `inspect_schema(connection_id, schema?, table?)` | No arguments: the readable tables and views of every non-system schema (at most 500, with a `truncated` flag). With `schema`: that schema's tables (system schemas such as `information_schema` only when named; a SQLite file has the one schema `main`). Partitions are not listed (a partitioned table can have thousands); their parent carries a `partitions` count, and a partition is still reachable by its own `schema` and `table`. With `schema` and `table`: columns (name, type, nullable, default) and primary key. |
+| `run_query(connection_id, sql, max_rows?)` | One read-only `SELECT`, `VALUES` or `WITH … SELECT` (MySQL and MariaDB also `TABLE`, `SHOW`, `DESCRIBE`, `EXPLAIN`; DuckDB also `EXPLAIN`, `DESCRIBE`, `SUMMARIZE`, `SHOW` and `FROM …`; SQLite also `EXPLAIN` and the catalog pragmas such as `PRAGMA table_info(t)`). Returns `columns` (name, type), `rows`, `row_count`, `truncated` and, when cut, `truncated_reason` (`rows` or `bytes`). |
+
+`inspect_schema` and `run_query` support **PostgreSQL** (type `postgresql`), **MySQL**, **MariaDB**, **SQLite** and **DuckDB**. Other engines answer `Not supported yet for <type> connections.`; they follow one engine at a time.
+
+**Client configuration.** Open **AI agent access (MCP)** in a connection's menu and choose **Copy client configuration**, then paste the result into the client's MCP settings. It looks like this (macOS/Linux; on Windows the interpreter is `backend\.venv\Scripts\python.exe`):
+
+~~~json
+{ "mcpServers": { "sqlstudio2": {
+    "command": "/path/to/backend/.venv/bin/python",
+    "args": ["/path/to/backend/mcp_server.py"],
+    "env": { "ENDLESS_CONNECTIONS_FILE": "/path/to/connection.json" } } } }
+~~~
+
+The launch command is `python -I backend/mcp_server.py` with `ENDLESS_CONNECTIONS_FILE` pointing at the same `connection.json` the app uses (`-I`, isolated mode, is optional; the script finds its own `app` package). Claude Code can register it with `claude mcp add sqlstudio2 -e ENDLESS_CONNECTIONS_FILE=/path/to/connection.json -- /path/to/backend/.venv/bin/python -I /path/to/backend/mcp_server.py`.
+
+**Share and revoke.** In the connection's menu choose **AI agent access (MCP)**, select **Read only access**, check the label agents will see, optionally enter the password and save. The server rereads `connection.json` on every call: setting the access back to **Off**, deleting the connection, or editing its host, port, user, database, TLS or parameters (which drops the grant) takes effect on the next call. Every grant has its own random `id`, which is the `connection_id` of the tools; an unknown, unshared or revoked id gets the same answer, `Unknown or unshared connection.`
+
+**Password.** Looked up per call, first match wins: (1) the system keychain entry the sharing dialog stores (service `SQLStudio2`, account = the grant's `id`); (2) the environment variable `SQLSTUDIO_PASSWORD_<id>` in the client's `env` block, for machines without a usable keychain (the password is then readable in the client configuration); (3) none, for trust or peer authentication and `.pgpass`. The password is never written to `connection.json`, logged or returned.
+
+**Read-only is enforced by PostgreSQL**, not by inspecting the SQL. Each call opens its own connection (`default_transaction_read_only=on`, `statement_timeout`, `application_name=sqlstudio2-mcp`), starts a `READ ONLY` transaction, runs the statement through a server-side cursor (`DECLARE … CURSOR`, which accepts one `SELECT`/`VALUES`-style query and rejects anything else, including a second statement) and always rolls back and closes. Because a session setting can be undone by whoever can run SQL, **use a dedicated database role that can only read**, for example:
+
+~~~sql
+CREATE ROLE sqlstudio_agent LOGIN PASSWORD '...' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION;
+ALTER ROLE sqlstudio_agent SET default_transaction_read_only = on;
+GRANT CONNECT ON DATABASE reporting TO sqlstudio_agent;
+GRANT USAGE ON SCHEMA public TO sqlstudio_agent;
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO sqlstudio_agent;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO sqlstudio_agent;
+~~~
+
+Grant `SELECT` only on what agents may see, and never add the role to `pg_read_server_files`, `pg_write_server_files`, `pg_execute_server_program` or a superuser role. `inspect_schema` lists only relations, and for a table only columns, the role may read.
+
+The role must also have no `EXECUTE` on functions of extensions that open their own connection, such as `dblink`, `postgres_fdw` or `pg_background`: that connection does not inherit the read-only session settings. A role that holds only `SELECT` grants is the boundary; the session settings are a second layer.
+
+**MySQL and MariaDB: the account must be read-only.** These servers cannot make a session read-only in a way the session cannot undo, and a stored procedure that runs `COMMIT` leaves a `READ ONLY` transaction and can write (verified on MySQL 8.4 and MariaDB 11.8). So the boundary is the database account: before every `run_query`, the server reads `SHOW GRANTS` for the login and its roles (on MySQL every role granted to it through `SHOW GRANTS … USING`, on MariaDB each granted role by activating it, then restoring the login's role) and **refuses the query unless every privilege is a read privilege**: `SELECT`, `USAGE`, `SHOW VIEW`, `SHOW DATABASES`, `REFERENCES`, `SHOW_ROUTINE` and the replication/binlog monitor privileges. `SELECT` and `SHOW VIEW` count only on other schemas than `mysql`, `performance_schema` and `sys`: on `*.*` or on any table of those three they refuse too, because `mysql` holds every account's password hash and the other two show the SQL text of other sessions. `PROCESS` refuses as well, because it shows the SQL text of other sessions. Anything else, at any level (global, schema, table, routine, column), refuses: `INSERT`, `UPDATE`, `DELETE`, `CREATE`, `DROP`, `ALTER`, `INDEX`, `TRIGGER`, `EVENT`, `EXECUTE`, `CREATE`/`ALTER ROUTINE`, `FILE`, `SUPER`, `LOCK TABLES`, `CREATE TEMPORARY TABLES`, `ALL PRIVILEGES`, `PROXY`, every `*_ADMIN` privilege, `WITH GRANT OPTION`, and any privilege this program does not know. Privileges granted to MariaDB's `PUBLIC` role count. If the grants cannot be read or understood, the query is refused too. The message is `This connection's database user can modify data; share a read-only user to enable queries.`; `inspect_schema` keeps working for such a connection. Create a user like this:
+
+~~~sql
+-- MySQL and MariaDB
+CREATE USER 'sqlstudio_agent'@'%' IDENTIFIED BY '...';
+GRANT SELECT ON reporting.* TO 'sqlstudio_agent'@'%';      -- only what agents may see; a column list also works: GRANT SELECT (a, b) ON db.t
+~~~
+
+Grant at schema, table or column level only. `GRANT SELECT ON *.*`, the common "read-only user" recipe, is refused: it would let the agent read the `mysql` schema, including the password hashes of every account, and send them to the model provider. Do not add `PROCESS` either. A `FEDERATED` table's `SHOW CREATE TABLE` can include the connection string of the remote server with its password, so do not grant `SELECT` on schemas that hold such tables to this account.
+
+On top of the account check every call runs in `SET SESSION TRANSACTION READ ONLY` and `START TRANSACTION READ ONLY`, accepts one statement only (the multi-statement and local-file client flags are verified off), and starts with `SELECT`, `WITH`, `VALUES`, `TABLE` (MySQL), `SHOW`, `DESCRIBE`/`DESC` or `EXPLAIN` (never `EXPLAIN`, `DESCRIBE` or `DESC` followed by `ANALYZE`; executable comments such as `/*! … */` count as not starting with a keyword). `SHOW` is limited to `TABLES`, `FULL TABLES`, `COLUMNS`/`FIELDS`, `FULL COLUMNS`, `INDEX`/`INDEXES`/`KEYS`, `CREATE TABLE`, `CREATE VIEW`, `TABLE STATUS` and `DATABASES`/`SCHEMAS`, so `SHOW GRANTS`, `SHOW CREATE USER` (MariaDB prints the account's password hash there), `SHOW PROCESSLIST` and `SHOW VARIABLES` are refused. The optimizer hints `MAX_EXECUTION_TIME(…)` and `SET_VAR(…)` are refused as well. These are extra layers, not the boundary. The time limit is `max_execution_time` (MySQL, `SELECT` only) or `max_statement_time` (MariaDB) plus the watchdog, which cancels with `KILL QUERY` over a second connection. A cancel from the client or the watchdog is reported as cancelled even when the killed statement still returns normally (`SLEEP()` returns 1); a statement that the server cuts at its own time limit can return normally as well, so the limit is a bound on time, not a guarantee of an error. Results are read with an unbuffered cursor in the same adaptive batches as PostgreSQL; when a row or byte limit stops reading, the connection is closed instead of draining the rest, and the server stops the statement. `inspect_schema` reads `information_schema` with bound parameters (system schemas `mysql`, `sys`, `information_schema`, `performance_schema` only when named), which already limits the listing to what the account may see, down to single columns. A MySQL partial revoke (`REVOKE … ON …` in `SHOW GRANTS`) is ignored, so such an account may be refused although the revoke removes the privilege.
+
+**SQLite and DuckDB: the file is opened read-only by the engine.** These connections need no account and no password. The connection's database field must name an existing file: an in-memory database cannot be shared, a missing file is never created (it answers `The database file was not found.`), and a relative path is taken from the MCP server's working directory, so use an absolute one. The saved driver options are all ignored (two profiles of one file must ask DuckDB for the same configuration). Nothing here depends on reading the SQL; the engines refuse writes and other files themselves.
+
+- **SQLite** opens `file:<path>?mode=ro` (the path is percent-encoded, so nothing in it can add an option or change the mode) and installs an authorizer that allows reading only. It denies `ATTACH` and `DETACH` (no other file is reachable, and `VACUUM INTO` cannot write one), every write, transactions and savepoints, every pragma outside a short list of read-only catalog pragmas (`PRAGMA query_only = OFF` or `journal_mode` therefore do nothing; `database_list`, which prints the absolute path, is refused), and the functions that load code (`load_extension`, `fts3_tokenizer`). The attached-database limit is 0, a single string or blob may not exceed 64 MB, the schema is not trusted (views and generated columns cannot call unsafe functions), and `PRAGMA query_only` is on as an extra layer; the open mode and the authorizer are the boundary. `readfile`, `writefile` and the `zipfile`/`fileio` modules belong to the SQLite command-line shell and do not exist in Python's SQLite (a test checks this). SQLite accepts one statement per call. SQLite has no statement timeout, so a progress handler stops the statement at 30 seconds and the watchdog calls `Connection.interrupt()`. A SQLite result carries no column types; `type` names the storage class seen in the returned rows (`integer`, `real`, `text`, `blob`, `null`, or `mixed`). For a database in WAL mode, opening it read-only creates the `-wal` and `-shm` files beside it when no other program has them (the database file itself is never written).
+- **DuckDB** is opened with `read_only=True` whatever the saved connection says, and the same call sets `enable_external_access=false` and `lock_configuration=true` (read back before any SQL runs; a connection that does not have them is refused). That blocks `COPY`, `EXPORT`, `ATTACH`, `read_csv`/`read_text`/`read_parquet`/`glob` and every file or URL, extension install and load, and persistent secrets (`allow_persistent_secrets=false`; `secret_directory` is `<file>.secrets`, which is never created, so the setting does not reveal the home directory), and the agent cannot `SET` the options back. Automatic extension install and load are off, the memory limit is 2 GB and temporary spill files are limited to 2 GB (they go to a `.tmp` folder beside the file, or fail when that is not writable). DuckDB runs every statement of a multi-statement string, so the SQL is parsed first and must be exactly one `SELECT` statement, or `EXPLAIN` of one (`WITH`, `VALUES`, `FROM …`, `DESCRIBE`, `SUMMARIZE` and `SHOW` are `SELECT` statements to DuckDB); `EXPLAIN ANALYZE` (also `EXPLAIN (ANALYZE)`) and `EXPLAIN` of any other statement are refused, because `ANALYZE` runs what follows it; `PRAGMA`, `CALL`, `SET`, `COPY`, `ATTACH`, `INSTALL` and the like are refused before they run. DuckDB has no statement timeout either: a timer interrupts the connection at 30 seconds, and the watchdog and a client cancel use the same `interrupt()`.
+- **File lock (DuckDB).** DuckDB lets one program write a file or several programs read it, never both. While the desktop app or another program has the file open for writing, the tools answer `The database file is in use by another program …`; close it there or share a copy. Each call opens the file and closes it again, so an idle MCP server holds nothing. SQLite readers coexist with writers (a writer holding an exclusive lock gives `The database is locked by another program. Try again later.` after a few seconds).
+- **What remains.** The agent can read everything in the file; that is what sharing it means. Share a copy if the file also holds data the agent must not see. DuckDB cannot hide where the file is: `SELECT path FROM duckdb_databases()` returns its absolute path (it is not shown in errors, the tool list or logs). DuckDB hands the driver whole chunks of up to 2,048 rows, so a table with multi-megabyte cells can use memory proportional to that even though only the first rows are returned and `memory_limit` does not cover it: select `substr(col, 1, 200)` or `length(col)` instead of such a column (SQLite only materializes the rows it returns). Spill files, if a big sort needs them, are written beside the database file (SQLite: in the temporary directory, where nothing but the 30-second time limit bounds their size: a large sort or recursive query can write many gigabytes there before it is cancelled).
+
+**Limits** (fixed): 200 rows by default, 1,000 at most (`max_rows`); about 256 KB of serialized rows (the row that would not fit ends the result); text cells cut at 4,096 characters with a marker (`cells_truncated` counts them); statements up to 100,000 characters; 30 seconds per query on the server plus a client watchdog 5 seconds later that cancels through a separate connection (SQLite and DuckDB: `interrupt()` of the connection). The tools request at most one row beyond the row limit. They fetch one row first, then up to 32 at a time, targeting 64 KiB per fetch based on the largest input row seen so far. The byte budget limits the response rows. After tiny rows, a single batch can contain up to 32 unexpectedly large rows. Driver buffering and conversion can increase memory use further. A single huge cell (a multi-megabyte `text`, `jsonb`, `bytea` or `LONGTEXT` value) is still transferred whole by the database before it is cut, so select `left(col, 200)` or `length(col)` instead of such a column. The budget counts the rows as compact JSON; the result carries them as structured data plus one compact JSON text copy. At most 4 calls use the database at the same time; further calls wait up to 35 seconds for a free slot. When the MCP client cancels a call or disconnects, the running query is cancelled and its connection closed, and the next call works. Errors are short and generic (`Could not use the database…`); SQL errors keep PostgreSQL's own message about the statement, so an agent can fix it.
+
+Example, as an agent sees it:
+
+~~~text
+list_connections()                          -> {"connections": [{"id": "9f2c41d07ab3e655", "name": "Reporting", "type": "postgresql"}]}
+inspect_schema("9f2c41d07ab3e655")          -> {"schemas": [{"name": "public", "tables": [{"name": "orders", "kind": "table"}, ...]}], "truncated": false, ...}
+inspect_schema("9f2c41d07ab3e655", "public", "orders")
+                                            -> {"columns": [{"name": "id", "type": "integer", "nullable": false, ...}, {"name": "placed_at", ...}], "primary_key": ["id"], ...}
+run_query("9f2c41d07ab3e655", "SELECT count(*) FROM public.orders WHERE placed_at >= now() - interval '7 days'")
+                                            -> {"columns": [{"name": "count", "type": "int8"}], "rows": [[1284]], "row_count": 1, "truncated": false}
+~~~
+
+Tests: `backend/.venv/bin/python -m unittest tests.test_mcp_database tests.test_mcp_mysql tests.test_mcp_file_databases tests.test_mcp_server` (no database server; the SQLite and DuckDB tests use temporary files). The live checks need a PostgreSQL server where the login may create a schema and a role: set `MCP_PG_LIVE_TEST=1` and `MCP_PG_HOST`, `MCP_PG_PORT`, `MCP_PG_USER`, `MCP_PG_PASSWORD`, `MCP_PG_DATABASE`, then run `-m unittest tests.test_mcp_postgres_live -v` from `backend/`. The MySQL and MariaDB checks need an administrator login (they create and drop the databases `mcp_live_test` and `mcp_live_hidden` and the accounts `mcp_live_*`): set `MCP_MYSQL_LIVE_TEST=1` and `MCP_MYSQL_HOST`, `MCP_MYSQL_PORT`, `MCP_MYSQL_USER`, `MCP_MYSQL_PASSWORD`, `MCP_MYSQL_DATABASE` and run `-m unittest tests.test_mcp_mysql_live -v`; the server kind is detected. Design notes and the plan for other engines: [`doc/mcp-spike.md`](doc/mcp-spike.md).
 
 ### Start the app (PowerShell, from the repository root)
 
@@ -322,7 +416,7 @@ $env:DB_DATABASE = 'sakila'
 ./scripts/build.ps1 -Target React -Start
 ~~~
 
-For API-only startup, run `backend/.venv/Scripts/python -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000` from the repository root. Python packages: FastAPI, Uvicorn (standard extras), PyMySQL (RSA authentication extras), psycopg (binary), and pymssql (its wheels bundle FreeTDS, so no ODBC driver is needed). MySQL and MariaDB share the PyMySQL plugin; PostgreSQL and QuestDB share the psycopg transport but generate engine-specific time-series SQL. The backend is a separate process; native hosts do not launch it automatically.
+For API-only startup, run `backend/.venv/Scripts/python -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000` from the repository root. Python packages: FastAPI, Uvicorn (standard extras), PyMySQL (RSA authentication extras), psycopg (binary), and pymssql (its wheels bundle FreeTDS, so no ODBC driver is needed). MySQL and MariaDB share the PyMySQL plugin; PostgreSQL and QuestDB share the psycopg transport but generate engine-specific time-series SQL. Run this way, nothing else owns the backend: a desktop host started without `ENDLESS_BACKEND_DIR` from a development build expects it on port 8000. Installed apps start their own (doc/packaging.md).
 
 Environment overrides are DB_TYPE, DB_HOST, DB_PORT, DB_USERNAME, DB_DATABASE, DB_RESULT_LIMIT (default 1000 rows per result set), and DB_TIMESERIES_LIMIT (default 100000 rows per time-series fetch); they only shape the seed connection and the row limits — day-to-day connections come from connection.json. DB_PASSWORD is used by the opt-in live test only.
 
@@ -352,7 +446,17 @@ npm --prefix web install
 npm --prefix web run dev
 ~~~
 
-Open http://127.0.0.1:5173. Backend CORS permits localhost and 127.0.0.1 on ports 5173 and 5174 (Vite's first fallback port); restart the backend after changing its CORS settings. The API defaults to http://127.0.0.1:8000; VITE_API_URL can override it at frontend build/start time. Build with npm --prefix web run build (includes TypeScript checking). Tailwind 4 uses the official Vite plugin; theme tokens live in web/src/console.css. No remote fonts or mock database results are loaded by the application.
+Open http://127.0.0.1:5173. The backend allows Vite on `localhost` or `127.0.0.1` at ports 5173 and 5174 (its first fallback port). Restart the backend after changing the allowlist under *API request guard* below. In a browser the API defaults to http://127.0.0.1:8000; VITE_API_URL can override it at frontend build/start time. A desktop host that owns the backend gives the page the backend's actual address and its launch credential instead (`web/src/api/apiRuntime.ts`). Build with npm --prefix web run build (includes TypeScript checking). Tailwind 4 uses the official Vite plugin; theme tokens live in web/src/console.css. No remote fonts or mock database results are loaded by the application.
+
+### API request guard
+
+`backend/app/request_guard.py` checks requests before CORS and routing, including preflights. On desktop, CORS answers allowed preflights without a credential and permits the `X-Endless-Credential` header. The desktop backend requires the launch credential in that header for non-OPTIONS requests. Rejections are JSON `{"detail": ...}` with a fixed message that never repeats what the client sent.
+
+- **Host.** Only `127.0.0.1`, `localhost` and `[::1]`, with the port the server listens on, are served; anything else (DNS rebinding through a foreign host name, a wrong port, a missing or repeated `Host`) gets 400. To serve another host name, list it in `SQL_API_ALLOWED_HOSTS` (comma separated, names without ports; the port must still match). Default: none.
+- **Cross-origin requests.** The guard and CORS share the `ALLOWED_ORIGINS` list of `http://localhost:5173`, `http://127.0.0.1:5173`, `http://localhost:5174`, `http://127.0.0.1:5174` (Vite), `https://appassets.example` (Windows) and `sqlstudio://app` (macOS and Linux).
+- **Same-origin requests.** The guard also accepts the API's own loopback origin, for example from its `/docs` page. The `Origin` must exactly match the request scheme, the validated `Host` name (`127.0.0.1`, `localhost` or `[::1]`) and the listening port, omitting port 80 for HTTP and 443 for HTTPS. For `http://127.0.0.1:8000`, both `http://localhost:8000` and `http://[::1]:8000` get 403. Adding a name to `SQL_API_ALLOWED_HOSTS` does not extend this exception or the CORS allowlist.
+- **Other origins.** All other `Origin` values, including `null`, get 403. Requests without `Origin` are allowed unless they carry `Sec-Fetch-Site: cross-site`.
+- **Body size.** The default is 16 MiB. Set `SQL_API_MAX_BODY_MB` to a whole number from 1 to 1024 MiB. An unset or blank value uses the default. Invalid values stop startup. The guard rejects oversized bodies with 413 and checks unknown-length bodies before calling the handler. For dump uploads (256 MiB), connection import (24 MiB), models (64 MiB) and migrations (256 MiB), it counts bytes as the handler reads the stream. A higher configured default raises these path limits too.
 
 ### Architecture and important files
 
@@ -385,7 +489,7 @@ Settings are kept in the browser profile under `endless.editor.settings`. The fi
 
 A SQL Editor tab holds query documents (`Query 1`, `Query 2`, …) that share the tab's own database session. The editor is
 **CodeMirror 6**; Monaco was evaluated first and rejected because it relies on web workers (which WebKit may refuse for pages
-loaded from `file://`, as the macOS and Linux hosts do), is several MB larger, and cannot run in the jsdom test environment. The
+loaded from `file://`, as the macOS and Linux hosts did before they served the app as `sqlstudio://app`), is several MB larger, and cannot run in the jsdom test environment. The
 reasoning is recorded in doc/sql_editor_task/implementation-plan.md.
 
 - **Dependencies** (pinned in web/package.json): `@codemirror/state`, `view`, `commands`, `language`, `lang-sql` (MySQL dialect
@@ -518,7 +622,7 @@ connection, and switching between it and Connections keeps each workspace's tabs
 - A save based on an older revision than the file's is refused, so another window's save is never overwritten; Save As keeps both.
 - Unsaved changes are autosaved as recovery copies and offered when the model opens again.
 - The models folder defaults to `Documents/Endless Models`; `ENDLESS_MODELS_DIR` overrides it.
-- Recents are kept in `backend/modeling.json` (`ENDLESS_MODELING_FILE`) and recovery copies in `backend/model-recovery/`.
+- Recents are kept in `modeling.json` (`ENDLESS_MODELING_FILE`) and recovery copies in `model-recovery/` beside it, in the per-user data folder.
 - The desktop hosts have no native file dialog bridge yet, so paths are typed or chosen from the models folder.
 
 **Model tabs**

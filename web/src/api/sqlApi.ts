@@ -23,14 +23,15 @@
  */
 
 import { ApiError } from './apiError';
+import { apiFetch } from './apiRuntime';
 import type { MetadataKind, MetadataRequestBody, MetadataResponse } from '../models/metadata';
 import type { CapabilitiesResponse, DdlResponse, DefinitionResponse, PlanResponse, TableDraft } from '../models/tableDesigner';
-import type { ConnectionImportResult, ConnectionInput, ConnectionProfile, ConnectorPlugin, SqlExecutionResponse, SqlSession, TimeSeriesQueryRequest, TimeSeriesQueryResponse } from '../models/sql';
+import type { ConnectionImportResult, ConnectionInput, ConnectionProfile, ConnectorPlugin, McpAccessInput, McpClientConfig, SqlExecutionResponse, SqlSession, TimeSeriesQueryRequest, TimeSeriesQueryResponse } from '../models/sql';
 
-import { apiBase, diagnosticHeaders, operationId } from '../logging/diagnostics';
+import { diagnosticHeaders, operationId } from '../logging/diagnostics';
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(apiBase + path, {
+  const response = await apiFetch(path, {
     ...init, headers: { ...diagnosticHeaders(operationId()), 'Content-Type': 'application/json', ...init?.headers },
   });
   if (response.status === 204) return undefined as T;
@@ -97,7 +98,7 @@ export const sqlApi = {
   startRestore: async (session: string, file: File, schema: string, confirm: string, attempt: string) => {
     const format = file.name.toLowerCase().endsWith('.zip') ? 'zip' : 'sql';
     const query = new URLSearchParams({ schema, confirm, format, attempt });
-    const response = await fetch(apiBase + restoreUrl(session) + '?' + query, {
+    const response = await apiFetch(restoreUrl(session) + '?' + query, {
       method: 'POST', headers: { ...diagnosticHeaders(operationId()), 'Content-Type': 'application/octet-stream' }, body: file,
     });
     const data = await response.json();
@@ -112,7 +113,7 @@ export const sqlApi = {
     '/api/sessions/' + encodeURIComponent(session) + '/administration/performance-schema',
     { method: 'POST', body: JSON.stringify({ action }) }),
   exportData: async (session: string, options: Record<string, unknown>, signal: AbortSignal) => {
-    const response = await fetch(apiBase + '/api/sessions/' + encodeURIComponent(session) + '/administration/export', {
+    const response = await apiFetch('/api/sessions/' + encodeURIComponent(session) + '/administration/export', {
       method: 'POST', headers: { ...diagnosticHeaders(operationId()), 'Content-Type': 'application/json' }, body: JSON.stringify(options), signal,
     });
     if (!response.ok) {
@@ -130,6 +131,8 @@ export const sqlApi = {
   listConnections: () => request<ConnectionProfile[]>('/api/connections'),
   createConnection: (input: ConnectionInput) => request<ConnectionProfile>('/api/connections', { method: 'POST', body: JSON.stringify(input) }),
   updateConnection: (id: string, input: ConnectionInput) => request<ConnectionProfile>('/api/connections/' + encodeURIComponent(id), { method: 'PUT', body: JSON.stringify(input) }),
+  setMcpAccess: (id: string, input: McpAccessInput) => request<ConnectionProfile>('/api/connections/' + encodeURIComponent(id) + '/mcp', { method: 'PUT', body: JSON.stringify(input) }),
+  mcpClientConfig: () => request<McpClientConfig>('/api/mcp/client-config'),
   deleteConnection: (id: string) => request<void>('/api/connections/' + encodeURIComponent(id), { method: 'DELETE' }),
   importConnections: (xml: string) => request<ConnectionImportResult>('/api/connections/import', { method: 'POST', body: JSON.stringify({ xml }) }),
   createSession: (connectionId: string, password: string, profile?: ConnectionProfile, id = operationId()) => request<SqlSession>('/api/sessions', {

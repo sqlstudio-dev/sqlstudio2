@@ -37,7 +37,7 @@ internal static class Program
     [STAThread]
     private static void Main()
     {
-        string directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SQLStudio2");
+        string directory = UserFolders.Local;
         LoggingOptions options;
         try
         {
@@ -75,9 +75,25 @@ internal static class Program
         // The app's own taskbar identity, so its button shows the app's icon and does not group under dotnet.exe when
         // the debugger starts the host as "dotnet WindowsHost.dll". Failing to set it only affects grouping.
         _ = SetCurrentProcessExplicitAppUserModelID("com.endlesscontrol.desktop");
+        // A second launch brings the running window forward instead of starting another backend on the same data.
+        using var instance = SingleInstance.TryClaim(UserFolders.InstanceName(UserFolders.Roaming));
+        if (instance is null)
+            return;
+
         ApplicationConfiguration.Initialize();
         using var window = new MainForm(logging, files, sync);
         logger.Record("WindowCreated", durationMs: startup.ElapsedMilliseconds);
+        instance.OnActivated(() =>
+        {
+            try
+            {
+                window.BeginInvoke(window.ActivateFromSecondLaunch);
+            }
+            catch (InvalidOperationException)
+            {
+                // The window is closing or not created yet.
+            }
+        });
         Application.Run(window);
         logger.Record("ApplicationStopping");
     }
@@ -240,6 +256,8 @@ internal sealed partial class MainForm : Form
             _splash.BackColor = surface;
     }
 
+    partial void StartPageTests(Exception? startupError);
+
     private async void LoadWebPageAsync(object? sender, EventArgs e)
     {
         _logger.Record("WindowShown");
@@ -256,11 +274,21 @@ internal sealed partial class MainForm : Form
             return;
         }
 
+        // The backend starts while WebView2 does; the page is shown once both are ready.
+        var backendStarted = StartBackendAsync();
         try
         {
             var initialization = Stopwatch.StartNew();
             var navigationTimer = new Stopwatch();
             _logger.Record("WebViewInitializing");
+            // The profile lives in the user's local folder; the default, beside the executable, is read-only once installed.
+            // WEBVIEW2_USER_DATA_FOLDER, when set (debugging), takes precedence. The profile of earlier builds comes along once.
+            if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("WEBVIEW2_USER_DATA_FOLDER")))
+            {
+                string profile = await Task.Run(() => WebViewProfile.Prepare(
+                    Path.Combine(UserFolders.Local, "WebView2"), Path.Combine(UserFolders.PreviousLocal, "WebView2")));
+                _webView.CreationProperties = new CoreWebView2CreationProperties { UserDataFolder = profile };
+            }
             await _webView.EnsureCoreWebView2Async();
             _logger.Record("WebViewReady", durationMs: initialization.ElapsedMilliseconds);
             await _webView.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(
@@ -370,20 +398,27 @@ internal sealed partial class MainForm : Form
                 }
 
                 _trustedOrigin = new Uri(uri.GetLeftPart(UriPartial.Authority));
-                _webView.CoreWebView2.Navigate(uri.AbsoluteUri);
-                return;
+                _showApp = () => _webView.CoreWebView2.Navigate(uri.AbsoluteUri);
             }
-
-            _trustedOrigin = new Uri("https://" + _packagedHost);
-            _webView.CoreWebView2.SetVirtualHostNameToFolderMapping(
-                _packagedHost,
-                Path.GetDirectoryName(pagePath)!,
-                CoreWebView2HostResourceAccessKind.DenyCors);
-            _webView.CoreWebView2.Navigate($"https://{_packagedHost}/index.html");
+            else
+            {
+                _trustedOrigin = new Uri("https://" + _packagedHost);
+                _webView.CoreWebView2.SetVirtualHostNameToFolderMapping(
+                    _packagedHost,
+                    Path.GetDirectoryName(pagePath)!,
+                    CoreWebView2HostResourceAccessKind.DenyCors);
+                _showApp = () => _webView.CoreWebView2.Navigate($"https://{_packagedHost}/index.html");
+            }
+            if (await backendStarted)
+            {
+                await ShowAppAsync();
+                StartPageTests(null);
+            }
         }
         catch (Exception ex)
         {
             _logger.Record("WebViewFailed", exception: ex);
+            StartPageTests(ex);
             HideSplash();
             MessageBox.Show(this, $"WebView2 could not start:\n\n{ex.Message}",
                 "Unable to display the React app", MessageBoxButtons.OK, MessageBoxIcon.Error);

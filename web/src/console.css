@@ -1101,3 +1101,8 @@ button.editor-tab { padding-right:14px; }
 .app-frame.app-starting { filter:blur(8px) saturate(.8); pointer-events:none; user-select:none; }
 .app-frame { transition:filter .28s ease; }
 @media (prefers-reduced-motion:reduce) { .splash, .app-frame { transition:none; } }
+
+.mcp-badge { padding:0 5px; border:1px solid var(--st-accent); border-radius:3px; color:var(--st-accent); font:9px 'IBM Plex Mono',monospace; letter-spacing:.3px; line-height:14px; }
+.mcp-access-options { display:flex; flex-direction:column; gap:8px; margin:0; padding:0; border:0; }
+.mcp-access-options legend { margin-bottom:6px; padding:0; color:var(--c-cccccc); font-size:10px; font-weight:600; letter-spacing:.3px; text-transform:uppercase; }
+.mcp-client-config { display:flex; flex-direction:column; align-items:flex-start; gap:6px; }

@@ -33,12 +33,13 @@ interface TreeActionsMenuProps {
   x: number; y: number;
   onChoose: (tool: WorkspaceTool) => void;
   onEdit?: () => void;
+  onShare?: () => void;
   /** Escape, Tab or a click outside; the caller returns focus to the trigger. */
   onClose: () => void;
 }
 
 /** A connection's actions (WAI-ARIA menu pattern): arrow keys, Home and End move, Enter or Space chooses. */
-export function TreeActionsMenu({ connection, tools, x, y, onChoose, onEdit, onClose }: TreeActionsMenuProps) {
+export function TreeActionsMenu({ connection, tools, x, y, onChoose, onEdit, onShare, onClose }: TreeActionsMenuProps) {
   const menuRef = useRef<HTMLUListElement>(null);
   const closeRef = useRef(onClose);
   useEffect(() => { closeRef.current = onClose; }, [onClose]);
@@ -79,5 +80,8 @@ export function TreeActionsMenu({ connection, tools, x, y, onChoose, onEdit, onC
     {onEdit && <li role="menuitem" tabIndex={-1} onClick={onEdit} onKeyDown={(event) => {
       if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onEdit(); }
     }}>Edit connection</li>}
+    {onShare && <li role="menuitem" tabIndex={-1} onClick={onShare} onKeyDown={(event) => {
+      if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onShare(); }
+    }}>AI agent access (MCP)…</li>}
   </ul>;
 }

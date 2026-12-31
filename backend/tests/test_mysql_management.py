@@ -42,6 +42,19 @@ class ManagementTests(unittest.TestCase):
         self.assertIn("disabled", result["scope"])
         self.assertEqual(result["rows"], [])
 
+    def test_histogram_keeps_all_buckets_and_memory_respects_disabled_instrumentation(self) -> None:
+        url = "/api/sessions/s/administration/pages/performance-reports"
+        cursor = self.session.connection.cursor.return_value.__enter__.return_value
+        cursor.fetchone.return_value = (1,)
+        cursor.fetchmany.return_value = [(i * 1000, i) for i in range(450)]
+        histogram = self.client.get(url, params={"view": "statement-histogram"}).json()["table"]
+        self.assertFalse(histogram["truncated"])
+        self.assertEqual(histogram["rows"][-1], ["449000", "449"])
+        cursor.fetchone.return_value = (0,)
+        memory = self.client.get(url, params={"view": "thread-memory"}).json()["table"]
+        self.assertIn("disabled", memory["scope"])
+        self.assertEqual(memory["rows"], [])
+
     def test_restore_validation_precedes_job_submission(self) -> None:
         url = "/api/sessions/s/administration/restore"
         params = dict(schema="shop", confirm="wrong", format="sql", attempt=str(uuid4()))

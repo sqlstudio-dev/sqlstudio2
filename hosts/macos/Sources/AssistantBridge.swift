@@ -17,6 +17,16 @@ final class AssistantBridge: NSObject, WKScriptMessageHandlerWithReply {
         self.trusted = trusted
     }
 
+    /// ENDLESS_ASSISTANT_PYTHON when set (development), else the private runtime in the app bundle
+    /// (Contents/Resources/runtime/bin/python3), else the system's python3 for a development build without one.
+    static func pythonExecutable(environment: [String: String] = ProcessInfo.processInfo.environment,
+                                 resources: URL? = Bundle.main.resourceURL) -> URL {
+        if let configured = environment["ENDLESS_ASSISTANT_PYTHON"], !configured.isEmpty { return URL(fileURLWithPath: configured) }
+        if let bundled = resources?.appendingPathComponent("runtime/bin/python3"),
+           FileManager.default.isExecutableFile(atPath: bundled.path) { return bundled }
+        return URL(fileURLWithPath: "/usr/bin/python3")
+    }
+
     func stop() {
         timeout?.cancel()
         timeout = nil
@@ -39,7 +49,7 @@ final class AssistantBridge: NSObject, WKScriptMessageHandlerWithReply {
         }
         if child == nil {
             let process = Process(), stdin = Pipe(), stdout = Pipe()
-            process.executableURL = URL(fileURLWithPath: ProcessInfo.processInfo.environment["ENDLESS_ASSISTANT_PYTHON"] ?? "/usr/bin/python3")
+            process.executableURL = AssistantBridge.pythonExecutable()
             process.arguments = ["-I", script.path]
             process.standardInput = stdin
             process.standardOutput = stdout

@@ -62,9 +62,10 @@ function Test-WorkspaceProcess($Candidate) {
         '^dotnet$' { return (Test-Contains $Candidate.CommandLine (Join-Path $workspacePath 'hosts/windows/bin')) }
         '^node$' { return (Test-Contains $Candidate.CommandLine (Join-Path $workspacePath 'web/node_modules/vite')) }
         '^python' {
-            # Only the API server: VS Code's Python language servers run on the same interpreter.
+            # Only the API server (uvicorn, or desktop_backend.py started by a host): VS Code's Python language servers run
+            # on the same interpreter.
             $venv = Join-Path $workspacePath 'backend/.venv'
-            return (Test-Contains $Candidate.CommandLine 'uvicorn') -and
+            return ((Test-Contains $Candidate.CommandLine 'uvicorn') -or (Test-Contains $Candidate.CommandLine 'desktop_backend.py')) -and
                 ((Test-Contains $Candidate.Path $venv) -or (Test-Contains $Candidate.CommandLine $venv))
         }
     }

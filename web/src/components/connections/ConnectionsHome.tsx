@@ -35,6 +35,7 @@ import { AddConnectionDialog } from './AddConnectionDialog';
 import { ConnectDialog } from './ConnectDialog';
 import { record } from '../../logging/diagnostics';
 import { ConnectionTile } from './ConnectionTile';
+import { McpAccessDialog } from './McpAccessDialog';
 import { TreeActionsMenu } from './TreeActionsMenu';
 import { LoadingProgress } from '../ui/LoadingProgress';
 
@@ -46,6 +47,7 @@ export function ConnectionsHome() {
   const [removing, setRemoving] = useState<{ connection: ConnectionProfile; openTabs: number } | null>(null);
   const [adding, setAdding] = useState(false);
   const [editing, setEditing] = useState<ConnectionProfile | null>(null);
+  const [sharing, setSharing] = useState<string | null>(null);
   const [connecting, setConnecting] = useState<{ connection: ConnectionProfile; tool: WorkspaceTool } | null>(null);
   const [menu, setMenu] = useState<{ connection: ConnectionProfile; anchor: HTMLButtonElement } | null>(null);
   const [notice, setNotice] = useState<{ kind: 'info' | 'error'; text: string } | null>(null);
@@ -115,12 +117,14 @@ export function ConnectionsHome() {
       onSubmit={(input) => update(editing.id, input)} onClose={() => setEditing(null)} />}
     {menu && menuBounds && <TreeActionsMenu connection={menu.connection} tools={toolsFor(pluginFor(state.plugins, menu.connection))} x={menuBounds.left + 16} y={menuBounds.top + 52}
       onEdit={() => { setEditing(menu.connection); closeMenu(); }}
+      onShare={() => { setSharing(menu.connection.id); closeMenu(); }}
       onClose={closeMenu} onChoose={(tool) => {
         const connection = menu.connection;
         closeMenu();
         record('ConnectionDialogOpened');
         setConnecting({ connection, tool });
       }} />}
+    {sharing && <McpAccessDialog connectionId={sharing} onClose={() => setSharing(null)} />}
     {connecting && <ConnectDialog connection={connecting.connection} destinations={[connecting.tool]}
       onClose={() => setConnecting(null)}
       onConnect={(password, tool: WorkspaceTool) => { const profile = connecting.connection; setConnecting(null); workspaces.open(tool, profile, password); }} />}

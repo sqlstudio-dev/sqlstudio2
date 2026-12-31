@@ -38,6 +38,7 @@ from typing import Any
 
 from app.modeling.model_file import (EXTENSION, ModelFileError, check_path, new_id, now, read_model, summary, validate_document,
                                      write_model)
+from app.user_data import user_data_dir
 
 log = logging.getLogger(__name__)
 MAX_RECENTS = 30
@@ -45,7 +46,7 @@ MAX_RECENTS = 30
 
 def default_state_file() -> Path:
     override = os.getenv("ENDLESS_MODELING_FILE")
-    return Path(override) if override else Path(__file__).resolve().parents[2] / "modeling.json"
+    return Path(override) if override else user_data_dir() / "modeling.json"
 
 
 def default_models_dir() -> Path:

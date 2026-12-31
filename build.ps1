@@ -37,13 +37,15 @@ pwsh ./build.ps1 -Target Backend
 .EXAMPLE
 pwsh ./build.ps1 -Target Test
 .EXAMPLE
+pwsh ./build.ps1 -Target Package
+.EXAMPLE
 pwsh ./build.ps1 -Start
 .EXAMPLE
 pwsh ./build.ps1 -Stop
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('All', 'React', 'Web', 'Native', 'Backend', 'Test', 'Stop')]
+    [ValidateSet('All', 'React', 'Web', 'Native', 'Backend', 'Test', 'Package', 'Lock', 'Stop')]
     [string] $Target = 'All',
 
     [ValidateSet('Auto', 'Windows', 'macOS', 'Linux')]
@@ -53,6 +55,8 @@ param(
     [string] $Configuration = 'Release',
 
     [switch] $InstallDependencies,
+
+    [switch] $AcceptWixEula,
 
     [switch] $Start,
 
@@ -68,8 +72,8 @@ $ErrorActionPreference = 'Stop'
 function Show-Usage {
     Write-Host 'SQLStudio2 build' -ForegroundColor Cyan
     Write-Host 'Usage:' -ForegroundColor Yellow
-    Write-Host '  pwsh ./build.ps1 [-Target All|React|Native|Backend|Test|Stop] [-Platform Auto|Windows|macOS|Linux]'
-    Write-Host '                   [-Configuration Debug|Release] [-InstallDependencies] [-Start]'
+    Write-Host '  pwsh ./build.ps1 [-Target All|React|Native|Backend|Test|Package|Lock|Stop] [-Platform Auto|Windows|macOS|Linux]'
+    Write-Host '                   [-Configuration Debug|Release] [-InstallDependencies] [-AcceptWixEula] [-Start]'
     Write-Host '  pwsh ./build.ps1 -Help'
     Write-Host '  pwsh ./build.ps1 -Stop'
     Write-Host ''
@@ -78,12 +82,17 @@ function Show-Usage {
     Write-Host '                        React (alias Web): web/dist only. Native: the host, using an existing web/dist.'
     Write-Host '                        Backend: create backend/.venv and install backend/requirements*.txt.'
     Write-Host '                        Test: web typecheck and tests, backend unit tests, Windows host tests.'
+    Write-Host '                        Package: release artifact for this OS in build/release (Windows .msi, macOS .dmg'
+    Write-Host '                        with SQLStudio2.app, Linux .deb), with a private Python runtime; see doc/packaging.md.'
+    Write-Host '                        Lock: regenerate backend/packaging/<os>-<arch>.lock.txt for Package.'
     Write-Host '                        Stop: same as -Stop.'
     Write-Host '  -Platform             Native host OS; Auto (default) selects this machine.'
     Write-Host '  -Configuration        Native build configuration: Release (default) or Debug.'
     Write-Host '  -InstallDependencies  Run npm ci / pip install even when web/node_modules or backend/.venv exists.'
-    Write-Host '  -Start                After building, start the backend (port 8000) and Vite (port 5173);'
-    Write-Host '                        with All/Native also open the native app against Vite. Servers keep running.'
+    Write-Host '  -AcceptWixEula        Accept the WiX v7 OSMF EULA (https://wixtoolset.org/osmf/), required for the Windows .msi.'
+    Write-Host '  -Start                After building, start Vite (port 5173). With All/Native, open the native app'
+    Write-Host '                        against Vite; it starts and owns its backend (config.json port, default 8000).'
+    Write-Host '                        Otherwise start the backend on port 8000 for the browser. Vite keeps running.'
     Write-Host '  -Stop                 Stop this workspace''s native app, Vite and backend processes. Unsaved work is lost.'
     Write-Host '  -Help, -h             Show this help without building or installing anything.'
     Write-Host ''
@@ -92,12 +101,15 @@ function Show-Usage {
     Write-Host '  pwsh ./build.ps1 -Target Native -Configuration Debug' -ForegroundColor Green
     Write-Host '  pwsh ./build.ps1 -Target Backend -InstallDependencies' -ForegroundColor Green
     Write-Host '  pwsh ./build.ps1 -Target Test' -ForegroundColor Green
+    Write-Host '  pwsh ./build.ps1 -Target Package' -ForegroundColor Green
     Write-Host '  pwsh ./build.ps1 -Start' -ForegroundColor Green
     Write-Host '  pwsh ./build.ps1 -Stop' -ForegroundColor Green
     Write-Host ''
     Write-Host 'Requirements:' -ForegroundColor Yellow
     Write-Host '  React: Node.js ^22.22.2 || ^24.15.0 || >=26.0.0 with npm. Backend: Python 3.12+.'
     Write-Host '  Native: Windows .NET 10 SDK; macOS Swift 5.9+; Linux Meson/Ninja, GTK 4/WebKitGTK 6.'
+    Write-Host '  Package: the Native and React requirements, network access for the pinned runtime and wheels;'
+    Write-Host '           macOS Xcode tools (sips, iconutil, codesign, hdiutil); Linux dpkg-deb.'
 }
 
 if ($Help) {
@@ -162,12 +174,16 @@ function Install-Backend([switch] $Development) {
         $created = $true
     }
     else { Assert-BackendPython $venvPython }
+    # The marker holds the hashes of the requirement files the development packages were installed from, so they are
+    # installed again whenever either file changes.
     $marker = 'backend/.venv/.endless-dev-requirements'
-    $needsDevelopment = $Development -and -not (Test-Path -LiteralPath $marker)
+    $fingerprint = (Get-FileHash -Algorithm SHA256 -LiteralPath 'backend/requirements.txt', 'backend/requirements-dev.txt').Hash -join ' '
+    $installed = if (Test-Path -LiteralPath $marker) { "$(Get-Content -LiteralPath $marker -Raw)".Trim() } else { '' }
+    $needsDevelopment = $Development -and $installed -ne $fingerprint
     if ($created -or $InstallDependencies -or $needsDevelopment) {
         $requirements = if ($Development) { 'backend/requirements-dev.txt' } else { 'backend/requirements.txt' }
         Invoke-BuildTool $venvPython @('-m', 'pip', 'install', '--disable-pip-version-check', '-r', $requirements)
-        if ($Development) { New-Item -ItemType File -Force -Path $marker | Out-Null }
+        if ($Development) { Set-Content -LiteralPath $marker -Value $fingerprint -NoNewline }
     }
     Write-Host "Backend environment: $(Join-Path $PSScriptRoot 'backend/.venv')" -ForegroundColor Green
 }
@@ -229,6 +245,8 @@ function Invoke-Tests {
     }
     finally { Pop-Location }
     if ($hostPlatform -eq 'Windows' -and (Get-Command 'dotnet' -ErrorAction SilentlyContinue)) {
+        # The desktop tests run the built host with the packaged React app (web/dist).
+        Invoke-BuildTool $npm @('--prefix', 'web', 'run', 'build')
         Invoke-BuildTool 'dotnet' @('run', '--project', 'hosts/windows.tests/HostTests.csproj', '--nologo')
     }
     Write-Host 'All tests passed.' -ForegroundColor Green
@@ -240,6 +258,20 @@ try {
     if ($Target -eq 'Test') {
         if ($Start) { throw '-Start is only supported for application build targets.' }
         Invoke-Tests
+        return
+    }
+    if ($Target -in 'Package', 'Lock') {
+        if ($Start) { throw '-Start is only supported for application build targets.' }
+        if ($Platform -ne 'Auto' -and $Platform -ne $hostPlatform) { throw "Package $Platform on $Platform; this machine runs $hostPlatform." }
+        $packageArguments = @{ Action = $Target }
+        if ($Target -eq 'Package') {
+            Require-Tool $(if ($hostPlatform -eq 'Windows') { 'dotnet' } elseif ($hostPlatform -eq 'macOS') { 'swift' } else { 'meson' }) 'See pwsh ./build.ps1 -Help.'
+            Install-WebDependencies
+            Invoke-BuildTool $npm @('--prefix', 'web', 'run', 'build')
+            if ($AcceptWixEula) { $packageArguments.AcceptWixEula = $true }
+        }
+        & (Join-Path $PSScriptRoot 'scripts/package.ps1') @packageArguments
+        if ($LASTEXITCODE -ne 0) { throw "Packaging failed with exit code $LASTEXITCODE." }
         return
     }
     if ($Target -in 'All', 'Backend') {
@@ -305,9 +337,13 @@ try {
     }
 
     if ($Start) {
-        Start-Backend
+        # One backend owner per launch mode: the native host starts its own; a browser uses one on port 8000.
         $launchArguments = @{}
-        if ($buildNative) { $launchArguments.NativeExecutable = Join-Path $PSScriptRoot $output }
+        if ($buildNative) {
+            if (-not (Test-Path -LiteralPath $venvPython)) { Install-Backend }
+            $launchArguments.NativeExecutable = Join-Path $PSScriptRoot $output
+        }
+        else { Start-Backend }
         & (Join-Path $PSScriptRoot 'scripts/start-dev.ps1') @launchArguments
     }
 }

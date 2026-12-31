@@ -23,16 +23,17 @@
  */
 
 import { ApiError } from './apiError';
+import { apiFetch } from './apiRuntime';
 import type { CapabilitiesResponse, PlanResponse, TableDraft } from '../models/tableDesigner';
 import type {
   ConversionResult, CreationOptions, ExecutionHistoryRecord, ExecutionState, MigrationMode, PlanPhase, PreflightResult, TransferOptions,
   TransferState, TransferTablePlan, JobRequest, JobStatus, MigrationHomeData, MigrationProjectDocument, ProbeResponse, EndpointRole,
 } from '../models/migration';
 
-import { apiBase, diagnosticHeaders, operationId } from '../logging/diagnostics';
+import { diagnosticHeaders, operationId } from '../logging/diagnostics';
 
 async function request<T>(path: string, method: string, body?: unknown, signal?: AbortSignal): Promise<T> {
-  const response = await fetch(`${apiBase}/api/migrations${path}`, {
+  const response = await apiFetch(`/api/migrations${path}`, {
     method, signal, headers: { ...diagnosticHeaders(operationId()), 'Content-Type': 'application/json' }, ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
   if (response.status === 204) return undefined as T;

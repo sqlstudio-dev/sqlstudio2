@@ -1,0 +1,41 @@
+name: PR source
+
+# The main ruleset requires this check and an approving review.
+# The reviewer can see any changes to this workflow in the pull request.
+on:
+  pull_request:
+    branches: [main]
+    # Check pull requests whose base is changed to main as well.
+    types: [opened, synchronize, reopened, edited]
+
+permissions: {}
+
+jobs:
+  source:
+    name: PR source branch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Check the source branch
+        env:
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          HEAD_REF: ${{ github.head_ref }}
+          REPO: ${{ github.repository }}
+        run: |
+          component='(0|[1-9][0-9]*)'
+          if [[ "$HEAD_REPO" != "$REPO" ||
+                ! "$HEAD_REF" =~ ^(release|hotfix)/$component\.$component\.$component$ ]]; then
+            echo "::error::Pull requests to main must come from release/X.Y.Z or hotfix/X.Y.Z in this repository, with a plain SemVer version. Open other pull requests against develop."
+            exit 1
+          fi
+          echo "Allowed source: $HEAD_REPO:$HEAD_REF"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Check the source branch version
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+        run: python3 scripts/version.py branch-check "$HEAD_REF"

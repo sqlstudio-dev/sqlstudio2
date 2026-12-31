@@ -1,3 +1,4 @@
+import { apiFetch, apiRuntime } from '../api/apiRuntime';
 import { desktopInstance, sendLog } from '../host/bridge';
 
 export type WebEvent = 'ReactInitialized' | 'ApplicationReady' | 'AddConnectionRequested'
@@ -5,8 +6,6 @@ export type WebEvent = 'ReactInitialized' | 'ApplicationReady' | 'AddConnectionR
   | 'PageError' | 'PromiseRejected' | 'RenderFailed' | 'RenderRecovered' | 'EditorStorageFailed' | 'SettingsSaved'
   | 'WorkspaceClosed' | 'DocumentOpened' | 'DocumentClosed'
   | 'WorkspaceOpened' | 'WorkspaceOpenFailed';
-
-export const apiBase = (import.meta.env.VITE_API_URL ?? 'http://127.0.0.1:8000').replace(/\/$/, '');
 
 export function operationId(): string {
   return crypto.randomUUID();
@@ -22,8 +21,11 @@ export function record(eventName: WebEvent, id?: string, durationMs?: number): v
   try {
     const frame = JSON.stringify({ eventName, operationId: id ?? operationId(), durationMs });
     if (sendLog(frame)) return;
-    if (typeof navigator !== 'undefined' && navigator.sendBeacon) {
-      navigator.sendBeacon(apiBase + '/api/diagnostics/events', new Blob([frame], { type: 'text/plain' }));
+    const path = '/api/diagnostics/events';
+    if (apiRuntime.credential) {
+      void apiFetch(path, { method: 'POST', body: frame, keepalive: true, redirect: 'error' }).catch(() => undefined);
+    } else if (typeof navigator !== 'undefined' && navigator.sendBeacon) {
+      navigator.sendBeacon(apiRuntime.baseUrl + path, new Blob([frame], { type: 'text/plain' }));
     }
   } catch {
     // Diagnostics are best effort, including during page teardown.

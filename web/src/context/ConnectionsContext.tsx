@@ -24,7 +24,7 @@
 
 import { createContext, useCallback, useEffect, useMemo, useReducer, useRef, type ReactNode } from 'react';
 import * as actions from '../actions/connectionsActions';
-import type { ConnectionImportResult, ConnectionInput, ConnectionProfile } from '../models/sql';
+import type { ConnectionImportResult, ConnectionInput, ConnectionProfile, McpAccessInput } from '../models/sql';
 import { connectionsReducer, initialConnectionsState, type ConnectionsAction, type ConnectionsState } from '../reducers/connectionsReducer';
 
 export interface ConnectionsContextValue {
@@ -34,6 +34,7 @@ export interface ConnectionsContextValue {
   update: (id: string, input: ConnectionInput) => Promise<ConnectionProfile>;
   remove: (id: string) => Promise<void>;
   importXml: (xml: string) => Promise<ConnectionImportResult>;
+  setMcpAccess: (id: string, input: McpAccessInput) => Promise<ConnectionProfile>;
   /** Records that a session was opened, as the backend does on its side. */
   markUsed: (id: string) => void;
 }
@@ -64,11 +65,12 @@ export function ConnectionsProvider({ children }: { children: ReactNode }) {
   const update = useCallback((id: string, input: ConnectionInput) => actions.updateConnection(id, input, safeDispatch), [safeDispatch]);
   const remove = useCallback((id: string) => actions.removeConnection(id, safeDispatch), [safeDispatch]);
   const importXml = useCallback((xml: string) => actions.importConnections(xml, safeDispatch), [safeDispatch]);
+  const setMcpAccess = useCallback((id: string, input: McpAccessInput) => actions.setMcpAccess(id, input, safeDispatch), [safeDispatch]);
   const markUsed = useCallback((id: string) => safeDispatch({ type: 'CONNECTION_USED', id, at: Math.floor(Date.now() / 1000) }), [safeDispatch]);
 
   const value = useMemo<ConnectionsContextValue>(
-    () => ({ state, reload, add, update, remove, importXml, markUsed }),
-    [state, reload, add, update, remove, importXml, markUsed],
+    () => ({ state, reload, add, update, remove, importXml, setMcpAccess, markUsed }),
+    [state, reload, add, update, remove, importXml, setMcpAccess, markUsed],
   );
   return <ConnectionsContext.Provider value={value}>{children}</ConnectionsContext.Provider>;
 }

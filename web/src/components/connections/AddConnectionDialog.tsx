@@ -73,6 +73,7 @@ export function AddConnectionDialog({ plugins, profile, onSubmit, onClose }: Add
 
   return <Modal title={profile ? 'Edit connection' : 'Add connection'} description="Connection details are saved to connection.json. Passwords are requested when you connect." onClose={onClose}>
     <form className="dialog-form" onSubmit={submit} noValidate>
+      {profile && (profile.mcpAccess ?? 'none') !== 'none' && <p className="form-note warning-text" role="note">This connection is shared with AI agents. Changing the host, port, user, database, TLS or advanced parameters stops sharing; grant it again afterwards.</p>}
       <label>Database engine
         <select disabled={!!profile} value={selected?.id ?? form.type} onChange={(event) => selectEngine(event.target.value)} required>
           {plugins.length === 0 && <option value="">No connector plugins loaded</option>}

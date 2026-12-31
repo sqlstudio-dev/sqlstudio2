@@ -20,16 +20,24 @@
 # along with this program; if not, write to the Free Software Foundation, Inc.,
 # 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
 
+import secrets
+import sys
+from pathlib import Path
 from uuid import uuid4
 
-from fastapi import APIRouter, HTTPException, Response
+from fastapi import APIRouter, HTTPException, Request, Response
+from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
 
+from app.database import mcp_secrets
 from app.database.connection_import import ConnectionImportError, parse_connections_xml
 from app.database.connection_store import ConnectionProfile, ConnectionStore
-from app.models.responses import ConnectionCreateRequest, ConnectionImportRequest
+from app.models.responses import ConnectionCreateRequest, ConnectionImportRequest, McpAccessRequest, McpExpectedEndpoint
 from app.plugins.loader import PluginRegistry
 from app.plugins.tls import VerifiedTLS
+
+
+MCP_SERVER_SCRIPT = Path(__file__).resolve().parents[2] / "mcp_server.py"
 
 
 def create_connections_router(store: ConnectionStore, plugins: PluginRegistry) -> APIRouter:
@@ -80,19 +88,94 @@ def create_connections_router(store: ConnectionStore, plugins: PluginRegistry) -
 
     @router.put("/connections/{connection_id}")
     async def edit_connection(connection_id: str, request: ConnectionCreateRequest) -> dict[str, object]:
+        new_profile = profile_from(request, connection_id)
+
+        def edit() -> ConnectionProfile | None:
+            with store.mcp_lock:
+                previous = store.get(connection_id)
+                profile = store.update(new_profile, update_tls="tls" in request.model_fields_set,
+                                       update_parameters="parameters" in request.model_fields_set)
+                if previous is not None and profile is not None and previous.mcpId and previous.mcpId != profile.mcpId:
+                    mcp_secrets.delete_password(previous.mcpId)  # the endpoint changed: the grant is gone
+                return profile
+
         try:
-            profile = await run_in_threadpool(store.update, profile_from(request, connection_id),
-                                              update_tls="tls" in request.model_fields_set,
-                                              update_parameters="parameters" in request.model_fields_set)
+            profile = await run_in_threadpool(edit)
         except ValueError as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
         if profile is None:
             raise HTTPException(status_code=404, detail="Connection not found.")
         return profile.to_json()
 
+    def endpoint_matches(profile: ConnectionProfile, expected: McpExpectedEndpoint) -> bool:
+        return ((profile.host, profile.port, profile.username, profile.database, profile.parameters) ==
+                (expected.host, expected.port, expected.username, expected.database, expected.parameters)
+                and (profile.tls.caFile if profile.tls else None) == (expected.tls.caFile if expected.tls else None))
+
+    def change_mcp_access(connection_id: str, request: McpAccessRequest) -> ConnectionProfile:
+        """One serialized grant/revoke: the keychain entry is stored before the grant is published and removed
+        again if publishing fails; the previous entry is deleted only after the new grant is saved."""
+        with store.mcp_lock:
+            previous = store.get(connection_id)
+            if previous is None:
+                raise HTTPException(status_code=404, detail="Connection not found.")
+            mcp_id: str | None = None
+            if request.access == "read":
+                if request.expected is None or not endpoint_matches(previous, request.expected):
+                    raise HTTPException(status_code=409, detail="The connection changed; reopen the dialog.")
+                mcp_id = secrets.token_hex(8)
+                if request.password:
+                    try:
+                        mcp_secrets.store_password(mcp_id, request.password)
+                    except mcp_secrets.KeychainUnavailableError as error:
+                        outcome = ("The previous grant is unchanged." if previous.mcpAccess != "none"
+                                   else "The connection was not shared.")
+                        raise HTTPException(status_code=503, detail=f"{error} {outcome}") from error
+            try:
+                profile = store.set_mcp_access(connection_id, request.access, request.label, mcp_id)
+            except BaseException:
+                if mcp_id and request.password:
+                    mcp_secrets.delete_password(mcp_id)
+                raise
+            if profile is None:
+                if mcp_id and request.password:
+                    mcp_secrets.delete_password(mcp_id)
+                raise HTTPException(status_code=404, detail="Connection not found.")
+            if previous.mcpId:
+                mcp_secrets.delete_password(previous.mcpId)
+            return profile
+
+    @router.put("/connections/{connection_id}/mcp")
+    async def set_mcp_access(connection_id: str, http_request: Request) -> dict[str, object]:
+        # Validated by hand: FastAPI's 422 body echoes the rejected input, which here may be the password.
+        try:
+            request = McpAccessRequest.model_validate(await http_request.json())
+        except (ValidationError, ValueError):
+            raise HTTPException(status_code=422, detail="Invalid sharing request.") from None
+        if request.access == "write":
+            raise HTTPException(status_code=422, detail="Write access for AI agents is not available yet.")
+        profile = await run_in_threadpool(change_mcp_access, connection_id, request)
+        return profile.to_json()
+
+    @router.get("/mcp/client-config")
+    async def mcp_client_config() -> dict[str, object]:
+        """Configuration to paste into an MCP client; it contains paths only, never a password."""
+        return {"mcpServers": {"sqlstudio2": {
+            "command": sys.executable, "args": [str(MCP_SERVER_SCRIPT)],
+            "env": {"ENDLESS_CONNECTIONS_FILE": str(store.path.resolve())}}}}
+
     @router.delete("/connections/{connection_id}", status_code=204)
     async def remove_connection(connection_id: str) -> Response:
-        if not await run_in_threadpool(store.remove, connection_id):
+        def remove() -> bool:
+            with store.mcp_lock:
+                previous = store.get(connection_id)
+                if not store.remove(connection_id):
+                    return False
+                if previous is not None and previous.mcpId:
+                    mcp_secrets.delete_password(previous.mcpId)
+                return True
+
+        if not await run_in_threadpool(remove):
             raise HTTPException(status_code=404, detail="Connection not found.")
         return Response(status_code=204)
 

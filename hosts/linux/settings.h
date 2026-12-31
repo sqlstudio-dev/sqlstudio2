@@ -25,7 +25,8 @@
 #pragma once
 #include <gtk/gtk.h>
 
-/* Settings in the host: the main window's size, kept in $XDG_CONFIG_HOME/endless-control/workspace.json. */
+/* Settings in the host: the main window's size, kept in $XDG_CONFIG_HOME/sqlstudio2/workspace.json
+ * (read from endless-control/, the folder of earlier builds, until it exists). */
 
 enum { SETTINGS_DEFAULT_WIDTH = 1120, SETTINGS_DEFAULT_HEIGHT = 760, SETTINGS_MIN_WIDTH = 720, SETTINGS_MIN_HEIGHT = 520 };
 
