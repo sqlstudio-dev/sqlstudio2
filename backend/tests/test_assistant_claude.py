@@ -14,7 +14,7 @@ from unittest.mock import Mock, patch
 from pathlib import Path
 
 from app.database.mcp_secrets import PASSWORD_ENV_PREFIX
-from assistant_claude import ClaudeError, availability, environment, runtime, sign_in, signed_in, workspace
+from assistant_claude import ClaudeChat, ClaudeError, availability, environment, runtime, sign_in, signed_in, workspace
 from assistant_claude_mcp import EditorTools, ToolCall
 from assistant_helper import MAX_BYTES, MAX_EVENTS, ProtocolError, Service, Session, Target
 
@@ -568,21 +568,22 @@ class ClaudeIntegrationTests(unittest.TestCase):
                 self.subTest(returncode=returncode),
                 patch("assistant_claude.profile_dir", return_value=self.log.parent / "codex"),
                 patch("assistant_claude.EditorTools") as tools,
-                patch("assistant_claude.subprocess.Popen") as popen,
-                patch("assistant_claude.os.killpg", side_effect=error),
+                patch("assistant_claude.command", return_value=["claude"]),
+                patch("assistant_claude.os.killpg", side_effect=error) as killpg,
             ):
                 tools.return_value.config = {}
-                child = popen.return_value
+                # Keep the fake child out of service cleanup and give it no usable OS pid.
+                child = Mock(pid=object())
                 child.stdout.readline.return_value = b""
                 child.poll.return_value = returncode
-                args, _ = self.open()
-                chat = self.service.sessions[args["session"]].claude
+                chat = ClaudeChat("model", launch=Mock(return_value=child))
                 if returncode is None:
                     with self.assertRaises(PermissionError):
                         chat.close()
                 else:
                     chat.close()
                     child.wait.assert_called_once_with(timeout=3)
+                killpg.assert_called_once()
 
     def test_models_come_from_the_cli_initialize_response_without_a_prompt(self) -> None:
         lines = [{"type": "system", "subtype": "init"}, "not json", {"type": "control_response", "response": {

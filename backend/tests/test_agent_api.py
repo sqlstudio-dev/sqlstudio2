@@ -57,6 +57,7 @@ from app.mcp_db.sqlite import SqliteEngine
 from app.plugins.loader import load_plugins
 from plugins import mysql_connector
 from tests.agent_requests import interrupt_query
+from tests.backend_environment import backend_environment
 
 BASE = "/api/agent/connections"
 QUERY = f"{BASE}/saved/query"
@@ -81,7 +82,7 @@ class AgentApiTests(unittest.TestCase):
         path.write_text(json.dumps({"connections": [self.profile.to_json(), {"id": "legacy"}]}), encoding="utf-8")
         plugins = load_plugins(only={"sqlite_connector.py", "duckdb_connector.py", "postgresql_connector.py"})
         with (
-            patch.dict("os.environ", {"ENDLESS_DATA_DIR": str(self.root)}, clear=True),
+            patch.dict("os.environ", backend_environment(self.root), clear=True),
             patch("app.plugins.loader.load_plugins", return_value=plugins),
             patch("app.mcp_db.service.McpDatabaseService", partial(McpDatabaseService, max_concurrent_calls=1)),
         ):

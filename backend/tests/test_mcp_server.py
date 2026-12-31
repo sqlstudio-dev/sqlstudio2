@@ -54,6 +54,7 @@ from app.mcp_db.service import McpDatabaseService
 from app.mcp_db.sqlite import SqliteEngine
 from app.plugins.loader import load_plugins
 from mcp_server import NOT_RUNNING, call, take_client_key
+from tests.backend_environment import backend_environment
 
 SERVER = Path(__file__).resolve().parents[1] / "mcp_server.py"
 GRANT = "0123456789abcdef"
@@ -260,7 +261,7 @@ class StdioTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self) -> None:
         self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.enterContext(patch.dict(os.environ, {"ENDLESS_DATA_DIR": str(self.folder)}, clear=True))
+        self.enterContext(patch.dict(os.environ, backend_environment(self.folder), clear=True))
         self.token = secrets.token_hex(32)
         self.client = await self.start_client()
 
