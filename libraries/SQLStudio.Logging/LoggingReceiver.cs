@@ -12,7 +12,8 @@ public sealed class LoggingReceiver : IDisposable
 
     public LoggingReceiver(Guid instance, ILogger logger)
     {
-        _listener = Task.Run(() => ListenAsync(instance, logger, _stop.Token));
+        // Make the first pipe available before returning to the caller.
+        _listener = ListenAsync(instance, logger, _stop.Token);
     }
 
     private static async Task ListenAsync(Guid instance, ILogger logger, CancellationToken stop)
@@ -21,17 +22,20 @@ public sealed class LoggingReceiver : IDisposable
         {
             try
             {
-                using var pipe = new NamedPipeServerStream($"SQLStudio2-Logs-{instance:N}", PipeDirection.In, 1,
+                using var pipe = new NamedPipeServerStream($"SQLStudio2-Logs-{instance:N}", PipeDirection.InOut, 1,
                     PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly,
-                    inBufferSize: 4096, outBufferSize: 0);
-                await pipe.WaitForConnectionAsync(stop);
+                    inBufferSize: 4096, outBufferSize: 1);
+                await pipe.WaitForConnectionAsync(stop).ConfigureAwait(false);
                 using CancellationTokenSource timeout = CancellationTokenSource.CreateLinkedTokenSource(stop);
                 timeout.CancelAfter(TimeSpan.FromSeconds(2));
+                // A short-lived client must not close before Windows completes the accept (ERROR_NO_DATA).
+                // Signal readiness before the client sends its single frame and closes the stream.
+                await pipe.WriteAsync("R"u8.ToArray(), timeout.Token).ConfigureAwait(false);
                 byte[] buffer = new byte[513];
                 int count = 0;
                 while (count < buffer.Length)
                 {
-                    int read = await pipe.ReadAsync(buffer.AsMemory(count), timeout.Token);
+                    int read = await pipe.ReadAsync(buffer.AsMemory(count), timeout.Token).ConfigureAwait(false);
                     if (read == 0)
                         break;
 
@@ -47,8 +51,8 @@ public sealed class LoggingReceiver : IDisposable
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException)
             {
-                System.Diagnostics.Trace.TraceWarning("Logging pipe unavailable.");
-                await Task.Delay(250);
+                System.Diagnostics.Trace.TraceWarning("Logging pipe unavailable ({0:X8}).", error.HResult);
+                await Task.Delay(250).ConfigureAwait(false);
             }
         }
     }

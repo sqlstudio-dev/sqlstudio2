@@ -40,9 +40,9 @@ def _send_to_host(instance: UUID, payload: bytes) -> bool:
     create.restype = wintypes.HANDLE
     create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
                        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
-    # GENERIC_WRITE, OPEN_EXISTING, SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS.
+    # GENERIC_READ | GENERIC_WRITE, OPEN_EXISTING, SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS.
     for attempt in range(3):
-        handle = create(pipe, 0x40000000, 0, None, 3, 0x100000, None)
+        handle = create(pipe, 0xC0000000, 0, None, 3, 0x100000, None)
         if handle != wintypes.HANDLE(-1).value:
             break
         if ctypes.get_last_error() not in (2, 231) or attempt == 2:
@@ -54,7 +54,17 @@ def _send_to_host(instance: UUID, payload: bytes) -> bool:
         mode = wintypes.DWORD(1)
         if not kernel.SetNamedPipeHandleState(wintypes.HANDLE(handle), ctypes.byref(mode), None, None):
             return False
+        # Windows can connect a client before the server enters WaitForConnectionAsync.
+        # Wait for the host to accept this connection before writing and closing it.
         count = wintypes.DWORD()
+        ready = ctypes.c_char()
+        deadline = time.monotonic() + 0.05
+        while not kernel.ReadFile(wintypes.HANDLE(handle), ctypes.byref(ready), 1, ctypes.byref(count), None):
+            if ctypes.get_last_error() != 232 or time.monotonic() >= deadline:  # ERROR_NO_DATA
+                return False
+            time.sleep(0.001)
+        if count.value != 1 or ready.value != b"R":
+            return False
         return bool(kernel.WriteFile(wintypes.HANDLE(handle), payload, len(payload),
                                      ctypes.byref(count), None)) and count.value == len(payload)
     finally:

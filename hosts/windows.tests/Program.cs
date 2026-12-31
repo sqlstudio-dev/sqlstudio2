@@ -89,11 +89,7 @@ internal static class Program
             Check(!Diagnostics.Receive(logger, "Web", frame.Insert(1, "\"password\":\"secret\",")), "Reject unknown fields.");
             Check(!Diagnostics.Receive(logger, "Web", "{"), "Reject incomplete frames.");
             using var receiver = new LoggingReceiver(logging.InstanceId, logger);
-            using (var client = new NamedPipeClientStream(".", $"SQLStudio2-Logs-{logging.InstanceId:N}", PipeDirection.Out))
-            {
-                client.Connect(3000);
-                client.Write(Encoding.UTF8.GetBytes(frame.Replace("ConnectionOpenRequested", "ConnectionOpened")));
-            }
+            SendPythonFrame(logging.InstanceId, frame.Replace("ConnectionOpenRequested", "ConnectionOpened"));
             Check(SpinWait.SpinUntil(() => files.Files().Any(file =>
             {
                 using FileStream stream = file.Open(FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
@@ -178,6 +174,20 @@ internal static class Program
         parts[0].LastWriteTimeUtc = DateTime.UtcNow.AddDays(-20);
         rolling.Cleanup();
         Check(rolling.Files().Count() == parts.Length - 1, "Expired files are removed across instances.");
+    }
+
+    private static void SendPythonFrame(Guid instance, string frame)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        using var client = new NamedPipeClientStream(".", $"SQLStudio2-Logs-{instance:N}",
+            PipeDirection.InOut, PipeOptions.Asynchronous);
+        client.Connect(3000);
+        byte[] ready = new byte[1];
+        client.ReadExactlyAsync(ready, timeout.Token).AsTask().GetAwaiter().GetResult();
+        if (ready[0] != (byte)'R')
+            throw new InvalidDataException("Expected the logging receiver's ready byte.");
+
+        client.Write(Encoding.UTF8.GetBytes(frame));
     }
 
     private sealed class ProbeSink : Serilog.Core.ILogEventSink

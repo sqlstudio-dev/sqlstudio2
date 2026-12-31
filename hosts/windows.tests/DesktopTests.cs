@@ -127,6 +127,10 @@ internal static partial class DesktopTests
         string[] files = Directory.Exists(logs) ? Directory.GetFiles(logs, "SQLStudio2-*.jsonl") : [];
         check(files.Any(path => path.Contains("-Desktop-") && File.ReadAllText(path).Contains("ReactInitialized")),
             "The desktop log receives web events in the test user's local folder.");
+        check(files.Any(path => path.Contains("-Desktop-") && File.ReadAllText(path).Contains("\"source\":\"Python\"")),
+            "The installed Python backend forwards events to the desktop log.");
+        check(files.Any(path => File.ReadAllText(path).Contains("ConnectionOpened")),
+            "The database session event survives even if the pipe is busy and Python uses its fallback file.");
         check(files.Any(path => path.Contains("-Backend-") && File.ReadAllText(path).Contains("BackendStarted")),
             "The installed backend uses the same local log folder.");
         return port;
@@ -293,7 +297,8 @@ internal static partial class DesktopTests
     private static string ApiScript(string database) => """
         (async () => {
           const d = window.__ENDLESS_DESKTOP__;
-          const headers = { 'Content-Type': 'application/json', 'X-Endless-Credential': d.credential };
+          const headers = { 'Content-Type': 'application/json', 'X-Endless-Credential': d.credential,
+            'X-SQLStudio-Instance': window.sqlStudioLogInstance };
           const call = async (method, path, body) => {
             const response = await fetch(d.apiUrl + path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
             return { status: response.status, body: await response.json().catch(() => null) };
