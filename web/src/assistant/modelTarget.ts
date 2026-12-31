@@ -4,7 +4,7 @@ import type { TableDesignerCapabilities } from '../models/tableDesigner';
 import type { ModelingActions } from '../modeling/ModelingContext';
 import { tablePlacements } from '../modeling/diagram';
 import { applyModelOperations, modelChanges, type ProposalDefaults } from '../modeling/modelProposal';
-import { bounded, ReadError, type AgentTarget, type Prepared } from './targets';
+import { bounded, ReadError, type AgentTarget, type Outdated, type Prepared } from './targets';
 import { encodedSize, toolLimits, type JsonObject } from './tools';
 
 /** Detailed tables fit this budget; the rest of a large model is listed by id and name only. */
@@ -102,7 +102,7 @@ export function modelTarget(actions: Pick<ModelingActions, 'assistantTarget' | '
   };
 
   return {
-    binding, title: tab.document.model.name,
+    binding,
     shares: 'The model structure (schemas, tables, columns, keys), the active diagram and your selection. No connection is used.',
     async read(tool) {
       if (tool === 'read_model') return modelContext(current().document, actions.assistantView(key));
@@ -138,10 +138,15 @@ export function modelTarget(actions: Pick<ModelingActions, 'assistantTarget' | '
           toolLimits.detailChars - 40) };
       }
       if (actions.tab(key)?.editRevision !== revision) return { status: 'stale', detail: 'The model changed while the proposal was validated.' };
-      return { status: 'ready', review, apply: () => {
+      const outdated = (): Outdated | null => {
         const latest = actions.tab(key);
-        if (!latest) return { ok: false, decision: 'invalid', detail: 'The model was closed.' };
-        if (latest.editRevision !== revision || latest.document !== base.document) return { ok: false, decision: 'stale', detail: 'The model changed after the proposal was made.' };
+        if (!latest) return { decision: 'invalid', detail: 'The model was closed.' };
+        return latest.editRevision === revision && latest.document === base.document ? null
+          : { decision: 'stale', detail: 'The model changed after the proposal was made.' };
+      };
+      return { status: 'ready', review, outdated, apply: () => {
+        const late = outdated();
+        if (late) return { ok: false, ...late };
         actions.edit(key, applied.document);
         return { ok: true, message: 'Applied to the model as one step. Undo reverts it.' };
       } };

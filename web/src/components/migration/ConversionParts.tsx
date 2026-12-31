@@ -72,7 +72,7 @@ export function SqlScript({ documentId, value, label, dialect, readOnly, onChang
   const settings = useEditorSettings();
   return <div className="migration-sql">
     <CodeEditor key={documentId} documentId={documentId} documentIds={[documentId]} value={value} label={label} settings={settings}
-      readOnly={readOnly} completion={noCompletion} onChange={onChange ?? (() => undefined)} onRun={() => undefined} onFormat={() => undefined}
+      readOnly={readOnly} completion={noCompletion} onChange={onChange ?? (() => undefined)} onRun={() => undefined}
       onCursor={() => undefined} language={dialect === 'tsql' ? 'mssql' : 'mysql'} />
   </div>;
 }

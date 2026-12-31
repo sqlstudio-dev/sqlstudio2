@@ -23,6 +23,7 @@
  */
 
 import type { SqlCell, SqlResultSet } from '../../models/sql';
+import { ResultGrid } from './ResultGrid';
 
 function displayCell(value: SqlCell): { text: string; kind: string } {
   if (value === null) return { text: 'NULL', kind: 'null' };
@@ -31,7 +32,7 @@ function displayCell(value: SqlCell): { text: string; kind: string } {
 }
 
 export function SqlResultTable({ result }: { result: SqlResultSet }) {
-  return <div className="result-grid-wrap"><table className="result-grid"><thead><tr>
+  return <ResultGrid data={result}><table className="result-grid"><thead><tr>
     <th className="row-number">#</th>{result.columns.map((column, index) => <th key={`${column.name}-${index}`} title={column.type ? `${column.name} · ${column.type}` : column.name}>
       <span>{column.name}</span>{column.type && <small>{column.type}</small>}
     </th>)}
@@ -40,5 +41,5 @@ export function SqlResultTable({ result }: { result: SqlResultSet }) {
       const cell = displayCell(value);
       return <td key={columnIndex} className={`cell-${cell.kind}`} title={cell.text}>{cell.text}</td>;
     })}
-  </tr>)}</tbody></table>{result.rows.length === 0 && <div className="empty-result">The query returned no rows.</div>}</div>;
+  </tr>)}</tbody></table>{result.rows.length === 0 && <div className="empty-result">The query returned no rows.</div>}</ResultGrid>;
 }

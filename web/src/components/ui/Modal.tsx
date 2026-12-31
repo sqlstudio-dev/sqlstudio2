@@ -22,10 +22,23 @@
  * 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
-import { useEffect, useId, useRef, type ReactNode } from 'react';
+import { useEffect, useId, useRef, type MouseEvent, type ReactNode } from 'react';
 import { X } from 'lucide-react';
 
 interface ModalProps { title: string; description?: string; onClose: () => void; children: ReactNode; footer?: ReactNode; panelClassName?: string }
+
+const panels = new Map<HTMLDivElement, () => void>();
+
+// Equal z-index backdrops stack in DOM order, even when mounted out of order.
+function closeTopModal(event: KeyboardEvent) {
+  if (event.key !== 'Escape') return;
+  let top: HTMLDivElement | undefined;
+  for (const panel of panels.keys()) {
+    if (!panel.isConnected) continue;
+    if (!top || top.compareDocumentPosition(panel) & Node.DOCUMENT_POSITION_FOLLOWING) top = panel;
+  }
+  if (top) panels.get(top)?.();
+}
 
 export function Modal({ title, description, onClose, children, footer, panelClassName = '' }: ModalProps) {
   const titleId = useId();
@@ -35,13 +48,28 @@ export function Modal({ title, description, onClose, children, footer, panelClas
   // Runs once per mount so parent re-renders do not move focus or re-register handlers.
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
-    const focusable = panelRef.current?.querySelector<HTMLElement>('input, select, textarea, button:not([data-modal-close])');
+    const panel = panelRef.current!;
+    panels.set(panel, () => closeRef.current());
+    if (panels.size === 1) document.addEventListener('keydown', closeTopModal);
+    const focusable = panel.querySelector<HTMLElement>('input, select, textarea, button:not([data-modal-close])');
     focusable?.focus();
-    const onKey = (event: KeyboardEvent) => { if (event.key === 'Escape') closeRef.current(); };
-    document.addEventListener('keydown', onKey);
-    return () => { document.removeEventListener('keydown', onKey); previous?.focus?.(); };
+    return () => {
+      panels.delete(panel);
+      if (!panels.size) document.removeEventListener('keydown', closeTopModal);
+      previous?.focus?.();
+    };
   }, []);
-  return <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+  // The rest of a double or triple click that opened the dialog must not dismiss or submit it.
+  const pressed = useRef(false);
+  const dropRepeatClick = (event: MouseEvent) => {
+    if (event.detail < 2) pressed.current = true;
+    else if (!pressed.current) { event.preventDefault(); event.stopPropagation(); }
+  };
+  return <div className="modal-backdrop" onMouseDownCapture={dropRepeatClick} onClickCapture={dropRepeatClick} onMouseDown={(event) => {
+    if (event.target !== event.currentTarget) return;
+    event.preventDefault();
+    onClose();
+  }}>
     <div ref={panelRef} className={`modal-panel ${panelClassName}`} role="dialog" aria-modal="true" aria-labelledby={titleId}>
       <header className="modal-header">
         <div><h2 id={titleId}>{title}</h2>{description && <p>{description}</p>}</div>

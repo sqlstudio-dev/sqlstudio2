@@ -20,7 +20,7 @@
 # along with this program; if not, write to the Free Software Foundation, Inc.,
 # 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
 
-"""MCP database tools for SQLite and DuckDB files: discovery, inspection, queries, read-only isolation, file access, limits, cancellation.
+"""Assistant tools for SQLite and DuckDB files: inspection, queries, read-only isolation, file access, limits, cancellation.
 
 Everything runs on temporary files through the real service and connector plugins, so no database server is needed.
 """
@@ -44,21 +44,17 @@ from unittest.mock import patch
 
 import anyio
 import duckdb
-from mcp import Client
-from mcp.client.stdio import StdioServerParameters
-
-import mcp_server
 from app.database.connection_store import ConnectionStore
 from app.mcp_db import duckdb as duckdb_engine
 from app.mcp_db import sqlite as sqlite_engine
-from app.mcp_db.cancel import run_cancellable
+from app.mcp_db.cancel import CancelToken, run_cancellable
 from app.mcp_db.errors import McpToolError
 from app.mcp_db.limits import BYTE_BUDGET, CELL_CHARS, QueryLimits
 from app.mcp_db.service import McpDatabaseService, default_engines
 from app.plugins.base import ConnectorPlugin
-from tests.test_mcp_database import SERVER
+from app.plugins.loader import load_plugins
 
-MCP_ID = "0123456789abcdef"
+PROFILE_ID = "internal"
 SECRET = "TOP-SECRET-MARKER-5f3a"
 
 
@@ -94,19 +90,20 @@ class FileDatabaseCase(unittest.TestCase):
         self.db = self.dir / f"sample.{self.suffix}"
         self.create(self.db)
         self.config = self.root / "connection.json"
+        self.plugins = load_plugins(only={f"{self.kind}_connector.py"})
 
     def create(self, path: Path) -> None:
         raise NotImplementedError
 
     def profile(self, database: Path | str | None = None, **profile: Any) -> dict[str, Any]:
-        return {"id": "internal", "name": "Local file", "type": self.kind, "host": "", "port": 0, "username": "",
-                "database": str(self.db if database is None else database), "mcpAccess": "read", "mcpId": MCP_ID, **profile}
+        return {"id": PROFILE_ID, "name": "Local file", "type": self.kind, "host": "", "port": 0, "username": "",
+                "database": str(self.db if database is None else database), "assistantAccess": "read", "assistantId": "0123456789abcdef", **profile}
 
     def service(self, database: Path | str | None = None, limits: QueryLimits | None = None, slots: int = 4,
                 **profile: Any) -> McpDatabaseService:
         entry = self.profile(database, **profile)
         self.config.write_text(json.dumps({"version": 1, "connections": [entry]}), encoding="utf-8")
-        return McpDatabaseService(ConnectionStore(self.config), limits=limits, password_source=lambda mcp_id: "", max_concurrent_calls=slots)
+        return McpDatabaseService(ConnectionStore(self.config), plugins=self.plugins, limits=limits, password_source=lambda assistant_id: "", max_concurrent_calls=slots)
 
     def snapshot(self) -> dict[str, tuple[str, int, int]]:
         """Content, modification time and size of every file below the database directory and the neighbouring one."""
@@ -118,7 +115,7 @@ class FileDatabaseCase(unittest.TestCase):
 
     def refused(self, sql: str, service: McpDatabaseService | None = None) -> str:
         with redirect_stderr(io.StringIO()), self.assertRaises(McpToolError) as caught:
-            (service or self.service()).run_query(MCP_ID, self.expand(sql))
+            (service or self.service()).run_query(PROFILE_ID, self.expand(sql))
         return str(caught.exception)
 
     def assert_no_trace_of_the_files(self, text: str) -> None:
@@ -129,31 +126,29 @@ class FileDatabaseCase(unittest.TestCase):
 class CommonBehaviour:
     """Tests that hold for both engines; mixed into the concrete cases."""
 
-    # -- discovery, inspection, query -------------------------------------------------------------------------------
+    # -- inspection, query -------------------------------------------------------------------------------
 
-    def test_discovery_then_inspect_then_query(self) -> None:
+    def test_inspect_then_query(self) -> None:
         service = self.service()
-        listed = mcp_server.shared_connections(ConnectionStore(self.config))
-        self.assertEqual(listed, [{"id": MCP_ID, "name": f"{self.kind} connection 1", "type": self.kind}])
-        listing = service.inspect_schema(MCP_ID)
+        listing = service.inspect_schema(PROFILE_ID)
         names = {table["name"]: table["kind"] for schema in listing["schemas"] for table in schema["tables"]}
         self.assertEqual((names["customers"], names["customer_names"]), ("table", "view"))
-        columns = service.inspect_schema(MCP_ID, self.main, "customers")
+        columns = service.inspect_schema(PROFILE_ID, self.main, "customers")
         self.assertEqual([column["name"] for column in columns["columns"]], ["id", "name", "note"])
-        result = service.run_query(MCP_ID, "SELECT id, name FROM customers ORDER BY id")
+        result = service.run_query(PROFILE_ID, "SELECT id, name FROM customers ORDER BY id")
         self.assertEqual(result["rows"], [[1, "Ada"], [2, "Brian"], [3, "Cleo"]])
         self.assertEqual([column["name"] for column in result["columns"]], ["id", "name"])
         self.assertFalse(result["truncated"])
 
     def test_the_listing_has_no_system_objects(self) -> None:
-        listing = self.service().inspect_schema(MCP_ID)
+        listing = self.service().inspect_schema(PROFILE_ID)
         listed = {table["name"] for schema in listing["schemas"] for table in schema["tables"]}
         self.assertFalse({name for name in listed if name.startswith(("sqlite_", "duckdb_", "pg_"))})
         self.assertEqual((listing["object_count"], listing["truncated"]), (len(listed), False))
 
     def test_columns_carry_nullability_defaults_and_the_primary_key_in_key_order(self) -> None:
         service = self.service()
-        customers = service.inspect_schema(MCP_ID, self.main, "customers")
+        customers = service.inspect_schema(PROFILE_ID, self.main, "customers")
         by_name = {column["name"]: column for column in customers["columns"]}
         self.assertEqual([by_name[name]["nullable"] for name in ("id", "name", "note")], [False, False, True])
         self.assertIn("n/a", by_name["note"]["default"])
@@ -161,27 +156,27 @@ class CommonBehaviour:
         self.assertEqual((customers["schema"], customers["table"], customers["kind"], customers["primary_key"], customers["truncated"]),
                          (self.main, "customers", "table", ["id"], False))
         # The key is (a, b) although column b comes first in the table.
-        self.assertEqual(service.inspect_schema(MCP_ID, self.main, "pairs")["primary_key"], ["a", "b"])
-        view = service.inspect_schema(MCP_ID, self.main, "customer_names")
+        self.assertEqual(service.inspect_schema(PROFILE_ID, self.main, "pairs")["primary_key"], ["a", "b"])
+        view = service.inspect_schema(PROFILE_ID, self.main, "customer_names")
         self.assertEqual((view["kind"], view["primary_key"], [column["name"] for column in view["columns"]]), ("view", [], ["id", "name"]))
 
     def test_inspect_errors_are_clear(self) -> None:
         service = self.service()
         for schema, table in ((self.main, "no_such_table"), ("no_such_schema", "customers")):
             with self.subTest(schema=schema, table=table), self.assertRaises(McpToolError) as caught:
-                service.inspect_schema(MCP_ID, schema, table)
+                service.inspect_schema(PROFILE_ID, schema, table)
             self.assertEqual(str(caught.exception), "Table or view not found, or not readable by this connection.")
         with self.assertRaises(McpToolError) as caught:
-            service.inspect_schema(MCP_ID, None, "customers")
+            service.inspect_schema(PROFILE_ID, None, "customers")
         self.assertEqual(str(caught.exception), "Pass schema together with table.")
 
     def test_the_catalog_answers_are_bounded(self) -> None:
         engine_module = sqlite_engine if self.kind == "sqlite" else duckdb_engine
         with patch.object(engine_module, "SCHEMA_OBJECTS", 2):
-            listing = self.service().inspect_schema(MCP_ID)
+            listing = self.service().inspect_schema(PROFILE_ID)
         self.assertEqual((listing["object_count"], listing["truncated"]), (2, True))
         with patch.object(engine_module, "TABLE_COLUMNS", 1):
-            columns = self.service().inspect_schema(MCP_ID, self.main, "customers")
+            columns = self.service().inspect_schema(PROFILE_ID, self.main, "customers")
         self.assertEqual((len(columns["columns"]), columns["truncated"]), (1, True))
 
     def test_accepted_statement_forms(self) -> None:
@@ -189,7 +184,7 @@ class CommonBehaviour:
         for sql in ("SELECT 1;", "  -- note\nSELECT 1", "/* note */ SELECT 1 ;  ", "VALUES (1), (2)", "WITH c AS (SELECT 1 AS n) SELECT n FROM c",
                     "EXPLAIN SELECT * FROM customers", *self.extra_forms):
             with self.subTest(sql=sql):
-                self.assertFalse(service.run_query(MCP_ID, sql)["truncated"])
+                self.assertFalse(service.run_query(PROFILE_ID, sql)["truncated"])
 
     # -- read-only and file isolation -------------------------------------------------------------------------------
 
@@ -200,7 +195,7 @@ class CommonBehaviour:
             with self.subTest(sql=sql):
                 self.refused(sql, service)
                 self.assertEqual(self.snapshot(), before)
-        self.assertEqual(service.run_query(MCP_ID, "SELECT count(*) FROM customers")["rows"], [[3]])
+        self.assertEqual(service.run_query(PROFILE_ID, "SELECT count(*) FROM customers")["rows"], [[3]])
 
     def test_several_statements_are_refused_before_any_runs(self) -> None:
         before = self.snapshot()
@@ -210,7 +205,7 @@ class CommonBehaviour:
             with self.subTest(sql=sql):
                 self.refused(sql, service)
         self.assertEqual(self.snapshot(), before)
-        self.assertEqual(service.run_query(MCP_ID, "SELECT count(*) FROM customers")["rows"], [[3]])
+        self.assertEqual(service.run_query(PROFILE_ID, "SELECT count(*) FROM customers")["rows"], [[3]])
 
     def test_other_files_cannot_be_read_or_written(self) -> None:
         before = self.snapshot()
@@ -225,9 +220,9 @@ class CommonBehaviour:
         before = self.snapshot()
         service = self.service()
         for _ in range(3):
-            service.run_query(MCP_ID, "SELECT * FROM customers")
-            service.inspect_schema(MCP_ID)
-            service.inspect_schema(MCP_ID, self.main, "customers")
+            service.run_query(PROFILE_ID, "SELECT * FROM customers")
+            service.inspect_schema(PROFILE_ID)
+            service.inspect_schema(PROFILE_ID, self.main, "customers")
         self.assertEqual(self.snapshot(), before)
 
     # -- the file ---------------------------------------------------------------------------------------------------
@@ -235,7 +230,7 @@ class CommonBehaviour:
     def test_a_missing_file_is_not_created(self) -> None:
         missing = self.dir / f"missing.{self.suffix}"
         service = self.service(missing)
-        for call in (lambda: service.run_query(MCP_ID, "SELECT 1"), lambda: service.inspect_schema(MCP_ID)):
+        for call in (lambda: service.run_query(PROFILE_ID, "SELECT 1"), lambda: service.inspect_schema(PROFILE_ID)):
             with redirect_stderr(io.StringIO()), self.assertRaises(McpToolError) as caught:
                 call()
             self.assertEqual(str(caught.exception), "The database file was not found.")
@@ -272,11 +267,11 @@ class CommonBehaviour:
             statements = (*self.attacks[:8], "SELECT * FROM no_such_table", "SELEC 1", "SELECT 1; SELECT 2")
             for sql in statements:
                 with self.assertRaises(McpToolError) as caught:
-                    service.run_query(MCP_ID, self.expand(sql))
+                    service.run_query(PROFILE_ID, self.expand(sql))
                 messages.append(str(caught.exception))
             for database in (self.dir / "missing", self.dir, ""):
                 with self.assertRaises(McpToolError) as caught:
-                    self.service(database).run_query(MCP_ID, "SELECT 1")
+                    self.service(database).run_query(PROFILE_ID, "SELECT 1")
                 messages.append(str(caught.exception))
         for text in (*messages, log.getvalue()):
             self.assert_no_trace_of_the_files(text)
@@ -286,21 +281,21 @@ class CommonBehaviour:
 
     def test_row_limit_and_default(self) -> None:
         service = self.service()
-        result = service.run_query(MCP_ID, self.many_rows.format(count=5000), max_rows=7)
+        result = service.run_query(PROFILE_ID, self.many_rows.format(count=5000), max_rows=7)
         self.assertEqual((result["row_count"], result["truncated"], result["truncated_reason"]), (7, True, "rows"))
-        result = service.run_query(MCP_ID, self.many_rows.format(count=5000))
+        result = service.run_query(PROFILE_ID, self.many_rows.format(count=5000))
         self.assertEqual((result["row_count"], result["truncated_reason"]), (200, "rows"))
-        result = service.run_query(MCP_ID, self.many_rows.format(count=5))
+        result = service.run_query(PROFILE_ID, self.many_rows.format(count=5))
         self.assertEqual((result["row_count"], result["truncated"]), (5, False))
         self.assertNotIn("truncated_reason", result)
 
     def test_byte_budget_and_long_cells(self) -> None:
         service = self.service()
-        result = service.run_query(MCP_ID, self.fat_rows.format(count=1000, width=2000), max_rows=1000)
+        result = service.run_query(PROFILE_ID, self.fat_rows.format(count=1000, width=2000), max_rows=1000)
         self.assertEqual((result["truncated"], result["truncated_reason"]), (True, "bytes"))
         self.assertLess(len(json.dumps(result["rows"])), BYTE_BUDGET)
         self.assertGreater(result["row_count"], 10)
-        result = service.run_query(MCP_ID, self.fat_rows.format(count=2, width=CELL_CHARS * 3))
+        result = service.run_query(PROFILE_ID, self.fat_rows.format(count=2, width=CELL_CHARS * 3))
         self.assertEqual((result["row_count"], result["cells_truncated"]), (2, 2))
         self.assertTrue(result["rows"][0][1].startswith("x" * CELL_CHARS))
         self.assertTrue(result["rows"][0][1].endswith(f"[truncated, {CELL_CHARS * 3} characters in total]"))
@@ -311,7 +306,7 @@ class CommonBehaviour:
         message = self.refused(self.endless, service)
         self.assertLess(time.monotonic() - started, 4)
         self.assertEqual(message, "The call exceeded its time limit of 0.5 s and was cancelled.")
-        self.assertEqual(service.run_query(MCP_ID, "SELECT 1")["rows"], [[1]])
+        self.assertEqual(service.run_query(PROFILE_ID, "SELECT 1")["rows"], [[1]])
 
     def test_the_watchdog_cancels_through_the_engine(self) -> None:
         service = self.service(limits=QueryLimits(60, 0.5))
@@ -319,7 +314,7 @@ class CommonBehaviour:
         message = self.refused(self.endless, service)
         self.assertLess(time.monotonic() - started, 5)
         self.assertEqual(message, "The call exceeded its time limit of 0.5 s and was cancelled.")
-        self.assertEqual(service.run_query(MCP_ID, "SELECT 1")["rows"], [[1]])
+        self.assertEqual(service.run_query(PROFILE_ID, "SELECT 1")["rows"], [[1]])
 
     def test_a_client_cancel_stops_the_running_statement_and_frees_the_slot(self) -> None:
         service = self.service(limits=QueryLimits(60, 20), slots=1)
@@ -327,12 +322,12 @@ class CommonBehaviour:
 
         async def main() -> None:
             with anyio.move_on_after(0.5):
-                await run_cancellable(lambda token: service.run_query(MCP_ID, self.endless, None, token))
+                await run_cancellable(lambda token: service.run_query(PROFILE_ID, self.endless, None, token))
 
         with redirect_stderr(io.StringIO()):
             anyio.run(main)
             # The only slot is free again once the interrupted worker has unwound, which proves the statement was stopped.
-            self.assertEqual(service.run_query(MCP_ID, "SELECT 1")["rows"], [[1]])
+            self.assertEqual(service.run_query(PROFILE_ID, "SELECT 1")["rows"], [[1]])
         self.assertLess(time.monotonic() - started, 8)
 
     def test_parallel_calls_on_one_file(self) -> None:
@@ -340,8 +335,8 @@ class CommonBehaviour:
         results: list[Any] = []
 
         def work() -> None:
-            results.append(service.run_query(MCP_ID, "SELECT count(*) FROM customers")["rows"])
-            results.append(service.inspect_schema(MCP_ID, self.main, "customers")["table"])
+            results.append(service.run_query(PROFILE_ID, "SELECT count(*) FROM customers")["rows"])
+            results.append(service.inspect_schema(PROFILE_ID, self.main, "customers")["table"])
 
         threads = [threading.Thread(target=work) for _ in range(8)]
         for thread in threads:
@@ -474,7 +469,7 @@ class SqliteTest(CommonBehaviour, FileDatabaseCase):
         connection.execute("INSERT INTO z VALUES (42)")
         connection.commit()
         connection.close()
-        self.assertEqual(self.service(odd).run_query(MCP_ID, "SELECT a FROM z")["rows"], [[42]])
+        self.assertEqual(self.service(odd).run_query(PROFILE_ID, "SELECT a FROM z")["rows"], [[42]])
 
     def test_a_wal_database_is_readable_and_its_main_file_is_not_touched(self) -> None:
         path = self.dir / "wal.sqlite"
@@ -485,9 +480,9 @@ class SqliteTest(CommonBehaviour, FileDatabaseCase):
         self.addCleanup(writer.close)
         before = hashlib.sha256(path.read_bytes()).hexdigest()
         service = self.service(path)
-        self.assertEqual(service.run_query(MCP_ID, "SELECT a FROM w")["rows"], [[1]])
+        self.assertEqual(service.run_query(PROFILE_ID, "SELECT a FROM w")["rows"], [[1]])
         writer.execute("INSERT INTO w VALUES (2)")
-        self.assertEqual(service.run_query(MCP_ID, "SELECT a FROM w ORDER BY a")["rows"], [[1], [2]])
+        self.assertEqual(service.run_query(PROFILE_ID, "SELECT a FROM w ORDER BY a")["rows"], [[1], [2]])
         self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), before)
         self.refused("INSERT INTO w VALUES (3)", service)
         self.assertEqual(writer.execute("SELECT count(*) FROM w").fetchone(), (2,))
@@ -499,28 +494,28 @@ class SqliteTest(CommonBehaviour, FileDatabaseCase):
         message = self.refused("SELECT * FROM customers", self.service(limits=QueryLimits(0.3, 5)))
         self.assertEqual(message, "The database is locked by another program. Try again later.")
         writer.execute("ROLLBACK")
-        self.assertEqual(self.service().run_query(MCP_ID, "SELECT count(*) FROM customers")["rows"], [[3]])
+        self.assertEqual(self.service().run_query(PROFILE_ID, "SELECT count(*) FROM customers")["rows"], [[3]])
 
     def test_the_driver_options_of_the_profile_are_not_used(self) -> None:
         service = self.service(parameters={"timeout": "0", "cached_statements": "0"})
-        self.assertEqual(service.run_query(MCP_ID, "SELECT 1")["rows"], [[1]])
+        self.assertEqual(service.run_query(PROFILE_ID, "SELECT 1")["rows"], [[1]])
 
     def test_catalog_details(self) -> None:
         service = self.service()
-        listing = service.inspect_schema(MCP_ID)
+        listing = service.inspect_schema(PROFILE_ID)
         tables = {table["name"]: table["kind"] for table in listing["schemas"][0]["tables"]}
         self.assertEqual(tables, {"customers": "table", "customer_names": "view", "docs": "virtual table", "pairs": "table"})  # no fts shadow tables
-        self.assertEqual(service.inspect_schema(MCP_ID, "MAIN")["schemas"][0]["name"], "main")
+        self.assertEqual(service.inspect_schema(PROFILE_ID, "MAIN")["schemas"][0]["name"], "main")
         for schema in ("temp", "other"):
-            self.assertEqual(service.inspect_schema(MCP_ID, schema)["schemas"], [])
-        docs = service.inspect_schema(MCP_ID, "main", "DOCS")  # names are case-insensitive; the stored name comes back
+            self.assertEqual(service.inspect_schema(PROFILE_ID, schema)["schemas"], [])
+        docs = service.inspect_schema(PROFILE_ID, "main", "DOCS")  # names are case-insensitive; the stored name comes back
         self.assertEqual((docs["table"], docs["kind"], [column["name"] for column in docs["columns"]]), ("docs", "virtual table", ["body"]))
 
     def test_result_columns_name_the_storage_classes_seen(self) -> None:
-        result = self.service().run_query(MCP_ID, "SELECT 1, 1.5, 'a', x'00ff', NULL, n FROM (SELECT 1 AS n UNION ALL SELECT 'b')")
+        result = self.service().run_query(PROFILE_ID, "SELECT 1, 1.5, 'a', x'00ff', NULL, n FROM (SELECT 1 AS n UNION ALL SELECT 'b')")
         self.assertEqual([column["type"] for column in result["columns"]], ["integer", "real", "text", "blob", "null", "mixed"])
         self.assertEqual(result["rows"][0][:5], [1, 1.5, "a", {"binary": True, "size": 2}, None])
-        empty = self.service().run_query(MCP_ID, "SELECT id, name FROM customers WHERE id < 0")
+        empty = self.service().run_query(PROFILE_ID, "SELECT id, name FROM customers WHERE id < 0")
         self.assertEqual(([column["name"] for column in empty["columns"]], empty["rows"]), (["id", "name"], []))
 
 
@@ -586,33 +581,34 @@ class DuckDbTest(CommonBehaviour, FileDatabaseCase):
                 with self.subTest(sql=sql):
                     self.refused(sql, service)
             self.assertIn("read-only", self.refused("INSERT INTO customers VALUES (9, 'x', 'y')", service))
-            self.assertEqual(service.run_query(MCP_ID, "SELECT count(*) FROM customers")["rows"], [[3]])
+            self.assertEqual(service.run_query(PROFILE_ID, "SELECT count(*) FROM customers")["rows"], [[3]])
         self.assertEqual(self.snapshot(), before)
 
     def test_saved_options_are_ignored_so_two_profiles_of_one_file_can_run_together(self) -> None:
-        default = self.service().run_query(MCP_ID, "SELECT current_setting('threads')")["rows"]
-        self.assertEqual(self.service(parameters={"threads": "1"}).run_query(MCP_ID, "SELECT current_setting('threads')")["rows"], default)
-        profiles = [self.profile(id=f"local-{n}", mcpId=str(n) * 16, parameters={"threads": str(n)}) for n in (1, 2)]
+        default = self.service().run_query(PROFILE_ID, "SELECT current_setting('threads')")["rows"]
+        self.assertEqual(self.service(parameters={"threads": "1"}).run_query(PROFILE_ID, "SELECT current_setting('threads')")["rows"], default)
+        profiles = [self.profile(id=f"local-{n}", assistantId=str(n) * 16, parameters={"threads": str(n)}) for n in (1, 2)]
         self.config.write_text(json.dumps({"version": 1, "connections": profiles}), encoding="utf-8")
         connected = threading.Barrier(2)
 
         class ConcurrentEngine(duckdb_engine.DuckDbEngine):
-            def run_query(self, plugin: ConnectorPlugin, connection: duckdb_engine.DuckDbSession, sql: str, max_rows: int) -> dict[str, Any]:
+            def run_query(self, plugin: ConnectorPlugin, connection: duckdb_engine.DuckDbSession, sql: str, max_rows: int,
+                          token: CancelToken | None = None) -> dict[str, Any]:
                 connected.wait(timeout=10)  # both sessions must be open before either query can finish
-                return super().run_query(plugin, connection, sql, max_rows)
+                return super().run_query(plugin, connection, sql, max_rows, token)
 
-        service = McpDatabaseService(ConnectionStore(self.config), engines={"duckdb": ConcurrentEngine()}, password_source=lambda mcp_id: "")
+        service = McpDatabaseService(ConnectionStore(self.config), plugins=self.plugins, engines={"duckdb": ConcurrentEngine()}, password_source=lambda assistant_id: "")
         with ThreadPoolExecutor(max_workers=2) as pool:
-            results = [pool.submit(service.run_query, profile["mcpId"], "SELECT current_setting('threads')") for profile in profiles]
+            results = [pool.submit(service.run_query, profile["id"], "SELECT current_setting('threads')") for profile in profiles]
             for result in results:
                 self.assertEqual(result.result(timeout=15)["rows"], default)
 
     def test_the_secret_directory_is_beside_the_file_and_is_never_created(self) -> None:
         before = self.snapshot()
-        row = self.service().run_query(MCP_ID, "SELECT current_setting('secret_directory'), current_setting('allow_persistent_secrets')")["rows"]
+        row = self.service().run_query(PROFILE_ID, "SELECT current_setting('secret_directory'), current_setting('allow_persistent_secrets')")["rows"]
         self.assertEqual(row, [[f"{self.db}.secrets", False]])
         # Without a readable secret directory the secret functions answer with nothing instead of an error naming the home directory.
-        self.assertEqual(self.service().run_query(MCP_ID, "SELECT * FROM duckdb_secrets()")["rows"], [])
+        self.assertEqual(self.service().run_query(PROFILE_ID, "SELECT * FROM duckdb_secrets()")["rows"], [])
         self.assertEqual(sorted(path.name for path in self.dir.iterdir()), [self.db.name])
         self.assertEqual(self.snapshot(), before)
 
@@ -622,7 +618,7 @@ class DuckDbTest(CommonBehaviour, FileDatabaseCase):
                     "EXPLAIN /*plan z Łodzi*/ SELECT 1", "EXPLAIN (SELECT 1)", "EXPLAIN (SELECT 1 AS analyze) UNION SELECT 2",
                     "EXPLAIN /* plan */ SELECT 1", "EXPLAIN (FORMAT JSON) SELECT 1", "EXPLAIN SELECT 1 AS analyze", "EXPLAIN SELECT 'ANALYZE'"):
             with self.subTest(sql=sql):
-                self.assertTrue(service.run_query(MCP_ID, sql)["rows"])
+                self.assertTrue(service.run_query(PROFILE_ID, sql)["rows"])
         for sql in ("EXPLAIN ANALYZE SELECT * FROM customers", "explain analyse select 1", "EXPLAIN (ANALYZE) SELECT 1", "EXPLAIN (ANALYZE false) SELECT 1",
                     "EXPLAIN (ANALYZE /* test */) SELECT 1", 'EXPLAIN ("analyze") SELECT 1',
                     "EXPLAIN (FORMAT JSON, ANALYZE) SELECT 1", "EXPLAIN ANALYZE CHECKPOINT", "EXPLAIN CHECKPOINT", "EXPLAIN /* x */ ANALYZE SELECT 1",
@@ -637,17 +633,17 @@ class DuckDbTest(CommonBehaviour, FileDatabaseCase):
     def test_explain_analyze_that_would_create_objects_is_refused_before_it_runs(self) -> None:
         service = self.service()
         self.refused("EXPLAIN ANALYZE CREATE TEMP TABLE big AS SELECT * FROM range(10)", service)
-        self.assertEqual(service.run_query(MCP_ID, "SELECT count(*) FROM duckdb_tables() WHERE temporary")["rows"], [[0]])
+        self.assertEqual(service.run_query(PROFILE_ID, "SELECT count(*) FROM duckdb_tables() WHERE temporary")["rows"], [[0]])
 
     def test_external_access_and_the_configuration_are_locked_before_any_user_sql(self) -> None:
-        row = self.service().run_query(MCP_ID, "SELECT current_setting('enable_external_access'), current_setting('lock_configuration'), "
+        row = self.service().run_query(PROFILE_ID, "SELECT current_setting('enable_external_access'), current_setting('lock_configuration'), "
                                                "current_setting('autoinstall_known_extensions'), current_setting('autoload_known_extensions')")["rows"]
         self.assertEqual(row, [[False, True, False, False]])
 
     def test_a_connection_whose_settings_are_not_as_required_is_refused(self) -> None:
         with patch.dict(duckdb_engine.VERIFIED, {"enable_external_access": True}):
             self.assertEqual(self.refused("SELECT 1"), "The database request failed.")
-        self.assertEqual(self.service().run_query(MCP_ID, "SELECT 1")["rows"], [[1]])
+        self.assertEqual(self.service().run_query(PROFILE_ID, "SELECT 1")["rows"], [[1]])
 
     def test_only_one_select_statement_is_accepted(self) -> None:
         for sql in ("SET threads = 2", "PRAGMA version", "CALL pragma_version()", "INSTALL httpfs", "CHECKPOINT", "CREATE TEMP TABLE z AS SELECT 1"):
@@ -657,14 +653,14 @@ class DuckDbTest(CommonBehaviour, FileDatabaseCase):
 
     def test_a_file_in_use_by_a_writer_gets_the_lock_message(self) -> None:
         service = self.service()
-        self.assertEqual(service.run_query(MCP_ID, "SELECT count(*) FROM customers")["rows"], [[3]])
+        self.assertEqual(service.run_query(PROFILE_ID, "SELECT count(*) FROM customers")["rows"], [[3]])
         with self.holder("rw"):  # a program that opens the file for writing right after our call: nothing of ours holds it
             message = self.refused("SELECT 1", service)
             self.assertEqual(message, "The database file is in use by another program (DuckDB lets one program write or several read, "
                                       "never both). Close it there, or share a copy of the file, and try again.")
             self.assert_no_trace_of_the_files(message)
             self.assertNotRegex(message, r"PID|\d{3,}")
-        self.assertEqual(service.run_query(MCP_ID, "SELECT count(*) FROM customers")["rows"], [[3]])
+        self.assertEqual(service.run_query(PROFILE_ID, "SELECT count(*) FROM customers")["rows"], [[3]])
 
     def test_windows_sharing_violations_get_the_lock_message(self) -> None:
         engine = duckdb_engine.DuckDbEngine()
@@ -679,28 +675,28 @@ class DuckDbTest(CommonBehaviour, FileDatabaseCase):
 
     def test_readers_in_other_programs_do_not_block_us(self) -> None:
         with self.holder("ro"):
-            self.assertEqual(self.service().run_query(MCP_ID, "SELECT count(*) FROM customers")["rows"], [[3]])
+            self.assertEqual(self.service().run_query(PROFILE_ID, "SELECT count(*) FROM customers")["rows"], [[3]])
 
     def holder(self, mode: str) -> "Holder":
         return Holder(self.db, mode)
 
     def test_the_path_stays_readable_through_duckdb_databases(self) -> None:
         # A known remainder, documented in the README: DuckDB offers no way to hide where the file is.
-        rows = self.service().run_query(MCP_ID, "SELECT path FROM duckdb_databases() WHERE path IS NOT NULL")["rows"]
+        rows = self.service().run_query(PROFILE_ID, "SELECT path FROM duckdb_databases() WHERE path IS NOT NULL")["rows"]
         self.assertEqual([Path(path).name for (path,) in rows], [self.db.name])
 
     def test_catalog_details(self) -> None:
         service = self.service()
-        listing = service.inspect_schema(MCP_ID)
+        listing = service.inspect_schema(PROFILE_ID)
         self.assertEqual({schema["name"]: {t["name"]: t["kind"] for t in schema["tables"]} for schema in listing["schemas"]},
                          {"main": {"customers": "table", "customer_names": "view", "pairs": "table"}, "extra": {"facts": "table"}})
-        self.assertEqual([schema["name"] for schema in service.inspect_schema(MCP_ID, "extra")["schemas"]], ["extra"])
-        self.assertEqual(service.inspect_schema(MCP_ID, "information_schema")["schemas"], [])
-        facts = service.inspect_schema(MCP_ID, "extra", "facts")
+        self.assertEqual([schema["name"] for schema in service.inspect_schema(PROFILE_ID, "extra")["schemas"]], ["extra"])
+        self.assertEqual(service.inspect_schema(PROFILE_ID, "information_schema")["schemas"], [])
+        facts = service.inspect_schema(PROFILE_ID, "extra", "facts")
         self.assertEqual([(c["name"], c["type"]) for c in facts["columns"]], [("k", "INTEGER"), ("v", "DOUBLE")])
 
     def test_typed_cells(self) -> None:
-        result = self.service().run_query(MCP_ID, "SELECT 1.5::DECIMAL(5,2) d, DATE '2020-01-02' dt, TIMESTAMP '2020-01-02 03:04:05' ts, [1, 2] l, "
+        result = self.service().run_query(PROFILE_ID, "SELECT 1.5::DECIMAL(5,2) d, DATE '2020-01-02' dt, TIMESTAMP '2020-01-02 03:04:05' ts, [1, 2] l, "
                                                   "{'a': 1} s, 'x'::BLOB b, 170141183460469231731687303715884105727::HUGEINT h, true t, NULL n")
         d, dt, ts, items, struct, blob, huge, flag, null = result["rows"][0]
         self.assertEqual((d, dt, huge, flag, null), ("1.50", "2020-01-02", "170141183460469231731687303715884105727", True, None))
@@ -742,8 +738,8 @@ class EngineRegistrationTest(unittest.TestCase):
         self.assertEqual((engines["sqlite"].connection_types, engines["duckdb"].connection_types), (("sqlite",), ("duckdb",)))
 
 
-class FileDatabasesOverStdioTest(unittest.TestCase):
-    def test_discovery_inspection_and_queries_work_over_stdio(self) -> None:
+class FileDatabaseServiceTest(unittest.TestCase):
+    def test_inspection_and_queries_work_with_both_engines_in_one_service(self) -> None:
         with tempfile.TemporaryDirectory() as name:
             root = Path(name).resolve()
             sqlite_path, duckdb_path = root / "a.sqlite", root / "b.duckdb"
@@ -752,36 +748,23 @@ class FileDatabasesOverStdioTest(unittest.TestCase):
             with closing(duckdb.connect(str(duckdb_path))) as connection:
                 connection.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v VARCHAR); INSERT INTO t VALUES (1, 'x'), (2, 'y')")
             entries = [{"id": f"id-{kind}", "name": kind, "type": kind, "host": "", "port": 0, "username": "", "database": str(path),
-                        "mcpAccess": "read", "mcpId": mcp_id} for kind, path, mcp_id in
+                        "assistantAccess": "read", "assistantId": assistant_id} for kind, path, assistant_id in
                        (("sqlite", sqlite_path, "aaaaaaaaaaaaaaaa"), ("duckdb", duckdb_path, "bbbbbbbbbbbbbbbb"))]
             config = root / "connection.json"
             config.write_text(json.dumps({"version": 1, "connections": entries}), encoding="utf-8")
-            parameters = StdioServerParameters(command=sys.executable, args=["-I", str(SERVER)],
-                                               env={"ENDLESS_CONNECTIONS_FILE": str(config),
-                                                    "PYTHON_KEYRING_BACKEND": "keyring.backends.null.Keyring"})
-
-            async def run() -> dict[str, Any]:
-                async with Client(parameters) as client:
-                    answers: dict[str, Any] = {"list": (await client.call_tool("list_connections", {})).structured_content}
-                    for mcp_id in ("aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb"):
-                        answers[mcp_id] = [
-                            (await client.call_tool("inspect_schema", {"connection_id": mcp_id})).structured_content,
-                            (await client.call_tool("inspect_schema", {"connection_id": mcp_id, "schema": "main", "table": "t"})).structured_content,
-                            (await client.call_tool("run_query", {"connection_id": mcp_id, "sql": "SELECT id, v FROM t ORDER BY id"})).structured_content,
-                            await client.call_tool("run_query", {"connection_id": mcp_id, "sql": "DELETE FROM t"}),
-                        ]
-                    return answers
-
-            answers = anyio.run(run)
-            self.assertEqual([row["type"] for row in answers["list"]["connections"]], ["sqlite", "duckdb"])
-            for mcp_id in ("aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb"):
-                listing, columns, rows, refused = answers[mcp_id]
+            plugins = load_plugins(only={"sqlite_connector.py", "duckdb_connector.py"})
+            service = McpDatabaseService(ConnectionStore(config), plugins=plugins, password_source=lambda _: "")
+            for connection_id in ("id-sqlite", "id-duckdb"):
+                listing = service.inspect_schema(connection_id)
+                columns = service.inspect_schema(connection_id, "main", "t")
+                rows = service.run_query(connection_id, "SELECT id, v FROM t ORDER BY id")
                 self.assertEqual(listing["schemas"], [{"name": "main", "tables": [{"name": "t", "kind": "table"}]}])
                 self.assertEqual((columns["primary_key"], [column["name"] for column in columns["columns"]]), (["id"], ["id", "v"]))
                 self.assertEqual(rows["rows"], [[1, "x"], [2, "y"]])
-                self.assertTrue(refused.is_error)
-                for leaked in (name, root.name, "sqlite", ".duckdb"):
-                    self.assertNotIn(leaked, refused.content[0].text.replace("sqlite", "") if leaked == "sqlite" else refused.content[0].text)
+                with self.assertRaises(McpToolError) as refused:
+                    service.run_query(connection_id, "DELETE FROM t")
+                for leaked in (name, root.name, sqlite_path.name, duckdb_path.name):
+                    self.assertNotIn(leaked, str(refused.exception))
             with closing(sqlite3.connect(sqlite_path)) as connection:
                 self.assertEqual(connection.execute("SELECT count(*) FROM t").fetchone(), (2,))
             with closing(duckdb.connect(str(duckdb_path), read_only=True)) as connection:

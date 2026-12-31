@@ -63,7 +63,7 @@ export function ModelEngineeringDialog({ document, generateSql, language, onLoca
       {script && <div className="designer-preview-editor model-script-preview">
         <CodeEditor documentId={previewId} documentIds={previewIds} value={script} label="Generated model SQL"
           settings={settings} readOnly language={language} completion={noCompletion} onChange={ignore} onRun={ignore}
-          onFormat={ignore} onCursor={ignore} />
+          onCursor={ignore} />
       </div>}
     </>}
     {copyStatus && <p role="status">{copyStatus}</p>}

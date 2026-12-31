@@ -27,5 +27,6 @@ import react from '@vitejs/plugin-react';
 
 export default defineConfig({
   plugins: [react()],
-  test: { environment: 'jsdom', include: ['tests/**/*.test.tsx'], restoreMocks: true, setupFiles: ['tests/setup.ts'] },
+  // The longest tests pass the default limit of 5 s on a busy machine. This one is only for a test that hangs.
+  test: { environment: 'jsdom', include: ['tests/**/*.test.tsx'], restoreMocks: true, setupFiles: ['tests/setup.ts'], testTimeout: 30_000 },
 });

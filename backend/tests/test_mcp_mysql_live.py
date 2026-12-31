@@ -20,18 +20,16 @@
 # along with this program; if not, write to the Free Software Foundation, Inc.,
 # 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
 
-"""Opt-in live checks of the MCP database tools against a real MySQL or MariaDB server.
+"""Opt-in live checks of the assistant database tools against a real MySQL or MariaDB server.
 
 Set ``MCP_MYSQL_LIVE_TEST=1`` and ``MCP_MYSQL_HOST``, ``MCP_MYSQL_PORT``, ``MCP_MYSQL_USER``, ``MCP_MYSQL_PASSWORD``,
-``MCP_MYSQL_DATABASE``. The login must be an administrator: it creates and drops the databases ``mcp_live_test`` and
-``mcp_live_hidden`` and the accounts ``mcp_live_*``. MySQL or MariaDB is detected from the server version.
+``MCP_MYSQL_DATABASE``. The login must be an administrator: it creates and drops the databases ``mcp_live_test``,
+``mcp_live_staging`` and ``mcp_live_hidden`` and the accounts ``mcp_live_*``. MySQL or MariaDB is detected from the server version.
 """
 
 import json
 import os
 import re
-import subprocess
-import sys
 import tempfile
 import time
 import unittest
@@ -41,23 +39,24 @@ from typing import Any
 import anyio
 
 from app.database.connection_store import ConnectionStore
+from app.mcp_db.cancel import run_cancellable
 from app.mcp_db.errors import McpToolError
 from app.mcp_db.limits import BYTE_BUDGET, CELL_CHARS, QueryLimits
-from app.mcp_db.mysql import MariaDbEngine, MySqlEngine
+from app.mcp_db.mysql import SCHEMA_MESSAGE, MariaDbEngine, MySqlEngine
 from app.mcp_db.service import McpDatabaseService
+from app.plugins.loader import load_plugins
+from tests.agent_requests import disconnect_query
 
 try:
     import pymysql
-    from mcp import Client
-    from mcp.client.stdio import StdioServerParameters
 except ImportError:  # pragma: no cover
     pymysql = None
 
 SETTINGS = {name: os.getenv(f"MCP_MYSQL_{name.upper()}", "") for name in ("host", "port", "user", "password", "database")}
 ENABLED = os.getenv("MCP_MYSQL_LIVE_TEST") == "1" and pymysql is not None and all(SETTINGS.values())
-SERVER = Path(__file__).resolve().parents[1] / "mcp_server.py"
 SCHEMA = "mcp_live_test"
 HIDDEN = "mcp_live_hidden"
+STAGING = "mcp_live_staging"
 PASSWORD = "live-test-pw"
 #: account name -> grants (with {s} for the schema). Every account is dropped in the teardown.
 ACCOUNTS = {
@@ -75,13 +74,13 @@ ACCOUNTS = {
     "mcp_live_process": ["GRANT SELECT ON {s}.* TO '{u}'@'%'", "GRANT PROCESS ON *.* TO '{u}'@'%'"],
     "mcp_live_nested": [],
     "mcp_live_nestedw": [],
+    "mcp_live_two": ["GRANT SELECT ON {s}.* TO '{u}'@'%'", f"GRANT SELECT ON {STAGING}.* TO '{{u}}'@'%'"],
 }
 ROLES = ("mcp_live_writer", "mcp_live_reader", "mcp_live_outer", "mcp_live_outerw")
 #: What a MariaDB ``SHOW GRANTS`` or ``SHOW CREATE USER`` prints for the connection's own account; no result may carry it.
 SECRET = re.compile(r"PASSWORD '|\*[0-9A-F]{40}")
 #: Upper bound for anything the server does asynchronously; polls return as soon as the condition holds.
 DEADLINE_SECONDS = 10.0
-MCP_ID = "0123456789abcdef"
 BAD_MCP_ID = "00ff00ff00ff00ff"
 
 
@@ -109,7 +108,9 @@ class McpMysqlLiveTest(unittest.TestCase):
         cls.kind = "mariadb" if cls.maria else "mysql"
         cls.teardown_database()
         statements = [
-            f"CREATE DATABASE {SCHEMA}", f"CREATE DATABASE {HIDDEN}",
+            f"CREATE DATABASE {SCHEMA}", f"CREATE DATABASE {HIDDEN}", f"CREATE DATABASE {STAGING}",
+            f"CREATE TABLE {STAGING}.customers (id INT PRIMARY KEY, name VARCHAR(50) NOT NULL)",
+            f"INSERT INTO {STAGING}.customers VALUES (9, 'Staging')",
             f"CREATE TABLE {HIDDEN}.secrets (id INT PRIMARY KEY)",
             f"CREATE TABLE {SCHEMA}.customers (id INT PRIMARY KEY, name VARCHAR(50) NOT NULL, note TEXT) ENGINE=InnoDB",
             f"CREATE TABLE {SCHEMA}.orders (order_id INT, line INT, customer_id INT NOT NULL, total DECIMAL(10,2) NOT NULL DEFAULT 0, "
@@ -172,7 +173,7 @@ class McpMysqlLiveTest(unittest.TestCase):
 
     @classmethod
     def teardown_database(cls) -> None:
-        for database in (SCHEMA, HIDDEN):
+        for database in (SCHEMA, HIDDEN, STAGING):
             cls.admin_execute(f"DROP DATABASE IF EXISTS {database}")
         for account in ACCOUNTS:
             cls.admin_execute(f"DROP USER IF EXISTS '{account}'@'%'")
@@ -186,9 +187,9 @@ class McpMysqlLiveTest(unittest.TestCase):
         finally:
             cls.admin.close()
 
-    def shared(self, account: str, mcp_id: str) -> dict[str, object]:
+    def shared(self, account: str, assistant_id: str) -> dict[str, object]:
         return {"id": account, "name": account, "type": self.kind, "host": SETTINGS["host"], "port": int(SETTINGS["port"] or 0),
-                "username": account, "database": SCHEMA, "mcpAccess": "read", "mcpId": mcp_id}
+                "username": account, "database": SCHEMA, "assistantAccess": "read", "assistantId": assistant_id}
 
     def setUp(self) -> None:
         # A failed test must not cascade: end whatever it left behind, then start from a clean server.
@@ -197,17 +198,15 @@ class McpMysqlLiveTest(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.path = Path(directory.name) / "connection.json"
-        self.ids = {account: f"{index:016x}" for index, account in enumerate(ACCOUNTS, start=1)}
-        self.ids["wrong-password"] = BAD_MCP_ID
-        profiles = [self.shared(account, self.ids[account]) for account in ACCOUNTS]
+        grant_ids = {account: f"{index:016x}" for index, account in enumerate(ACCOUNTS, start=1)}
+        profiles = [self.shared(account, grant_ids[account]) for account in ACCOUNTS]
         profiles.append({**self.shared("mcp_live_ro", BAD_MCP_ID), "id": "wrong-password"})
         self.path.write_text(json.dumps({"version": 1, "connections": profiles}), encoding="utf-8")
-        passwords = {mcp_id: PASSWORD for mcp_id in self.ids.values()}
+        passwords = {assistant_id: PASSWORD for assistant_id in grant_ids.values()}
         passwords[BAD_MCP_ID] = "not-the-password"
         self.passwords = passwords
-        self.env = {"ENDLESS_CONNECTIONS_FILE": str(self.path), "PYTHON_KEYRING_BACKEND": "keyring.backends.null.Keyring",
-                    **{f"SQLSTUDIO_PASSWORD_{mcp_id}": password for mcp_id, password in passwords.items()}}
-        self.RO = self.ids["mcp_live_ro"]
+        self.RO = "mcp_live_ro"
+        self.plugins = load_plugins(only={f"{self.kind}_connector.py"})
         self.service = self.make_service()
         self.replies: list[str] = []
         self.addCleanup(self.assert_no_credentials_returned)
@@ -218,7 +217,8 @@ class McpMysqlLiveTest(unittest.TestCase):
 
     def make_service(self, **engine_options: Any) -> McpDatabaseService:
         engines = {"mysql": MySqlEngine(**engine_options), "mariadb": MariaDbEngine(**engine_options)}
-        return McpDatabaseService(ConnectionStore(self.path), engines=engines, password_source=lambda mcp_id: self.passwords.get(mcp_id, ""))
+        return McpDatabaseService(ConnectionStore(self.path), plugins=self.plugins, engines=engines,
+                                  password_source=lambda assistant_id: self.passwords.get(assistant_id, ""))
 
     def query(self, sql: str, max_rows: int | None = None, connection: str | None = None) -> dict[str, Any]:
         try:
@@ -253,72 +253,69 @@ class McpMysqlLiveTest(unittest.TestCase):
                 pass
 
     def assert_no_sessions(self) -> None:
-        self.wait_for(lambda: self.mcp_sessions() == 0, "the MCP sessions to end")
-
-    def stdio(self) -> Any:
-        return StdioServerParameters(command=sys.executable, args=["-I", str(SERVER)], env=self.env)
+        self.wait_for(lambda: self.mcp_sessions() == 0, "the assistant sessions to end")
 
     # -- the end-to-end path an agent takes ------------------------------------------------------------------------
 
-    def test_discover_inspect_and_answer_a_question_over_stdio(self) -> None:
-        async def run() -> tuple[Any, Any, Any, Any]:
-            async with Client(self.stdio()) as client:
-                connections = (await client.call_tool("list_connections", {})).structured_content["connections"]
-                listing = await client.call_tool("inspect_schema", {"connection_id": self.RO, "schema": SCHEMA})
-                self.assertEqual(json.loads(listing.content[0].text), listing.structured_content)
-                columns = (await client.call_tool("inspect_schema", {"connection_id": self.RO, "schema": SCHEMA, "table": "orders"})).structured_content
-                answer = (await client.call_tool("run_query", {
-                    "connection_id": self.RO,
-                    "sql": f"SELECT c.name, SUM(o.total) AS revenue FROM {SCHEMA}.orders o JOIN {SCHEMA}.customers c ON c.id = o.customer_id "
-                           "GROUP BY c.name ORDER BY revenue DESC"})).structured_content
-                refused = await client.call_tool("run_query", {"connection_id": self.ids["mcp_live_rw"], "sql": "SELECT 1"})
-                return connections, listing.structured_content, (columns, refused), answer
-
-        connections, tables, (columns, refused), answer = anyio.run(run)
-        self.assertEqual({c["type"] for c in connections}, {self.kind})
+    def test_inspect_and_answer_a_question(self) -> None:
+        tables = self.service.inspect_schema(self.RO, SCHEMA)
+        columns = self.service.inspect_schema(self.RO, SCHEMA, "orders")
+        answer = self.query(
+            f"SELECT c.name, SUM(o.total) AS revenue FROM {SCHEMA}.orders o "
+            f"JOIN {SCHEMA}.customers c ON c.id = o.customer_id GROUP BY c.name ORDER BY revenue DESC"
+        )
         self.assertIn("orders", [t["name"] for t in tables["schemas"][0]["tables"]])
         self.assertEqual([c["name"] for c in columns["columns"]], ["order_id", "line", "customer_id", "total", "placed", "label", "meta", "raw"])
         self.assertEqual([c["name"] for c in answer["columns"]], ["name", "revenue"])
         self.assertEqual(answer["rows"], [["Grace", "300.50"], ["Ada", "200.25"]])
         self.assertEqual((answer["row_count"], answer["truncated"]), (2, False))
-        self.assertTrue(refused.is_error)
-        self.assertIn("can modify data", refused.content[0].text)
+        with self.assertRaisesRegex(McpToolError, "can modify data"):
+            self.query("SELECT 1", connection="mcp_live_rw")
 
-    def test_cancelling_a_slow_call_from_the_client_stops_the_query_and_the_server_keeps_working(self) -> None:
-        async def run() -> Any:
-            async with Client(self.stdio()) as client:
-                async with anyio.create_task_group() as group:
-                    async def slow() -> None:
-                        await client.call_tool("run_query", {"connection_id": self.RO, "sql": "SELECT SLEEP(60)"})
-
-                    group.start_soon(slow)
-                    await anyio.to_thread.run_sync(self.wait_for, lambda: self.mcp_sessions("SELECT SLEEP%") > 0, "the query to start")
-                    group.cancel_scope.cancel()
-                await anyio.to_thread.run_sync(self.assert_no_sessions)
-                return (await client.call_tool("run_query", {"connection_id": self.RO, "sql": "SELECT 41 + 1 AS answer"})).structured_content
-
-        self.assertEqual(anyio.run(run)["rows"], [[42]])
-
-    def test_a_client_that_disconnects_mid_query_leaves_no_session_and_the_server_exits(self) -> None:
-        process = subprocess.Popen([sys.executable, "-I", str(SERVER)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                   stderr=subprocess.DEVNULL, env={**os.environ, **self.env}, text=True)
-        assert process.stdout is not None and process.stdin is not None
-        self.addCleanup(process.stdout.close)
-        self.addCleanup(process.kill)
-
-        def send(message: dict[str, Any]) -> None:
-            process.stdin.write(json.dumps(message) + "\n")
-            process.stdin.flush()
-
-        send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
-            "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "live-test", "version": "1"}}})
-        self.assertIn('"result"', process.stdout.readline())
-        send({"jsonrpc": "2.0", "method": "notifications/initialized"})
-        send({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
-            "name": "run_query", "arguments": {"connection_id": self.RO, "sql": "SELECT SLEEP(60)"}}})
+    def wait_for_query(self) -> None:
         self.wait_for(lambda: self.mcp_sessions("SELECT SLEEP%") > 0, "the query to start")
-        process.stdin.close()  # the client goes away
-        self.assertEqual(process.wait(timeout=DEADLINE_SECONDS * 2), 0)
+
+    def test_cancelling_a_slow_query_stops_it_and_allows_the_next_call(self) -> None:
+        async def slow() -> None:
+            await run_cancellable(lambda token: self.service.run_query(self.RO, "SELECT SLEEP(60)", token=token))
+
+        async def run() -> None:
+            async with anyio.create_task_group() as group:
+                group.start_soon(slow)
+                await anyio.to_thread.run_sync(self.wait_for_query)
+                group.cancel_scope.cancel()
+
+        anyio.run(run)
+        self.assert_no_sessions()
+        self.assertEqual(self.query("SELECT 41 + 1 AS answer")["rows"], [[42]])
+
+    def test_http_disconnect_mid_query_leaves_no_session(self) -> None:
+        status = anyio.run(disconnect_query, self.service, self.RO, "SELECT SLEEP(60)", self.wait_for_query)
+        self.assertEqual(status, 499)
+        self.assert_no_sessions()
+
+    # -- the tab's default schema ------------------------------------------------------------------------------------
+
+    def test_unqualified_names_resolve_in_the_tabs_default_schema(self) -> None:
+        sql = "SELECT DATABASE(), name FROM customers ORDER BY id"
+        profile_default = self.service.run_query("mcp_live_two", sql)
+        self.assertEqual(profile_default["rows"], [[SCHEMA, "Ada"], [SCHEMA, "Grace"]])
+        self.assertEqual(self.service.run_query("mcp_live_two", sql, default_schema=STAGING)["rows"], [[STAGING, "Staging"]])
+        # The next call opens a new session: nothing carries over, and writes stay refused in the selected schema.
+        self.assertEqual(self.service.run_query("mcp_live_two", sql)["rows"], profile_default["rows"])
+        with self.assertRaises(McpToolError):
+            self.service.run_query("mcp_live_two", "DELETE FROM customers", default_schema=STAGING)
+        self.assertEqual(self.sql(f"SELECT COUNT(*) FROM {STAGING}.customers"), [(1,)])
+        self.assert_no_sessions()
+
+    def test_a_default_schema_the_login_may_not_use_is_refused_without_naming_anything(self) -> None:
+        for schema in (HIDDEN, "mcp_live_missing", "x" * 100, "odd`; DROP TABLE customers"):
+            for call in (lambda: self.service.run_query(self.RO, "SELECT 1", default_schema=schema),
+                         lambda: self.service.inspect_schema(self.RO, default_schema=schema)):
+                with self.subTest(schema=schema[:20]), self.assertRaises(McpToolError) as caught:
+                    call()
+                self.assertEqual(str(caught.exception), SCHEMA_MESSAGE)
+        self.assertEqual(self.count("customers"), 2)
         self.assert_no_sessions()
 
     # -- read-only: the account is the boundary ------------------------------------------------------------------------
@@ -354,33 +351,38 @@ class McpMysqlLiveTest(unittest.TestCase):
         self.assert_no_sessions()
 
     def test_an_account_that_can_modify_data_is_refused_by_name_of_its_privileges_not_by_the_sql(self) -> None:
-        for account in ("mcp_live_rw", "mcp_live_exec", "mcp_live_grant", "mcp_live_rolew", "mcp_live_nestedw", "mcp_live_global",
-                        "mcp_live_mysqlschema", "mcp_live_perfschema", "mcp_live_process"):
+        hint = "Set a read-only database user in AI agent access."
+        writer = f"The database user can modify data. {hint}"
+        restricted = f"The database user has privileges the assistant may not use. {hint}"
+        broad = f"The database user can read every database or a system schema. {hint} Limit access to the databases it needs."
+        for account, message in (("mcp_live_rw", writer), ("mcp_live_exec", restricted), ("mcp_live_grant", restricted),
+                                 ("mcp_live_rolew", writer), ("mcp_live_nestedw", writer), ("mcp_live_process", restricted),
+                                 ("mcp_live_global", broad), ("mcp_live_mysqlschema", broad), ("mcp_live_perfschema", broad)):
             with self.subTest(account=account), self.assertRaises(McpToolError) as caught:
-                self.query("SELECT 1", connection=self.ids[account])
-            self.assertEqual(str(caught.exception), "This connection's database user can modify data; share a read-only user to enable queries.")
+                self.query("SELECT 1", connection=account)
+            self.assertEqual(str(caught.exception), message)
         self.assertEqual(self.snapshot()[0], [(1, "Ada", None), (2, "Grace", "vip")])
         # Inspecting the schema stays available for them.
-        self.assertIn("customers", [t["name"] for s in self.service.inspect_schema(self.ids["mcp_live_rw"], SCHEMA)["schemas"] for t in s["tables"]])
+        self.assertIn("customers", [t["name"] for s in self.service.inspect_schema("mcp_live_rw", SCHEMA)["schemas"] for t in s["tables"]])
         self.assert_no_sessions()
 
     def test_read_only_accounts_through_a_column_grant_or_a_default_role_are_accepted(self) -> None:
-        self.assertEqual(self.query(f"SELECT b FROM {SCHEMA}.colgrant", connection=self.ids["mcp_live_col"])["rows"], [[2]])
+        self.assertEqual(self.query(f"SELECT b FROM {SCHEMA}.colgrant", connection="mcp_live_col")["rows"], [[2]])
         with self.assertRaises(McpToolError):
-            self.query(f"SELECT a FROM {SCHEMA}.colgrant", connection=self.ids["mcp_live_col"])
-        self.assertEqual(self.query(f"SELECT COUNT(*) FROM {SCHEMA}.customers", connection=self.ids["mcp_live_rolero"])["rows"], [[2]])
-        self.assertEqual(self.query(f"SELECT COUNT(*) FROM {SCHEMA}.customers", connection=self.ids["mcp_live_roleless"])["rows"], [[2]])
+            self.query(f"SELECT a FROM {SCHEMA}.colgrant", connection="mcp_live_col")
+        self.assertEqual(self.query(f"SELECT COUNT(*) FROM {SCHEMA}.customers", connection="mcp_live_rolero")["rows"], [[2]])
+        self.assertEqual(self.query(f"SELECT COUNT(*) FROM {SCHEMA}.customers", connection="mcp_live_roleless")["rows"], [[2]])
 
     def test_a_read_privilege_on_every_database_would_expose_every_password_hash_and_is_refused(self) -> None:
         for account in ("mcp_live_global", "mcp_live_mysqlschema", "mcp_live_perfschema"):
             with self.subTest(account=account), self.assertRaises(McpToolError) as caught:
-                self.query("SELECT user, host FROM mysql.user", connection=self.ids[account])
-            self.assertIn("can modify data", str(caught.exception))
+                self.query("SELECT user, host FROM mysql.user", connection=account)
+            self.assertIn("can read every database", str(caught.exception))
 
     def test_a_nested_default_role_is_judged_by_what_it_grants(self) -> None:
-        self.assertEqual(self.query(f"SELECT COUNT(*) FROM {SCHEMA}.customers", connection=self.ids["mcp_live_nested"])["rows"], [[2]])
+        self.assertEqual(self.query(f"SELECT COUNT(*) FROM {SCHEMA}.customers", connection="mcp_live_nested")["rows"], [[2]])
         with self.assertRaises(McpToolError) as caught:
-            self.query("SELECT 1", connection=self.ids["mcp_live_nestedw"])
+            self.query("SELECT 1", connection="mcp_live_nestedw")
         self.assertIn("can modify data", str(caught.exception))
         self.assert_no_sessions()
 
@@ -408,7 +410,7 @@ class McpMysqlLiveTest(unittest.TestCase):
     def test_the_transaction_layer_alone_stops_writes_but_not_a_procedure_that_commits(self) -> None:
         """Why the account check exists: with it and the keyword check switched off, a writable account can still write through ``CALL``."""
         service = self.make_service(require_read_only_account=False, require_read_statement=False)
-        rw = self.ids["mcp_live_rw"]
+        rw = "mcp_live_rw"
         for sql in (f"INSERT INTO {SCHEMA}.customers VALUES (3, 'Eve', NULL)", f"DELETE FROM {SCHEMA}.customers",
                     f"DROP TABLE {SCHEMA}.customers", f"CREATE TABLE {SCHEMA}.evil (a INT)", f"CALL {SCHEMA}.p_write()"):
             with self.subTest(sql=sql[:60]), self.assertRaises(McpToolError):
@@ -550,7 +552,7 @@ class McpMysqlLiveTest(unittest.TestCase):
         self.assertEqual(self.service.inspect_schema(self.RO, SCHEMA, "Mixed Case")["columns"][0]["name"], 'Odd "Name"')
 
     def test_a_column_grant_shows_only_the_granted_columns(self) -> None:
-        columns = self.service.inspect_schema(self.ids["mcp_live_col"], SCHEMA, "colgrant")["columns"]
+        columns = self.service.inspect_schema("mcp_live_col", SCHEMA, "colgrant")["columns"]
         self.assertEqual([column["name"] for column in columns], ["b"])
         self.assertEqual([column["name"] for column in self.service.inspect_schema(self.RO, SCHEMA, "colgrant")["columns"]], ["a", "b", "c"])
 
@@ -566,7 +568,7 @@ class McpMysqlLiveTest(unittest.TestCase):
 
     def test_wrong_password_privilege_and_sql_errors_leak_no_endpoint_or_login(self) -> None:
         with self.assertRaises(McpToolError) as caught:
-            self.query("SELECT 1", connection=BAD_MCP_ID)
+            self.query("SELECT 1", connection="wrong-password")
         leaks = (SETTINGS["host"], SETTINGS["port"], SETTINGS["user"], SETTINGS["password"], "not-the-password", "mcp_live_ro", "Access denied")
         for leaked in leaks:
             self.assertNotIn(leaked, str(caught.exception))

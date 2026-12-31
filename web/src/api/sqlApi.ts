@@ -26,7 +26,7 @@ import { ApiError } from './apiError';
 import { apiFetch } from './apiRuntime';
 import type { MetadataKind, MetadataRequestBody, MetadataResponse } from '../models/metadata';
 import type { CapabilitiesResponse, DdlResponse, DefinitionResponse, PlanResponse, TableDraft } from '../models/tableDesigner';
-import type { ConnectionImportResult, ConnectionInput, ConnectionProfile, ConnectorPlugin, McpAccessInput, McpClientConfig, SqlExecutionResponse, SqlSession, TimeSeriesQueryRequest, TimeSeriesQueryResponse } from '../models/sql';
+import type { ConnectionImportResult, ConnectionInput, ConnectionProfile, ConnectorPlugin, McpAccessInput, SqlExecutionResponse, SqlSession, TimeSeriesQueryRequest, TimeSeriesQueryResponse } from '../models/sql';
 
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -130,8 +130,11 @@ export const sqlApi = {
   listConnections: () => request<ConnectionProfile[]>('/api/connections'),
   createConnection: (input: ConnectionInput) => request<ConnectionProfile>('/api/connections', { method: 'POST', body: JSON.stringify(input) }),
   updateConnection: (id: string, input: ConnectionInput) => request<ConnectionProfile>('/api/connections/' + encodeURIComponent(id), { method: 'PUT', body: JSON.stringify(input) }),
-  setMcpAccess: (id: string, input: McpAccessInput) => request<ConnectionProfile>('/api/connections/' + encodeURIComponent(id) + '/mcp', { method: 'PUT', body: JSON.stringify(input) }),
-  mcpClientConfig: () => request<McpClientConfig>('/api/mcp/client-config'),
+  setMcpAccess: (id: string, { target, ...input }: McpAccessInput) => request<ConnectionProfile>(
+    '/api/connections/' + encodeURIComponent(id) + '/' + target, { method: 'PUT', body: JSON.stringify(input) }),
+  /** Every call creates a new secret key, which only this response contains. */
+  createMcpClientConfig: (id: string) => request<{ mcpServers: Record<string, { command: string; args: string[]; env: Record<string, string> }> }>(
+    '/api/connections/' + encodeURIComponent(id) + '/mcp/client-config', { method: 'POST' }),
   deleteConnection: (id: string) => request<void>('/api/connections/' + encodeURIComponent(id), { method: 'DELETE' }),
   importConnections: (xml: string) => request<ConnectionImportResult>('/api/connections/import', { method: 'POST', body: JSON.stringify({ xml }) }),
   createSession: (connectionId: string, password: string, profile?: ConnectionProfile) => request<SqlSession>('/api/sessions', {

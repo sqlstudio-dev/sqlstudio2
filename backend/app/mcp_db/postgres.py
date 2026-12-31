@@ -20,27 +20,30 @@
 # along with this program; if not, write to the Free Software Foundation, Inc.,
 # 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
 
-"""PostgreSQL engine of the MCP database tools.
+"""PostgreSQL engine of the assistant database tools.
 
 Read-only is enforced by the database, never by inspecting the SQL: the session starts with
 ``default_transaction_read_only=on``, every call runs in a ``READ ONLY`` transaction, and the user's SQL goes through a
 server-side cursor (``DECLARE ... CURSOR``), which PostgreSQL only accepts for one SELECT/VALUES style statement. The
-session setting alone is not a boundary (a client can undo it), so a dedicated role with SELECT-only grants is strongly
-advised (see README, "MCP server").
+session setting alone is not a boundary. Check the login and its roles before opening the cursor.
 """
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 from uuid import uuid4
 
 from app.database.connection_store import ConnectionProfile
+from app.mcp_db.cancel import CancelToken
 from app.mcp_db.engine import McpEngine
-from app.mcp_db.errors import McpToolError
+from app.mcp_db.errors import READ_ONLY_USER_HINT, UNVERIFIED_ACCOUNT_MESSAGE, McpToolError
 from app.mcp_db.limits import SCHEMA_OBJECTS, TABLE_COLUMNS, QueryLimits
 from app.mcp_db.results import collect_rows
 from app.plugins.base import ConnectorPlugin
 from app.plugins.pgwire import psycopg
+
+logger = logging.getLogger(__name__)
 
 APPLICATION_NAME = "sqlstudio2-mcp"
 SYSTEM_SCHEMAS = ("pg_catalog", "information_schema", "pg_toast")
@@ -48,6 +51,80 @@ RELATION_KINDS = {"r": "table", "p": "table", "v": "view", "m": "materialized vi
 #: SQLSTATE classes whose server message only talks about the agent's own SQL: syntax, undefined names, data errors.
 SQL_ERROR_CLASSES = ("42", "22", "21", "0A", "25")
 MESSAGE_CHARS = 200
+
+ROLE_REFUSALS = {
+    "privileged": f"The database user has elevated privileges. {READ_ONLY_USER_HINT}",
+    "write": f"The database user can modify data. {READ_ONLY_USER_HINT}",
+    "dblink": f"The database user can execute dblink functions. Revoke that access. {READ_ONLY_USER_HINT}",
+}
+
+# MEMBER includes indirect and NOINHERIT memberships. Include an already active role too. Qualify even
+# operators and types so a schema before pg_catalog cannot change the verdict. Never change search_path.
+# TRUE = ANY retains NULL for a vanished object unless another object gives a definite violation.
+# Each check produces one result. Only the final verdict crosses the wire.
+ROLE_CHECK_SQL = """
+WITH roles AS (
+    SELECT oid, rolname, rolsuper, rolcreaterole, rolreplication, rolbypassrls
+    FROM pg_catalog.pg_roles
+    WHERE pg_catalog.pg_has_role(SESSION_USER, oid, 'MEMBER')
+       OR rolname OPERATOR(pg_catalog.=) CURRENT_USER
+), checks AS (
+    SELECT 'privileged' AS reason, TRUE OPERATOR(pg_catalog.=) ANY (
+        SELECT pg_catalog.has_function_privilege(r.oid, p.oid, 'EXECUTE')
+        FROM pg_catalog.pg_proc p
+        CROSS JOIN roles r
+        WHERE p.pronamespace OPERATOR(pg_catalog.=) 'pg_catalog'::pg_catalog.regnamespace
+          AND (p.proname OPERATOR(pg_catalog.=) ANY (ARRAY[
+                   'pg_read_file', 'pg_read_binary_file', 'pg_stat_file', 'lo_import', 'lo_export',
+                   'pg_ls_dir', 'pg_ls_logdir', 'pg_ls_waldir', 'pg_ls_archive_statusdir', 'pg_ls_tmpdir',
+                   'pg_ls_logicalsnapdir', 'pg_ls_logicalmapdir', 'pg_ls_replslotdir',
+                   'pg_file_write', 'pg_file_unlink', 'pg_file_sync'
+               ]::pg_catalog.name[])
+               -- adminpack's PUBLIC two-argument wrapper requires EXECUTE on this overload.
+               OR (p.proname OPERATOR(pg_catalog.=) 'pg_file_rename' AND p.pronargs OPERATOR(pg_catalog.=) 3))
+    ) AS violation
+    UNION ALL
+    SELECT 'dblink', TRUE OPERATOR(pg_catalog.=) ANY (
+        SELECT pg_catalog.has_function_privilege(r.oid, d.objid, 'EXECUTE')
+        FROM pg_catalog.pg_extension e
+        JOIN pg_catalog.pg_depend d ON d.refobjid OPERATOR(pg_catalog.=) e.oid
+        CROSS JOIN roles r
+        WHERE e.extname OPERATOR(pg_catalog.=) 'dblink'
+          AND d.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_extension'::pg_catalog.regclass
+          AND d.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_proc'::pg_catalog.regclass
+          AND d.deptype OPERATOR(pg_catalog.=) 'e'
+    )
+    UNION ALL
+    SELECT 'write', TRUE OPERATOR(pg_catalog.=) ANY (
+        SELECT c.relowner OPERATOR(pg_catalog.=) r.oid
+               OR pg_catalog.has_table_privilege(r.oid, c.oid, 'INSERT,UPDATE,DELETE,TRUNCATE')
+               OR pg_catalog.has_any_column_privilege(r.oid, c.oid, 'INSERT,UPDATE')
+        FROM pg_catalog.pg_class c
+        JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace
+        CROSS JOIN roles r
+        WHERE c.relkind OPERATOR(pg_catalog.=) ANY (ARRAY['r','p','v','f']::pg_catalog."char"[])
+          AND c.relpersistence OPERATOR(pg_catalog.<>) 't'
+          AND n.nspname OPERATOR(pg_catalog.<>) ALL (ARRAY['pg_catalog','information_schema','pg_toast']::pg_catalog.name[])
+    )
+)
+SELECT CASE
+    WHEN NOT EXISTS (SELECT FROM roles WHERE rolname OPERATOR(pg_catalog.=) SESSION_USER)
+      OR NOT EXISTS (SELECT FROM roles WHERE rolname OPERATOR(pg_catalog.=) CURRENT_USER) THEN NULL
+    WHEN EXISTS (
+        SELECT FROM roles
+        WHERE rolsuper OR rolcreaterole OR rolreplication OR rolbypassrls
+           OR rolname OPERATOR(pg_catalog.=) ANY (ARRAY[
+               'pg_read_server_files', 'pg_write_server_files', 'pg_execute_server_program',
+               'pg_write_all_data', 'pg_read_all_data', 'pg_signal_backend', 'pg_monitor', 'pg_read_all_stats',
+               'pg_read_all_settings'
+           ]::pg_catalog.name[])
+    ) THEN 'privileged'
+    -- If there are only unknowns and no definite violation, the scalar subquery returns NULL.
+    WHEN EXISTS (SELECT FROM checks WHERE violation IS NOT FALSE)
+        THEN (SELECT reason FROM checks WHERE violation LIMIT 1)
+    ELSE 'ok'
+END
+"""
 
 # A relation is listed only when the login may read it, as information_schema does (which lacks materialized views).
 _READABLE = "(has_table_privilege(c.oid, 'SELECT') OR has_any_column_privilege(c.oid, 'SELECT'))"
@@ -94,7 +171,6 @@ HAVING bool_and(has_column_privilege(c.oid, a.attnum, 'SELECT'))
 class PostgresEngine(McpEngine):
     engine_id = "postgresql"
     connection_types = ("postgresql", "postgres")
-    plugin_file = "postgresql_connector.py"
 
     def connect(self, plugin: ConnectorPlugin, profile: ConnectionProfile, password: str, limits: QueryLimits) -> Any:
         options = dict(profile.transport_kwargs(plugin))
@@ -112,13 +188,38 @@ class PostgresEngine(McpEngine):
             raise
         return connection
 
-    def run_query(self, plugin: ConnectorPlugin, connection: Any, sql: str, max_rows: int) -> dict[str, Any]:
+    def run_query(self, plugin: ConnectorPlugin, connection: Any, sql: str, max_rows: int,
+                  token: CancelToken | None = None) -> dict[str, Any]:
+        if token is not None:
+            token.raise_if_cancelled()
+        self._check_roles(connection, token)
         # A named cursor sends DECLARE through the extended protocol, so a second statement is a syntax error.
         with connection.cursor(name=f"mcp_{uuid4().hex}") as cursor:
+            if token is not None:
+                token.raise_if_cancelled()
             cursor.execute(sql)
             columns = [{"name": column["name"], "type": column["type"]} for column in plugin.describe_columns(cursor.description)]
             result = collect_rows(cursor.fetchmany, max_rows)
         return {"columns": columns, **result}
+
+    @staticmethod
+    def _check_roles(connection: Any, token: CancelToken | None) -> None:
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute(ROLE_CHECK_SQL)
+                rows = cursor.fetchall()
+        except Exception as error:  # Catalog diagnostics must never be shown as user SQL errors.
+            if (token is not None and token.reason) or (psycopg is not None and isinstance(error, psycopg.errors.QueryCanceled)):
+                raise  # Let the service translate cancellation and statement timeouts.
+            logger.warning("Cannot verify the role's privileges (%s).", type(error).__name__)
+            raise McpToolError(UNVERIFIED_ACCOUNT_MESSAGE) from None
+        if rows == [("ok",)]:
+            return
+        match rows:
+            case [(str(verdict),)]:
+                raise McpToolError(ROLE_REFUSALS.get(verdict, UNVERIFIED_ACCOUNT_MESSAGE))
+            case _:
+                raise McpToolError(UNVERIFIED_ACCOUNT_MESSAGE)
 
     def inspect_schema(self, connection: Any, schema: str | None, table: str | None) -> dict[str, Any]:
         with connection.cursor() as cursor:

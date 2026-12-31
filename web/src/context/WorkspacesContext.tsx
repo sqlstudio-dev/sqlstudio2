@@ -62,7 +62,15 @@ export interface SqlWorkspace {
   useSchema: (schema: string) => Promise<string | null>;
   setSql: (sql: string, documentId?: string) => void;
   setSelection: SqlWorkspaceSession['setSelection'];
+  selectionOf: SqlWorkspaceSession['selectionOf'];
   attachEditor: SqlWorkspaceSession['attachEditor'];
+  takeEditorMemory: SqlWorkspaceSession['takeEditorMemory'];
+  keepEditorState: SqlWorkspaceSession['keepEditorState'];
+  replaceText: SqlWorkspaceSession['replaceText'];
+  revisionOf: SqlWorkspaceSession['revisionOf'];
+  showsUnaskedSql: SqlWorkspaceSession['showsUnaskedSql'];
+  stepPromptEdit: SqlWorkspaceSession['stepPromptEdit'];
+  setDocumentsHidden: SqlWorkspaceSession['setDocumentsHidden'];
   clearExecutions: (documentId?: string) => void;
   openDocument: (sql?: string, title?: string) => string;
   activateDocument: (documentId: string) => void;

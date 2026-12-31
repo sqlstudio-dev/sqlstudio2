@@ -20,51 +20,100 @@
 # along with this program; if not, write to the Free Software Foundation, Inc.,
 # 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
 
-"""Local stdio MCP server (``python -I backend/mcp_server.py``) that works without the desktop app.
+"""Isolated stdio MCP bridge to a running desktop app. No database or keychain access."""
 
-stdout belongs to the MCP protocol; diagnostics go to stderr. Tools: ``list_connections``, and ``inspect_schema`` and
-``run_query`` for PostgreSQL, MySQL, MariaDB, SQLite and DuckDB (read-only, bounded; see README, "MCP server").
-"""
-
+import asyncio
+import hmac
+import http.client
+import io
 import json
+import logging
+import os
+import secrets
 import sys
-from collections import Counter
 from pathlib import Path
 from typing import Annotated, Any
 
-# ``python -I`` leaves the script directory off sys.path, so add it for the ``app`` package.
+from mcp.server.mcpserver import Context, MCPServer
+from mcp.types import CallToolResult, TextContent
+
+# -I excludes the script directory. These modules depend only on the standard library.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from app.mcp_channel import COPY_AGAIN, KEY_VARIABLE, PROOF_PATH, channel_proof, is_client_key, read_channel
+from app.mcp_db.limits import DEFAULT_ROWS, MAX_ROWS
 
-from mcp.server.mcpserver import MCPServer  # noqa: E402
-from mcp.types import CallToolResult, TextContent  # noqa: E402
-
-from app.database.connection_store import ConnectionStore, default_connections_file  # noqa: E402
-from app.mcp_db.access import load_shared_profiles  # noqa: E402
-from app.mcp_db.cancel import run_cancellable  # noqa: E402
-from app.mcp_db.limits import DEFAULT_ROWS, MAX_ROWS  # noqa: E402
-from app.mcp_db.service import McpDatabaseService  # noqa: E402
+REQUEST_TIMEOUT_SECONDS = 200
+NOT_RUNNING = "SQL Studio 2 is not running. Open the app and try again."
 
 
-def shared_connections(store: ConnectionStore) -> list[dict[str, str]]:
-    """Per-grant random id, label and engine of every shared connection; nothing else is ever exposed.
-
-    The label is the user-approved ``mcpLabel``, else "<type> connection <n>"; the profile name is never returned
-    because blank names default to "<engine> @ host".
-    """
-    profiles = load_shared_profiles(store)
-    rows: list[dict[str, str]] = []
-    counts: Counter[str] = Counter()
-    for profile in profiles:
-        counts[profile.type] += 1
-        label = profile.mcpLabel or f"{profile.type} connection {counts[profile.type]}"
-        rows.append({"id": profile.mcpId, "name": label, "type": profile.type})
-    return rows
+def failure(message: str) -> CallToolResult:
+    return CallToolResult(is_error=True, content=[TextContent(type="text", text=message)])
 
 
-def tool_result(data: dict[str, Any]) -> CallToolResult:
-    """Structured result plus a compact JSON text copy; the SDK's own text copy is indented and several times larger."""
-    text = json.dumps(data, ensure_ascii=False, separators=(",", ":"), default=str)
-    return CallToolResult(content=[TextContent(type="text", text=text)], structured_content=data)
+async def read_response(reader: asyncio.StreamReader, media_type: str, limit: int) -> tuple[bytes, bytes]:
+    """Both replies are fixed-length HTTP/1.1 messages."""
+    status_line, _, raw = (await reader.readuntil(b"\r\n\r\n")).partition(b"\r\n")
+    protocol, status, _ = status_line.split(b" ", 2)
+    if not raw.isascii():
+        raise ValueError("Invalid response headers.")
+    headers = http.client.parse_headers(io.BytesIO(raw))
+    if (protocol != b"HTTP/1.1" or headers.get_content_type() != media_type or "Transfer-Encoding" in headers
+            or len(headers.get_all("Content-Length", [])) != 1):
+        raise ValueError("Invalid response headers.")
+    length = int(headers["Content-Length"])
+    if not 0 <= length <= limit:
+        raise ValueError("Invalid response length.")
+    return status, await reader.readexactly(length)
+
+
+async def request(tool: str, body: dict[str, object]) -> CallToolResult:
+    """Prove the app owns the channel before sending any credentials or arguments on this socket."""
+    port, token = await asyncio.to_thread(read_channel)
+    host = f"127.0.0.1:{port}"
+    payload = json.dumps(body).encode()
+    reader, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", port), timeout=3)
+    try:
+        async with asyncio.timeout(3):
+            nonce = secrets.token_hex(32).encode("ascii")
+            challenge = f"POST {PROOF_PATH} HTTP/1.1\r\nHost: {host}\r\nContent-Length: {len(nonce)}\r\n\r\n"
+            writer.write(challenge.encode("ascii") + nonce)
+            await writer.drain()
+            status, proof = await read_response(reader, "application/octet-stream", 32)
+            if status != b"200" or not hmac.compare_digest(proof, channel_proof(token.encode("ascii"), nonce)):
+                return failure(NOT_RUNNING)
+
+        headers = (f"POST /api/mcp/agent/{tool} HTTP/1.1\r\nHost: {host}\r\nX-Endless-Credential: {token}\r\n"
+                   f"Content-Type: application/json\r\nContent-Length: {len(payload)}\r\nConnection: close\r\n\r\n")
+        writer.write(headers.encode("ascii") + payload)
+        await writer.drain()
+        status, content = await read_response(reader, "application/json", 32 * 1024 * 1024)
+        if status not in (b"200", b"403", b"422", b"500"):
+            return failure(NOT_RUNNING)
+        text = content.decode("utf-8")
+        data = json.loads(text)
+        if not isinstance(data, dict):
+            return failure(NOT_RUNNING)
+        if status != b"200":
+            detail = data.get("detail")
+            return failure(detail if isinstance(detail, str) else "Invalid database tool arguments.")
+        return CallToolResult(content=[TextContent(type="text", text=text)], structured_content=data)
+    finally:
+        # Even cancellation while blocked in readexactly must immediately reach the backend.
+        writer.close()
+        await writer.wait_closed()
+
+
+async def call(tool: str, body: dict[str, object]) -> CallToolResult:
+    # Consent, a queued slot and the statement each have their own shorter deadline.
+    deadline = asyncio.timeout(REQUEST_TIMEOUT_SECONDS)
+    try:
+        async with deadline:
+            return await request(tool, body)
+    except TimeoutError:
+        # A shorter connection timeout means the app was unreachable.
+        return failure("The request took too long. Try again." if deadline.expired() else NOT_RUNNING)
+    except (OSError, ValueError, EOFError, RecursionError, asyncio.LimitOverrunError, http.client.HTTPException):
+        return failure(NOT_RUNNING)
 
 
 READ_ONLY_NOTE = ("PostgreSQL: the database enforces read-only access, but a dedicated read-only database role is strongly recommended. "
@@ -72,40 +121,55 @@ READ_ONLY_NOTE = ("PostgreSQL: the database enforces read-only access, but a ded
                   "SQLite and DuckDB: the file is opened read-only and cannot reach other files.")
 
 
-def create_server(store: ConnectionStore, service: McpDatabaseService | None = None) -> MCPServer:
+def take_client_key() -> str:
+    """The key of this configuration, or "" so that the server still starts and can explain.
+
+    Nothing started from here may inherit it."""
+    key = os.environ.pop(KEY_VARIABLE, "")
+    return key if is_client_key(key) else ""
+
+
+def create_server(key: str) -> MCPServer:
     server = MCPServer("sqlstudio2-mcp")
-    database = service or McpDatabaseService(store)
+    session = secrets.token_hex(16)
 
-    @server.tool(description="List the database connections the user has shared with AI agents (id, name, connector type). "
-                             "Pass an id as connection_id to the other tools.")
-    def list_connections() -> dict[str, list[dict[str, str]]]:
-        # Re-read on every call: the policy is checked per call, not cached at startup.
-        return {"connections": shared_connections(store)}
+    async def configured_call(tool: str, body: dict[str, object]) -> CallToolResult:
+        # The backend checks the key; without one there is nothing to ask it.
+        return await call(tool, {**body, "key": key}) if key else failure(COPY_AGAIN)
 
-    @server.tool(description="Inspect the schema of a shared connection (PostgreSQL, MySQL, MariaDB, SQLite, DuckDB; SQLite has one schema, main). Without schema and table: "
+    def identity(ctx: Context) -> dict[str, str]:
+        params = ctx.request_context.session.client_params
+        client = params.client_info.name if params else ""
+        return {"session": session, "client": client[:119] + "…" if len(client) > 120 else client}
+
+    @server.tool(description="List the one database connection this server was configured for (id, name, connector type). "
+                             "Fails while the user does not share it. Pass its id as connection_id to the other tools; "
+                             "the id changes when the user shares the connection again.")
+    async def list_connections() -> Annotated[CallToolResult, dict[str, list[dict[str, str]]]]:
+        return await configured_call("list_connections", {})
+
+    @server.tool(description="Inspect the schema of the shared connection (PostgreSQL, MySQL, MariaDB, SQLite, DuckDB; SQLite has one schema, main). Without schema and table: "
                              "the readable tables and views of every non-system schema (at most 500, with a truncated flag). "
                              "With schema only: that schema's tables. With schema and table: the columns (name, type, nullable, "
                              "default) and primary key.")
-    async def inspect_schema(connection_id: str, schema: str | None = None, table: str | None = None) -> Annotated[CallToolResult, dict[str, Any]]:
+    async def inspect_schema(ctx: Context, connection_id: str, schema: str | None = None, table: str | None = None) -> Annotated[CallToolResult, dict[str, Any]]:
         """connection_id: the id from list_connections. schema/table: exact names as stored (case-sensitive)."""
-        return tool_result(await run_cancellable(lambda token: database.inspect_schema(connection_id, schema, table, token)))
+        return await configured_call("inspect_schema", {**identity(ctx), "connection_id": connection_id, "schema": schema, "table": table})
 
-    @server.tool(description="Run one read-only SQL statement (SELECT, VALUES or WITH ... SELECT) on a shared connection "
+    @server.tool(description="Run one read-only SQL statement (SELECT, VALUES or WITH ... SELECT) on the shared connection "
                              "(PostgreSQL, MySQL, MariaDB, SQLite, DuckDB). " + READ_ONLY_NOTE + f" Results are bounded: at most {DEFAULT_ROWS} rows by "
                              f"default (max_rows up to {MAX_ROWS}), about 256 KB of data, long text cut at 4096 characters, 30 s per query. "
                              "Returns columns (name, type), rows, row_count and truncated (with truncated_reason 'rows' or 'bytes'); "
                              "refine the query (WHERE, LIMIT, fewer columns) when truncated; select left(col, 200) (substr in SQLite) or length(col) instead of huge "
                              "text, json or binary values. Inspect the schema first.")
-    async def run_query(connection_id: str, sql: str, max_rows: int | None = None) -> Annotated[CallToolResult, dict[str, Any]]:
+    async def run_query(ctx: Context, connection_id: str, sql: str, max_rows: int | None = None) -> Annotated[CallToolResult, dict[str, Any]]:
         """connection_id: the id from list_connections. sql: a single statement. max_rows: optional row cap."""
-        return tool_result(await run_cancellable(lambda token: database.run_query(connection_id, sql, max_rows, token)))
+        return await configured_call("run_query", {**identity(ctx), "connection_id": connection_id, "sql": sql, "max_rows": max_rows})
 
     return server
 
 
-def main() -> None:
-    create_server(ConnectionStore(default_connections_file())).run("stdio")
-
-
 if __name__ == "__main__":
-    main()
+    # SDK diagnostics can quote invalid input, including a complete SQL statement.
+    logging.disable(logging.CRITICAL)
+    create_server(take_client_key()).run("stdio")

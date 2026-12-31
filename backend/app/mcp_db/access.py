@@ -20,37 +20,70 @@
 # along with this program; if not, write to the Free Software Foundation, Inc.,
 # 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
 
-"""Which saved connections an MCP client may use. The file is re-read on every call, so a revoked grant stops working at once."""
+"""Resolve assistant access from the app's live profiles."""
 
 from __future__ import annotations
 
 import re
-import sys
+from collections import Counter
 
 from app.database.connection_store import ConnectionProfile, ConnectionStore
-from app.mcp_db.errors import UNKNOWN_CONNECTION, McpToolError
+from app.mcp_channel import COPY_AGAIN, is_client_key
+from app.mcp_db.errors import McpToolError, UnknownConnectionError
 
 _MCP_ID = re.compile(r"[0-9a-f]{16}")
 
 
-def load_shared_profiles(store: ConnectionStore) -> list[ConnectionProfile]:
-    """Profiles the user shared and that carry a valid per-grant id; anything else is ignored (fail closed)."""
-    try:
-        profiles = store.load(skip_invalid=True)
-    except (OSError, ValueError, TypeError, AttributeError, OverflowError) as error:
-        # Name only the error class: the message of a JSON error quotes file contents.
-        print(f"sqlstudio2-mcp: cannot read the connection file ({type(error).__name__}); listing nothing.", file=sys.stderr)
-        return []
-    return [profile for profile in profiles if profile.mcpAccess != "none" and _MCP_ID.fullmatch(profile.mcpId)]
+def sharing_problem(profile: ConnectionProfile) -> str | None:
+    """Require a named PostgreSQL database before granting or using access."""
+    if profile.type.lower() in ("postgresql", "postgres") and not profile.database.strip():
+        return "Set the database in the PostgreSQL connection before sharing it with the assistant."
+    return None
 
 
-def find_shared_profile(store: ConnectionStore, connection_id: str) -> ConnectionProfile:
-    """The profile granted under ``connection_id`` (the per-grant ``mcpId``).
+def shared_profiles(store: ConnectionStore, *, external: bool) -> list[ConnectionProfile]:
+    """Fail closed on ambiguous profile or keychain IDs, even across grant types."""
+    profiles = store.list()
+    ids = Counter(p.id for p in profiles)
+    grants = Counter(grant for p in profiles for grant in (p.mcpId, p.assistantId))
+    shared = []
+    for profile in profiles:
+        access, grant = ((profile.mcpAccess, profile.mcpId) if external
+                         else (profile.assistantAccess, profile.assistantId))
+        if (access in ("read", "write") and _MCP_ID.fullmatch(grant)
+                and ids[profile.id] == grants[grant] == 1):
+            shared.append(profile)
+    return shared
 
-    A missing, unshared, malformed or ambiguous id all give the same error, so a caller learns nothing about which it was.
-    """
-    if isinstance(connection_id, str) and _MCP_ID.fullmatch(connection_id):
-        matches = [profile for profile in load_shared_profiles(store) if profile.mcpId == connection_id]
-        if len(matches) == 1:
-            return matches[0]
-    raise McpToolError(UNKNOWN_CONNECTION)
+
+def find_live_shared_profile(store: ConnectionStore, connection_id: str) -> ConnectionProfile:
+    """The page uses its saved profile ID. External clients go through ``find_configured_profile``."""
+    for profile in shared_profiles(store, external=False):
+        if profile.id == connection_id:
+            return profile
+    raise UnknownConnectionError()
+
+
+def configured_profile(store: ConnectionStore, key: str) -> ConnectionProfile:
+    """The connection whose client configuration holds this key, while it is shared.
+
+    Every other key gets the same answer, so it says nothing about any connection."""
+    if is_client_key(key):
+        for profile in shared_profiles(store, external=True):
+            if profile.accepts_mcp_key(key):
+                return profile
+    raise McpToolError(COPY_AGAIN)
+
+
+def find_configured_profile(store: ConnectionStore, key: str, grant_id: str) -> ConnectionProfile:
+    """Another connection's grant is refused exactly like an unknown one."""
+    profile = configured_profile(store, key)
+    if profile.mcpId != grant_id:
+        raise UnknownConnectionError()
+    return profile
+
+
+def configured_connection(store: ConnectionStore, key: str) -> dict[str, list[dict[str, str]]]:
+    """Only a user-approved label or a neutral name may leave the app."""
+    profile = configured_profile(store, key)
+    return {"connections": [{"id": profile.mcpId, "name": profile.mcpLabel or f"{profile.type} connection", "type": profile.type}]}

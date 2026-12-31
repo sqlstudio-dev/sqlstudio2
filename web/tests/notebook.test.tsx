@@ -46,6 +46,12 @@ const session = { sessionId: 'one', connectionId: 'c1', name: 'test', database: 
 const result: SqlExecutionResponse = { type: 'resultset', columns: [{ name: 'value' }], rows: [[null], [42]], returnedRows: 2, truncated: false, warningCount: 0, executionTimeMs: 12 };
 const mount = () => render(<StrictMode><AppProviders><App /></AppProviders></StrictMode>);
 const historyHas = (sql: string) => Array.from(document.querySelectorAll('.executed-prompt pre')).some((entry) => entry.textContent === sql);
+/** The button is there from the start, but works only once the engines and connections are loaded. */
+const pressAdd = async () => {
+  const button = await screen.findByRole<HTMLButtonElement>('button', { name: 'Add connection' });
+  await waitFor(() => expect(button.disabled).toBe(false));
+  fireEvent.click(button);
+};
 const openTile = async (name = 'test', password = 'pw') => {
   fireEvent.click(await screen.findByRole('button', { name: `Open ${name}` }));
   fireEvent.click(screen.getByRole('menuitem', { name: 'Open in Endless Console' }));
@@ -72,7 +78,7 @@ describe('Connections home', () => {
     ]);
     vi.mocked(sqlApi.createConnection).mockResolvedValue(profile({ id: 'advanced' }));
     mount();
-    fireEvent.click(await screen.findByRole('button', { name: 'Add connection' }));
+    await pressAdd();
     const dialog = within(screen.getByRole('dialog'));
     fireEvent.click(dialog.getByText('Advanced parameters'));
     fireEvent.change(dialog.getByLabelText('Read timeout (seconds)'), { target: { value: '12' } });
@@ -87,7 +93,7 @@ describe('Connections home', () => {
     vi.mocked(sqlApi.listPlugins).mockResolvedValue([{ ...plugins[0], tlsMode: 'configurable' }, plugins[1]]);
     vi.mocked(sqlApi.createConnection).mockResolvedValue(profile({ id: 'secure' }));
     mount();
-    fireEvent.click(await screen.findByRole('button', { name: 'Add connection' }));
+    await pressAdd();
     const dialog = within(screen.getByRole('dialog'));
     const requireTLS = () => dialog.getByRole('checkbox', { name: /Require secure connection/ });
     fireEvent.click(requireTLS());
@@ -206,7 +212,7 @@ describe('Connections home', () => {
       id: 'quest-local', name: 'QuestDB local', type: 'questdb', port: 8812, username: 'reader', database: 'qdb',
     }));
     mount();
-    fireEvent.click(await screen.findByRole('button', { name: 'Add connection' }));
+    await pressAdd();
     const dialog = within(screen.getByRole('dialog', { name: 'Add connection' }));
     fireEvent.change(dialog.getByLabelText('Database engine'), { target: { value: 'questdb' } });
     expect((dialog.getByLabelText('Port') as HTMLInputElement).value).toBe('8812');

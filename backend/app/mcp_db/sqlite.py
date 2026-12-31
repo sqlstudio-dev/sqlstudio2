@@ -20,7 +20,7 @@
 # along with this program; if not, write to the Free Software Foundation, Inc.,
 # 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
 
-"""SQLite engine of the MCP database tools.
+"""SQLite engine of the assistant database tools.
 
 The database file is opened read-only by SQLite itself (``file:<path>?mode=ro``), and an authorizer then denies everything
 but reading: ``ATTACH`` and ``DETACH`` (so no other file is reachable, and ``VACUUM INTO`` cannot write one), writes,
@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import Any
 
 from app.database.connection_store import ConnectionProfile
+from app.mcp_db.cancel import CancelToken
 from app.mcp_db.engine import McpEngine
 from app.mcp_db.errors import McpToolError
 from app.mcp_db.files import database_file
@@ -101,7 +102,6 @@ def observed_type(values: tuple[Any, ...]) -> str:
 class SqliteEngine(McpEngine):
     engine_id = "sqlite"
     connection_types = ("sqlite",)
-    plugin_file = "sqlite_connector.py"
 
     def connect(self, plugin: ConnectorPlugin, profile: ConnectionProfile, password: str, limits: QueryLimits) -> Any:
         # No driver option of the profile is used: this session must not be configurable by what the user saved for the editor.
@@ -140,8 +140,11 @@ class SqliteEngine(McpEngine):
 
     # -- run_query -------------------------------------------------------------------------------------------------
 
-    def run_query(self, plugin: ConnectorPlugin, connection: Any, sql: str, max_rows: int) -> dict[str, Any]:
+    def run_query(self, plugin: ConnectorPlugin, connection: Any, sql: str, max_rows: int,
+                  token: CancelToken | None = None) -> dict[str, Any]:
         # ``execute`` takes one statement: a second one is a ProgrammingError before anything runs.
+        if token is not None:
+            token.raise_if_cancelled()
         cursor = connection.execute(sql)
         try:
             if cursor.description is None:

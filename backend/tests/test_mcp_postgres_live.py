@@ -20,17 +20,15 @@
 # along with this program; if not, write to the Free Software Foundation, Inc.,
 # 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
 
-"""Opt-in live checks of the MCP database tools against a real PostgreSQL server.
+"""Opt-in live checks of the assistant database tools against a real PostgreSQL server.
 
 Set ``MCP_PG_LIVE_TEST=1`` and ``MCP_PG_HOST``, ``MCP_PG_PORT``, ``MCP_PG_USER``, ``MCP_PG_PASSWORD``, ``MCP_PG_DATABASE``.
-The login needs CREATE on the database (it creates and drops the schema ``mcp_live_test``) and, for the restricted-role
-test only, CREATEROLE.
+Use a superuser on a disposable database without pre-existing PUBLIC writes or executable dblink functions.
 """
 
 import json
 import os
-import subprocess
-import sys
+import secrets
 import tempfile
 import time
 import unittest
@@ -40,47 +38,52 @@ from typing import Any
 import anyio
 
 from app.database.connection_store import ConnectionStore
+from app.mcp_db.cancel import run_cancellable
 from app.mcp_db.errors import McpToolError
 from app.mcp_db.limits import BYTE_BUDGET, CELL_CHARS, QueryLimits
 from app.mcp_db.service import McpDatabaseService
+from app.plugins.loader import load_plugins
+from tests.agent_requests import disconnect_query
 
 try:
     import psycopg
-    from mcp import Client
-    from mcp.client.stdio import StdioServerParameters
 except ImportError:  # pragma: no cover
     psycopg = None
 
 SETTINGS = {name: os.getenv(f"MCP_PG_{name.upper()}", "") for name in ("host", "port", "user", "password", "database")}
 ENABLED = os.getenv("MCP_PG_LIVE_TEST") == "1" and psycopg is not None and all(SETTINGS.values())
-SERVER = Path(__file__).resolve().parents[1] / "mcp_server.py"
 SCHEMA = "mcp_live_test"
 ROLE = "mcp_live_test_ro"
-ROLE_PASSWORD = "ro-pw-for-live-tests"
+READER = "mcp_live_test_reader"
+ROLE_PASSWORD = secrets.token_hex(24)
 #: Upper bound for anything the server does asynchronously; polls return as soon as the condition holds.
 DEADLINE_SECONDS = 10.0
 MCP_ID = "0123456789abcdef"
 RO_MCP_ID = "fedcba9876543210"
+ADMIN_ID = "1111111111111111"
 BAD_MCP_ID = "00ff00ff00ff00ff"
 
 
-def shared(connection_id: str, mcp_id: str, **extra: object) -> dict[str, object]:
+def shared(connection_id: str, assistant_id: str, **extra: object) -> dict[str, object]:
     return {"id": connection_id, "name": "Live", "type": "postgresql", "host": SETTINGS["host"], "port": int(SETTINGS["port"] or 0),
-            "username": SETTINGS["user"], "database": SETTINGS["database"], "mcpAccess": "read", "mcpId": mcp_id, **extra}
+            "username": SETTINGS["user"], "database": SETTINGS["database"], "assistantAccess": "read", "assistantId": assistant_id, **extra}
 
 
 @unittest.skipUnless(ENABLED, "Set MCP_PG_LIVE_TEST=1 and MCP_PG_HOST/PORT/USER/PASSWORD/DATABASE to test a PostgreSQL server")
 class McpPostgresLiveTest(unittest.TestCase):
     admin: Any
-    role_ready = False
 
     @classmethod
     def setUpClass(cls) -> None:
         cls.admin = psycopg.connect(host=SETTINGS["host"], port=int(SETTINGS["port"]), user=SETTINGS["user"], password=SETTINGS["password"],
                                     dbname=SETTINGS["database"], autocommit=True)
-        cls.teardown_database()
+        cls.addClassCleanup(cls.admin.close)
+        for role in (ROLE, READER):
+            cls.admin.execute(f"CREATE ROLE {role} LOGIN NOINHERIT PASSWORD '{ROLE_PASSWORD}'")
+            cls.addClassCleanup(cls.admin.execute, f"DROP ROLE {role}")
+        cls.admin.execute(f"CREATE SCHEMA {SCHEMA}")
+        cls.addClassCleanup(cls.admin.execute, f"DROP SCHEMA {SCHEMA} CASCADE")
         for statement in (
-            f"CREATE SCHEMA {SCHEMA}",
             f"CREATE TABLE {SCHEMA}.customers (id integer PRIMARY KEY, name text NOT NULL, note text)",
             f"CREATE TABLE {SCHEMA}.orders (order_id integer, line integer, customer_id integer NOT NULL REFERENCES {SCHEMA}.customers, "
             f"total numeric(10,2) NOT NULL DEFAULT 0, placed timestamptz DEFAULT now(), meta jsonb, PRIMARY KEY (line, order_id))",
@@ -100,30 +103,12 @@ class McpPostgresLiveTest(unittest.TestCase):
             f"INSERT INTO {SCHEMA}.customers VALUES (1, 'Ada', NULL), (2, 'Grace', 'vip')",
             f"INSERT INTO {SCHEMA}.orders (order_id, line, customer_id, total, meta) VALUES "
             f"(10, 1, 1, 50.25, '{{\"tags\": [\"a\", \"b\"]}}'), (10, 2, 1, 150, NULL), (11, 1, 2, 300.5, '{{}}')",
+            f"GRANT USAGE ON SCHEMA {SCHEMA} TO {ROLE}, {READER}",
+            f"GRANT SELECT ON ALL TABLES IN SCHEMA {SCHEMA} TO {READER}",
+            f"GRANT SELECT ON {SCHEMA}.orders, {SCHEMA}.numbers TO {ROLE}",
+            f"GRANT SELECT (b) ON {SCHEMA}.colgrant TO {ROLE}",
         ):
             cls.admin.execute(statement)
-        try:
-            cls.admin.execute(f"CREATE ROLE {ROLE} LOGIN PASSWORD '{ROLE_PASSWORD}'")
-            cls.admin.execute(f"GRANT USAGE ON SCHEMA {SCHEMA} TO {ROLE}")
-            cls.admin.execute(f"GRANT SELECT ON {SCHEMA}.orders, {SCHEMA}.numbers TO {ROLE}")
-            cls.admin.execute(f"GRANT SELECT (b) ON {SCHEMA}.colgrant TO {ROLE}")
-            cls.role_ready = True
-        except psycopg.Error:
-            cls.role_ready = False
-
-    @classmethod
-    def teardown_database(cls) -> None:
-        cls.admin.execute(f"DROP SCHEMA IF EXISTS {SCHEMA} CASCADE")
-        if cls.admin.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (ROLE,)).fetchone():
-            cls.admin.execute(f"DROP OWNED BY {ROLE}")
-            cls.admin.execute(f"DROP ROLE {ROLE}")
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        try:
-            cls.teardown_database()
-        finally:
-            cls.admin.close()
 
     def setUp(self) -> None:
         # A failed test must not cascade: end whatever it left behind, then start from a clean server.
@@ -132,15 +117,16 @@ class McpPostgresLiveTest(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.path = Path(directory.name) / "connection.json"
-        profiles = [shared("main", MCP_ID), shared("ro", RO_MCP_ID, username=ROLE),
+        profiles = [shared("main", MCP_ID, username=READER), shared("ro", RO_MCP_ID, username=ROLE), shared("admin", ADMIN_ID),
                     shared("wrong-password", BAD_MCP_ID)]
         self.path.write_text(json.dumps({"version": 1, "connections": profiles}), encoding="utf-8")
-        passwords = {MCP_ID: SETTINGS["password"], RO_MCP_ID: ROLE_PASSWORD, BAD_MCP_ID: "not-the-password"}
-        self.env = {"ENDLESS_CONNECTIONS_FILE": str(self.path), "PYTHON_KEYRING_BACKEND": "keyring.backends.null.Keyring",
-                    **{f"SQLSTUDIO_PASSWORD_{mcp_id}": password for mcp_id, password in passwords.items()}}
-        self.service = McpDatabaseService(ConnectionStore(self.path), password_source=lambda mcp_id: passwords.get(mcp_id, ""))
+        passwords = {MCP_ID: ROLE_PASSWORD, RO_MCP_ID: ROLE_PASSWORD, ADMIN_ID: SETTINGS["password"], BAD_MCP_ID: "not-the-password"}
+        self.service = McpDatabaseService(
+            ConnectionStore(self.path), plugins=load_plugins(only={"postgresql_connector.py"}),
+            password_source=lambda assistant_id: passwords.get(assistant_id, ""),
+        )
 
-    def query(self, sql: str, max_rows: int | None = None, connection: str = MCP_ID) -> dict[str, Any]:
+    def query(self, sql: str, max_rows: int | None = None, connection: str = "main") -> dict[str, Any]:
         return self.service.run_query(connection, sql, max_rows)
 
     def count(self, table: str) -> int:
@@ -160,77 +146,52 @@ class McpPostgresLiveTest(unittest.TestCase):
         return self.admin.execute("SELECT count(*) FROM pg_stat_activity WHERE application_name = 'sqlstudio2-mcp'" + extra).fetchone()[0]
 
     def assert_no_sessions(self) -> None:
-        self.wait_for(lambda: self.mcp_sessions() == 0, "the MCP sessions to end")
+        self.wait_for(lambda: self.mcp_sessions() == 0, "the assistant sessions to end")
 
     # -- the end-to-end path an agent takes ------------------------------------------------------------------------
 
-    def test_discover_inspect_and_answer_a_question_over_stdio(self) -> None:
-        parameters = StdioServerParameters(command=sys.executable, args=["-I", str(SERVER)], env=self.env)
-
-        async def run() -> tuple[Any, Any, Any, Any]:
-            async with Client(parameters) as client:
-                connections = (await client.call_tool("list_connections", {})).structured_content["connections"]
-                listing = await client.call_tool("inspect_schema", {"connection_id": MCP_ID, "schema": SCHEMA})
-                self.assertEqual(json.loads(listing.content[0].text), listing.structured_content)  # one compact text copy
-                self.assertNotIn("\n", listing.content[0].text)
-                tables = listing.structured_content
-                columns = (await client.call_tool("inspect_schema", {"connection_id": MCP_ID, "schema": SCHEMA, "table": "orders"})).structured_content
-                answer = (await client.call_tool("run_query", {
-                    "connection_id": MCP_ID,
-                    "sql": f"SELECT c.name, sum(o.total) AS revenue FROM {SCHEMA}.orders o JOIN {SCHEMA}.customers c ON c.id = o.customer_id "
-                           "GROUP BY c.name ORDER BY revenue DESC"})).structured_content
-                return connections, tables, columns, answer
-
-        connections, tables, columns, answer = anyio.run(run)
-        self.assertEqual([c["id"] for c in connections], [MCP_ID, RO_MCP_ID, BAD_MCP_ID])
+    def test_inspect_and_answer_a_question(self) -> None:
+        tables = self.service.inspect_schema("main", SCHEMA)
+        columns = self.service.inspect_schema("main", SCHEMA, "orders")
+        answer = self.query(
+            f"SELECT c.name, SUM(o.total) AS revenue FROM {SCHEMA}.orders o "
+            f"JOIN {SCHEMA}.customers c ON c.id = o.customer_id GROUP BY c.name ORDER BY revenue DESC"
+        )
         self.assertIn("orders", [t["name"] for t in tables["schemas"][0]["tables"]])
         self.assertEqual([c["name"] for c in columns["columns"]], ["order_id", "line", "customer_id", "total", "placed", "meta"])
         self.assertEqual(answer["columns"], [{"name": "name", "type": "text"}, {"name": "revenue", "type": "numeric"}])
         self.assertEqual(answer["rows"], [["Grace", "300.50"], ["Ada", "200.25"]])
         self.assertEqual((answer["row_count"], answer["truncated"]), (2, False))
 
-    def test_cancelling_a_slow_call_from_the_client_stops_the_query_and_the_server_keeps_working(self) -> None:
-        parameters = StdioServerParameters(command=sys.executable, args=["-I", str(SERVER)], env=self.env)
+    def test_the_tabs_database_name_as_default_schema_leaves_the_search_path_alone(self) -> None:
+        # A PostgreSQL tab cannot select a schema; what it reports as its default schema is the database name.
+        sql = "SELECT current_database(), current_setting('search_path')"
+        plain = self.query(sql)["rows"]
+        sent = self.service.run_query("main", sql, default_schema=SETTINGS["database"])["rows"]
+        self.assertEqual(sent, plain)
+        self.assertEqual(plain[0][0], SETTINGS["database"])
+        self.assert_no_sessions()
 
-        async def run() -> Any:
-            async with Client(parameters) as client:
-                async with anyio.create_task_group() as group:
-                    async def slow() -> None:
-                        await client.call_tool("run_query", {"connection_id": MCP_ID, "sql": "SELECT pg_sleep(60)"})
-
-                    group.start_soon(slow)
-                    # Cancel only once the query really runs on the server, however long the server needed to start.
-                    await anyio.to_thread.run_sync(self.wait_for, lambda: self.mcp_sessions(fetching=True) > 0, "the query to start")
-                    group.cancel_scope.cancel()
-                await anyio.to_thread.run_sync(self.assert_no_sessions)
-                return (await client.call_tool("run_query", {"connection_id": MCP_ID, "sql": "SELECT 41 + 1 AS answer"})).structured_content
-
-        next_result = anyio.run(run)
-        self.assertEqual(next_result["rows"], [[42]])
-
-    def test_a_client_that_disconnects_mid_query_leaves_no_session_and_the_server_exits(self) -> None:
-        process = subprocess.Popen([sys.executable, "-I", str(SERVER)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                   stderr=subprocess.DEVNULL, env={**os.environ, **self.env}, text=True)
-        assert process.stdout is not None
-        self.addCleanup(process.stdout.close)
-        self.addCleanup(process.kill)
-
-        def send(message: dict[str, Any]) -> None:
-            assert process.stdin is not None
-            process.stdin.write(json.dumps(message) + "\n")
-            process.stdin.flush()
-
-        send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
-            "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "live-test", "version": "1"}}})
-        assert process.stdout is not None
-        self.assertIn('"result"', process.stdout.readline())
-        send({"jsonrpc": "2.0", "method": "notifications/initialized"})
-        send({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
-            "name": "run_query", "arguments": {"connection_id": MCP_ID, "sql": "SELECT pg_sleep(60)"}}})
+    def wait_for_query(self) -> None:
         self.wait_for(lambda: self.mcp_sessions(fetching=True) > 0, "the query to start")
-        assert process.stdin is not None
-        process.stdin.close()  # the client goes away
-        self.assertEqual(process.wait(timeout=DEADLINE_SECONDS * 2), 0)
+
+    def test_cancelling_a_slow_query_stops_it_and_allows_the_next_call(self) -> None:
+        async def slow() -> None:
+            await run_cancellable(lambda token: self.service.run_query("main", "SELECT pg_sleep(60)", token=token))
+
+        async def run() -> None:
+            async with anyio.create_task_group() as group:
+                group.start_soon(slow)
+                await anyio.to_thread.run_sync(self.wait_for_query)
+                group.cancel_scope.cancel()
+
+        anyio.run(run)
+        self.assert_no_sessions()
+        self.assertEqual(self.query("SELECT 41 + 1 AS answer")["rows"], [[42]])
+
+    def test_http_disconnect_mid_query_leaves_no_session(self) -> None:
+        status = anyio.run(disconnect_query, self.service, "main", "SELECT pg_sleep(60)", self.wait_for_query)
+        self.assertEqual(status, 499)
         self.assert_no_sessions()
 
     # -- read-only is enforced by the database -------------------------------------------------------------------------
@@ -278,29 +239,159 @@ class McpPostgresLiveTest(unittest.TestCase):
         self.assert_no_sessions()
 
     def test_a_dedicated_read_only_role_sees_only_what_it_may_read(self) -> None:
-        if not self.role_ready:
-            self.skipTest("The login cannot create roles")
-        tables = self.service.inspect_schema(RO_MCP_ID)["schemas"]
+        tables = self.service.inspect_schema("ro")["schemas"]
         self.assertEqual([t["name"] for s in tables if s["name"] == SCHEMA for t in s["tables"]], ["colgrant", "numbers", "orders"])
-        self.assertEqual(self.query("SELECT count(*) FROM " + SCHEMA + ".orders", connection=RO_MCP_ID)["rows"], [[3]])
+        self.assertEqual(self.query("SELECT count(*) FROM " + SCHEMA + ".orders", connection="ro")["rows"], [[3]])
         with self.assertRaises(McpToolError) as caught:
-            self.query("SELECT * FROM " + SCHEMA + ".customers", connection=RO_MCP_ID)
+            self.query("SELECT * FROM " + SCHEMA + ".customers", connection="ro")
         self.assertIn("not allowed", str(caught.exception))
         with self.assertRaises(McpToolError):
-            self.service.inspect_schema(RO_MCP_ID, SCHEMA, "customers")
+            self.service.inspect_schema("ro", SCHEMA, "customers")
 
     def test_a_role_with_a_column_grant_sees_only_those_columns(self) -> None:
-        if not self.role_ready:
-            self.skipTest("The login cannot create roles")
-        restricted = self.service.inspect_schema(RO_MCP_ID, SCHEMA, "colgrant")
+        restricted = self.service.inspect_schema("ro", SCHEMA, "colgrant")
         self.assertEqual([column["name"] for column in restricted["columns"]], ["b"])
         self.assertEqual(restricted["primary_key"], [])
-        self.assertEqual(self.query(f"SELECT b FROM {SCHEMA}.colgrant", connection=RO_MCP_ID)["rows"], [[2]])
+        self.assertEqual(self.query(f"SELECT b FROM {SCHEMA}.colgrant", connection="ro")["rows"], [[2]])
         with self.assertRaises(McpToolError):
-            self.query(f"SELECT a FROM {SCHEMA}.colgrant", connection=RO_MCP_ID)
-        owner = self.service.inspect_schema(MCP_ID, SCHEMA, "colgrant")
+            self.query(f"SELECT a FROM {SCHEMA}.colgrant", connection="ro")
+        owner = self.service.inspect_schema("main", SCHEMA, "colgrant")
         self.assertEqual([column["name"] for column in owner["columns"]], ["a", "b", "c"])
         self.assertEqual(owner["primary_key"], ["b", "a"])
+
+    def test_superuser_can_inspect_but_cannot_query(self) -> None:
+        self.assertTrue(self.service.inspect_schema("admin", SCHEMA)["schemas"])
+        with self.assertRaisesRegex(McpToolError, "elevated privileges"):
+            self.query("SELECT 1", connection="admin")
+
+    def test_elevated_attributes_and_predefined_roles(self) -> None:
+        for attribute in ("CREATEROLE", "REPLICATION", "BYPASSRLS"):
+            with self.subTest(attribute=attribute):
+                self.admin.execute(f"ALTER ROLE {READER} {attribute}")
+                try:
+                    with self.assertRaisesRegex(McpToolError, "elevated privileges"):
+                        self.query("SELECT 1")
+                finally:
+                    self.admin.execute(f"ALTER ROLE {READER} NO{attribute}")
+        for role in ("pg_read_server_files", "pg_write_server_files", "pg_execute_server_program", "pg_write_all_data",
+                     "pg_read_all_data", "pg_signal_backend", "pg_monitor", "pg_read_all_stats", "pg_read_all_settings"):
+            with self.subTest(role=role):
+                if not self.admin.execute("SELECT FROM pg_roles WHERE rolname = %s", (role,)).fetchall():
+                    continue
+                self.admin.execute(f"GRANT {role} TO {READER}")
+                try:
+                    with self.assertRaisesRegex(McpToolError, "elevated privileges"):
+                        self.query("SELECT 1")
+                finally:
+                    self.admin.execute(f"REVOKE {role} FROM {READER}")
+
+    def assert_server_file_grants_refused(self, signatures: tuple[str, ...]) -> None:
+        # Check the untouched defaults first, including any PUBLIC grants. Never call a file function.
+        self.assertEqual(self.query(f"SELECT count(*) FROM {SCHEMA}.orders")["rows"], [[3]])
+        for signature in signatures:
+            with self.subTest(signature=signature):
+                function = f"pg_catalog.{signature}"
+                row = self.admin.execute(
+                    "SELECT has_function_privilege(%s, oid, 'EXECUTE') FROM pg_proc WHERE oid = to_regprocedure(%s)",
+                    (READER, function),
+                ).fetchone()
+                if row is None:  # Some overloads and directory listings are version-specific.
+                    continue
+                self.assertEqual(row, (False,))
+                self.admin.execute(f"GRANT EXECUTE ON FUNCTION {function} TO {READER}")
+                try:
+                    with self.assertRaisesRegex(McpToolError, "elevated privileges"):
+                        self.query("SELECT 1")
+                finally:
+                    self.admin.execute(f"REVOKE EXECUTE ON FUNCTION {function} FROM {READER}")
+
+    def test_server_file_functions_and_select_only_defaults(self) -> None:
+        self.assert_server_file_grants_refused((
+            "pg_read_file(text)", "pg_read_file(text,boolean)", "pg_read_file(text,bigint,bigint)",
+            "pg_read_file(text,bigint,bigint,boolean)", "pg_read_binary_file(text)", "pg_read_binary_file(text,boolean)",
+            "pg_read_binary_file(text,bigint,bigint)", "pg_read_binary_file(text,bigint,bigint,boolean)",
+            "pg_stat_file(text)", "pg_stat_file(text,boolean)", "lo_import(text)", "lo_import(text,oid)", "lo_export(oid,text)",
+            "pg_ls_dir(text)", "pg_ls_dir(text,boolean,boolean)", "pg_ls_logdir()", "pg_ls_waldir()", "pg_ls_archive_statusdir()",
+            "pg_ls_tmpdir()", "pg_ls_tmpdir(oid)", "pg_ls_logicalsnapdir()", "pg_ls_logicalmapdir()", "pg_ls_replslotdir(text)",
+        ))
+
+    def test_adminpack_file_functions_and_select_only_defaults(self) -> None:
+        available = self.admin.execute("SELECT installed_version FROM pg_available_extensions WHERE name = 'adminpack'").fetchone()
+        if not available or available[0] is not None:
+            self.skipTest("Requires adminpack available for a fresh installation")
+        self.admin.execute("CREATE EXTENSION adminpack")
+        self.addCleanup(self.admin.execute, "DROP EXTENSION adminpack")
+        self.assert_server_file_grants_refused((
+            "pg_file_write(text,text,boolean)", "pg_file_rename(text,text,text)", "pg_file_unlink(text)", "pg_file_sync(text)",
+        ))
+
+    def test_noinherit_membership_with_a_server_file_grant(self) -> None:
+        self.admin.execute(f"GRANT EXECUTE ON FUNCTION pg_catalog.pg_read_file(text) TO {ROLE}")
+        self.addCleanup(self.admin.execute, f"REVOKE EXECUTE ON FUNCTION pg_catalog.pg_read_file(text) FROM {ROLE}")
+        self.admin.execute(f"GRANT {ROLE} TO {READER}")
+        self.addCleanup(self.admin.execute, f"REVOKE {ROLE} FROM {READER}")
+        self.assertFalse(self.admin.execute(
+            "SELECT has_function_privilege(%s, 'pg_catalog.pg_read_file(text)', 'EXECUTE')", (READER,)
+        ).fetchone()[0])
+        with self.assertRaisesRegex(McpToolError, "elevated privileges"):
+            self.query("SELECT 1")
+
+    def test_noinherit_membership_with_a_column_update_grant(self) -> None:
+        self.admin.execute(f"GRANT UPDATE (b) ON {SCHEMA}.colgrant TO {ROLE}")
+        self.addCleanup(self.admin.execute, f"REVOKE UPDATE (b) ON {SCHEMA}.colgrant FROM {ROLE}")
+        with self.assertRaisesRegex(McpToolError, "modify data"):
+            self.query("SELECT 1", connection="ro")
+        self.admin.execute(f"GRANT {ROLE} TO {READER}")
+        self.addCleanup(self.admin.execute, f"REVOKE {ROLE} FROM {READER}")
+        self.assertFalse(self.admin.execute("SELECT pg_has_role(%s, %s, 'USAGE')", (READER, ROLE)).fetchone()[0])
+        with self.assertRaisesRegex(McpToolError, "modify data"):
+            self.query("SELECT 1")
+
+    def test_public_and_explicit_writes_include_partitions_and_views(self) -> None:
+        for privilege, table, grantee in (("INSERT", "events_2", "PUBLIC"), ("UPDATE", "big_orders", READER),
+                                          ("DELETE", "events", READER), ("TRUNCATE", "orders", READER)):
+            with self.subTest(privilege=privilege):
+                self.admin.execute(f"GRANT {privilege} ON {SCHEMA}.{table} TO {grantee}")
+                try:
+                    with self.assertRaisesRegex(McpToolError, "modify data"):
+                        self.query("SELECT 1")
+                finally:
+                    self.admin.execute(f"REVOKE {privilege} ON {SCHEMA}.{table} FROM {grantee}")
+
+    def test_table_owner_even_after_revoking_writes(self) -> None:
+        self.admin.execute(f"CREATE TABLE {SCHEMA}.owned (i int)")
+        self.addCleanup(self.admin.execute, f"DROP TABLE {SCHEMA}.owned")
+        self.admin.execute(f"ALTER TABLE {SCHEMA}.owned OWNER TO {READER}")
+        self.admin.execute(f"REVOKE ALL ON {SCHEMA}.owned FROM {READER}")
+        with self.assertRaisesRegex(McpToolError, "modify data"):
+            self.query("SELECT 1")
+
+    def test_shadowed_catalog_and_function_do_not_hide_writes_or_change_the_user_path(self) -> None:
+        self.admin.execute(f"CREATE VIEW {SCHEMA}.pg_class AS SELECT * FROM pg_catalog.pg_class WHERE false")
+        self.addCleanup(self.admin.execute, f"DROP VIEW {SCHEMA}.pg_class")
+        self.admin.execute(f"CREATE FUNCTION {SCHEMA}.has_table_privilege(oid, oid, text) RETURNS bool "
+                           "LANGUAGE sql AS 'SELECT false'")
+        self.addCleanup(self.admin.execute, f"DROP FUNCTION {SCHEMA}.has_table_privilege(oid, oid, text)")
+        self.admin.execute(f"ALTER ROLE {READER} SET search_path = {SCHEMA}, pg_catalog")
+        self.addCleanup(self.admin.execute, f"ALTER ROLE {READER} RESET search_path")
+        self.assertEqual(self.query("SELECT current_setting('search_path'), count(*) FROM orders")["rows"],
+                         [[f"{SCHEMA}, pg_catalog", 3]])
+        self.admin.execute(f"GRANT DELETE ON {SCHEMA}.orders TO {READER}")
+        self.addCleanup(self.admin.execute, f"REVOKE DELETE ON {SCHEMA}.orders FROM {READER}")
+        with self.assertRaisesRegex(McpToolError, "modify data"):
+            self.query("SELECT 1")
+
+    def test_dblink_in_a_custom_schema(self) -> None:
+        available = self.admin.execute("SELECT installed_version FROM pg_available_extensions WHERE name = 'dblink'").fetchone()
+        if not available or available[0] is not None:
+            self.skipTest("Requires dblink available for a fresh installation")
+        self.admin.execute(f"CREATE EXTENSION dblink WITH SCHEMA {SCHEMA}")
+        self.addCleanup(self.admin.execute, "DROP EXTENSION dblink")
+        self.admin.execute(f"REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA {SCHEMA} FROM PUBLIC")
+        self.assertEqual(self.query("SELECT 1")["rows"], [[1]])
+        self.admin.execute(f"GRANT EXECUTE ON FUNCTION {SCHEMA}.dblink_connect(text) TO PUBLIC")
+        with self.assertRaisesRegex(McpToolError, "dblink"):
+            self.query("SELECT 1")
 
     # -- limits --------------------------------------------------------------------------------------------------------
 
@@ -375,7 +466,7 @@ class McpPostgresLiveTest(unittest.TestCase):
     # -- schema inspection ---------------------------------------------------------------------------------------------
 
     def test_listing_all_schemas_hides_system_schemas_and_lists_tables_and_views(self) -> None:
-        result = self.service.inspect_schema(MCP_ID)
+        result = self.service.inspect_schema("main")
         names = [schema["name"] for schema in result["schemas"]]
         self.assertIn(SCHEMA, names)
         for system in ("pg_catalog", "information_schema", "pg_toast"):
@@ -387,24 +478,24 @@ class McpPostgresLiveTest(unittest.TestCase):
         self.assertFalse(result["truncated"])
 
     def test_partitions_are_counted_on_their_parent_and_not_listed(self) -> None:
-        for result in (self.service.inspect_schema(MCP_ID), self.service.inspect_schema(MCP_ID, SCHEMA)):
+        for result in (self.service.inspect_schema("main"), self.service.inspect_schema("main", SCHEMA)):
             tables = {t["name"]: t for s in result["schemas"] if s["name"] == SCHEMA for t in s["tables"]}
             self.assertEqual(tables["events"], {"name": "events", "kind": "table", "partitions": 3})
             self.assertNotIn("partitions", tables["orders"])
             self.assertFalse([name for name in tables if name.startswith("events_")])
         # a partition is still reachable by its own name, and the parent can be queried
-        partition = self.service.inspect_schema(MCP_ID, SCHEMA, "events_2")
+        partition = self.service.inspect_schema("main", SCHEMA, "events_2")
         self.assertEqual((partition["kind"], [c["name"] for c in partition["columns"]]), ("table", ["id", "day"]))
-        self.assertEqual(self.service.inspect_schema(MCP_ID, SCHEMA, "events")["kind"], "table")
+        self.assertEqual(self.service.inspect_schema("main", SCHEMA, "events")["kind"], "table")
         self.assertEqual(self.query(f"SELECT count(*) FROM {SCHEMA}.events")["rows"], [[3]])
 
     def test_a_system_schema_is_listed_only_when_asked_for(self) -> None:
-        result = self.service.inspect_schema(MCP_ID, "information_schema")
+        result = self.service.inspect_schema("main", "information_schema")
         self.assertEqual([s["name"] for s in result["schemas"]], ["information_schema"])
         self.assertIn("tables", [t["name"] for t in result["schemas"][0]["tables"]])
 
     def test_columns_and_the_primary_key_in_key_order(self) -> None:
-        result = self.service.inspect_schema(MCP_ID, SCHEMA, "orders")
+        result = self.service.inspect_schema("main", SCHEMA, "orders")
         self.assertEqual(result["primary_key"], ["line", "order_id"])
         self.assertEqual(result["kind"], "table")
         by_name = {column["name"]: column for column in result["columns"]}
@@ -412,15 +503,15 @@ class McpPostgresLiveTest(unittest.TestCase):
         self.assertEqual(by_name["placed"]["default"], "now()")
         self.assertTrue(by_name["meta"]["nullable"])
         self.assertIsNone(by_name["meta"]["default"])
-        view = self.service.inspect_schema(MCP_ID, SCHEMA, "big_orders")
+        view = self.service.inspect_schema("main", SCHEMA, "big_orders")
         self.assertEqual((view["kind"], view["primary_key"]), ("view", []))
-        self.assertEqual(self.service.inspect_schema(MCP_ID, SCHEMA, "Mixed Case")["columns"][0]["name"], 'Odd "Name"')
+        self.assertEqual(self.service.inspect_schema("main", SCHEMA, "Mixed Case")["columns"][0]["name"], 'Odd "Name"')
 
     def test_names_are_bound_parameters_not_sql(self) -> None:
         for schema, table in ((SCHEMA, "orders' OR '1'='1"), (SCHEMA + "'; DROP TABLE " + SCHEMA + ".customers; --", "orders"),
                               (SCHEMA, "orders\" --"), ("%", "%"), (SCHEMA, "ORDERS")):
             with self.subTest(schema=schema[:20], table=table), self.assertRaises(McpToolError) as caught:
-                self.service.inspect_schema(MCP_ID, schema, table)
+                self.service.inspect_schema("main", schema, table)
             self.assertIn("not found", str(caught.exception))
         self.assertEqual(self.count("customers"), 2)
 
@@ -428,7 +519,7 @@ class McpPostgresLiveTest(unittest.TestCase):
 
     def test_wrong_password_and_sql_errors_leak_no_endpoint_or_login(self) -> None:
         with self.assertRaises(McpToolError) as caught:
-            self.query("SELECT 1", connection=BAD_MCP_ID)
+            self.query("SELECT 1", connection="wrong-password")
         message = str(caught.exception)
         for leaked in (SETTINGS["host"], SETTINGS["port"], SETTINGS["user"], SETTINGS["database"], SETTINGS["password"], "not-the-password"):
             self.assertNotIn(leaked, message)

@@ -129,7 +129,7 @@ const grid = () => screen.getByRole('table', { name: 'Columns' });
 const bodyRows = () => within(grid()).getAllByRole('row').slice(1);
 const nameOf = (label: string) => screen.getByRole('textbox', { name: `Name of ${label}` });
 const waitForPlan = (check: (draft: TableDraft) => void) => waitFor(() => check(lastDraft()));
-const ready = () => screen.findByText('Ready to apply', {}, { timeout: 2000 });
+const ready = () => screen.findByText('Ready to apply');
 
 beforeEach(() => {
   vi.clearAllMocks();

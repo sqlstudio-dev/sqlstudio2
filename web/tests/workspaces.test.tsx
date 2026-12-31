@@ -23,19 +23,21 @@
  */
 
 import { StrictMode } from 'react';
+import { undo } from '@codemirror/commands';
 import { EditorView } from '@codemirror/view';
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { createEvent, act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '../src/App';
 import { AppProviders } from '../src/AppProviders';
 import { reloadEditorSettings } from '../src/editor/persistence';
 import { sqlApi, type AdministrationSample } from '../src/api/sqlApi';
 import { AdministrationContent } from '../src/components/sql-editor/Administration';
-import type { ConnectionProfile, ConnectorPlugin, SqlExecution, SqlExecutionResponse, SqlSession } from '../src/models/sql';
+import type { ConnectionProfile, ConnectorPlugin, SqlExecution, SqlExecutionResponse, SqlSession, SqlSingleResult } from '../src/models/sql';
 import { tabLabels, type WorkspaceId, type WorkspaceTab } from '../src/models/workspace';
 import { connectionsReducer, initialConnectionsState } from '../src/reducers/connectionsReducer';
 import { activeDocument, emptyDocument, initialSqlWorkspaceState, isBusy, sqlWorkspaceReducer } from '../src/reducers/sqlWorkspaceReducer';
 import { initialWorkspaceTabsState, workspaceTabsReducer } from '../src/reducers/workspaceTabsReducer';
+import { FakeAgentHost } from './support/fakeAgentHost';
 
 vi.mock('../src/api/sqlApi', () => ({ sqlApi: {
   listPlugins: vi.fn(), listConnections: vi.fn(), createConnection: vi.fn(), updateConnection: vi.fn(), deleteConnection: vi.fn(), importConnections: vi.fn(),
@@ -113,6 +115,19 @@ beforeEach(() => {
 afterEach(async () => { cleanup(); await new Promise((resolve) => setTimeout(resolve, 0)); });
 
 describe('Shared connections', () => {
+  it('opens Settings above Add connection and dismisses only Settings on Escape', async () => {
+    mount();
+    await tile('test');
+    fireEvent.click(screen.getByRole('button', { name: 'Add connection' }));
+    const connection = screen.getByRole('dialog', { name: 'Add connection' });
+    fireEvent.keyDown(connection, { key: ',', ctrlKey: true });
+    const settings = await screen.findByRole('dialog', { name: 'Settings' });
+    expect(screen.getAllByRole('dialog').at(-1)).toBe(settings);
+    fireEvent.keyDown(settings, { key: 'Escape' });
+    expect(settings.isConnected).toBe(false);
+    expect(connection.isConnected).toBe(true);
+  });
+
   it('reflects adds, imports and deletions in the shared connection tiles', async () => {
     mount();
     await tile('test');
@@ -240,6 +255,204 @@ describe('Connection tile menu', () => {
     expect(screen.queryByRole('menu')).toBeNull();
     expect(screen.queryByRole('dialog')).toBeNull();
     expect(sqlApi.createSession).not.toHaveBeenCalled();
+  });
+});
+
+describe('Connection tile double click', () => {
+  const at = { clientX: 40, clientY: 60 };
+  /** What the browser would hit at the pointer: a dialog covers everything, and the menu covers the tile. */
+  const underPointer = (openTile: HTMLElement): HTMLElement => {
+    const dialog = screen.queryByRole('dialog');
+    if (dialog) return dialog.parentElement!;
+    const menu = screen.queryByRole('menu');
+    return menu ? within(menu).getAllByRole('menuitem')[0] : openTile;
+  };
+  /** Clicks in one place without moving the pointer, with the events and click counts a browser sends. */
+  const clicks = (openTile: HTMLElement, count: number) => {
+    for (let detail = 1; detail <= count; detail++) {
+      const target = underPointer(openTile);
+      fireEvent.pointerDown(target, at);
+      fireEvent.mouseDown(target, { ...at, detail });
+      fireEvent.click(target, { ...at, detail });
+      if (detail === 2) fireEvent.dblClick(target, { ...at, detail });
+    }
+  };
+  const redis: ConnectorPlugin = { ...plugins[0], id: 'redis', name: 'Redis', defaultPort: 6379, sql: false, keyspace: true };
+
+  /** One click of a chain on a given element. */
+  const click = (target: HTMLElement, detail: number) => {
+    fireEvent.pointerDown(target);
+    fireEvent.mouseDown(target, { detail });
+    fireEvent.click(target, { detail });
+  };
+
+  it('opens the menu at once on a single click, and a new click chooses an item', async () => {
+    mount();
+    clicks(await tile('test'), 1);
+    expect(screen.queryByRole('dialog')).toBeNull();
+    click(screen.getByRole('menuitem', { name: 'Edit connection' }), 1);
+    expect(screen.getByRole('dialog', { name: 'Edit connection' })).toBeTruthy();
+  });
+
+  it('opens SQL Editor when the second click lands on the tile beside the menu', async () => {
+    mount();
+    const openTile = await tile('test');
+    click(openTile, 1);
+    click(openTile, 2);
+    expect(screen.queryByRole('menu')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Connect' }));
+    expect(await screen.findByRole('tab', { name: 'SQL: test' })).toBeTruthy();
+  });
+
+  it('keeps the menu and its focus on another single click on the tile', async () => {
+    mount();
+    const openTile = await tile('test');
+    click(openTile, 1);
+    // False: the default action, which moves the focus to the tile, is prevented.
+    expect(fireEvent.mouseDown(openTile, { detail: 1 })).toBe(false);
+    click(openTile, 1);
+    expect(document.activeElement).toBe(screen.getByRole('menuitem', { name: 'Open in Endless Console' }));
+  });
+
+  /** A tap of a touch screen on an element, with the click count of the tap chain. */
+  const tap = (target: HTMLElement, detail: number) => {
+    const event = createEvent.click(target, { detail });
+    Object.defineProperty(event, 'pointerType', { value: 'touch' });
+    fireEvent(target, event);
+  };
+
+  it('opens SQL Editor on a double tap that lands on a menu item', async () => {
+    mount();
+    tap(await tile('test'), 1);
+    tap(screen.getByRole('menuitem', { name: 'Edit connection' }), 2);
+    expect(screen.queryByRole('dialog', { name: 'Edit connection' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Connect' }));
+    expect(await screen.findByRole('tab', { name: 'SQL: test' })).toBeTruthy();
+  });
+
+  it('chooses the menu item on a single tap', async () => {
+    mount();
+    tap(await tile('test'), 1);
+    tap(screen.getByRole('menuitem', { name: 'Edit connection' }), 1);
+    expect(screen.getByRole('dialog', { name: 'Edit connection' })).toBeTruthy();
+  });
+
+  it.each(['Cancel', 'Close dialog', 'backdrop'])('opens nothing when a double click starts on %s and ends on a tile', async (name) => {
+    mount();
+    const openTile = await tile('test');
+    clicks(openTile, 2);
+    click(name === 'backdrop' ? screen.getByRole('dialog').parentElement! : screen.getByRole('button', { name }), 1);
+    expect(screen.queryByRole('dialog')).toBeNull();
+    click(openTile, 2);
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.queryByRole('menu')).toBeNull();
+    click(openTile, 1);
+    expect(screen.getByRole('menu')).toBeTruthy();
+  });
+
+  it('drops only the clicks that began before the dialog opened', async () => {
+    mount();
+    clicks(await tile('test'), 2);
+    const cancel = screen.getByRole('button', { name: 'Cancel' });
+    click(cancel, 3);
+    expect(screen.getByRole('dialog')).toBeTruthy();
+    // False: the default action, which moves the focus out of the password field, is prevented.
+    expect(fireEvent.mouseDown(cancel, { detail: 3 })).toBe(false);
+    expect(fireEvent.mouseDown(screen.getByLabelText('Password'), { detail: 1 })).toBe(true);
+    expect(fireEvent.mouseDown(screen.getByLabelText('Password'), { detail: 2 })).toBe(true);
+    click(cancel, 1);
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it.each([['double', 2], ['triple', 3]])('opens one SQL Editor through the password dialog on a %s click', async (_, count) => {
+    mount();
+    const openTile = await tile('test');
+    clicks(openTile, count);
+    expect(screen.queryByRole('menu')).toBeNull();
+    expect(screen.getAllByRole('dialog')).toHaveLength(1);
+    const password = screen.getByLabelText('Password');
+    expect(document.activeElement).toBe(password);
+    expect(sqlApi.createSession).not.toHaveBeenCalled();
+    fireEvent.change(password, { target: { value: 'pw' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Connect' }));
+    await screen.findByText('CONNECTED');
+    expect(tab('SQL: test')).toBeTruthy();
+    expect(screen.queryByRole('tab', { name: /^SQL: test \(2\)|^Console: / })).toBeNull();
+    expect(sqlApi.createSession).toHaveBeenCalledTimes(1);
+  });
+
+  it('returns focus to the tile when the password dialog is cancelled', async () => {
+    mount();
+    const openTile = await tile('test');
+    clicks(openTile, 2);
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(document.activeElement).toBe(openTile);
+    expect(screen.queryByRole('menu')).toBeNull();
+  });
+
+  it('opens the Key Browser for an engine without SQL Editor', async () => {
+    vi.mocked(sqlApi.listPlugins).mockResolvedValue([redis]);
+    vi.mocked(sqlApi.listConnections).mockResolvedValue([profile({ name: 'cache', type: 'redis', port: 6379 })]);
+    mount();
+    clicks(await tile('cache'), 2);
+    fireEvent.click(screen.getByRole('button', { name: 'Connect' }));
+    expect(await screen.findByRole('tab', { name: 'Keys: cache' })).toBeTruthy();
+  });
+
+  it('gives the same result as the menu item when the driver is unavailable', async () => {
+    vi.mocked(sqlApi.listPlugins).mockResolvedValue([{ ...plugins[0], available: false, unavailableReason: 'PyMySQL is not installed' }]);
+    vi.mocked(sqlApi.createSession).mockRejectedValue(new Error('PyMySQL is not installed'));
+    /** Connects from the open password dialog and returns what the user then sees. */
+    const outcome = async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Connect' }));
+      const alert = (await screen.findByRole('alert')).textContent;
+      return { alert, tabs: screen.getAllByRole('tab', { name: /test/ }).map((item) => item.textContent) };
+    };
+    const first = mount();
+    fireEvent.click(await tile('test'));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Open in SQL Editor' }));
+    const fromMenu = await outcome();
+    first.unmount();
+    mount();
+    clicks(await tile('test'), 2);
+    expect(await outcome()).toEqual(fromMenu);
+    expect(fromMenu.alert).toContain('PyMySQL is not installed');
+  });
+
+  it('opens nothing when a double click starts on Remove and ends on the tile that moved there', async () => {
+    vi.mocked(sqlApi.deleteConnection).mockResolvedValue(undefined);
+    mount();
+    const openTile = await tile('test');
+    // The menu of the other tile is open, so only the first click can tell that this is no double click on it.
+    click(openTile, 1);
+    click(screen.getByRole('button', { name: 'Remove analytics' }), 1);
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Open analytics' })).toBeNull());
+    click(openTile, 2);
+    expect(screen.queryByRole('menu')).toBeNull();
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('removes one connection when the second click lands on the Remove button that moved there', async () => {
+    vi.mocked(sqlApi.deleteConnection).mockClear().mockResolvedValue(undefined);
+    mount();
+    await tile('test');
+    click(screen.getByRole('button', { name: 'Remove analytics' }), 1);
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Open analytics' })).toBeNull());
+    click(screen.getByRole('button', { name: 'Remove test' }), 2);
+    expect(sqlApi.deleteConnection).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps opening the menu from the keyboard, ready to use at once', async () => {
+    mount();
+    const openTile = await tile('test');
+    // Browsers turn Enter and Space on a button into a click with no click count.
+    for (let press = 0; press < 2; press++) {
+      openTile.focus();
+      fireEvent.click(openTile, { detail: 0 });
+      expect(document.activeElement).toBe(screen.getByRole('menuitem', { name: 'Open in Endless Console' }));
+      expect(screen.queryByRole('dialog')).toBeNull();
+      fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+    }
   });
 });
 
@@ -452,6 +665,89 @@ describe('SQL Editor states', () => {
     fireEvent.click(schemas);
     expect(navigator.getByText('Schema browser unavailable')).toBeTruthy();
     expect(sqlApi.closeSession).not.toHaveBeenCalled();
+  });
+
+  it('inserts reply SQL into the shown query with its own undo step, and not behind an administration page', async () => {
+    new FakeAgentHost().install().script('codex', [[{ type: 'text.delta', turn: 't', text: '```sql\nSELECT 7;\n```' },
+      { type: 'turn.completed', turn: 't', status: 'completed' }]]);
+    vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+    try {
+      mount();
+      await openFromTile('SQL Editor');
+      await screen.findByText('CONNECTED');
+      typeInEditor('SELECT 1;');
+      fireEvent.click(rail().getByRole('button', { name: 'Agents' }));
+      const message = await screen.findByLabelText('Message Codex');
+      await waitFor(() => expect(message).toHaveProperty('disabled', false));
+      fireEvent.change(message, { target: { value: 'Query' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+      const add = await screen.findByRole('button', { name: 'Add to Query 1 — SELECT 7;' });
+      fireEvent.click(screen.getByRole('button', { name: 'New query' }));
+      expect(add.title).toBe('Add to Query 2');
+      typeInEditor('SELECT 2;');
+      fireEvent.click(add);
+      expect(editorText()).toBe('SELECT 2;\n\nSELECT 7;');
+      expect(editorView().hasFocus).toBe(true);
+      act(() => { undo(editorView()); });
+      expect(editorText()).toBe('SELECT 2;');
+      fireEvent.click(tab('Query 1'));
+      expect(editorText()).toBe('SELECT 1;');
+
+      fireEvent.click(screen.getByRole('tab', { name: 'Administration' }));
+      fireEvent.click(await screen.findByRole('button', { name: 'Server Status' }));
+      expect(add).toHaveProperty('disabled', true);
+      fireEvent.click(tab('Query 1'));
+      expect(add).toHaveProperty('disabled', false);
+      fireEvent.click(screen.getByRole('button', { name: 'More ways to insert this SQL' }));
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Open in a new tab' }));
+      expect(tab('Query 3').getAttribute('aria-selected')).toBe('true');
+      expect(editorText()).toBe('SELECT 7;');
+      expect(sqlApi.execute).not.toHaveBeenCalled();
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it('keeps one query height across query documents and SQL Editor tabs, and gives the console none', async () => {
+    const heights = () => [...document.querySelectorAll<HTMLElement>('.sql-editor-pane')].map((pane) => pane.style.flexBasis);
+    mount();
+    await openFromTile('SQL Editor');
+    await screen.findByText('CONNECTED');
+    fireEvent.keyDown(screen.getByRole('separator', { name: 'Query and results height' }), { key: 'Home' });
+    expect(heights()).toEqual(['120px']);
+    fireEvent.click(screen.getByRole('button', { name: 'New query' }));
+    expect(heights()).toEqual(['120px']);
+    fireEvent.click(tab('Query 1'));
+    expect(heights()).toEqual(['120px']);
+    await openFromTile('SQL Editor');
+    await waitFor(() => expect(screen.getAllByRole('tab', { name: /^SQL: test/ })).toHaveLength(2));
+    expect(heights()).toEqual(['120px']);
+    fireEvent.doubleClick(screen.getByRole('separator', { name: 'Query and results height' }));
+    expect(heights()).toEqual(['']);
+    fireEvent.click(screen.getAllByRole('tab', { name: /^SQL: test/ })[0]);
+    expect(heights()).toEqual(['']);
+    await openFromTile('Endless Console');
+    await waitFor(() => expect(consoleInput()).toBeTruthy());
+    expect(screen.queryByRole('separator', { name: 'Query and results height' })).toBeNull();
+  });
+
+  it('fits a single long grid to the results part, but not short results or several grids', async () => {
+    const grid = (count: number) => ({ ...rows('s1'), rows: Array.from({ length: count }, (_, index) => [index]), returnedRows: count }) as SqlSingleResult;
+    const command: SqlSingleResult = { type: 'command', affectedRows: 0, warningCount: 0, executionTimeMs: 1 };
+    const fits = async (response: SqlExecutionResponse) => {
+      vi.mocked(sqlApi.execute).mockResolvedValueOnce(response);
+      const runs = vi.mocked(sqlApi.execute).mock.calls.length;
+      runInEditor('SELECT 1');
+      await waitFor(() => expect(vi.mocked(sqlApi.execute).mock.calls).toHaveLength(runs + 1));
+      await waitFor(() => expect(runButton().disabled).toBe(false));
+      return document.querySelector('.sql-editor-results > .notebook-content')!.classList.contains('fit-grid');
+    };
+    mount();
+    await openFromTile('SQL Editor');
+    await screen.findByText('CONNECTED');
+    expect(await fits(grid(50))).toBe(true);
+    expect(await fits(grid(3))).toBe(false);
+    expect(await fits({ type: 'batch', results: [command, grid(50)], executionTimeMs: 1 })).toBe(true);
+    expect(await fits({ type: 'batch', results: [grid(50), grid(50)], executionTimeMs: 1 })).toBe(false);
+    expect(await fits({ type: 'error', error: { message: 'Failed', executionTimeMs: 1 }, partialResults: [grid(50)] })).toBe(true);
   });
 
   it('resizes the navigator using the keyboard within its bounds', async () => {

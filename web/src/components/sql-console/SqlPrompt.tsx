@@ -23,13 +23,21 @@
  */
 
 import { useEffect, useImperativeHandle, useRef, type Ref } from 'react';
+import { isMacOS } from '../../host/shortcuts';
 import { useSqlHistory } from '../../hooks/useSqlHistory';
 import { SqlSyntax } from './SqlSyntax';
 
-export interface SqlPromptHandle { focus: () => void }
-interface SqlPromptProps { ref?: Ref<SqlPromptHandle>; value: string; history: string[]; disabled: boolean; onChange: (value: string) => void }
+export interface SqlPromptHandle { focus: () => void; replace: (text: string) => void }
+interface SqlPromptProps {
+  ref?: Ref<SqlPromptHandle>;
+  value: string;
+  history: string[];
+  disabled: boolean;
+  onChange: (value: string) => void;
+  stepEdit?: (direction: 'undo' | 'redo') => string | undefined;
+}
 
-export function SqlPrompt({ value, history, disabled, onChange, ref }: SqlPromptProps) {
+export function SqlPrompt({ value, history, disabled, onChange, stepEdit, ref }: SqlPromptProps) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const highlightRef = useRef<HTMLPreElement>(null);
   const { edit, navigate } = useSqlHistory(history, value, onChange);
@@ -39,7 +47,10 @@ export function SqlPrompt({ value, history, disabled, onChange, ref }: SqlPrompt
       highlightRef.current.scrollLeft = textareaRef.current.scrollLeft;
     }
   };
-  useImperativeHandle(ref, () => ({ focus: () => textareaRef.current?.focus() }), []);
+  useImperativeHandle(ref, () => ({
+    focus: () => textareaRef.current?.focus(),
+    replace: edit,
+  }), [edit]);
   useEffect(() => {
     const textarea = textareaRef.current;
     if (textarea) { textarea.style.height = 'auto'; textarea.style.height = `${Math.max(42, Math.min(textarea.scrollHeight, 220))}px`; }
@@ -50,10 +61,20 @@ export function SqlPrompt({ value, history, disabled, onChange, ref }: SqlPrompt
     <div className="sql-editor-surface">
     <pre ref={highlightRef} className="sql-editor-highlight" aria-hidden="true"><SqlSyntax sql={value} />{'\n'}</pre>
     <textarea ref={textareaRef} aria-label="SQL command" autoCapitalize="off" autoComplete="off" autoCorrect="off"
-      wrap="off" onScroll={syncScroll} aria-description="Up on the first line recalls older SQL. Down on the last line recalls newer SQL and restores your draft. Ctrl or Command plus Enter executes."
+      wrap="off" onScroll={syncScroll} aria-description={`Up on the first line recalls older SQL. Down on the last line recalls newer SQL and restores your draft. ${isMacOS ? 'Command+Enter' : 'Ctrl or Command plus Enter'} executes.`}
       disabled={disabled} placeholder={disabled ? 'Waiting for query to finish…' : 'Enter a SQL statement'} rows={1}
       spellCheck={false} value={value} onChange={(event) => edit(event.target.value)}
       onKeyDown={(event) => {
+        if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.nativeEvent.isComposing) {
+          const key = event.key.toLowerCase();
+          const redo = key === 'y' || (key === 'z' && event.shiftKey);
+          const next = key === 'z' || redo ? stepEdit?.(redo ? 'redo' : 'undo') : undefined;
+          if (next !== undefined) {
+            event.preventDefault();
+            edit(next);
+            return;
+          }
+        }
         navigate(event);
         if (event.key === 'Tab') {
           event.preventDefault(); const target = event.currentTarget; const start = target.selectionStart;

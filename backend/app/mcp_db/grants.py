@@ -22,8 +22,8 @@
 
 """Reading what a MySQL or MariaDB account may do from ``SHOW GRANTS`` text.
 
-MySQL has no database-enforced read-only account mode, so the MCP tools refuse ``run_query`` unless the account holds nothing
-but harmless privileges. The check is an allowlist: a privilege this module does not know is treated as a write privilege.
+MySQL has no database-enforced read-only account mode, so the assistant tools refuse ``run_query`` unless the account holds nothing
+but harmless privileges. The check is an allowlist: a privilege this module does not know is refused.
 The grant lines of MariaDB contain a password hash; nothing here ever puts a line into a message.
 """
 
@@ -232,7 +232,7 @@ def parse_grant(line: str) -> GrantLine | None:
 
 def unsafe_privileges(lines: Iterable[GrantLine]) -> list[str]:
     """Sorted names of every privilege outside ``SAFE_PRIVILEGES`` (and GRANT OPTION) the lines carry, plus ``SELECT ON *.*`` style
-    entries for a read privilege on every database or on a protected schema. The names are fixed texts, never parts of a line."""
+    entries for a read privilege on every database or on a protected schema. Raw privilege names come from the server and must be filtered before logging."""
     found: set[str] = set()
     for line in lines:
         found.update(name for name in line.privileges if name not in SAFE_PRIVILEGES)

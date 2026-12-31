@@ -19,7 +19,7 @@ it('automatically warms up server rates and shows the previous readings on reope
       metrics: [{ label: 'Incoming bytes', value: bytes, restriction: '', unit: 'bytes' }] });
   }
   const first = render(<ServerMonitor session="s" dashboard={false} history={history} />);
-  expect(await screen.findByText('80 B/s', {}, { timeout: 2000 })).toBeTruthy();
+  expect(await screen.findByText('80 B/s')).toBeTruthy();
   first.unmount();
   api.mockImplementation(() => new Promise(() => {}));
   render(<ServerMonitor session="s" dashboard={false} history={history} />);

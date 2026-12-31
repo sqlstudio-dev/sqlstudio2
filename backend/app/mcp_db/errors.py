@@ -20,16 +20,23 @@
 # along with this program; if not, write to the Free Software Foundation, Inc.,
 # 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
 
-"""Errors that reach an MCP client."""
-
-from mcp.server.mcpserver.exceptions import ToolError
+"""Errors that reach the assistant."""
 
 UNKNOWN_CONNECTION = "Unknown or unshared connection."
+READ_ONLY_USER_HINT = "Set a read-only database user in AI agent access."
+UNVERIFIED_ACCOUNT_MESSAGE = f"Cannot verify that the database user is read-only. {READ_ONLY_USER_HINT}"
 
 
-class McpToolError(ToolError):
+class McpToolError(Exception):
     """A failure whose message is safe to show to an agent.
 
     The text is fixed or built from the agent's own input and the database's SQL diagnostics. It never contains a host,
     port, user, database name, password or connection string.
     """
+
+
+class UnknownConnectionError(McpToolError):
+    """A missing, ambiguous or revoked grant."""
+
+    def __init__(self) -> None:
+        super().__init__(UNKNOWN_CONNECTION)

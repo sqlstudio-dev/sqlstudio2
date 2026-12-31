@@ -22,17 +22,19 @@
  * 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
-import { useEffect } from 'react';
+import { useEffect, type RefObject } from 'react';
 
-export function useSqlKeyboardShortcuts(onExecute: () => void) {
+/** Ctrl/Cmd+Enter executes only when pressed inside `scope`, never in another part of the app. */
+export function useSqlKeyboardShortcuts(scope: RefObject<HTMLElement | null>, onExecute: () => void) {
   useEffect(() => {
+    const element = scope.current;
     function handleKeyDown(event: KeyboardEvent) {
       if (!event.repeat && !event.isComposing && (event.ctrlKey || event.metaKey) && event.key === 'Enter') {
         event.preventDefault();
         onExecute();
       }
     }
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [onExecute]);
+    element?.addEventListener('keydown', handleKeyDown);
+    return () => element?.removeEventListener('keydown', handleKeyDown);
+  }, [scope, onExecute]);
 }

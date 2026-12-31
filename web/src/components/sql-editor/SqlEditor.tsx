@@ -25,17 +25,34 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { AArrowDown, AArrowUp, AlignLeft, FastForward, Map as MapIcon, Pilcrow, Play, Square, WrapText } from 'lucide-react';
 import { FONT_SIZES, updateEditorSettings, useEditorSettings } from '../../editor/persistence';
+import { focusIsFree } from '../../editor/focus';
+import { formattedRange, withoutLayout } from '../../editor/formattedRange';
 import { formatSql, schemaCompletionSource } from '../../editor/sqlEditorExtensions';
+import { shortcutTitle } from '../../host/shortcuts';
 import { useConnections } from '../../hooks/useConnections';
 import { useSqlWorkspace } from '../../hooks/useWorkspaces';
 import { pluginFor } from '../../reducers/connectionsReducer';
 import { activeQueryDocument, isBusy, type QueryDocument } from '../../reducers/sqlWorkspaceReducer';
 import { dialectFor } from '../../sql/dialects';
+import type { SqlExecution } from '../../models/sql';
 import type { RunScope } from '../../sql/statements';
 import { SqlExecutionResult } from '../results/SqlExecutionResult';
 import { ResultTableSkeleton } from '../results/ResultTableSkeleton';
+import { ShortcutText } from '../ui/ShortcutText';
 import { WorkspaceToolbar } from '../workspace/WorkspaceToolbar';
 import { CodeEditor, type CodeEditorHandle } from './CodeEditor';
+import { EditorSplit } from './EditorSplit';
+
+/** Results with fewer rows are shown whole; more rows are taller than the smallest grid console.css allows. */
+const MIN_ROWS_TO_FIT = 6;
+
+/** Whether the execution has one grid, long enough to scroll inside the results part instead of with it. */
+function hasOneLongGrid(execution: SqlExecution | undefined): boolean {
+  const result = execution?.result;
+  const results = result?.type === 'batch' ? result.results : result ? [result] : execution?.partialResults ?? [];
+  const grids = results.filter((item) => item.type === 'resultset');
+  return grids.length === 1 && grids[0].rows.length >= MIN_ROWS_TO_FIT;
+}
 
 /**
  * The query documents of a SQL Editor tab: a CodeMirror editor, Run (selection or current statement), Run All,
@@ -69,17 +86,22 @@ function QueryEditor({ editorRef, document }: { editorRef: RefObject<CodeEditorH
   const dialect = dialectFor(pluginFor(plugins, state.connection));
   const completion = useMemo(() => schemaCompletionSource(() => metadata, () => defaultSchema.current, dialect.forEditor), [metadata, dialect]);
 
+  const { takeEditorMemory, keepEditorState } = workspace;
+  const memory = useMemo(() => ({ take: takeEditorMemory, keep: keepEditorState }), [takeEditorMemory, keepEditorState]);
   // Accepted agent proposals reach the document through the editor, so they join its undo history.
   const { attachEditor } = workspace;
-  useEffect(() => attachEditor((id, from, to, text) => editorRef.current?.applyChange(id, from, to, text) ?? false), [attachEditor, editorRef]);
+  useEffect(() => attachEditor((id, from, to, text, options) => editorRef.current?.applyChange(id, from, to, text, options) ?? false), [attachEditor, editorRef]);
 
-  // Focus the editor when its session becomes ready, not merely because this tab was shown.
+  // Focus the editor when its session becomes ready, not merely because this tab was shown, nor when the user has moved on.
+  // SQL the assistant has put there gets the keyboard from the user only, also when it is in the toolbar.
+  const main = useRef<HTMLElement>(null);
+  const { showsUnaskedSql } = workspace;
   const seenStatus = useRef(state.sessionStatus);
   useEffect(() => {
     const changed = seenStatus.current !== state.sessionStatus;
     seenStatus.current = state.sessionStatus;
-    if (changed && ready) editorRef.current?.focus();
-  }, [state.sessionStatus, ready, editorRef]);
+    if (changed && ready && !showsUnaskedSql() && focusIsFree(main.current)) editorRef.current?.focus();
+  }, [state.sessionStatus, ready, editorRef, showsUnaskedSql]);
 
   const say = (text: string) => setNotice({ documentId: document.id, text });
   const run = (scope: RunScope) => {
@@ -91,21 +113,42 @@ function QueryEditor({ editorRef, document }: { editorRef: RefObject<CodeEditorH
     setNotice(null);
     void workspace.run({ documentId: document.id, statements: target.statements, sql: target.sql });
   };
+  /** What Run would send for `range`, whatever its layout. */
+  const runs = (sql: string, range: { from: number; to: number }) => {
+    const target = dialect.runTarget(sql, range, 'current');
+    return target && 'sql' in target ? withoutLayout(target.sql) : null;
+  };
+  /**
+   * Formats the selection, or everything. By the time it is done another query may be shown, or this one edited: the result
+   * is for what it started from only. What is selected then, or the statement at the caret, stays the same SQL.
+   */
   const format = async () => {
-    const editor = editorRef.current;
-    if (!editor) return;
-    const { from, to } = editor.selection();
-    const whole = from === to;
-    const result = await formatSql(whole ? editor.text() : editor.text().slice(from, to));
-    if ('error' in result) say(result.error);
-    else { setNotice(null); editor.replace(result.text, whole); }
+    const selection = editorRef.current?.selection();
+    if (!selection) return;
+    const { id, sql, editRevision } = document;
+    const selected = sql.slice(selection.from, selection.to);
+    // The spaces at the ends of a selection stay: they keep it apart from the SQL around it.
+    const [from, to] = selected ? [selection.to - selected.trimStart().length, selection.from + selected.trimEnd().length] : [0, sql.length];
+    if (from >= to) return;
+    const text = sql.slice(from, to);
+    const result = await formatSql(text);
+    if (workspace.revisionOf(id) !== editRevision) return;
+    if ('error' in result) { say(result.error); return; }
+    const now = workspace.selectionOf(id);
+    const kept = formattedRange(now, from, text, result.text);
+    if (!kept || runs(sql, now) !== runs(sql.slice(0, from) + result.text + sql.slice(to), kept)) {
+      say('Not formatted, because Run would then send other SQL than now. Select a single statement to format it.');
+      return;
+    }
+    setNotice(null);
+    workspace.replaceText(id, from, to, result.text, { selection: kept });
   };
 
   const status = pending ? 'Executing statement' : ready ? 'Ready' : state.sessionStatus === 'connecting' ? 'Opening database session' : 'Connection unavailable';
   const toggle = (label: string, pressed: boolean, onClick: () => void, icon: ReactNode) =>
     <button type="button" className={`icon-button${pressed ? ' pressed' : ''}`} aria-label={label} title={label} aria-pressed={pressed} onClick={onClick}>{icon}</button>;
 
-  return <main className="console-main sql-editor">
+  return <main ref={main} className="console-main sql-editor">
     <WorkspaceToolbar>
       <div className="editor-view-options" role="group" aria-label="Editor view options">
         {toggle('Word wrap', settings.wordWrap, () => updateEditorSettings({ wordWrap: !settings.wordWrap }), <WrapText size={15} />)}
@@ -116,30 +159,27 @@ function QueryEditor({ editorRef, document }: { editorRef: RefObject<CodeEditorH
         <button type="button" className="icon-button" aria-label="Larger font" title={`Larger font (${settings.fontSize}px)`}
           disabled={settings.fontSize >= FONT_SIZES.max} onClick={() => updateEditorSettings({ fontSize: settings.fontSize + 1 })}><AArrowUp size={15} /></button>
       </div>
-      <button type="button" className="icon-button" aria-label="Format SQL" title="Format SQL (Shift+Alt+F)" onClick={() => void format()}><AlignLeft size={15} /></button>
+      <button type="button" className="icon-button" aria-label="Format SQL" {...shortcutTitle('Format SQL ({Shift+Alt+F})')} onClick={() => void format()}><AlignLeft size={15} /></button>
       {pending && <button type="button" className="secondary-button" disabled={!canCancel}
         title={canCancel ? 'Cancel the running statement' : 'This engine does not support cancelling a running statement.'}
         onClick={() => void workspace.cancel()}><Square size={12} fill="currentColor" /> Cancel</button>}
-      <button type="button" className="secondary-button" disabled={!canRun} onClick={() => run('all')} title="Run all statements (Ctrl+Shift+Enter)">
+      <button type="button" className="secondary-button" disabled={!canRun} onClick={() => run('all')} {...shortcutTitle('Run all statements ({Ctrl+Shift+Enter})')}>
         <FastForward size={13} /> Run All</button>
-      <button type="button" className="run-button" disabled={!canRun} onClick={() => run('current')} title="Run the selection or the statement at the cursor (Ctrl+Enter)">
-        <Play size={13} fill="currentColor" /> Run <kbd>Ctrl ↵</kbd></button>
+      <button type="button" className="run-button" disabled={!canRun} onClick={() => run('current')} {...shortcutTitle('Run the selection or the statement at the cursor ({Ctrl+Enter})')}>
+        <Play size={13} fill="currentColor" /> Run <kbd><ShortcutText keys="Ctrl+Enter" other="Ctrl ↵" /></kbd></button>
     </WorkspaceToolbar>
-    <div className="sql-editor-pane">
-      <CodeEditor ref={editorRef} documentId={document.id} documentIds={documentIds} value={document.sql} label={`SQL editor, ${document.title}`}
-        settings={settings} readOnly={false} completion={completion} language={dialect.language}
-        onChange={(sql) => workspace.setSql(sql, document.id)} onRun={run} onFormat={() => void format()}
-        onCursor={position => { setCursor(position); workspace.setSelection(document.id, position); }} />
-    </div>
-    <section className="sql-editor-results console-scroll" aria-label="Results" aria-busy={pending || state.sessionStatus === 'connecting'}>
-      <div className="notebook-content">
+    <EditorSplit busy={pending || state.sessionStatus === 'connecting'}
+      editor={<CodeEditor ref={editorRef} documentId={document.id} documentIds={documentIds} value={document.sql} label={`SQL editor, ${document.title}`}
+        settings={settings} readOnly={false} completion={completion} language={dialect.language} memory={memory}
+        onChange={workspace.setSql} onRun={run} onFormat={() => void format()}
+        onCursor={(position, id) => { setCursor(position); workspace.setSelection(id, position); }} />}
+      results={<div className={`notebook-content${hasOneLongGrid(latest) ? ' fit-grid' : ''}`}>
         {notice?.documentId === document.id && <div className="connection-error" role="alert">{notice.text}</div>}
         {state.sessionStatus === 'error' && <div className="connection-error" role="alert">{state.sessionError}</div>}
         {state.sessionStatus === 'connecting' && <div className="session-loading" aria-busy="true"><ResultTableSkeleton label="Opening database session" /></div>}
         {ready && !latest && <p className="sql-editor-empty">Run a query to see its results here.</p>}
         {latest && <SqlExecutionResult key={latest.id} execution={latest} />}
-      </div>
-    </section>
+      </div>} />
     <footer className="console-statusbar"><span><i /> {status}</span>
       <span>Ln {cursor.line}, Col {cursor.column}{state.defaultSchema ? ` · ${state.defaultSchema}` : ''} · {latest?.finishedAt ? `Last run ${new Date(latest.finishedAt).toLocaleTimeString()}` : 'Not run yet'}</span></footer>
   </main>;

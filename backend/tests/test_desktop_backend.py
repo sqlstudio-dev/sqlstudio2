@@ -2,6 +2,7 @@
 single-owner claim on the per-user folder. Each test starts the launcher the way a host does: python -I, piped stdio."""
 
 import errno
+import http.client
 import http.server
 import json
 import os
@@ -20,6 +21,7 @@ import urllib.error
 import urllib.request
 import uuid
 from collections.abc import Callable
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -28,6 +30,7 @@ FIXTURES = Path(__file__).resolve().parent / "fixtures"
 sys.path.insert(0, str(BACKEND))
 
 import desktop_backend  # noqa: E402
+from app.database.connection_store import mcp_key_hash  # noqa: E402
 from app.user_data import DataDirInUse, claim_data_dir  # noqa: E402
 
 READY_TIMEOUT = 60
@@ -464,6 +467,40 @@ class DataDirClaimTests(unittest.TestCase):
             claim_data_dir(Path(folder)).close()
 
 
+class ExternalCallShutdownTests(LauncherTestCase):
+    def test_lifeline_closes_during_external_mysql_handshake(self) -> None:
+        mysql = self.occupy(listener(0))
+        mysql.settimeout(5)
+        grant = "0123456789abcdef"
+        profile = {"id": "saved", "name": "Test", "type": "mysql", "host": "127.0.0.1",
+                   "port": mysql.getsockname()[1], "username": "test", "database": "test",
+                   "mcpAccess": "read", "mcpId": grant, "mcpKeys": [mcp_key_hash("saved", "b" * 64)]}
+        connections = self.folder / "connection.json"
+        connections.write_text(json.dumps({"connections": [profile]}), encoding="utf-8")
+        self.write_config({"backend": {"port": free_ports(1)}})
+        launch = self.launch(fixture=False, env={"ENDLESS_CONNECTIONS_FILE": str(connections),
+                                                 "PYTHON_KEYRING_BACKEND": "keyring.backends.null.Keyring",
+                                                 f"SQLSTUDIO_PASSWORD_{grant}": ""})
+        report = launch.report()
+        self.assertEqual(report["event"], "ready")
+        port = report["port"]
+        channel = self.folder / "user data" / "mcp-channel.json"
+        token = json.loads(channel.read_text(encoding="utf-8"))["token"]
+        consent = "/api/mcp/consent"
+        call(port, launch.credential, "GET", consent + "?current=sync")
+        with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as client:
+            body = {"key": "b" * 64, "session": "a" * 32, "client": "test", "connection_id": grant, "sql": "SELECT 1"}
+            client.request("POST", "/api/mcp/agent/run_query", json.dumps(body),
+                           {"Content-Type": "application/json", "X-Endless-Credential": token})
+            prompt = get_json(port, consent, launch.credential)
+            call(port, launch.credential, "POST", consent, {"id": prompt["id"], "allow": True})
+            # Keep both sockets open. The driver is waiting for the server greeting.
+            with mysql.accept()[0]:
+                launch.process.stdin.close()
+                self.assertEqual(launch.process.wait(timeout=5), 0)
+                self.assertFalse(channel.exists())
+
+
 class SecondLaunchTests(LauncherTestCase):
     """The real backend: a second instance must not touch the first one's active migration."""
 
@@ -541,7 +578,7 @@ class InstalledLayoutTests(LauncherTestCase):
         ignore = shutil.ignore_patterns("__pycache__", "*.pyc")
         shutil.copytree(BACKEND / "app", backend / "app", ignore=ignore)
         shutil.copytree(BACKEND / "plugins", backend / "plugins", ignore=ignore)
-        for file in [*BACKEND.glob("assistant_*"), BACKEND / "desktop_backend.py"]:
+        for file in [*BACKEND.glob("assistant_*"), BACKEND / "desktop_backend.py", BACKEND / "mcp_server.py"]:
             shutil.copy2(file, backend / file.name)
         before = sorted(path.relative_to(install) for path in install.rglob("*"))
         self.cleanups.append(deny_writes(install))
@@ -553,6 +590,14 @@ class InstalledLayoutTests(LauncherTestCase):
 
         self.assertEqual(report["event"], "ready", report)
         port, credential = report["port"], launch.credential
+        channel = self.folder / "user data" / "mcp-channel.json"
+        record = json.loads(channel.read_text(encoding="utf-8"))
+        self.assertEqual((record["version"], record["port"]), (1, port))
+        self.assertNotEqual(record["token"], credential)
+        with self.assertRaises(urllib.error.HTTPError) as refused:
+            call(port, record["token"], "POST", "/api/mcp/agent/list_connections", {"key": "b" * 64})
+        self.assertEqual(refused.exception.code, 403)
+        refused.exception.close()
         plugins = {plugin["id"] for plugin in call(port, credential, "GET", "/api/plugins")}
         self.assertTrue({"duckdb", "sqlite", "postgresql", "mysql"} <= plugins, plugins)
         self.assertIn("42", json.dumps(run_query(port, credential, self.folder / "fixture database.duckdb")))
@@ -566,6 +611,7 @@ class InstalledLayoutTests(LauncherTestCase):
         self.assertIn("events", json.loads(assistant.stdout.splitlines()[0]), assistant.stderr[-500:])
 
         self.assertEqual(launch.close(), 0)
+        self.assertFalse(channel.exists())
         self.assertEqual(sorted(path.relative_to(install) for path in install.rglob("*")), before, "nothing is written into the install")
 
 

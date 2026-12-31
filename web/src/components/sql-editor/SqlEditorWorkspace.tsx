@@ -22,7 +22,7 @@
  * 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
-import { lazy, Suspense, useId, useReducer, useRef, useState, type KeyboardEvent } from 'react';
+import { lazy, Suspense, useEffect, useId, useReducer, useRef, useState, type KeyboardEvent } from 'react';
 import { Database, FileCode2, Plus, Table2, X } from 'lucide-react';
 import { AdministrationIcon } from './AdministrationIcon';
 import { useConnections } from '../../hooks/useConnections';
@@ -30,6 +30,7 @@ import { useSqlWorkspace } from '../../hooks/useWorkspaces';
 import { pluginFor } from '../../reducers/connectionsReducer';
 import { activeDocument, activeQueryDocument, hasUnsavedWork, type SqlDocument } from '../../reducers/sqlWorkspaceReducer';
 import { sqlApi } from '../../api/sqlApi';
+import { sqlEditorHasKeyboard } from '../../editor/focus';
 import { dialectFor } from '../../sql/dialects';
 import { SchemaExplorer, type ExplorerActions, type RevealRequest } from '../schema/SchemaExplorer';
 import { Modal } from '../ui/Modal';
@@ -100,6 +101,16 @@ export function SqlEditorWorkspace() {
   const containerRef = useRef<HTMLDivElement>(null);
   const queryTabRef = useRef<HTMLButtonElement>(null);
   const showQuery = () => { if (layout.view !== 'query') dispatch({ type: 'show-query' }); };
+  // The editor and its Run button stay for the next query when the shown one closes, and so would the keyboard, also when the
+  // confirmation hands it back. SQL the assistant has put there gets it from the user only. An effect runs after that handover.
+  const { showsUnaskedSql } = workspace;
+  const shownDocument = useRef(active.id);
+  useEffect(() => {
+    const before = shownDocument.current;
+    shownDocument.current = active.id;
+    const closed = !state.documents.some((document) => document.id === before);
+    if (closed && showsUnaskedSql() && sqlEditorHasKeyboard()) queryTabRef.current?.focus();
+  }, [active.id, state.documents, showsUnaskedSql]);
   const designerActions = (sessionId: string): Partial<ExplorerActions> => ({
     designTable: (schema) => { workspace.openTableDesign(schema); showQuery(); },
     alterTable: async (schema, table) => {
@@ -166,6 +177,12 @@ export function SqlEditorWorkspace() {
   const pages = catalog.data?.filter(page => page.id !== 'startup-shutdown') ?? [];
   const selectedPage = pages.find(page => page.id === layout.administration);
   const viewingAdministration = layout.view === 'administration' && !!selectedPage;
+  const documentsHidden = viewingAdministration && !!sessionId;
+  const { setDocumentsHidden } = workspace;
+  useEffect(() => {
+    setDocumentsHidden(documentsHidden);
+    return () => setDocumentsHidden(false);
+  }, [documentsHidden, setDocumentsHidden]);
 
   return <div className="sql-editor-workspace" ref={containerRef}>
     <aside className="editor-navigator" style={{ width: layout.width }} aria-label="SQL Editor navigator">
@@ -254,7 +271,7 @@ export function SqlEditorWorkspace() {
       </div>
       <button type="button" className="icon-button" aria-label="New query" title="New query" onClick={() => { workspace.openDocument(); showQuery(); }}><Plus size={14} /></button>
       </div>
-      {!viewingAdministration || !sessionId
+      {!documentsHidden
         ? <div className="editor-document-panel" role="tabpanel" id={`${id}-query-panel`} aria-labelledby={`${id}-query-tab-${state.activeDocumentId}`}>
           {/* The query editor stays mounted behind a design so every query document keeps its undo history. */}
           <div className="editor-document-view" hidden={active.kind !== 'query'}><SqlEditor editorRef={editorRef} /></div>

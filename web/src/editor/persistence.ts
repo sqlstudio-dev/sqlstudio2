@@ -91,12 +91,37 @@ export function updateEditorSettings(patch: Partial<EditorSettings>): void {
   write(SETTINGS_KEY, settings);
   for (const listener of [...settingsListeners]) listener();
 }
-/** Forgets the in-memory copy so the next read comes from storage; for tests. */
-export function reloadEditorSettings(): void { settings = null; }
+/** Forgets the in-memory copies so the next read comes from storage; for tests. */
+export function reloadEditorSettings(): void { settings = null; queryHeight = undefined; }
 
 /** Calls `listener` after each settings change, in subscription order; returns the unsubscribe function. */
 export const subscribeEditorSettings = (listener: () => void) => { settingsListeners.add(listener); return () => { settingsListeners.delete(listener); }; };
 export const useEditorSettings = (): EditorSettings => useSyncExternalStore(subscribeEditorSettings, getEditorSettings);
+
+// --- height of the query above its results, shared by every SQL Editor tab ------------------------------------------
+
+export const MIN_QUERY_HEIGHT = 120;
+const QUERY_HEIGHT_KEY = 'endless.editor.queryHeight';
+/** undefined: not read from storage yet; null: the default height. */
+let queryHeight: number | null | undefined;
+const queryHeightListeners = new Set<() => void>();
+
+function getQueryHeight(): number | null {
+  if (queryHeight === undefined) {
+    const stored = read<unknown>(QUERY_HEIGHT_KEY);
+    queryHeight = typeof stored === 'number' && Number.isFinite(stored) ? Math.max(MIN_QUERY_HEIGHT, Math.round(stored)) : null;
+  }
+  return queryHeight;
+}
+/** The height the user chose, in pixels, or null for the default; a small window may show less of it. */
+export function setQueryHeight(height: number | null): void {
+  queryHeight = height;
+  if (height === null) remove(QUERY_HEIGHT_KEY);
+  else write(QUERY_HEIGHT_KEY, height);
+  for (const listener of [...queryHeightListeners]) listener();
+}
+const subscribeQueryHeight = (listener: () => void) => { queryHeightListeners.add(listener); return () => { queryHeightListeners.delete(listener); }; };
+export const useQueryHeight = (): number | null => useSyncExternalStore(subscribeQueryHeight, getQueryHeight);
 
 // --- query documents, per saved connection ------------------------------------------------------------------------
 

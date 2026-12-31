@@ -34,6 +34,7 @@ import {
   highlightWhitespace, keymap, lineNumbers, rectangularSelection, type KeyBinding,
 } from '@codemirror/view';
 import { tags } from '@lezer/highlight';
+import { isMacOS } from '../host/shortcuts';
 import type { EditorSettings } from './persistence';
 import type { SchemaMetadataStore } from '../schema/SchemaMetadataStore';
 import { identifierForEditor } from '../sql/identifiers';
@@ -216,7 +217,7 @@ export function editorExtensions(setup: EditorSetup): Extension[] {
     keymap.of([...setup.keys, ...closeBracketsKeymap, ...defaultKeymap, ...searchKeymap, ...historyKeymap, ...completionKeymap, ...lintKeymap, indentWithTab]),
     EditorView.contentAttributes.of({
       'aria-label': setup.label, 'aria-multiline': 'true',
-      'aria-description': 'Ctrl or Command plus Enter runs the selection or the statement at the cursor; with Shift it runs everything. Tab indents: press Escape, then Tab, to leave the editor.',
+      'aria-description': `${isMacOS ? 'Command+Enter' : 'Ctrl or Command plus Enter'} runs the selection or the statement at the cursor; with Shift it runs everything. Tab indents: press Escape, then Tab, to leave the editor.`,
     }),
     compartments.wrap.of(settings.wordWrap ? EditorView.lineWrapping : []),
     compartments.minimap.of(minimapFor(settings)),

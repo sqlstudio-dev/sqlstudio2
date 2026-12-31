@@ -20,7 +20,7 @@
 # along with this program; if not, write to the Free Software Foundation, Inc.,
 # 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
 
-"""DuckDB engine of the MCP database tools.
+"""DuckDB engine of the assistant database tools.
 
 The file is opened with ``read_only=True`` whatever the saved profile says, and the same ``connect`` call sets
 ``enable_external_access=false`` (no reading or writing of other files, no ``COPY``, ``ATTACH``, ``EXPORT``, extension
@@ -40,6 +40,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from app.database.connection_store import ConnectionProfile
+from app.mcp_db.cancel import CancelToken
 from app.mcp_db.engine import McpEngine
 from app.mcp_db.errors import McpToolError
 from app.mcp_db.files import database_file
@@ -128,7 +129,6 @@ class DuckDbSession:
 class DuckDbEngine(McpEngine):
     engine_id = "duckdb"
     connection_types = ("duckdb",)
-    plugin_file = "duckdb_connector.py"
     #: ``SELECT`` covers VALUES, WITH, FROM-first, DESCRIBE, SUMMARIZE and SHOW; everything else (PRAGMA, CALL, SET, COPY, ...) is refused.
     #: ``EXPLAIN`` is accepted only through ``explained_sql``, which checks what it explains.
     statement_types = ("SELECT", "EXPLAIN")
@@ -161,7 +161,8 @@ class DuckDbEngine(McpEngine):
 
     # -- run_query -------------------------------------------------------------------------------------------------
 
-    def run_query(self, plugin: ConnectorPlugin, connection: DuckDbSession, sql: str, max_rows: int) -> dict[str, Any]:
+    def run_query(self, plugin: ConnectorPlugin, connection: DuckDbSession, sql: str, max_rows: int,
+                  token: CancelToken | None = None) -> dict[str, Any]:
         # DuckDB runs every statement of a multi-statement string, so count them with the parser before running anything.
         statements = duckdb.extract_statements(sql)
         if len(statements) != 1 or statements[0].type.name not in self.statement_types:
@@ -169,6 +170,8 @@ class DuckDbEngine(McpEngine):
         if statements[0].type.name == "EXPLAIN":
             self.check_explain(sql)
         driver = connection.connection
+        if token is not None:
+            token.raise_if_cancelled()
         driver.execute(sql)
         if driver.description is None:
             return {"columns": [], "rows": [], "row_count": 0, "truncated": False}
@@ -263,6 +266,8 @@ class DuckDbEngine(McpEngine):
         if duckdb is None or not isinstance(error, duckdb.Error):
             return McpToolError("The database request failed.")
         message = str(error)
+        if isinstance(error, duckdb.ConnectionException) and "different configuration" in message.lower():
+            return McpToolError("The DuckDB file is open in the app. Disconnect it there or use a copy of the file.")
         if isinstance(error, duckdb.InterruptException):
             return timeout(limits.statement_timeout_seconds)
         if isinstance(error, duckdb.IOException):

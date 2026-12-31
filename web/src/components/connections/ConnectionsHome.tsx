@@ -22,7 +22,7 @@
  * 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
-import { useMemo, useRef, useState, type ChangeEvent } from 'react';
+import { useMemo, useRef, useState, type ChangeEvent, type MouseEvent } from 'react';
 import { FileUp, Plus, RotateCw } from 'lucide-react';
 import { useConnections } from '../../hooks/useConnections';
 import { useWorkspaceActions, useWorkspaceTabs } from '../../hooks/useWorkspaces';
@@ -53,6 +53,21 @@ export function ConnectionsHome() {
   const fileInput = useRef<HTMLInputElement>(null);
   const groups = useMemo(() => groupByEngine(state.connections, state.plugins), [state.connections, state.plugins]);
   const closeMenu = () => { menu?.anchor.focus(); setMenu(null); };
+  const startOpen = (connection: ConnectionProfile, tool: WorkspaceTool, trigger: HTMLButtonElement) => {
+    // The password dialog returns focus to whatever had it; make that the tile, not a menu that is going away.
+    trigger.focus();
+    setMenu(null);
+    setConnecting({ connection, tool });
+  };
+  const openDefaultTool = (connection: ConnectionProfile, trigger: HTMLButtonElement) => {
+    const tools = toolsFor(pluginFor(state.plugins, connection));
+    startOpen(connection, tools.includes('sql-editor') ? 'sql-editor' : tools[0], trigger);
+  };
+  const onTileClick = (connection: ConnectionProfile, event: MouseEvent<HTMLButtonElement>) => {
+    if (event.detail < 2) setMenu({ connection, anchor: event.currentTarget });
+    // The open menu shows that the first click was on this tile too, not on a button that has just gone away.
+    else if (menu?.connection.id === connection.id) openDefaultTool(connection, event.currentTarget);
+  };
   const menuBounds = menu?.anchor.getBoundingClientRect();
 
   const onImportFile = async (event: ChangeEvent<HTMLInputElement>) => {
@@ -107,17 +122,18 @@ export function ConnectionsHome() {
         <div className="tile-grid">
           {group.connections.map((connection) => <ConnectionTile key={connection.id} connection={connection} plugin={group.plugin}
             menuOpen={menu?.connection.id === connection.id}
-            onOpen={(event) => setMenu({ connection, anchor: event.currentTarget })} onRemove={() => requestRemove(connection)} />)}
+            onOpen={(event) => onTileClick(connection, event)} onRemove={() => requestRemove(connection)} />)}
         </div>
       </section>)}
     </div>
     {adding && <AddConnectionDialog plugins={state.plugins} onSubmit={add} onClose={() => setAdding(false)} />}
     {editing && <AddConnectionDialog plugins={state.plugins} profile={editing}
       onSubmit={(input) => update(editing.id, input)} onClose={() => setEditing(null)} />}
-    {menu && menuBounds && <TreeActionsMenu connection={menu.connection} tools={toolsFor(pluginFor(state.plugins, menu.connection))} x={menuBounds.left + 16} y={menuBounds.top + 52}
+    {menu && menuBounds && <TreeActionsMenu connection={menu.connection} tools={toolsFor(pluginFor(state.plugins, menu.connection))} x={menuBounds.left + 16} y={menuBounds.top + 52} trigger={menu.anchor}
+      onDoubleClick={() => openDefaultTool(menu.connection, menu.anchor)}
       onEdit={() => { setEditing(menu.connection); closeMenu(); }}
       onShare={() => { setSharing(menu.connection.id); closeMenu(); }}
-      onClose={closeMenu} onChoose={(tool) => { const connection = menu.connection; closeMenu(); setConnecting({ connection, tool }); }} />}
+      onClose={closeMenu} onChoose={(tool) => startOpen(menu.connection, tool, menu.anchor)} />}
     {sharing && <McpAccessDialog connectionId={sharing} onClose={() => setSharing(null)} />}
     {connecting && <ConnectDialog connection={connecting.connection} destinations={[connecting.tool]}
       onClose={() => setConnecting(null)}

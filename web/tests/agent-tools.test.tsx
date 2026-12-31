@@ -3,23 +3,28 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { undo } from '@codemirror/commands';
 import { EditorView } from '@codemirror/view';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import sizes from '../../tests/fixtures/assistant-result-sizes.json';
 import inputs from '../../tests/fixtures/assistant-tool-inputs.json';
 import { modelsApi } from '../src/api/modelsApi';
 import { sqlApi } from '../src/api/sqlApi';
 import type { TargetBinding } from '../src/assistant/contract';
+import { boundedDatabaseResult, databaseUsed, sameEndpoint } from '../src/assistant/databaseTools';
 import { modelTarget } from '../src/assistant/modelTarget';
-import { readContext, type AgentTarget } from '../src/assistant/targets';
-import { callProblem, parseChange, type JsonObject, type ModelOperation, type ProposalChange, type TargetKind } from '../src/assistant/tools';
+import { readContext, type AgentTarget, type Review } from '../src/assistant/targets';
+import { callProblem, encodedSize, parseChange, toolLimits, type JsonObject, type ModelOperation, type ProposalChange, type TargetKind } from '../src/assistant/tools';
+import { visibleText } from '../src/assistant/visibleText';
 import { consoleTarget, sqlEditorTarget, type WorkspaceFacts } from '../src/assistant/workspaceTargets';
 import { AgentsPanel } from '../src/components/agents/AgentsPanel';
+import { ProposalReview } from '../src/components/ProposalReview';
 import { CodeEditor, type CodeEditorHandle } from '../src/components/sql-editor/CodeEditor';
 import { getEditorSettings } from '../src/editor/persistence';
 import type { ModelDocument, ModelEngineeringResult } from '../src/models/modeling';
 import type { ConnectionProfile } from '../src/models/sql';
 import type { ColumnDraft, TableDraft } from '../src/models/tableDesigner';
 import { initialModelingState, modelingReducer, type ModelingState } from '../src/modeling/modelingReducer';
-import { mysqlDialect } from '../src/sql/dialects';
+import { tsqlDialect, mysqlDialect } from '../src/sql/dialects';
 import { SqlWorkspaceSession } from '../src/workspaces/SqlWorkspaceSession';
+import { fixedWorkspace } from './support/agentWorkspace';
 
 vi.mock('../src/api/sqlApi', () => ({ sqlApi: {
   createSession: vi.fn(), execute: vi.fn(), closeSession: vi.fn(), cancel: vi.fn(), metadata: vi.fn(),
@@ -28,7 +33,7 @@ vi.mock('../src/api/modelsApi', () => ({ modelsApi: { designerCapabilities: vi.f
 
 const connection: ConnectionProfile = { id: 'c', name: 'Prod', type: 'mysql', host: 'db.internal', port: 3306, username: 'admin',
   database: 'shop', default: false, lastConnected: null, options: {} };
-const facts: WorkspaceFacts = { workspace: 'w', engine: 'mysql', dialect: mysqlDialect, label: 'SQL: Prod' };
+const facts: WorkspaceFacts = { workspace: 'w', engine: 'mysql', dialect: mysqlDialect };
 const signal = () => new AbortController().signal;
 
 beforeEach(() => {
@@ -36,6 +41,105 @@ beforeEach(() => {
   vi.mocked(sqlApi.closeSession).mockResolvedValue(undefined);
 });
 afterEach(() => { vi.clearAllMocks(); vi.unstubAllGlobals(); });
+
+describe('assistant database limits', () => {
+  it('counts Unicode characters for input, escaped bytes for the bridge', () => {
+    expect(callProblem('sql', 'inspect_schema', { schema: '🛒'.repeat(256) })).toBeNull();
+    expect(callProblem('console', 'run_query', { sql: '🛒'.repeat(8192) })).toContain('too large');
+    expect(callProblem('sql', 'run_query', { sql: 'x'.repeat(8193) })).toContain('at most 8192');
+  });
+
+  it('never measures a value smaller than the Python helper does', () => {
+    for (const { helperBytes, value } of sizes) expect(encodedSize(value)).toBeGreaterThanOrEqual(helperBytes);
+  });
+
+  it('trims small floats to what the helper accepts, counting its padded exponents', () => {
+    const rows = Array.from({ length: 1000 }, () => Array<number>(4).fill(1.23556e-7));
+    const result = boundedDatabaseResult({ columns: [], rows, row_count: rows.length, truncated: false }) as { rows: number[][] };
+    const helper = JSON.stringify(result).replace(/e-7/g, 'e-07').length;
+    expect(result.rows.length).toBeLessThan(rows.length);
+    expect(helper).toBeLessThanOrEqual(toolLimits.resultBytes);
+  });
+
+  it('keeps the database name when trimming a table list', () => {
+    const tables = Array.from({ length: 2000 }, (_, index) => ({ name: `table_${index}_${'x'.repeat(40)}`, kind: 'table' }));
+    expect(boundedDatabaseResult({ database: 'staging', schemas: [{ name: 'staging', tables }], object_count: 2000 }))
+      .toMatchObject({ database: 'staging', truncated: true });
+  });
+
+  it('names where unqualified names resolve, and compares a tab\'s endpoint with the saved one', () => {
+    expect(databaseUsed(connection, 'staging')).toBe('staging');
+    expect(databaseUsed(connection, null)).toBe('shop');
+    expect(databaseUsed({ ...connection, type: 'postgresql' }, 'ignored')).toBe('shop');
+    expect(databaseUsed({ ...connection, type: 'sqlite', database: '/private/file.db' }, '/private/file.db')).toBe('main');
+    expect(sameEndpoint(connection, { ...connection, name: 'Renamed', tls: null, parameters: {} })).toBe(true);
+    for (const change of [{ host: 'x' }, { port: 1 }, { username: 'x' }, { database: 'x' }, { tls: { caFile: 'ca' } }, { parameters: { a: '1' } }]) {
+      expect(sameEndpoint(connection, { ...connection, ...change })).toBe(false);
+    }
+  });
+
+  it('shows every character that hides or reorders text, and nothing else', () => {
+    expect(visibleText('a\u202Eb\u2066c\u200Bd\uFEFFe\u0000f\rg\u2028h\u{E0041}i\u3164'))
+      .toBe('a⟦U+202E⟧b⟦U+2066⟧c⟦U+200B⟧d⟦U+FEFF⟧e⟦U+0000⟧f⟦U+000D⟧g⟦U+2028⟧h⟦U+E0041⟧i⟦U+3164⟧');
+    const plain = "SELECT 'zażółć 🛒'\r\n\tFROM t;\n";
+    expect(visibleText(plain)).toBe(plain);
+  });
+
+  it('distinguishes hidden identifiers from literal backslashes and escape markers', () => {
+    const names = ['a\u200Bb', 'a\\u200Bb', 'a⟦U+200B⟧b'];
+    expect(names.map(name => visibleText(`SELECT "${name}"`))).toEqual([
+      'SELECT "a⟦U+200B⟧b"', 'SELECT "a\\u200Bb"', 'SELECT "a⟦U+27E6⟧U+200B⟧b"',
+    ]);
+    expect(visibleText(' \u2800\u00A0\u3000')).toBe(' ⟦U+2800⟧⟦U+00A0⟧⟦U+3000⟧');
+  });
+
+  it('labels each proposal by kind and marks SQL actions with the insert icon', () => {
+    const cases: [Review, string][] = [
+      [{ kind: 'sql-edit', before: 'a', after: 'b' }, 'Suggested change to this query'],
+      [{ kind: 'new-query', title: 'Query', sql: 'SELECT 1' }, 'Suggested new query'],
+      [{ kind: 'console-input', before: '', after: 'SELECT 1' }, 'Suggested console input'],
+      [{ kind: 'model', items: [], issues: [], warnings: [], script: '' }, 'Suggested model changes'],
+    ];
+    for (const [review, heading] of cases) {
+      const view = render(<ProposalReview source="Prod · Query 1" onDecide={vi.fn()} onDismiss={vi.fn()}
+        view={{ id: 'p', state: 'ready', summary: 'Change', review }} />);
+      expect(screen.getByRole('heading', { name: heading })).toBeTruthy();
+      expect(Boolean(view.container.querySelector('.run-button .lucide-arrow-left-to-line'))).toBe(review.kind !== 'model');
+      view.unmount();
+    }
+  });
+
+  it('escapes them in a proposal under review as well', () => {
+    const view = render(<ProposalReview source="Prod · Query 1" onDecide={() => undefined} onDismiss={() => undefined}
+      view={{ id: 'p', state: 'ready', summary: 'Tidy\u202E', review: { kind: 'sql-edit', before: 'select 1', after: 'select 1 -- \u2066x' } }} />);
+    expect(view.container.textContent).toContain('Tidy⟦U+202E⟧');
+    expect(view.container.textContent).toContain('select 1 -- ⟦U+2066⟧x');
+    expect(view.container.textContent).not.toMatch(/[\u202E\u2066]/);
+    view.unmount();
+  });
+
+  it('trims complete rows, and refuses one oversized row', () => {
+    const row = ['🐈'.repeat(2000), 'ok'];
+    const result = boundedDatabaseResult({ columns: [], rows: [row, row, row], row_count: 3, truncated: false });
+    expect(result).toEqual({ columns: [], rows: [row, row], row_count: 2, truncated: true, truncated_reason: 'bytes' });
+    expect(encodedSize(result)).toBeLessThanOrEqual(toolLimits.resultBytes);
+    expect(boundedDatabaseResult({ columns: [], rows: [[...row, ...row, ...row]] })).toMatchObject({ error: 'too_large' });
+  });
+
+  it('retains the prefix across schema groups and whole columns within a table', () => {
+    const entry = { name: '名'.repeat(200), type: 'int' };
+    const first = { name: 'a', tables: [entry] };
+    const tables = Array(80).fill(entry);
+    const result = boundedDatabaseResult({ schemas: [first, { name: 'b', tables }], object_count: 81 });
+    expect(result).toMatchObject({ truncated: true, truncated_reason: 'bytes' });
+    expect(result.schemas).toEqual([first, { name: 'b', tables: tables.slice(0, Number(result.object_count) - 1) }]);
+    expect(encodedSize(result)).toBeLessThanOrEqual(toolLimits.resultBytes);
+    const detail = boundedDatabaseResult({ schema: 'a', table: 't', columns: tables, primary_key: ['id'] });
+    expect(detail).toMatchObject({ truncated: true, truncated_reason: 'bytes', primary_key: ['id'] });
+    expect(encodedSize(detail)).toBeLessThanOrEqual(toolLimits.resultBytes);
+    expect(detail.columns).toContainEqual(entry);
+  });
+});
 
 describe('editor tool catalog', () => {
   it('accepts and refuses the shared tool inputs exactly as the Python helper does', () => {
@@ -85,8 +189,7 @@ function codexBridge(target: TargetBinding['target'], script: (requests: { op: s
 
 /** The Agents panel showing `target`, with Codex ready; the first message starts a conversation about it. */
 async function openCodex(target: AgentTarget) {
-  const view = render(<AgentsPanel open current={{ describe: () => target.title, key: () => 'target', resolve: () => target, subscribe: () => () => undefined }}
-    onHide={() => undefined} />);
+  const view = render(<AgentsPanel open workspaces={[fixedWorkspace(target)]} shown="x:1" onHide={() => undefined} />);
   await waitFor(() => expect(screen.getByLabelText('Message Codex')).toHaveProperty('disabled', false));
   return view;
 }
@@ -101,7 +204,9 @@ describe('SQL Editor workflow', () => {
     const session = new SqlWorkspaceSession('editor', connection, 'secret-password', () => undefined, [{ kind: 'query', title: 'Query 1', sql }]);
     const id = session.getState().documents[0].id;
     session.setSelection(id, { from: caret, to: caret });
-    return { session, id, target: sqlEditorTarget(session, id, facts)! };
+    const target = sqlEditorTarget(session, facts)!;
+    target.pin!();
+    return { session, id, target };
   };
   const rewrite = (revision: number) => [
     [{ type: 'tool.request', turn: 't', call: 'c', tool: 'read_sql_context', revision, input: {} }],
@@ -150,8 +255,21 @@ describe('SQL Editor workflow', () => {
     const prepared = await target.prepare({ tool: 'propose_new_query', summary: 's', title: 'Totals', sql: 'SELECT SUM(x) FROM t;' }, 0, signal());
     expect(session.getState().documents).toHaveLength(1);
     if (prepared.status !== 'ready') throw new Error(prepared.status);
-    expect(prepared.apply()).toMatchObject({ ok: true });
-    expect(session.getState().documents.map(document => document.title)).toEqual(['Query 1', 'Totals']);
+    const active = () => session.getState().documents.find(document => document.id === session.getState().activeDocumentId)?.title;
+    expect(prepared.apply()).toEqual({ ok: true, message: 'Opened Totals in a new tab.' });
+    expect([session.getState().documents.map(document => document.title), active()]).toEqual([['Query 1', 'Totals'], 'Query 1']);
+    expect(prepared.apply({ focus: true })).toEqual({ ok: true, message: 'Opened Totals.' });
+    expect(active()).toBe('Totals');
+    // Shown to a user who waits for the answer only while the query of the message, or one this turn has shown, is in view.
+    const show = { focus: false, show: true };
+    target.pin!();
+    expect(prepared.apply(show)).toMatchObject({ message: 'Opened Totals.' });
+    expect(prepared.apply(show)).toMatchObject({ message: 'Opened Totals.' });
+    session.openDocument('SELECT 2');
+    expect(prepared.apply(show)).toMatchObject({ message: 'Opened Totals in a new tab.' });
+    target.pin!();
+    session.openTableDesign('shop');
+    expect(prepared.apply(show)).toMatchObject({ message: 'Opened Totals in a new tab.' });
     expect(sqlApi.execute).not.toHaveBeenCalled();
   });
 
@@ -159,6 +277,111 @@ describe('SQL Editor workflow', () => {
     const { target } = editor('x'.repeat(9000), 0);
     expect(await target.prepare({ tool: 'propose_sql_edit', summary: 's', replacement: '' }, 0, signal())).toMatchObject({ status: 'invalid' });
     expect((await readContext(target, 'read_sql_context', signal())).result).toMatchObject({ error: 'selection_too_large' });
+  });
+
+  it.each([
+    ['', 'SELECT 2'], ['  \n ', 'SELECT 2'], ['SELECT 1', 'SELECT 1;\n\nSELECT 2'],
+    ['SELECT 1; -- done', 'SELECT 1; -- done\n\nSELECT 2'],
+    ['SELECT 1 /* ; */\n', 'SELECT 1; /* ; */\n\nSELECT 2'],
+    ['-- header', '-- header\n\nSELECT 2'],
+  ])('appends to %j without changing existing comments', (before, expected) => {
+    const { session, target } = editor(before, 0);
+    expect(target.replySql!.apply('SELECT 2')).toBe(true);
+    expect(session.getState().documents[0]).toMatchObject({ sql: expected });
+  });
+
+  it.each(["SELECT 'open", 'SELECT 1 /* open', 'SELECT $ż$open'])('rejects unfinished SQL in %s', before => {
+    const { session, id } = editor(before, 0);
+    const target = sqlEditorTarget(session, { ...facts, engine: 'postgresql' })!;
+    expect(target.replySql!.apply('SELECT 2')).toBe('unfinished');
+    expect(session.getState().documents[0]).toMatchObject({ sql: before });
+  });
+
+  // Complete SQL in each engine's own quoting: the insert goes after it, on its own.
+  it.each([
+    ['timescaledb', "SELECT $$it's$$"], ['timescaledb', "SELECT E'a\\'b'"], ['timescaledb', "SELECT 1 WHERE a LIKE'\\'"],
+    ['postgresql', 'SELECT $tag$ $$ it\'s $tag$'], ['duckdb', '/* a /* b */ c */ SELECT 1'],
+    ['mysql', "SELECT 'a\\'b'"], ['mysql', 'SELECT `a\\`'],
+    ['clickhouse', "SELECT 'a\\'b'"], ['clickhouse', "SELECT $x$it's$x$"], ['databricks', "SELECT 'a\\'b'"], ['databricks', "SELECT r'C:\\'"],
+    ['snowflake', "SELECT 'a\\'b'"], ['snowflake', "SELECT $$it's$$"], ['snowflake', 'SELECT "a\\"'], ['h2', "SELECT $$it's$$"], ['h2', "SELECT 'C:\\'"],
+    ['access', "SELECT [it's] FROM t"], ['sqlite', "SELECT [it's] FROM t"], ['oracle', "SELECT q'[it's]' FROM dual"],
+    ['questdb', "SELECT 'C:\\'"], ['influxdb', "SELECT 'it''s'"], ['unknown', "SELECT 'C:\\'"],
+  ])('ends a complete query on %s: %s', (engine, before) => {
+    for (const comment of ['', ' -- it\'s done']) {
+      const { session, id } = editor(before + comment, 0);
+      expect(sqlEditorTarget(session, { ...facts, engine })!.replySql!.apply('SELECT 2')).toBe(true);
+      expect(session.getState().documents[0]).toMatchObject({ sql: `${before};${comment}\n\nSELECT 2` });
+    }
+  });
+
+  it.each([
+    ['timescaledb', 'SELECT $$open'], ['timescaledb', 'SELECT 1 /* a /* b */'], ['timescaledb', "SELECT E'a\\'"], ['mysql', "SELECT 'a\\'"],
+    ['clickhouse', "SELECT 'a\\'"], ['databricks', "SELECT 'a\\'"], ['snowflake', "SELECT 'a\\'"], ['snowflake', 'SELECT $$open'], ['h2', 'SELECT $$open'],
+    ['access', 'SELECT [open'], ['oracle', "SELECT q'[it's'"], ['unknown', 'SELECT 1 /* a /* b */'],
+  ])('never inserts into an open literal or comment on %s: %s', (engine, before) => {
+    const { session, id } = editor(before, 0);
+    expect(sqlEditorTarget(session, { ...facts, engine })!.replySql!.apply('SELECT 2')).toBe('unfinished');
+    expect(session.getState().documents[0]).toMatchObject({ sql: before });
+  });
+
+  it.each([
+    ['snowflake', 'SELECT 1 // it\'s', 'SELECT 1; // it\'s\n\nSELECT 2'], ['clickhouse', 'SELECT 1 # it\'s', 'SELECT 1; # it\'s\n\nSELECT 2'],
+    ['oracle', 'BEGIN\n  NULL;\nEND;\n/', 'BEGIN\n  NULL;\nEND;\n/\n\nSELECT 2'],
+    ['oracle', 'BEGIN\n  NULL;\nEND;\n/\n-- done\n', 'BEGIN\n  NULL;\nEND;\n/\n-- done\n\nSELECT 2'],
+    ['oracle', 'SELECT 4 / 2 FROM dual', 'SELECT 4 / 2 FROM dual;\n\nSELECT 2'],
+  ])('keeps the comments and block ends of %s: %s', (engine, before, expected) => {
+    const { session, id } = editor(before, 0);
+    expect(sqlEditorTarget(session, { ...facts, engine })!.replySql!.apply('SELECT 2')).toBe(true);
+    expect(session.getState().documents[0]).toMatchObject({ sql: expected });
+  });
+
+  it.each(['mysql', 'mariadb'])('ends an active custom delimiter before the insert on %s', engine => {
+    const routine = 'CREATE PROCEDURE p() BEGIN SELECT 1; END';
+    for (const [before, statements] of [[`DELIMITER $$\n${routine}$$`, [routine]], [`DELIMITER $$\n${routine}\n`, [routine]],
+      [`DELIMITER $$\n${routine}$$ -- done\n`, [routine]], ['DELIMITER $$', []], [`DELIMITER $$\n${routine}$$\nDELIMITER ;\nSELECT 1`, [routine, 'SELECT 1']]] as const) {
+      const { session, id } = editor(before, 0);
+      const target = sqlEditorTarget(session, { ...facts, engine })!;
+      expect(target.replySql!.apply('SELECT 2; SELECT 3;')).toBe(true);
+      const document = session.getState().documents[0];
+      if (document.kind !== 'query') throw new Error('Expected query');
+      const run = mysqlDialect.runTarget(document.sql, { from: 0, to: 0 }, 'all');
+      const sent = run && 'statements' in run ? run.statements.map(text => text.replace(/^-- done\s*/, '')) : run;
+      expect(sent).toEqual([...statements, 'SELECT 2', 'SELECT 3']);
+      expect(mysqlDialect.runTarget(document.sql, session.selectionOf(id), 'current')).toMatchObject({ statements: ['SELECT 2', 'SELECT 3'] });
+    }
+  });
+
+  it.each(['SELECT 1;', "SELECT [it's] FROM t", 'SELECT [a/*b] FROM t', 'SELECT 1;\nGO', 'SELECT 1;\nGO\n-- next'])('separates SQL Server batches once after %s', before => {
+    const { session, id } = editor(before, 0);
+    const target = sqlEditorTarget(session, { ...facts, dialect: tsqlDialect, engine: 'mssql' })!;
+    expect(target.replySql!.apply('SELECT 2')).toBe(true);
+    const doc = session.getState().documents[0];
+    if (doc.kind !== 'query') throw new Error('Expected query');
+    expect(doc.sql.match(/^GO$/gm)).toHaveLength(1);
+    expect(tsqlDialect.runTarget(doc.sql, session.selectionOf(id), 'current')).toMatchObject({ sql: 'SELECT 2' });
+  });
+
+  it('selects and focuses just the appended SQL and undoes each click separately', () => {
+    const before = 'SELECT 1 -- keep';
+    const { session, id, target } = editor(before, 0);
+    const ref = createRef<CodeEditorHandle>();
+    const view = render(<CodeEditor ref={ref} documentId={id} documentIds={[id]} value={before} label="SQL" settings={getEditorSettings()}
+      readOnly={false} completion={() => null} onChange={text => session.setSql(text)} onRun={vi.fn()} onFormat={vi.fn()} onCursor={vi.fn()} />);
+    const detach = session.attachEditor((...args) => ref.current!.applyChange(...args));
+    try {
+      const cm = EditorView.findFromDOM(view.container.querySelector<HTMLElement>('.cm-editor')!)!;
+      for (const sql of ['SELECT 2', 'SELECT 3']) {
+        expect(target.replySql!.apply(sql)).toBe(true);
+        expect(ref.current!.hasFocus()).toBe(true);
+        expect(mysqlDialect.runTarget(ref.current!.text(), ref.current!.selection(), 'current')).toEqual({ sql, statements: [sql] });
+      }
+      expect(ref.current!.text()).toBe('SELECT 1; -- keep\n\nSELECT 2;\n\nSELECT 3');
+      undo(cm);
+      expect(ref.current!.text()).toBe('SELECT 1; -- keep\n\nSELECT 2');
+      undo(cm);
+      expect(ref.current!.text()).toBe(before);
+      expect(sqlApi.execute).not.toHaveBeenCalled();
+    } finally { detach(); view.unmount(); session.dispose(); }
   });
 
   it('applies through the shown editor as one change that Undo reverts', () => {

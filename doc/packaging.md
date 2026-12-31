@@ -58,6 +58,7 @@ All paths are resolved from the installed files. None depend on the working dire
   WindowsHost.exe | endless-control      native host (self-contained .NET on Windows)
   web/dist/                              React bundle
   backend/app/, backend/plugins/         FastAPI application and *_connector.py plugins (discovered at run time)
+  backend/mcp_server.py                  external MCP stdio bridge, launched by an MCP client with the bundled runtime
   backend/assistant_*.py                 assistant helper, run as: <runtime python> -I backend/assistant_helper.py
   runtime/                               private CPython: python.exe (Windows) or bin/python3
 ```
@@ -135,10 +136,15 @@ The backend logs to `logs/backend.log` in the per-user data folder.
   migrations all call `apiFetch`. Without a host's configuration, `VITE_API_URL` or `http://127.0.0.1:8000` is used, as
   in a browser on the Vite server. After **Try again**, the page is shown again with the new address.
 - **Credential.** Each launch gets a fresh random credential (32 bytes). The host passes it to the backend on the
-  private stdin pipe and to its own page through the script above. Every request must carry it in
+  private stdin pipe and to its own page through the script above. Page requests must carry it in
   `X-Endless-Credential` (`app/desktop_credential.py`). Anything else gets `401` before it reaches the API, including
   a simple cross-site `POST` from a web page in a browser. It is never written to a URL, a log or `config.json`.
   CORS preflights pass to the CORS middleware, which adds its headers to refusals as well.
+- **External assistants.** At readiness the desktop backend writes a private `mcp-channel.json` in the user data
+  folder with the port and an independent per-launch token for `/api/mcp/agent/` only. The stdio program reads it
+  on each tool call and passes the random key from its client configuration (`ENDLESS_MCP_KEY` in `env`), and the
+  backend limits the call to the one connection that issued the key. `connection.json` holds only hashes of these
+  keys. Creating a configuration and decisions at `/api/mcp/consent` require the page credential.
 - **Bridge.** The hosts already accept bridge messages (assistant, theme, splash) only from the trusted page.
   Navigation anywhere else is blocked or sent to the system browser.
 
@@ -247,6 +253,8 @@ per-user state folder are outside the package and have spaces in their names. It
 - the backend starts as a host starts it (`desktop_backend.py`), moves past an occupied saved port and saves the port
   it chose, answers `/api/health`, `/api/models` and `/api/migrations`, creates a DuckDB connection in the scratch
   folder, runs `select 40 + 2` and shuts down when its lifeline closes;
+- the bundled MCP bridge, started with a new client configuration of that connection, lists only it over stdio through
+  the running backend;
 - `connection.json` is written into the per-user folder, not the package;
 - the assistant helper starts on the bundled interpreter and answers a request.
 

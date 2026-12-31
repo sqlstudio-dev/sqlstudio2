@@ -1,8 +1,9 @@
-import { useId, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
+import { useId, useRef, useState, type KeyboardEvent, type ReactNode, type SubmitEvent } from 'react';
 import { ArrowUp, Check, ChevronDown, Plus, Zap } from 'lucide-react';
 import type { ModelList } from '../../assistant/agentTabs';
 import type { ModelInfo } from '../../assistant/contract';
 import type { TargetKind } from '../../assistant/tools';
+import { useMenuDismiss } from '../../hooks/useMenuDismiss';
 
 const EFFORT_NAMES: Record<string, string> = { none: 'None', minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Max', ultra: 'Ultra' };
 export const effortName = (effort: string) => EFFORT_NAMES[effort] ?? effort[0].toUpperCase() + effort.slice(1);
@@ -16,31 +17,31 @@ const SNIPPETS: Record<TargetKind, readonly (readonly [string, string])[]> = {
     ['Add a foreign key', 'Add a foreign key that links ']],
 };
 
+const AUTO_WAITS = 'An SQL edit waits for Apply if Run could then switch to another statement or reach beyond your selection.';
+
 /** A button with a menu that opens above it (the composer sits at the bottom of the panel). Escape, a choice or leaving the menu closes it. */
-function MenuButton({ label, title, button, children, disabled, onOpen }: {
-  label: string; title: string; button: ReactNode; disabled?: boolean; onOpen?: () => void; children: (close: () => void) => ReactNode;
+function MenuButton({ label, title, button, children, active, disabled = false, onOpen }: {
+  label: string; title: string; button: ReactNode; active: boolean; disabled?: boolean; onOpen?: () => void; children: (close: (focus?: HTMLElement | null) => void) => ReactNode;
 }) {
   const [open, setOpen] = useState(false);
   const menuId = useId();
   const trigger = useRef<HTMLButtonElement>(null);
-  const close = () => { setOpen(false); trigger.current?.focus(); };
-  return <div className="composer-menu" onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false); }}
-    onKeyDown={event => {
-      if (event.key === 'Escape' && open) { event.preventDefault(); event.stopPropagation(); close(); return; }
-      if (!open || (event.key !== 'ArrowDown' && event.key !== 'ArrowUp')) return;
-      event.preventDefault();
-      const items = [...event.currentTarget.querySelectorAll<HTMLElement>('[role^="menuitem"]:not([aria-disabled="true"]):not(:disabled)')];
-      const at = items.indexOf(document.activeElement as HTMLElement);
-      items[(at + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length]?.focus();
-    }}>
+  const menu = useRef<HTMLDivElement>(null);
+  const usable = active && !disabled;
+  if (open && !usable) setOpen(false);
+  useMenuDismiss(open && usable, trigger, menu, () => setOpen(false));
+  const close = (focus: HTMLElement | null = trigger.current) => { setOpen(false); focus?.focus(); };
+  return <div className="composer-menu">
     <button ref={trigger} type="button" className="composer-chip" aria-label={label} title={title} aria-haspopup="menu" aria-expanded={open}
       aria-controls={open ? menuId : undefined} disabled={disabled} onClick={() => { if (!open) onOpen?.(); setOpen(!open); }}>{button}</button>
-    {open && <div id={menuId} role="menu" aria-label={label} className="composer-popup">{children(close)}</div>}
+    {open && <div ref={menu} id={menuId} role="menu" aria-label={label} className="composer-popup">{children(close)}</div>}
   </div>;
 }
 
 export interface ComposerProps {
   inputId: string;
+  /** On screen now; a menu does not stay open in a hidden message box. */
+  active: boolean;
   text: string;
   onText: (text: string) => void;
   onKeyDown: (event: KeyboardEvent<HTMLTextAreaElement>) => void;
@@ -54,8 +55,12 @@ export interface ComposerProps {
   status: string;
   tooLong: boolean;
   providerName: string;
-  /** The document kind the + menu's quick requests are for, or null when nothing is shown. */
-  kind: TargetKind | null;
+  /** The connection or model messages are about, named in the placeholder. */
+  about: string;
+  /** Why no message can be sent now, or an empty string. */
+  blocked: string;
+  /** The document kind the + menu's quick requests are for. */
+  kind: TargetKind;
   models: ModelList | undefined;
   model: ModelInfo | undefined;
   effort: string | undefined;
@@ -75,29 +80,42 @@ export interface ComposerProps {
 export function Composer(p: ComposerProps) {
   const modelLabel = p.models === 'loading' ? 'Loading models…' : p.model ? p.model.name : 'Default model';
   const efforts = p.model?.efforts ?? [];
-  return <form className="agent-composer" data-agent-composer onSubmit={event => { event.preventDefault(); p.onSubmit(); }}>
+  const box = useRef<HTMLTextAreaElement>(null);
+  /**
+   * The Send button was pressed; Enter in the box does not come here. The user types on in the box, unless the keyboard is
+   * in another control, such as the SQL editor: WebKit leaves it there at a click.
+   */
+  const submit = (event: SubmitEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    p.onSubmit();
+    const form = event.currentTarget;
+    const focused = document.activeElement;
+    if (!focused || focused.contains(form) || form.contains(focused)) box.current?.focus();
+  };
+  return <form className="agent-composer" data-agent-composer onSubmit={submit}>
     <label htmlFor={p.inputId} className="sr-only">{`Message ${p.providerName}`}</label>
-    <textarea id={p.inputId} rows={3} value={p.text} disabled={!p.ready} maxLength={p.maxLength}
-      placeholder={p.ready ? `Ask ${p.providerName}… (Enter sends, Shift+Enter new line)` : `${p.providerName} is not ready`}
+    <textarea ref={box} id={p.inputId} rows={3} value={p.text} disabled={!p.ready} maxLength={p.maxLength}
+      placeholder={p.ready ? `Ask about ${p.about}… (Enter sends, Shift+Enter new line)` : `${p.providerName} is not ready`}
       onChange={event => p.onText(event.target.value)} onKeyDown={p.onKeyDown} />
-    {(p.status || p.tooLong) && <div className="composer-status" role="status">
-      {p.tooLong ? <span className="agent-error">The message is too long.</span> : p.status}</div>}
+    {(p.status || p.tooLong || p.blocked) && <div className="composer-status" role="status">
+      {p.tooLong ? <span className="agent-error">The message is too long.</span> : p.status || p.blocked}</div>}
     <div className="composer-bar">
-      <MenuButton label="Add" title="Add a request, or start a new conversation" button={<Plus size={15} aria-hidden="true" />}>
+      <MenuButton label="Add" active={p.active} title="Add a request, or start a new conversation" button={<Plus size={15} aria-hidden="true" />}>
         {close => <>
-          {(p.kind ? SNIPPETS[p.kind] : []).map(([label, snippet]) => <button key={label} type="button" role="menuitem" className="composer-item"
-            disabled={!p.ready} onClick={() => { p.onSnippet(snippet); close(); }}>{label}</button>)}
-          {p.kind && <div role="separator" className="menu-separator" />}
+          {SNIPPETS[p.kind].map(([label, snippet]) => <button key={label} type="button" role="menuitem" className="composer-item"
+            disabled={!p.ready} onClick={() => { p.onSnippet(snippet); close(box.current); }}>{label}</button>)}
+          <div role="separator" className="menu-separator" />
           <button type="button" role="menuitem" className="composer-item" aria-disabled={!p.onNewConversation}
+            title={p.running ? 'Stop the answer, or let it finish, before starting a new conversation.' : undefined}
             onClick={() => { if (p.onNewConversation) { p.onNewConversation(); close(); } }}>New conversation</button>
         </>}
       </MenuButton>
-      <MenuButton label="Model and reasoning effort" title={p.model?.description ?? `The model ${p.providerName} answers with`} disabled={!p.ready}
+      <MenuButton label="Model and reasoning effort" title={p.model?.description ?? `The model ${p.providerName} answers with`} active={p.active} disabled={!p.ready}
         // Opening the picker asks the provider for its models whenever there is no list yet (or the last try failed).
         onOpen={() => { if (!Array.isArray(p.models) && p.models !== 'loading') p.onRetryModels(); }}
         button={<>
           <span className="composer-model" data-agent-model>{modelLabel}</span>
-          {p.effort && <span data-agent-effort>{effortName(p.effort)}</span>}
+          {p.effort && <span className="composer-effort" data-agent-effort>{effortName(p.effort)}</span>}
           <ChevronDown size={12} aria-hidden="true" />
         </>}>
         {close => <>
@@ -117,15 +135,16 @@ export function Composer(p: ComposerProps) {
             <div className="composer-heading">Reasoning effort</div>
             {efforts.map(effort => <button key={effort} type="button" role="menuitemradio" aria-checked={effort === p.effort} className="composer-item"
               onClick={() => { p.onChooseEffort(effort); close(); }}>
-              <span className="composer-check">{effort === p.effort && <Check size={13} aria-hidden="true" />}</span>{effortName(effort)}
+              <span className="composer-check">{effort === p.effort && <Check size={13} aria-hidden="true" />}</span>
+              <span className="composer-option">{effortName(effort)}</span>
             </button>)}
           </>}
         </>}
       </MenuButton>
       <span className="composer-spacer" />
       <button type="button" className={`composer-chip${p.autoApprove ? ' on' : ''}`} aria-pressed={p.autoApprove}
-        title={p.autoApprove ? 'Auto: proposed changes apply at once, one undo step each. Click to ask before each change.'
-          : 'Ask before each change. Click to apply proposed changes at once (Undo still restores them).'}
+        title={`${p.autoApprove ? 'Auto: proposed changes apply at once, one undo step each. Click to ask before each change.'
+          : 'Ask before each change. Click to apply proposed changes at once (Undo still restores them).'} ${AUTO_WAITS}`}
         onClick={() => p.onAutoApprove(!p.autoApprove)}><Zap size={14} aria-hidden="true" />Auto</button>
       {p.running
         ? <button type="button" className="composer-send" aria-label="Stop" title="Stop (Esc)" disabled={p.stopping} onClick={p.onStop}>

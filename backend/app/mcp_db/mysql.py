@@ -20,7 +20,7 @@
 # along with this program; if not, write to the Free Software Foundation, Inc.,
 # 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
 
-"""MySQL and MariaDB engines of the MCP database tools.
+"""MySQL and MariaDB engines of the assistant database tools.
 
 Unlike PostgreSQL, these servers cannot make a session read-only in a way the session cannot undo, and a stored procedure that
 issues ``COMMIT`` leaves a ``READ ONLY`` transaction (probed on MySQL 8.4 and MariaDB 11.8). The boundary is therefore the
@@ -31,16 +31,19 @@ time limit, one statement per call (the multi-statement client flag is verified 
 
 from __future__ import annotations
 
+import logging
 import math
 import re
-import sys
 from collections.abc import Iterable
 from typing import Any
 
 from app.database.connection_store import ConnectionProfile
+from app.mcp_db.cancel import CancelToken
 from app.mcp_db.engine import McpEngine
-from app.mcp_db.errors import McpToolError
-from app.mcp_db.grants import GrantLine, Role, UnreadableGrantError, parse_grant, parse_role_list, unsafe_privileges
+from app.mcp_db.errors import READ_ONLY_USER_HINT, UNVERIFIED_ACCOUNT_MESSAGE, McpToolError
+from app.mcp_db.grants import (
+    GRANT_OPTION, OBJECT_READ_PRIVILEGES, PROTECTED_SCHEMAS, Role, UnreadableGrantError, parse_grant, parse_role_list, unsafe_privileges,
+)
 from app.mcp_db.limits import SCHEMA_OBJECTS, TABLE_COLUMNS, QueryLimits
 from app.mcp_db.results import collect_rows
 from app.plugins.base import ConnectorPlugin
@@ -52,6 +55,7 @@ except ImportError:  # pragma: no cover - the driver is optional; the service re
     pymysql = None  # type: ignore[assignment]
     CLIENT = None  # type: ignore[assignment]
 
+logger = logging.getLogger(__name__)
 SYSTEM_SCHEMAS = ("mysql", "sys", "information_schema", "performance_schema")
 TABLE_KINDS = {"BASE TABLE": "table", "SYSTEM VERSIONED": "table", "VIEW": "view", "SYSTEM VIEW": "view", "SEQUENCE": "sequence"}
 #: Seconds added to the call's watchdog for socket reads and writes: a dead server cannot hold a worker thread forever.
@@ -59,20 +63,29 @@ IO_TIMEOUT_MARGIN_SECONDS = 10
 MAX_GRANT_LINES = 2000
 MESSAGE_CHARS = 200
 
-READ_ONLY_ACCOUNT_MESSAGE = "This connection's database user can modify data; share a read-only user to enable queries."
-UNVERIFIED_ACCOUNT_MESSAGE = ("Cannot verify that this connection's database user is read-only, so queries are disabled. "
-                              "Share a read-only user to enable them.")
+WRITE_PRIVILEGES = {"INSERT", "UPDATE", "DELETE", "CREATE", "DROP", "ALTER", "INDEX", "ALL PRIVILEGES"}
+BROAD_READS = {f"{name} ON {scope}" for name in OBJECT_READ_PRIVILEGES
+               for scope in ("*.*", *(f"the {schema} schema" for schema in PROTECTED_SCHEMAS))}
+KNOWN_UNSAFE = WRITE_PRIVILEGES | BROAD_READS | {"PROCESS", "EXECUTE", GRANT_OPTION, "FILE", "SUPER", "TRIGGER", "EVENT"}
+DISALLOWED_ACCOUNT_MESSAGE = f"The database user has privileges the assistant may not use. {READ_ONLY_USER_HINT}"
+READ_ONLY_ACCOUNT_MESSAGE = f"The database user can modify data. {READ_ONLY_USER_HINT}"
+BROAD_READ_ACCOUNT_MESSAGE = (f"The database user can read every database or a system schema. {READ_ONLY_USER_HINT} "
+                              "Limit access to the databases it needs.")
 STATEMENT_MESSAGE = ("run_query takes one read-only statement that starts with {keywords} "
                      "(EXPLAIN ANALYZE is not allowed).")
 SHOW_MESSAGE = ("SHOW is limited to TABLES, FULL TABLES, COLUMNS, FULL COLUMNS, INDEX, CREATE TABLE, CREATE VIEW, "
                 "TABLE STATUS and DATABASES; use SELECT on information_schema for anything else.")
 HINT_MESSAGE = "The optimizer hints MAX_EXECUTION_TIME and SET_VAR are not allowed."
+SCHEMA_MESSAGE = ("The tab's default schema cannot be used: it does not exist, or the database user of this connection "
+                  "may not use it.")
 
 #: Server error codes whose message only talks about the agent's own SQL (names it used, syntax, data it wrote in literals).
 SQL_ERRORS = frozenset({1046, 1052, 1054, 1064, 1065, 1066, 1109, 1111, 1140, 1146, 1241, 1242, 1248, 1267, 1292, 1305, 1318, 1582,
                         1583, 1630, 1690})
 PRIVILEGE_ERRORS = frozenset({1044, 1095, 1142, 1143, 1227, 1370})
 READ_ONLY_ERRORS = frozenset({1290, 1792})
+#: ``USE`` refused: no access to the database, unknown database, name too long (MySQL) or invalid.
+SCHEMA_ERRORS = frozenset({1044, 1049, 1059, 1102})
 #: Server unreachable, login refused, protocol broken: the message would quote the host, port or user.
 CONNECTION_ERRORS = frozenset({1040, 1042, 1043, 1045, 1049, 1129, 1130, 2002, 2003, 2005, 2006, 2013, 2026, 2055})
 TIMEOUT_ERRORS = frozenset({3024, 1969})  # MySQL max_execution_time, MariaDB max_statement_time
@@ -134,7 +147,6 @@ def leading_keywords(sql: str, count: int = 2) -> list[str]:
 class MySqlEngine(McpEngine):
     engine_id = "mysql"
     connection_types = ("mysql",)
-    plugin_file = "mysql_connector.py"
     keywords = ("SELECT", "WITH", "VALUES", "TABLE", "SHOW", "DESCRIBE", "DESC", "EXPLAIN")
 
     def __init__(self, *, require_read_only_account: bool = True, require_read_statement: bool = True) -> None:
@@ -180,18 +192,31 @@ class MySqlEngine(McpEngine):
             # Garbage collection of the abandoned result would try to read the rest from the closed socket.
             result.unbuffered_active = False
 
+    def use_schema(self, connection: Any, schema: str) -> None:
+        try:
+            connection.select_db(schema)  # sent as a protocol command, never as SQL text
+        except pymysql.Error as error:
+            if error.args and error.args[0] in SCHEMA_ERRORS:
+                raise McpToolError(SCHEMA_MESSAGE) from None
+            raise
+
     # -- run_query -------------------------------------------------------------------------------------------------
 
-    def run_query(self, plugin: ConnectorPlugin, connection: Any, sql: str, max_rows: int) -> dict[str, Any]:
+    def run_query(self, plugin: ConnectorPlugin, connection: Any, sql: str, max_rows: int,
+                  token: CancelToken | None = None) -> dict[str, Any]:
         if self._require_read_statement:
             status = getattr(connection, "server_status", 0)
             self.require_allowed_statement(sql, no_backslash_escapes=bool(status & SERVER_STATUS.SERVER_STATUS_NO_BACKSLASH_ESCAPES))
         if self._require_read_only_account:
             self.require_read_only_account(connection)
+            if token is not None:
+                token.raise_if_cancelled()
         cursor = connection.cursor()
         drained = False
         try:
             cursor.execute("START TRANSACTION READ ONLY")
+            if token is not None:
+                token.raise_if_cancelled()
             cursor.execute(sql)
             if cursor.description is None:
                 drained = True
@@ -233,12 +258,18 @@ class MySqlEngine(McpEngine):
         try:
             lines = [parse_grant(text) for text in self.grant_lines(connection)]
         except Exception as error:  # noqa: BLE001 - any failure to read the grants means: refuse
-            print(f"sqlstudio2-mcp: cannot verify the account's privileges ({type(error).__name__}).", file=sys.stderr)
+            logger.warning("Cannot verify the account's privileges (%s).", type(error).__name__)
             raise McpToolError(UNVERIFIED_ACCOUNT_MESSAGE) from None
         unsafe = unsafe_privileges(line for line in lines if line is not None)
         if unsafe:
-            print(f"sqlstudio2-mcp: run_query refused, the account holds: {', '.join(unsafe)[:300]}.", file=sys.stderr)
-            raise McpToolError(READ_ONLY_ACCOUNT_MESSAGE)
+            # Fixed privilege texts only: no account, host or user schema names.
+            labels = [name if name in KNOWN_UNSAFE else "an unrecognized privilege" for name in unsafe]
+            logger.warning("Queries are disabled; the account has: %s.", ", ".join(labels))
+            if WRITE_PRIVILEGES.intersection(unsafe):
+                raise McpToolError(READ_ONLY_ACCOUNT_MESSAGE)
+            if BROAD_READS.issuperset(unsafe):
+                raise McpToolError(BROAD_READ_ACCOUNT_MESSAGE)
+            raise McpToolError(DISALLOWED_ACCOUNT_MESSAGE)
 
     @staticmethod
     def _query(connection: Any, sql: str, limit: int = MAX_GRANT_LINES) -> list[tuple[Any, ...]]:
@@ -362,7 +393,6 @@ class MySqlEngine(McpEngine):
 class MariaDbEngine(MySqlEngine):
     engine_id = "mariadb"
     connection_types = ("mariadb",)
-    plugin_file = "mariadb_connector.py"
     keywords = ("SELECT", "WITH", "VALUES", "SHOW", "DESCRIBE", "DESC", "EXPLAIN")
 
     def time_limit_statement(self, limits: QueryLimits) -> str:

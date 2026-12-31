@@ -3,7 +3,19 @@ import { isEffort, isModelId, type ModelChoice, type ModelInfo } from './contrac
 
 export type AgentProvider = 'codex' | 'claude';
 /** What a provider tab's agent is doing, for the tab strip and its header. */
-export type AgentStatus = 'idle' | 'starting' | 'running' | 'review' | 'stopped' | 'failed' | 'closed';
+export type AgentStatus = 'idle' | 'starting' | 'running' | 'review' | 'permission' | 'reading' | 'stopped' | 'failed';
+
+/** The statuses a provider tab sums up, the most urgent first. */
+const URGENCY: readonly AgentStatus[] = ['permission', 'review', 'failed', 'reading', 'running', 'starting', 'stopped', 'idle'];
+export const mostUrgent = (statuses: readonly AgentStatus[]): AgentStatus => URGENCY.find(status => statuses.includes(status)) ?? 'idle';
+/** The provider is working on an answer; its dot pulses. */
+export const isWorking = (status: AgentStatus) => status === 'starting' || status === 'running';
+
+/**
+ * What a conversation reports about itself. `active` is not about the display: from sending a message until its turn has
+ * ended, whatever it waits for, the conversation cannot be dropped nor its provider tab closed. The user stops it first.
+ */
+export interface AgentActivity { status: AgentStatus; active: boolean }
 
 /**
  * The Agents panel's provider tabs, as in mStitch: which ones the user closed and which one was last chosen, each
@@ -72,13 +84,18 @@ export function effectiveChoice(models: ModelList | undefined, choice: ModelChoi
   return { model, effort, send };
 }
 
-export function useAgentPrefs(): [AgentPrefs, (change: (prefs: AgentPrefs) => AgentPrefs) => void] {
+/** `inUse` tells, at any moment, whether a provider has an active turn here: another window's choices do not close its tab. */
+export function useAgentPrefs(inUse: (id: AgentProvider) => boolean): [AgentPrefs, (change: (prefs: AgentPrefs) => AgentPrefs) => void] {
   const [prefs, setPrefs] = useState(readAgentPrefs);
   useEffect(() => {
-    const changed = (event: StorageEvent) => { if (event.key === KEY || event.key === null) setPrefs(readAgentPrefs()); };
+    const changed = (event: StorageEvent) => {
+      if (event.key !== KEY && event.key !== null) return;
+      const next = readAgentPrefs();
+      setPrefs({ ...next, closed: next.closed.filter(id => !inUse(id)) });
+    };
     window.addEventListener('storage', changed);
     return () => window.removeEventListener('storage', changed);
-  }, []);
+  }, [inUse]);
   const update = useCallback((change: (prefs: AgentPrefs) => AgentPrefs) => setPrefs(previous => {
     const next = change(previous);
     if (next !== previous) {

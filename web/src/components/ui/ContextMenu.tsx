@@ -22,17 +22,17 @@
  * 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
-import { Fragment, useEffect, useLayoutEffect, useRef, type KeyboardEvent } from 'react';
+import { Fragment, useEffect, useLayoutEffect, useRef, type KeyboardEvent, type ReactNode } from 'react';
 
-export interface ContextMenuItem<T extends string> { id: T; label: string; disabled?: string; separatorBefore?: boolean }
+export interface ContextMenuItem<T extends string> { id: T; label: string; icon?: ReactNode; disabled?: string; separatorBefore?: boolean }
 
 interface ContextMenuProps<T extends string> {
   label: string;
   items: ContextMenuItem<T>[];
   x: number; y: number;
   onChoose: (id: T) => void;
-  /** Escape, Tab, a click outside or a resize; the caller returns focus to the trigger. */
-  onClose: () => void;
+  /** Escape, Tab, a click outside or a resize; the caller returns focus to the trigger. `press` is the click outside. */
+  onClose: (press?: PointerEvent) => void;
 }
 
 /**
@@ -55,7 +55,7 @@ export function ContextMenu<T extends string>({ label, items, x, y, onChoose, on
 
   useEffect(() => {
     menuRef.current?.querySelector<HTMLElement>('[role="menuitem"]:not([aria-disabled="true"])')?.focus();
-    const onPointer = (event: PointerEvent) => { if (!menuRef.current?.contains(event.target as Node)) closeRef.current(); };
+    const onPointer = (event: PointerEvent) => { if (!menuRef.current?.contains(event.target as Node)) closeRef.current(event); };
     const close = () => closeRef.current();
     document.addEventListener('pointerdown', onPointer);
     window.addEventListener('resize', close);
@@ -77,10 +77,10 @@ export function ContextMenu<T extends string>({ label, items, x, y, onChoose, on
   return <ul ref={menuRef} className="tree-menu" role="menu" aria-label={label} style={{ left: x, top: y }} onKeyDown={onKeyDown}>
     {items.map((item) => <Fragment key={item.id}>
       {item.separatorBefore && <li role="separator" className="tree-menu-separator" />}
-      <li role="menuitem" tabIndex={-1} aria-disabled={item.disabled ? true : undefined} title={item.disabled}
+      <li role="menuitem" tabIndex={-1} className={item.icon ? 'with-icon' : undefined} aria-disabled={item.disabled ? true : undefined} title={item.disabled}
         aria-description={item.disabled} onClick={() => choose(item)}
         onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); choose(item); } }}>
-        {item.label}
+        {item.icon ? <>{item.icon}<span>{item.label}</span></> : item.label}
       </li>
     </Fragment>)}
   </ul>;

@@ -57,7 +57,7 @@ describe('Live monitor page', () => {
     const api = vi.spyOn(sqlApi, 'administrationPage').mockResolvedValueOnce(sample(0, 100)).mockResolvedValueOnce(sample(2, 300))
       .mockImplementation(() => new Promise(() => {}));
     const first = render(<LiveMonitor session="s" page={page} history={history} />);
-    expect(await screen.findByText('100 commands/s', {}, { timeout: 2000 })).toBeTruthy();
+    expect(await screen.findByText('100 commands/s')).toBeTruthy();
     expect(screen.getByText('INFO stats is not permitted for this account')).toBeTruthy();
     expect(screen.getByText('master')).toBeTruthy();
     expect(screen.getAllByText('Server').length).toBeGreaterThan(0);

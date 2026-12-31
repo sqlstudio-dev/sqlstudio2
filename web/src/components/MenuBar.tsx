@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { Check } from 'lucide-react';
+import { ShortcutText } from './ui/ShortcutText';
 
 export type MenuItem = { label: string; command: string; shortcut?: string; check?: boolean } | 'separator';
 export interface Menu { label: string; items: MenuItem[] }
@@ -32,7 +33,7 @@ function MenuList({ menu, commands, onDone, onLeft, onRight }: { menu: Menu; com
           aria-disabled={!enabled} tabIndex={-1} className="menu-item" onClick={() => { if (enabled && state) { onDone(); state.run(); } }}>
           <span className="menu-check">{item.check && state?.checked && <Check size={13} aria-hidden="true" />}</span>
           <span className="menu-label">{item.label}</span>
-          {item.shortcut && <kbd>{item.shortcut}</kbd>}
+          {item.shortcut && <kbd><ShortcutText keys={item.shortcut} /></kbd>}
         </button>
       </li>;
     })}

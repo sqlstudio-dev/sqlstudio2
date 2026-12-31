@@ -20,7 +20,7 @@
 # along with this program; if not, write to the Free Software Foundation, Inc.,
 # 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
 
-"""What an engine must provide to serve the MCP database tools. One subclass per supported connector."""
+"""What an engine must provide to serve the assistant database tools. One subclass per supported connector."""
 
 from __future__ import annotations
 
@@ -30,28 +30,33 @@ from functools import partial
 from typing import Any
 
 from app.database.connection_store import ConnectionProfile
+from app.mcp_db.cancel import CancelToken
 from app.mcp_db.errors import McpToolError
 from app.mcp_db.limits import QueryLimits
 from app.plugins.base import ConnectorPlugin
 
 
 class McpEngine(ABC):
-    #: The connector plugin id this engine serves, the connection ``type`` values it accepts, and the plugin file it needs
-    #: (only that file is imported, so a PostgreSQL grant does not load every driver).
     engine_id: str
     connection_types: tuple[str, ...]
-    plugin_file: str
 
     @abstractmethod
     def connect(self, plugin: ConnectorPlugin, profile: ConnectionProfile, password: str, limits: QueryLimits) -> Any:
         """Open a connection whose session the database itself keeps read-only and time-limited."""
+
+    def use_schema(self, connection: Any, schema: str) -> None:
+        """Make unqualified names resolve in the tab's default schema, on engines where the tab can select one.
+
+        The default does nothing. PostgreSQL tabs cannot select a schema (the tab reports its database name), and SQLite and
+        DuckDB calls open the file fresh."""
 
     @abstractmethod
     def inspect_schema(self, connection: Any, schema: str | None, table: str | None) -> dict[str, Any]:
         """Bounded catalog data: tables of every (or one) schema, or the columns and primary key of one table."""
 
     @abstractmethod
-    def run_query(self, plugin: ConnectorPlugin, connection: Any, sql: str, max_rows: int) -> dict[str, Any]:
+    def run_query(self, plugin: ConnectorPlugin, connection: Any, sql: str, max_rows: int,
+                  token: CancelToken | None = None) -> dict[str, Any]:
         """Run one read-only statement and return a bounded ``{columns, rows, row_count, truncated, ...}`` result."""
 
     @abstractmethod
@@ -63,7 +68,7 @@ class McpEngine(ABC):
         return partial(plugin.cancel, connection, profile.host, profile.port, profile.username, password)
 
     def log_label(self, error: BaseException) -> str:
-        """What the stderr log says about a driver failure: class name and SQLSTATE, never the message."""
+        """What the log says about a driver failure: class name and SQLSTATE, never the message."""
         return f"{type(error).__name__}, {getattr(error, 'sqlstate', None)}"
 
     def finish(self, plugin: ConnectorPlugin, connection: Any) -> None:

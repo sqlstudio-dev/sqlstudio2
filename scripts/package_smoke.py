@@ -30,11 +30,13 @@ directory outside the package and with per-user state in a folder whose name con
 * the backend starts as a desktop host starts it (desktop_backend.py), moves past an occupied saved port, saves the
   port it chose, answers ``/api/health``, the modeling and migration homes, runs a DuckDB query and stops when its
   lifeline closes;
+* the external MCP program, started with a copied client configuration, lists that one shared connection over stdio;
 * the assistant helper starts on the same interpreter and answers a request.
 
 Connectors that need a separately installed component are reported, not failed (see doc/packaging.md).
 """
 
+import asyncio
 import json
 import os
 import queue
@@ -98,6 +100,22 @@ def check_plugins(backend: Path) -> list[str]:
     return expected
 
 
+async def check_mcp(backend: Path, configuration: dict[str, dict[str, dict[str, object]]], expected: dict[str, str]) -> None:
+    """Exercise the packaged bridge as an MCP client does, with the configuration copied from one connection."""
+    from mcp import Client
+    from mcp.client.stdio import StdioServerParameters
+
+    [entry] = configuration["mcpServers"].values()
+    if Path(entry["args"][1]) != backend / "mcp_server.py":
+        fail(f"the client configuration names another program: {entry['args'][1]}")
+    server = StdioServerParameters(**entry)
+    async with asyncio.timeout(30), Client(server) as client:
+        result = await client.call_tool("list_connections", {})
+        if result.is_error or result.structured_content != {"connections": [expected]}:
+            fail("the MCP bridge did not list exactly the connection it was configured for")
+    print("  MCP: list_connections answered over stdio")
+
+
 def check_api(backend: Path, scratch: Path) -> None:
     """Starts the backend the way a desktop host does: desktop_backend.py, a launch identifier on stdin, its saved port
     occupied. Then runs requests against the port it reports and closes its lifeline."""
@@ -142,6 +160,11 @@ def check_api(backend: Path, scratch: Path) -> None:
         fixture = scratch / "fixture database.duckdb"
         profile = call("POST", "/api/connections",
                           {"name": "Smoke", "type": "duckdb", "host": "localhost", "port": 0, "database": str(fixture)})
+        mcp = f"/api/connections/{profile['id']}/mcp"
+        shared = call("PUT", mcp, {"access": "read", "label": "Smoke", "expected": {
+            key: profile[key] for key in ("host", "port", "username", "database", "parameters")}})
+        asyncio.run(check_mcp(backend, call("POST", mcp + "/client-config"),
+                              {"id": shared["mcpId"], "name": "Smoke", "type": "duckdb"}))
         session = call("POST", "/api/sessions", {"connectionId": profile["id"]})
         result = call("POST", f"/api/sessions/{session['sessionId']}/execute", {"sql": "select 40 + 2 as answer"})
         if "42" not in json.dumps(result):

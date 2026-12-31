@@ -20,13 +20,13 @@
 # along with this program; if not, write to the Free Software Foundation, Inc.,
 # 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
 
-"""Cancelling the database work of one tool call from another thread (client watchdog or MCP client cancellation)."""
+"""Cancelling the database work of one tool call from another thread (watchdog or request cancellation)."""
 
 from __future__ import annotations
 
 import functools
 from collections.abc import Callable
-from threading import Lock
+from threading import Lock, Thread
 from typing import TypeVar
 
 import anyio
@@ -44,6 +44,7 @@ class CancelToken:
         self._lock = Lock()
         self._cancel: Callable[[], object] | None = None
         self.reason: str | None = None
+        self.watchdog: Thread | None = None
 
     def attach(self, cancel: Callable[[], object]) -> None:
         with self._lock:
@@ -78,10 +79,9 @@ class CancelToken:
 
 
 async def run_cancellable(call: Callable[[CancelToken], T]) -> T:
-    """Run blocking database work on a worker thread; when the MCP request is cancelled, cancel the database work too.
+    """Run blocking database work on a worker thread; when the page request is cancelled, cancel the database work too.
 
-    The SDK's default thread offload is not cancellable: a client disconnect would wait for the whole query. Here the
-    awaiting task is released at once and the worker is told to cancel; it closes its own connection when it unwinds.
+    The worker closes its connection and releases its slot as it unwinds.
     """
     token = CancelToken()
     try:

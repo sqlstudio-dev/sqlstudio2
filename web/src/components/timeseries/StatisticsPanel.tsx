@@ -27,6 +27,7 @@ import type { NaiveTimezone, TimeSeriesDataset } from '../../timeseries/model';
 import { formatNumber, seriesStatistics } from '../../timeseries/statistics';
 import { formatDuration, formatTimestamp } from '../../timeseries/timestamps';
 import type { LiveStatus } from '../../timeseries/useLiveQuery';
+import { ResultGrid } from '../results/ResultGrid';
 import { seriesColors } from './TimeSeriesChart';
 import { useTheme } from '../../settings/theme';
 
@@ -52,7 +53,7 @@ export function StatisticsPanel({ dataset, timezone, status, lastUpdated, hidden
         <span className="kpi-meta">Status <b className={`ts-status ts-status-${status}`}>{status.toUpperCase()}</b>{lastUpdated ? ` · updated ${formatTimestamp(lastUpdated, timezone)}` : ''}</span>
       </article>
     </div>
-    <div className="result-grid-wrap"><table className="result-grid ts-stats-table"><thead><tr>
+    <ResultGrid data={stats}><table className="result-grid ts-stats-table"><thead><tr>
       <th>Series</th><th>Latest</th><th>Min</th><th>Max</th><th>Average</th><th>Std dev</th><th>Samples</th><th>Nulls</th><th>First</th><th>Last</th><th>First timestamp</th><th>Last timestamp</th><th>Rate</th>
     </tr></thead><tbody>
       {stats.map((item) => <tr key={item.key} className={item.hidden ? 'ts-hidden-row' : undefined}>
@@ -64,7 +65,7 @@ export function StatisticsPanel({ dataset, timezone, status, lastUpdated, hidden
         <td>{seriesStart(dataset, item.key, timezone)}</td><td>{item.latestTime !== null ? formatTimestamp(item.latestTime, timezone) : '—'}</td>
         <td className="cell-number">{item.samplesPerSecond === null ? '—' : item.samplesPerSecond >= 1 ? `${formatNumber(item.samplesPerSecond, 2)}/s` : `${formatNumber(item.samplesPerSecond * 60, 2)}/min`}</td>
       </tr>)}
-    </tbody></table></div>
+    </tbody></table></ResultGrid>
     <p className="ts-footnote">{dataset.invalidTimestamps > 0 && `${dataset.invalidTimestamps} rows had unparseable timestamps. `}{dataset.duplicates > 0 && `${dataset.duplicates} duplicate samples collapsed (last value wins). `}{dataset.nullValues > 0 && `${dataset.nullValues} null measurements excluded from statistics.`}</p>
   </div>;
 }

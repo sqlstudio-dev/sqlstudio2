@@ -14,6 +14,8 @@ import threading
 import time
 import webbrowser
 from collections import deque
+from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -22,6 +24,8 @@ from assistant_tools import codex_tools, instructions
 
 
 Message = dict[str, Any]
+# Starts a process like subprocess.Popen, for an owner that can end it from that moment on.
+Launch = Callable[..., subprocess.Popen[bytes]]
 DISABLED = ("shell_tool", "unified_exec", "image_generation", "multi_agent", "multi_agent_v2",
             "apps", "plugins", "remote_plugin", "browser_use", "browser_use_external", "computer_use",
             "in_app_browser", "hooks", "skill_search", "skill_mcp_dependency_install", "tool_suggest",
@@ -36,6 +40,31 @@ UNEXPECTED_ITEMS = {"commandExecution", "fileChange", "mcpToolCall", "collabAgen
 
 class CodexError(ValueError):
     """Public, credential-free provider status code."""
+
+
+def launch_unowned(args: list[str], **options: Any) -> subprocess.Popen[bytes]:
+    return subprocess.Popen(args, **options)
+
+
+def end_process(child: subprocess.Popen[bytes]) -> None:
+    """Kill a provider process and, where it leads its own group, what it started. Never waits."""
+    if os.name != "nt":
+        with suppress(ProcessLookupError, PermissionError):
+            os.killpg(child.pid, signal.SIGKILL)
+    child.kill()
+
+
+def run(launch: Launch, args: list[str], timeout: float, *, stdin: bytes | None = None,
+        **options: Any) -> subprocess.CompletedProcess[bytes]:
+    """subprocess.run for a short provider command, with its process owned like any other."""
+    with launch(args, stdin=subprocess.DEVNULL if stdin is None else subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, start_new_session=os.name != "nt", **options) as child:
+        try:
+            output, _ = child.communicate(stdin, timeout=timeout)
+        except BaseException:
+            end_process(child)
+            raise
+    return subprocess.CompletedProcess(args, child.returncode, stdout=output)
 
 
 def executable() -> str:
@@ -92,14 +121,15 @@ def account_state(account: Message) -> str:
 class CodexProcess:
     """One serialized RPC caller; the reader keeps notifications flowing between editor polls."""
 
-    def __init__(self) -> None:
+    killed = False
+
+    def __init__(self, launch: Launch = launch_unowned) -> None:
         binary = executable()
         profile = profile_dir()
         profile.mkdir(mode=0o700, parents=True, exist_ok=True)
         env = environment(profile)
         flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-        version = subprocess.run([binary, "--version"], env=env, cwd=profile, capture_output=True,
-                                 timeout=2, creationflags=flags, check=False)
+        version = run(launch, [binary, "--version"], 2, env=env, cwd=profile, creationflags=flags)
         match = re.search(rb"codex-cli (\d+)\.(\d+)\.(\d+)", version.stdout)
         if version.returncode or not match or tuple(map(int, match.groups())) < (0, 173, 0):
             raise CodexError("incompatible_runtime")
@@ -110,10 +140,10 @@ class CodexProcess:
                     *(f"features.{name}=false" for name in DISABLED)]
         args = [binary, "app-server", "--stdio", *(arg for item in settings for arg in ("-c", item))]
         try:
-            self.child = subprocess.Popen(args, cwd=self.directory.name, env=env, stdin=subprocess.PIPE,
-                                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                          start_new_session=os.name != "nt", creationflags=flags)
-        except OSError:
+            self.child = launch(args, cwd=self.directory.name, env=env, stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                start_new_session=os.name != "nt", creationflags=flags)
+        except BaseException:
             self.directory.cleanup()
             raise
         self.job = None
@@ -294,6 +324,13 @@ class CodexProcess:
             raise CodexError("unsafe_configuration")
         return reply["thread"]["id"]
 
+    def kill(self) -> None:
+        """End the process without waiting. Whatever is blocked on it then fails; `close` still tidies up."""
+        self.killed = True
+        if self.job:
+            self.job.close()
+        end_process(self.child)
+
     def close(self) -> None:
         if self.closed:
             return
@@ -307,8 +344,8 @@ class CodexProcess:
                 except ProcessLookupError:
                     pass
                 except PermissionError:
-                    # macOS can return EPERM when the process group has already exited.
-                    if self.child.poll() is None:
+                    # macOS can return EPERM when the process group has already exited, or was killed and is just exiting.
+                    if not self.killed and self.child.poll() is None:
                         raise
         finally:
             self.child.kill()
@@ -316,5 +353,6 @@ class CodexProcess:
             self.reader.join(timeout=1)
             for pipe in (self.child.stdin, self.child.stdout):
                 if pipe:
-                    pipe.close()
+                    with suppress(OSError):  # A write that never got through is still in the buffer.
+                        pipe.close()
             self.directory.cleanup()
