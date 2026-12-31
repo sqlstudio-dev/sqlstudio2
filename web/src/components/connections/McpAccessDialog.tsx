@@ -23,6 +23,9 @@
  */
 
 import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
+import { CircleHelp } from 'lucide-react';
+import { readOnlyUserEngine, readOnlyUserScript } from '../../assistant/readOnlyUser';
+import { CodeBlock } from '../CodeBlock';
 import { sqlApi } from '../../api/sqlApi';
 import { endpointText } from '../../assistant/databaseTools';
 import { visibleText } from '../../assistant/visibleText';
@@ -31,6 +34,8 @@ import { useConnections } from '../../hooks/useConnections';
 import { isFileEngine } from '../../models/connectionFields';
 import type { ConnectionProfile, McpAccessInput, McpExpectedEndpoint } from '../../models/sql';
 import { Modal } from '../ui/Modal';
+
+const helpTitle = 'How to create a read-only user';
 
 interface McpAccessDialogProps { connectionId: string; onClose: () => void }
 
@@ -45,6 +50,8 @@ export function McpAccessDialog({ connectionId, onClose }: McpAccessDialogProps)
 
 function AccessForm({ opened, onClose }: { opened: ConnectionProfile; onClose: () => void }) {
   const [saving, setSaving] = useState(false);
+  const [script, setScript] = useState<string | null>(null);
+  const engine = readOnlyUserEngine(opened.type);
   const closeButton = useRef<HTMLButtonElement>(null);
   const saveButton = useRef<HTMLButtonElement>(null);
   const { host, port, username, database, tls, parameters } = opened;
@@ -72,20 +79,46 @@ function AccessForm({ opened, onClose }: { opened: ConnectionProfile; onClose: (
     }
   };
 
-  return <Modal title="AI agent access" onClose={onClose} panelClassName="mcp-access"
-    description="Grant read-only access separately. Schema details and query results go to the selected assistant.">
-    <p className="form-note" aria-label="Shared endpoint">
-      {visibleText(opened.name)} · {visibleText(endpointText(opened))}
-      {isFileEngine(opened.type) || !database ? '' : ` (database ${visibleText(database)})`}
-    </p>
-    <form className="dialog-form" onSubmit={submit}>
-      <AccessSection section={assistant} saving={saving} />
-      <AccessSection section={external} saving={saving} />
-      <div className="dialog-actions">
-        <button ref={closeButton} type="button" className="secondary-button" onClick={onClose}>Close</button>
-        <button ref={saveButton} type="submit" className="run-button" disabled={saving || !changed.length}>Save</button>
+  return <>
+    <Modal title="AI agent access" onClose={onClose} panelClassName="mcp-access"
+      description="Grant read-only access separately. Schema details and query results go to the selected assistant.">
+      <div className="mcp-endpoint">
+        <p className="form-note" aria-label="Shared endpoint">
+          {visibleText(opened.name)} · {visibleText(endpointText(opened))}
+          {isFileEngine(opened.type) || !database ? '' : ` (database ${visibleText(database)})`}
+        </p>
+        {engine && <button type="button" className="icon-button" title={helpTitle} aria-label={helpTitle}
+          aria-haspopup="dialog" onClick={event => {
+            event.currentTarget.focus();
+            setScript(readOnlyUserScript(engine, database));
+          }}><CircleHelp size={16} /></button>}
       </div>
-    </form>
+      <form className="dialog-form" onSubmit={submit}>
+        <AccessSection section={assistant} saving={saving} />
+        <AccessSection section={external} saving={saving} />
+        <div className="dialog-actions">
+          <button ref={closeButton} type="button" className="secondary-button" onClick={onClose}>Close</button>
+          <button ref={saveButton} type="submit" className="run-button" disabled={saving || !changed.length}>Save</button>
+        </div>
+      </form>
+    </Modal>
+    {script && <ReadOnlyUserHelp script={script} username={username} onClose={() => setScript(null)} />}
+  </>;
+}
+
+function ReadOnlyUserHelp({ script, username, onClose }: { script: string; username: string; onClose: () => void }) {
+  const [copied, setCopied] = useState<boolean | null>(null);
+  return <Modal title={helpTitle} onClose={onClose} panelClassName="mcp-user-help">
+    <p>Run this script as a database administrator. The app never runs it.</p>
+    <CodeBlock text={script} label="Read-only user SQL" />
+    <p>The assistant signs in with the connection’s user{username && <> (<bdi>{visibleText(username)}</bdi>)</>}.
+      Add a connection as <code>ai_reader</code> and turn on AI agent access there with the password from the script.</p>
+    <div className="dialog-actions">
+      {copied === true && <span role="status">Copied</span>}
+      {copied === false && <span role="alert">Could not copy the script.</span>}
+      <button type="button" className="secondary-button" onClick={onClose}>Close</button>
+      <button type="button" className="run-button" onClick={async () => setCopied(await copyText(script))}>Copy</button>
+    </div>
   </Modal>;
 }
 

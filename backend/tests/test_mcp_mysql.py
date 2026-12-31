@@ -52,6 +52,9 @@ def unsafe(*lines: str) -> list[str]:
 
 
 class GrantParsingTest(unittest.TestCase):
+    def test_read_only_user_grant_with_escaped_database_name(self) -> None:
+        self.assertEqual(unsafe(r"GRANT SELECT ON `i21\_demo`.* TO `ai_reader`@`%`"), [])
+
     def test_read_only_grants_are_safe(self) -> None:
         self.assertEqual(unsafe("GRANT USAGE ON *.* TO `ro`@`%`", "GRANT SELECT ON `app`.* TO `ro`@`%`",
                                 "GRANT SHOW DATABASES, REFERENCES, SHOW_ROUTINE, REPLICATION CLIENT ON *.* TO `ro`@`%`",

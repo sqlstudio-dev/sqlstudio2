@@ -1213,4 +1213,9 @@ h6.agent-reply-heading { color:var(--st-muted); }
 dialog.mcp-consent { max-height:90vh; padding:0; color:var(--c-d4d4d4); }
 .mcp-consent::backdrop { background:rgba(0,0,0,.6); }
 .mcp-consent .connect-summary dd { white-space:pre-wrap; overflow-wrap:anywhere; unicode-bidi:plaintext; }
-.mcp-consent pre { max-height:36vh; overflow:auto; margin:0; padding:10px; white-space:pre-wrap; overflow-wrap:anywhere; background:var(--c-1e1e1e); font:12px/1.5 'IBM Plex Mono',monospace; }
+.mcp-endpoint, .mcp-user-help .dialog-actions { display:flex; align-items:center; gap:8px; }
+.mcp-endpoint .icon-button { flex:none; }
+.modal-panel.mcp-user-help { width:min(94vw,740px); overflow-wrap:anywhere; font:13px/1.5 var(--font-sans); }
+.mcp-user-help .modal-body > p { margin:0 0 12px; }
+.mcp-consent pre, .mcp-user-help pre { max-height:36vh; overflow:auto; margin:0; padding:10px; white-space:pre-wrap; overflow-wrap:anywhere; background:var(--c-1e1e1e); font:12px/1.5 'IBM Plex Mono',monospace; }
+.mcp-user-help pre { margin-bottom:12px; }

@@ -27,6 +27,8 @@ import { X } from 'lucide-react';
 
 interface ModalProps { title: string; description?: string; onClose: () => void; children: ReactNode; footer?: ReactNode; panelClassName?: string }
 
+const panels: HTMLDivElement[] = [];
+
 export function Modal({ title, description, onClose, children, footer, panelClassName = '' }: ModalProps) {
   const titleId = useId();
   const panelRef = useRef<HTMLDivElement>(null);
@@ -35,11 +37,26 @@ export function Modal({ title, description, onClose, children, footer, panelClas
   // Runs once per mount so parent re-renders do not move focus or re-register handlers.
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
-    const focusable = panelRef.current?.querySelector<HTMLElement>('input, select, textarea, button:not([data-modal-close])');
+    const panel = panelRef.current!;
+    const underlying = panels.at(-1);
+    if (underlying) underlying.inert = true;
+    panels.push(panel);
+    const focusable = panel.querySelector<HTMLElement>('input, select, textarea, button:not([data-modal-close])');
     focusable?.focus();
-    const onKey = (event: KeyboardEvent) => { if (event.key === 'Escape') closeRef.current(); };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && panels.at(-1) === panel) closeRef.current();
+    };
     document.addEventListener('keydown', onKey);
-    return () => { document.removeEventListener('keydown', onKey); previous?.focus?.(); };
+    return () => {
+      document.removeEventListener('keydown', onKey);
+      const wasTop = panels.at(-1) === panel;
+      panels.splice(panels.indexOf(panel), 1);
+      if (wasTop) {
+        const next = panels.at(-1);
+        if (next) next.inert = false;
+        previous?.focus?.();
+      }
+    };
   }, []);
   // The rest of a double or triple click that opened the dialog must not dismiss or submit it.
   const pressed = useRef(false);

@@ -300,6 +300,8 @@ The MySQL CLI equivalent is `mysql --ssl-mode=VERIFY_IDENTITY --ssl-ca=company-c
 
 ### Assistant database access
 
+For PostgreSQL, MySQL and MariaDB, select **How to create a read-only user** beside the endpoint in **AI agent access** and run the generated SQL as a database administrator. The assistant uses the connection's own user, so add a connection as `ai_reader` and enable access there with the password from the script.
+
 Open **AI agent access** from a saved connection's menu. Verify the endpoint and turn on **Read only** under **Assistant in this app**, then select **Save**. Only changed sections are saved. In SQL Editor and Endless Console, the assistant asks before the first read on that connection in each conversation. If you allow it, schema details and query results go to the model provider. To revoke access, turn off that switch and save. **External AI assistants (MCP)** has an independent switch and password. Deleting the connection or changing its host, port, user, database, TLS or advanced parameters revokes both grants.
 
 The prompt shows the endpoint, the database where unqualified names resolve and the statement; the history keeps both, with `max_rows`. MySQL and MariaDB reads use the tab's current default schema. If the tab cannot determine the database after a switch, run a plain `USE name` to resume assistant reads. PostgreSQL requires a database name in the saved connection and uses that database with its default `search_path`; a `SET search_path` typed in a tab is not carried over, and neither is a DuckDB `USE`. A tab opened before the connection was edited must be reopened. Invisible and text-reordering characters are shown as escapes such as `⟦U+202E⟧`; the statement is sent unchanged.

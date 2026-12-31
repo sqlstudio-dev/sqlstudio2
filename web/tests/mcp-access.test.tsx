@@ -42,9 +42,9 @@ const profile: ConnectionProfile = {
 
 const expected = { host: 'db.internal', port: 5432, username: 'app', database: 'main', tls: null, parameters: {} };
 
-function renderDialog(connection: ConnectionProfile, setMcpAccess = vi.fn()) {
+function renderDialog(connection: ConnectionProfile, setMcpAccess = vi.fn(), onClose = vi.fn()) {
   const value = { state: { ...initialConnectionsState, status: 'ready', connections: [connection] }, setMcpAccess } as unknown as ConnectionsContextValue;
-  render(<ConnectionsContext.Provider value={value}><McpAccessDialog connectionId={connection.id} onClose={vi.fn()} /></ConnectionsContext.Provider>);
+  render(<ConnectionsContext.Provider value={value}><McpAccessDialog connectionId={connection.id} onClose={onClose} /></ConnectionsContext.Provider>);
   return setMcpAccess;
 }
 
@@ -54,6 +54,68 @@ const section = (name: string) => within(screen.getByRole('group', { name }));
 const toggle = (name: string) => fireEvent.click(screen.getByRole('switch', { name }));
 const passwordField = (name: string) => section(name).getByLabelText<HTMLInputElement>('Password (optional)');
 const save = () => screen.getByRole<HTMLButtonElement>('button', { name: 'Save' });
+
+describe('read-only user help', () => {
+  const name = 'How to create a read-only user';
+  const trigger = () => screen.getByRole('button', { name });
+
+  it.each(['postgres', 'postgresql', 'mysql', 'MariaDB', 'sqlite', 'duckdb', 'other'])('checks support for %s', type => {
+    renderDialog({ ...profile, type });
+    if (['sqlite', 'duckdb', 'other'].includes(type)) {
+      expect(screen.queryByRole('button', { name })).toBeNull();
+      return;
+    }
+    expect(trigger().title).toBe(name);
+    fireEvent.click(trigger());
+    expect(screen.getByLabelText('Read-only user SQL').textContent).toContain(type.startsWith('postgres') ? 'CREATE ROLE' : 'CREATE USER');
+  });
+
+  it.each(['Escape', 'outside', 'Close'])('dismisses only help with %s and restores focus', action => {
+    const close = vi.fn();
+    const update = renderDialog(profile, vi.fn(), close);
+    toggle(inside);
+    fireEvent.input(passwordField(inside), { target: { value: 'keep me' } });
+    const button = trigger();
+    fireEvent.click(button);
+    const help = screen.getByRole('dialog', { name });
+    expect(help.closest('form')).toBeNull();
+    expect(help.querySelector('bdi')?.textContent).toBe('app');
+    if (action === 'Escape') fireEvent.keyDown(document, { key: 'Escape' });
+    else if (action === 'outside') fireEvent.mouseDown(help.parentElement!);
+    else fireEvent.click(within(help).getByRole('button', { name: 'Close' }));
+    expect(help.isConnected).toBe(false);
+    expect(close).not.toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalled();
+    expect(passwordField(inside).value).toBe('keep me');
+    expect(document.activeElement).toBe(button);
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(close).toHaveBeenCalledOnce();
+  });
+
+  it('copies the displayed script, reports failures and generates a new password only on reopening', async () => {
+    const writeText = vi.fn().mockRejectedValueOnce(new Error()).mockResolvedValue(undefined);
+    vi.stubGlobal('navigator', { clipboard: { writeText } });
+    try {
+      const update = renderDialog(profile);
+      toggle(inside);
+      fireEvent.click(trigger());
+      const script = () => screen.getByLabelText('Read-only user SQL').textContent;
+      const first = script();
+      const copy = screen.getByRole('button', { name: 'Copy' });
+      fireEvent.click(copy);
+      await screen.findByText('Could not copy the script.');
+      fireEvent.click(copy);
+      await screen.findByText('Copied');
+      expect(writeText).toHaveBeenLastCalledWith(first);
+      expect(script()).toBe(first);
+      expect(update).not.toHaveBeenCalled();
+      fireEvent.keyDown(document, { key: 'Escape' });
+      fireEvent.click(trigger());
+      expect(script()).not.toBe(first);
+      expect(screen.queryByText('Copied')).toBeNull();
+    } finally { vi.unstubAllGlobals(); }
+  });
+});
 
 describe('AI agent access dialog', () => {
   it('lets the user revoke a legacy external grant without changing the app switch', async () => {
