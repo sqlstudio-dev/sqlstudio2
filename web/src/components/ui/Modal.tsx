@@ -27,7 +27,18 @@ import { X } from 'lucide-react';
 
 interface ModalProps { title: string; description?: string; onClose: () => void; children: ReactNode; footer?: ReactNode; panelClassName?: string }
 
-const panels: HTMLDivElement[] = [];
+const panels = new Map<HTMLDivElement, () => void>();
+
+// Equal z-index backdrops stack in DOM order, even when mounted out of order.
+function closeTopModal(event: KeyboardEvent) {
+  if (event.key !== 'Escape') return;
+  let top: HTMLDivElement | undefined;
+  for (const panel of panels.keys()) {
+    if (!panel.isConnected) continue;
+    if (!top || top.compareDocumentPosition(panel) & Node.DOCUMENT_POSITION_FOLLOWING) top = panel;
+  }
+  if (top) panels.get(top)?.();
+}
 
 export function Modal({ title, description, onClose, children, footer, panelClassName = '' }: ModalProps) {
   const titleId = useId();
@@ -38,24 +49,14 @@ export function Modal({ title, description, onClose, children, footer, panelClas
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
     const panel = panelRef.current!;
-    const underlying = panels.at(-1);
-    if (underlying) underlying.inert = true;
-    panels.push(panel);
+    panels.set(panel, () => closeRef.current());
+    if (panels.size === 1) document.addEventListener('keydown', closeTopModal);
     const focusable = panel.querySelector<HTMLElement>('input, select, textarea, button:not([data-modal-close])');
     focusable?.focus();
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && panels.at(-1) === panel) closeRef.current();
-    };
-    document.addEventListener('keydown', onKey);
     return () => {
-      document.removeEventListener('keydown', onKey);
-      const wasTop = panels.at(-1) === panel;
-      panels.splice(panels.indexOf(panel), 1);
-      if (wasTop) {
-        const next = panels.at(-1);
-        if (next) next.inert = false;
-        previous?.focus?.();
-      }
+      panels.delete(panel);
+      if (!panels.size) document.removeEventListener('keydown', closeTopModal);
+      previous?.focus?.();
     };
   }, []);
   // The rest of a double or triple click that opened the dialog must not dismiss or submit it.

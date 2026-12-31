@@ -109,10 +109,11 @@ function AccessForm({ opened, onClose }: { opened: ConnectionProfile; onClose: (
 function ReadOnlyUserHelp({ script, username, onClose }: { script: string; username: string; onClose: () => void }) {
   const [copied, setCopied] = useState<boolean | null>(null);
   return <Modal title={helpTitle} onClose={onClose} panelClassName="mcp-user-help">
-    <p>Run this script as a database administrator. The app never runs it.</p>
+    <p>Run this script as a database administrator. The app never runs it.
+      If <code>ai_reader</code> already exists, skip the first statement and keep its current password.</p>
     <CodeBlock text={script} label="Read-only user SQL" />
     <p>The assistant signs in with the connection’s user{username && <> (<bdi>{visibleText(username)}</bdi>)</>}.
-      Add a connection as <code>ai_reader</code> and turn on AI agent access there with the password from the script.</p>
+      Add a connection as <code>ai_reader</code> and turn on AI agent access there with that user’s password.</p>
     <div className="dialog-actions">
       {copied === true && <span role="status">Copied</span>}
       {copied === false && <span role="alert">Could not copy the script.</span>}

@@ -101,6 +101,8 @@ describe('read-only user help', () => {
       fireEvent.click(trigger());
       const script = () => screen.getByLabelText('Read-only user SQL').textContent;
       const first = script();
+      toggle(external); // Re-render AccessForm while the help window is open.
+      expect(script()).toBe(first);
       const copy = screen.getByRole('button', { name: 'Copy' });
       fireEvent.click(copy);
       await screen.findByText('Could not copy the script.');

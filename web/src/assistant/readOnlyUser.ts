@@ -22,24 +22,31 @@ function generatePassword(): string {
   }
 }
 
+const mysqlSystemDatabases = new Set(['mysql', 'sys', 'performance_schema', 'information_schema']);
+
 export function readOnlyUserScript(engine: Engine, database: string): string {
   // visibleText preserves tabs and line breaks for display. Neither belongs in a generated SQL comment.
-  const usable = database.trim() !== '' && !/[\r\n\t]/.test(database) && visibleText(database) === database;
+  const usable = database.trim() !== '' && !/[\r\n\t]/.test(database) && visibleText(database) === database
+    && (engine === 'postgresql' || !mysqlSystemDatabases.has(database.toLowerCase()));
   const name = usable ? database : 'your_database';
-  const placeholder = engine === 'postgresql' ? 'your_database' : 'your_database (shown as your\\_database in GRANT)';
-  const note = usable ? '' : `-- Replace ${placeholder} with your database name before running this script.\n`;
   const password = generatePassword();
   if (engine === 'postgresql') {
     const identifier = `"${name.replaceAll('"', '""')}"`;
-    return `${note}CREATE ROLE ai_reader LOGIN PASSWORD '${password}';
+    const note = usable ? '' : '-- Replace your_database with your database name.\n';
+    return `-- Connect to database ${identifier} before you run this script.
+${note}CREATE ROLE ai_reader LOGIN PASSWORD '${password}';
 GRANT CONNECT ON DATABASE ${identifier} TO ai_reader;
--- Run the next two lines in database ${identifier}. Repeat them for every schema the assistant may read.
+-- Repeat the next two lines for every schema the assistant may read.
 GRANT USAGE ON SCHEMA public TO ai_reader;
 GRANT SELECT ON ALL TABLES IN SCHEMA public TO ai_reader;
--- Optional: also allow tables that you create later in this schema.
+-- Optional: grant access to future tables created by the current role only.
+-- For another owner, add FOR ROLE owner_name before IN SCHEMA.
 -- ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO ai_reader;`;
   }
 
+  const note = usable ? '' : `-- Replace your_database (your\\_database in GRANT) with your database name.
+-- In GRANT, write _ and % in the name as \\_ and \\%.
+`;
   const plain = name.replaceAll('`', '``');
   const escaped = plain.replace(/[\\_%]/g, '\\$&');
   const warning = engine === 'mysql' && escaped !== plain
