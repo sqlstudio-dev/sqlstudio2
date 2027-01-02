@@ -15,13 +15,14 @@ async function desktopRequest(frame: string): Promise<string> {
   const exchange = nativeExchange(window);
   if (!exchange) throw new Error(desktopRequired);
   const { id, op, args } = JSON.parse(frame);
-  if (!['providers', 'models', 'signIn', 'open', 'start', 'close', 'cancel'].includes(op)) return exchange(frame);
-  let reply = await exchange(JSON.stringify({ id, op: 'defer', args: { op, args } }));
-  const deadline = performance.now() + 30000;
+  const diagnostics = op === 'diagnostics' && (args.action === 'export' || args.from || args.until || args.cursor);
+  if (!diagnostics && !['providers', 'models', 'signIn', 'open', 'start', 'close', 'cancel'].includes(op)) return exchange(frame);
+  let reply = await exchange(diagnostics ? frame : JSON.stringify({ id, op: 'defer', args: { op, args } }));
+  const deadline = performance.now() + (diagnostics ? 120000 : 30000);
   for (;;) {
     const body = JSON.parse(reply);
     if (body.id !== id || body.pending !== true) return reply;
-    if (performance.now() > deadline) throw new Error('Codex request timed out.');
+    if (performance.now() > deadline) throw new Error(diagnostics ? 'Diagnostics request timed out.' : 'Codex request timed out.');
     await new Promise(resolve => setTimeout(resolve, 100));
     reply = await exchange(JSON.stringify({ id, op: 'collect', args: {} }));
   }
@@ -69,6 +70,15 @@ export class AssistantClient {
     });
     this.tail = run.then(() => undefined, () => undefined);
     try { return await run; } finally { this.pending--; }
+  }
+
+  /** WebKit multiplexes private desktop commands over a single serialized stdio pipe. */
+  async diagnostics(frame: string): Promise<string> {
+    const exchange = this.exchange();
+    if (!exchange) throw new Error(desktopRequired);
+    const run = this.tail.then(() => exchange(frame));
+    this.tail = run.then(() => undefined, () => undefined);
+    return run;
   }
 
   async availability() {

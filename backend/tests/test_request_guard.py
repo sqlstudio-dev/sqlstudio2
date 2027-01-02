@@ -183,6 +183,15 @@ class HostAndOriginTests(unittest.TestCase):
                     headers["Origin"] = denied
                     self.assert_rejected(client.get("/api/health", headers=headers), 403, denied)
 
+    def test_desktop_diagnostic_headers_pass_preflight(self) -> None:
+        for origin in (HOST_ORIGIN, "sqlstudio://app"):
+            response = self.client.options("/api/sessions", headers={
+                "Origin": origin,
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "content-type,x-endless-credential,x-operation-id,x-sqlstudio-instance",
+            })
+            self.assertEqual(response.status_code, 200)
+
     def test_preflight_of_an_allowed_origin_is_answered_by_cors(self) -> None:
         headers = {"Origin": HOST_ORIGIN, "Access-Control-Request-Method": "POST", "Access-Control-Request-Headers": "content-type"}
         response = self.client.options("/api/echo", headers=headers)

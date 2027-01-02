@@ -81,7 +81,7 @@ describe('Settings dialog', () => {
     expect(limit.getAttribute('aria-invalid')).toBe('true');
     fireEvent.click(screen.getByRole('button', { name: 'OK' }));
     expect(close).not.toHaveBeenCalled();
-    expect(screen.getByRole('alert').textContent).toBe('Select Rows limit: Enter a number from 1 to 1,000,000.');
+    expect(screen.getByRole('alert').textContent).toBe(`Select Rows limit: Enter a number from 1 to ${(1_000_000).toLocaleString()}.`);
     expect(screen.getByRole('heading', { name: 'SQL Editor' })).toBeTruthy();
     expect(getEditorSettings().previewLimit).toBe(defaultEditorSettings.previewLimit);
     fireEvent.change(screen.getByLabelText('Select Rows limit'), { target: { value: '250' } });

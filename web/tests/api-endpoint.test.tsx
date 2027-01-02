@@ -52,4 +52,21 @@ it('routes SQL, modeling and migrations through the same backend', async () => {
   const urls = fetch.mock.calls.map(([url]) => String(url));
   expect(urls).toEqual(['http://127.0.0.1:8000/api/connections', 'http://127.0.0.1:8000/api/models/files',
     'http://127.0.0.1:8000/api/migrations/history']);
+  for (const [, init] of fetch.mock.calls) {
+    expect(new Headers(init.headers).get('X-Operation-Id')).toMatch(/^[a-f0-9-]{36}$/);
+  }
+});
+
+it('sends WebKit diagnostics to the owned port with the launch credential', async () => {
+  const fetch = vi.fn().mockResolvedValue(new Response(null, { status: 204 }));
+  vi.stubGlobal('fetch', fetch);
+  vi.stubGlobal('__ENDLESS_DESKTOP__', { apiUrl: 'http://127.0.0.1:8009', credential });
+  vi.resetModules();
+  const { record } = await import('../src/logging/diagnostics');
+  record('ReactInitialized');
+  const [url, init] = fetch.mock.calls[0];
+  expect(url).toBe('http://127.0.0.1:8009/api/diagnostics/events');
+  expect(new Headers(init.headers).get(CREDENTIAL_HEADER)).toBe(credential);
+  expect(init.body).not.toContain(credential);
+  vi.resetModules();
 });

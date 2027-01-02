@@ -30,10 +30,11 @@ import type {
   TransferState, TransferTablePlan, JobRequest, JobStatus, MigrationHomeData, MigrationProjectDocument, ProbeResponse, EndpointRole,
 } from '../models/migration';
 
+import { diagnosticHeaders, operationId } from '../logging/diagnostics';
 
 async function request<T>(path: string, method: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   const response = await apiFetch(`/api/migrations${path}`, {
-    method, signal, headers: { 'Content-Type': 'application/json' }, ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    method, signal, headers: { ...diagnosticHeaders(operationId()), 'Content-Type': 'application/json' }, ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
   if (response.status === 204) return undefined as T;
   const data = await response.json().catch(() => null);

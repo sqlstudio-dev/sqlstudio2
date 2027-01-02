@@ -133,7 +133,7 @@ internal sealed partial class MainForm
         buttons.Controls.AddRange([retry, close]);
         var stack = new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoSize = true };
         stack.Controls.AddRange([heading, detail, buttons]);
-        var panel = new Panel { Dock = DockStyle.Fill, BackColor = Surface };
+        var panel = new Panel { Dock = DockStyle.Fill, BackColor = _surface };
         panel.Controls.Add(stack);
         void Center() => stack.Location = new Point(Math.Max(0, (panel.ClientSize.Width - stack.Width) / 2),
                                                     Math.Max(0, (panel.ClientSize.Height - stack.Height) / 2));

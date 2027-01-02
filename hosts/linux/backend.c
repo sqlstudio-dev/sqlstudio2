@@ -91,6 +91,7 @@ guint backend_ready_timeout(void) {
 }
 
 int backend_port(const Backend *backend) { return backend->port; }
+const char *backend_credential(const Backend *backend) { return backend->credential; }
 const char *backend_config_error(const Backend *backend) { return backend->config_error; }
 
 /* Hex of `count` bytes from the kernel's secure random generator. */

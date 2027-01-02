@@ -28,10 +28,11 @@ import type { MetadataKind, MetadataRequestBody, MetadataResponse } from '../mod
 import type { CapabilitiesResponse, DdlResponse, DefinitionResponse, PlanResponse, TableDraft } from '../models/tableDesigner';
 import type { ConnectionImportResult, ConnectionInput, ConnectionProfile, ConnectorPlugin, McpAccessInput, McpClientConfig, SqlExecutionResponse, SqlSession, TimeSeriesQueryRequest, TimeSeriesQueryResponse } from '../models/sql';
 
+import { diagnosticHeaders, operationId } from '../logging/diagnostics';
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await apiFetch(path, {
-    ...init, headers: { 'Content-Type': 'application/json', ...init?.headers },
+    ...init, headers: { ...diagnosticHeaders(operationId()), 'Content-Type': 'application/json', ...init?.headers },
   });
   if (response.status === 204) return undefined as T;
   const body = await response.json().catch(() => null);
@@ -98,7 +99,7 @@ export const sqlApi = {
     const format = file.name.toLowerCase().endsWith('.zip') ? 'zip' : 'sql';
     const query = new URLSearchParams({ schema, confirm, format, attempt });
     const response = await apiFetch(restoreUrl(session) + '?' + query, {
-      method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file,
+      method: 'POST', headers: { ...diagnosticHeaders(operationId()), 'Content-Type': 'application/octet-stream' }, body: file,
     });
     const data = await response.json();
     if (!response.ok || typeof data?.id !== 'string') throw new Error(typeof data?.detail === 'string' ? data.detail : 'Upload failed.');
@@ -113,7 +114,7 @@ export const sqlApi = {
     { method: 'POST', body: JSON.stringify({ action }) }),
   exportData: async (session: string, options: Record<string, unknown>, signal: AbortSignal) => {
     const response = await apiFetch('/api/sessions/' + encodeURIComponent(session) + '/administration/export', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(options), signal,
+      method: 'POST', headers: { ...diagnosticHeaders(operationId()), 'Content-Type': 'application/json' }, body: JSON.stringify(options), signal,
     });
     if (!response.ok) {
       const body = await response.json().catch(() => null);
@@ -134,7 +135,8 @@ export const sqlApi = {
   mcpClientConfig: () => request<McpClientConfig>('/api/mcp/client-config'),
   deleteConnection: (id: string) => request<void>('/api/connections/' + encodeURIComponent(id), { method: 'DELETE' }),
   importConnections: (xml: string) => request<ConnectionImportResult>('/api/connections/import', { method: 'POST', body: JSON.stringify({ xml }) }),
-  createSession: (connectionId: string, password: string, profile?: ConnectionProfile) => request<SqlSession>('/api/sessions', {
+  createSession: (connectionId: string, password: string, profile?: ConnectionProfile, id = operationId()) => request<SqlSession>('/api/sessions', {
+    headers: diagnosticHeaders(id),
     method: 'POST', body: JSON.stringify({ connectionId, password, expectedParameters: profile?.parameters,
       expectedEndpoint: profile && [profile.type, profile.host, profile.port, profile.username, profile.database,
         ...('tls' in profile ? [profile.tls?.caFile ?? null] : [])] }),

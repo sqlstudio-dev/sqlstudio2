@@ -464,6 +464,15 @@ def _read_requests(source: BinaryIO, sink: BinaryIO, service: Service, worker: T
                     reply = finished.result()
                 else:
                     reply = {"id": active_id, "pending": True}
+            elif sys.platform != "win32" and isinstance(request, dict) and request.get("op") == "diagnostics":
+                from app.diagnostic_files import desktop_reply
+                fields(request, "id", "op", "args")
+                if request["args"].get("action") == "export" or any(key in request["args"] for key in ("from", "until", "cursor")):
+                    active_id = request_id
+                    active = worker.submit(desktop_reply, request_id, request["args"])
+                    reply = {"id": request_id, "pending": True}
+                else:
+                    reply = desktop_reply(request_id, request["args"])
             elif isinstance(request, dict) and request.get("op") == "defer":
                 fields(request, "id", "op", "args")
                 args = fields(request["args"], "op", "args")

@@ -23,6 +23,7 @@
  */
 
 import { Fragment, useLayoutEffect, useRef, type FocusEvent, type KeyboardEvent } from 'react';
+import { ColumnResizer } from '../ui/ColumnResizer';
 import { Trash2 } from 'lucide-react';
 import type { AttributeDescriptor, ColumnDraft, TableDesignerCapabilities } from '../../models/tableDesigner';
 import {
@@ -229,18 +230,4 @@ export function ColumnGrid({ design, capabilities, issues, selectedId, readOnly,
   </div>;
 }
 
-/** A column edge in a header: drag, or focus it and use the arrow keys, to change the column's width. */
-export function ColumnResizer({ label, width, onResize }: { label: string; width: number; onResize: (width: number) => void }) {
-  const start = useRef<{ x: number; width: number } | null>(null);
-  return <span className="column-resizer" role="separator" aria-orientation="vertical" aria-label={`Resize ${label}`} tabIndex={0}
-    aria-valuenow={width} aria-valuemin={60} aria-valuemax={600}
-    onPointerDown={(event) => { event.preventDefault(); start.current = { x: event.clientX, width }; event.currentTarget.setPointerCapture(event.pointerId); }}
-    onPointerMove={(event) => { if (start.current) onResize(start.current.width + event.clientX - start.current.x); }}
-    onPointerUp={(event) => { start.current = null; event.currentTarget.releasePointerCapture(event.pointerId); }}
-    onKeyDown={(event) => {
-      if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
-      event.preventDefault();
-      event.stopPropagation();
-      onResize(width + (event.key === 'ArrowLeft' ? -10 : 10));
-    }} />;
-}
+export { ColumnResizer };

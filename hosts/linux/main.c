@@ -24,6 +24,7 @@
 
 #include <gtk/gtk.h>
 #include <webkit/webkit.h>
+#include <libsoup/soup.h>
 #include <string.h>
 #include "settings.h"
 #include "assistant.h"
@@ -105,7 +106,27 @@ static void apply_theme(WebKitWebView *web_view, gboolean dark) {
     webkit_web_view_set_background_color(web_view, &surface);
 }
 
-/* The page's notices (web/src/host/bridge.ts): its splash is painted, or its theme changed. Only from the trusted page. */
+/* Native WebKit failures use the same local backend as the page. */
+static void send_log(WebKitWebView *view, const char *frame) {
+    if (strlen(frame) > 512) return;
+    SoupSession *session = g_object_get_data(G_OBJECT(view), "diagnostics-session");
+    if (!session) {
+        session = soup_session_new();
+        soup_session_set_timeout(session, 2);
+        g_object_set_data_full(G_OBJECT(view), "diagnostics-session", session, g_object_unref);
+    }
+    g_autofree char *url = g_strdup_printf("http://127.0.0.1:%d/api/diagnostics/events", backend ? backend_port(backend) : 8000);
+    g_autoptr(SoupMessage) message = soup_message_new("POST", url);
+    if (backend)
+        soup_message_headers_append(soup_message_get_request_headers(message), "X-Endless-Credential", backend_credential(backend));
+    soup_message_add_flags(message, SOUP_MESSAGE_NO_REDIRECT);
+    soup_message_headers_append(soup_message_get_request_headers(message), "X-SQLStudio-Native", "1");
+    g_autoptr(GBytes) body = g_bytes_new(frame, strlen(frame));
+    soup_message_set_request_body_from_bytes(message, "application/json", body);
+    soup_session_send_and_read_async(session, message, G_PRIORITY_DEFAULT, NULL, NULL, NULL);
+}
+
+/* Only accept notices from the trusted page. */
 static void host_message(WebKitUserContentManager *manager, JSCValue *value, gpointer user_data) {
     (void)manager;
     WebKitWebView *web_view = WEBKIT_WEB_VIEW(user_data);
@@ -114,11 +135,24 @@ static void host_message(WebKitUserContentManager *manager, JSCValue *value, gpo
     if (!g_strcmp0(notice, "splash-shown")) hide_splash();
     else if (!g_strcmp0(notice, "theme-dark")) apply_theme(web_view, TRUE);
     else if (!g_strcmp0(notice, "theme-light")) apply_theme(web_view, FALSE);
+    else if (g_str_has_prefix(notice, "logging:")) send_log(web_view, notice + strlen("logging:"));
     g_free(notice);
 }
 
+static void webkit_failure(WebKitWebView *view) {
+    g_autofree char *id = g_uuid_string_random();
+    g_autofree char *frame = g_strdup_printf("{\"eventName\":\"WebKitFailed\",\"operationId\":\"%s\"}", id);
+    send_log(view, frame);
+}
+
+static void webkit_terminated(WebKitWebView *view, WebKitWebProcessTerminationReason reason, gpointer data) {
+    (void)reason; (void)data;
+    webkit_failure(view);
+}
+
 static gboolean load_failed(WebKitWebView *web_view, WebKitLoadEvent event, char *uri, GError *error, gpointer user_data) {
-    (void)web_view; (void)event; (void)uri; (void)error; (void)user_data;
+    (void)event; (void)uri; (void)user_data;
+    if (!g_error_matches(error, WEBKIT_NETWORK_ERROR, WEBKIT_NETWORK_ERROR_CANCELLED)) webkit_failure(web_view);
     hide_splash();
     return FALSE; /* WebKit shows its own error page */
 }
@@ -388,6 +422,7 @@ static void activate(GtkApplication *application, gpointer user_data) {
     GdkRGBA surface = { 0x1e / 255.0, 0x1e / 255.0, 0x1e / 255.0, 1.0 };
     webkit_web_view_set_background_color(web_view, &surface);
     g_signal_connect(web_view, "decide-policy", G_CALLBACK(decide_policy), NULL);
+    g_signal_connect(web_view, "web-process-terminated", G_CALLBACK(webkit_terminated), NULL);
     g_signal_connect(web_view, "load-failed", G_CALLBACK(load_failed), NULL);
     WebKitUserContentManager *content = webkit_web_view_get_user_content_manager(web_view);
     g_signal_connect(content, "script-message-received::endlessHost", G_CALLBACK(host_message), web_view);

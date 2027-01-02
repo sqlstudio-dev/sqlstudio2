@@ -30,6 +30,8 @@ import type { AgentTarget } from './assistant/targets';
 import { consoleTarget, sqlEditorTarget } from './assistant/workspaceTargets';
 import { ConnectionsHome } from './components/connections/ConnectionsHome';
 import { MenuBar, type Commands, type Menu } from './components/MenuBar';
+import { DiagnosticsDialog } from './components/settings/DiagnosticsDialog';
+import { hasDiagnostics } from './logging/desktop';
 import { SettingsDialog } from './components/settings/SettingsDialog';
 import { SplashScreen, useStarting } from './components/ui/SplashScreen';
 import { ModelingIcon } from './components/modeling/ModelingIcon';
@@ -61,6 +63,7 @@ const MENUS: readonly Menu[] = [
     { label: 'Connections', command: 'show-connections' }, { label: 'Database Modeling', command: 'show-modeling' },
     { label: 'Database Migration', command: 'show-migration' },
     { label: 'Agents', command: 'toggle-agents', check: true }, 'separator',
+    { label: 'Diagnostics…', command: 'diagnostics' }, 'separator',
     { label: 'Word Wrap', command: 'word-wrap', check: true }, { label: 'Minimap', command: 'minimap', check: true },
     { label: 'Show Whitespace', command: 'show-whitespace', check: true }, 'separator',
     { label: 'Dark Theme', command: 'theme-dark', check: true }, { label: 'Light Theme', command: 'theme-light', check: true },
@@ -85,6 +88,7 @@ export default function App() {
   // blurred and inert under the splash.
   const starting = useStarting(loadStatus === 'loading');
   useEffect(() => { try { localStorage.setItem(AREA_KEY, area); } catch { /* the area is only a convenience */ } }, [area]);
+  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const editorSettings = useEditorSettings();
@@ -133,6 +137,7 @@ export default function App() {
       'save-model': { enabled: Boolean(openModel && isModelDirty(openModel)), run: () => {
         if (openModel) void modeling.actions.save(openModel.key).then(error => setNotice(error));
       } },
+      diagnostics: { enabled: hasDiagnostics(), run: () => setDiagnosticsOpen(true) },
       settings: { enabled: true, run: () => setSettingsOpen(true) },
       'show-connections': { enabled: true, run: () => { setArea('connections'); workspaces.showManagement(); } },
       'show-modeling': { enabled: true, run: () => setArea('modeling') },
@@ -149,6 +154,7 @@ export default function App() {
     <MenuBar menus={MENUS} commands={commands} />
     {notice && <div className="app-notice" role="alert"><span>{notice}</span>
       <button type="button" className="secondary-button" onClick={() => setNotice(null)}>Dismiss</button></div>}
+    {diagnosticsOpen && <DiagnosticsDialog onClose={() => setDiagnosticsOpen(false)} />}
     {settingsOpen && <SettingsDialog onClose={() => setSettingsOpen(false)} />}
     <div className="app-shell">
     <aside className="activity-rail" aria-label="Workspace">

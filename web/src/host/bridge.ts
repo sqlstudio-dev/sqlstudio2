@@ -29,8 +29,28 @@
 type HostNotice = 'splash-shown' | 'theme-dark' | 'theme-light';
 
 interface HostWindow {
+  sqlStudioLogInstance?: string;
   chrome?: { webview?: { postMessage(message: string): void } };
   webkit?: { messageHandlers?: { endlessHost?: { postMessage(message: string): void } } };
+}
+
+export function desktopInstance(): string | undefined {
+  if (typeof window === 'undefined') return undefined;
+  const instance = (window as HostWindow).sqlStudioLogInstance;
+  return instance && /^[a-f0-9]{32}$/.test(instance) ? instance : undefined;
+}
+
+export function sendLog(frame: string): boolean {
+  const handler = typeof window !== 'undefined' && (window as HostWindow).webkit?.messageHandlers?.endlessHost;
+  if (handler && window.location.protocol === 'file:') {
+    handler.postMessage('logging:' + frame);
+    return true;
+  }
+  if (!desktopInstance()) return false;
+  const bridge = (window as HostWindow).chrome?.webview;
+  if (!bridge) return false;
+  bridge.postMessage('endless.logging:' + frame);
+  return true;
 }
 
 export function notifyHost(notice: HostNotice): void {

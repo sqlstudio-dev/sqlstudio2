@@ -22,14 +22,16 @@
  * 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
+using SQLStudio.Logging;
+
 namespace EndlessControl.Windows;
 
 // Settings in the host: the main window's place and size, kept in workspace.json (WorkspaceStore).
 internal sealed partial class MainForm
 {
-    private const string MainWindowSection = "mainWindow";
-    private static readonly Size DefaultClientSize = new(1120, 760);
-    private readonly WorkspaceStore _workspace = WorkspaceStore.ForCurrentUser();
+    private const string _mainWindowSection = "mainWindow";
+    private static readonly Size _defaultClientSize = new(1120, 760);
+    private readonly WorkspaceStore _workspace;
     private readonly System.Windows.Forms.Timer _geometryTimer = new() { Interval = 700 };
     private WindowGeometry? _savedGeometry;
     private bool _geometryReady;
@@ -37,14 +39,17 @@ internal sealed partial class MainForm
     // Runs in the constructor, so the window first appears in its place.
     private void RestoreSettings()
     {
-        if (WindowGeometry.Parse(_workspace.Load()[MainWindowSection]) is { } geometry)
+        if (WindowGeometry.Parse(_workspace.Load()[_mainWindowSection]) is { } geometry)
         {
             StartPosition = FormStartPosition.Manual;
             Bounds = WindowGeometry.Fit(geometry.Bounds, WorkingAreas());
-            if (geometry.Maximized) WindowState = FormWindowState.Maximized;
+            if (geometry.Maximized)
+                WindowState = FormWindowState.Maximized;
             _savedGeometry = geometry;
+            _logger.Record("GeometryRestored");
         }
-        else StartPosition = FormStartPosition.CenterScreen;
+        else
+            StartPosition = FormStartPosition.CenterScreen;
 
         _geometryTimer.Tick += (_, _) =>
         {
@@ -61,26 +66,34 @@ internal sealed partial class MainForm
 
     private void GeometryChanged()
     {
-        if (!_geometryReady || WindowState == FormWindowState.Minimized) return;
+        if (!_geometryReady || WindowState == FormWindowState.Minimized)
+            return;
+
         _geometryTimer.Stop();
         _geometryTimer.Start();
     }
 
     private void SaveGeometry()
     {
-        if (!_geometryReady) return;
-        var maximized = WindowState == FormWindowState.Maximized ||
+        if (!_geometryReady)
+            return;
+
+        bool maximized = WindowState == FormWindowState.Maximized ||
             (WindowState == FormWindowState.Minimized && _savedGeometry is { Maximized: true });
         var geometry = new WindowGeometry(WindowState == FormWindowState.Normal ? Bounds : RestoreBounds, maximized);
-        if (geometry == _savedGeometry) return;
-        if (_workspace.Save(MainWindowSection, geometry.ToJson(Screen.FromRectangle(geometry.Bounds).DeviceName)))
+        if (geometry == _savedGeometry)
+            return;
+
+        if (_workspace.Save(_mainWindowSection, geometry.ToJson(Screen.FromRectangle(geometry.Bounds).DeviceName)))
             _savedGeometry = geometry;
     }
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
         base.OnFormClosing(e);
-        if (e.Cancel) return;
+        if (e.Cancel)
+            return;
+
         _geometryTimer.Stop();
         SaveGeometry();
     }
@@ -91,7 +104,8 @@ internal sealed partial class MainForm
         {
             _geometryTimer.Dispose();
             _assistant.Dispose();
-            if (!_splash.IsDisposed) HideSplash();
+            if (!_splash.IsDisposed)
+                HideSplash();
             _splashFallback.Dispose();
         }
         base.Dispose(disposing);

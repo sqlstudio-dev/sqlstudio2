@@ -24,6 +24,7 @@ project('endless-control-linux', 'c', version: '2.0.0', default_options: ['c_std
 
 gtk = dependency('gtk4', version: '>=4.10')  # GtkAlertDialog
 webkit = dependency('webkitgtk-6.0')
+soup = dependency('libsoup-3.0')
 math = meson.get_compiler('c').find_library('m', required: false)
 
 executable(
@@ -33,7 +34,7 @@ executable(
   'assistant.c',
   'backend.c',
   'languages.c',
-  dependencies: [gtk, webkit, math],
+  dependencies: [gtk, webkit, soup, math],
   install: false,
 )
 

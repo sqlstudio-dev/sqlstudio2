@@ -33,6 +33,7 @@ import { Modal } from '../ui/Modal';
 import { groupByEngine } from './groupByEngine';
 import { AddConnectionDialog } from './AddConnectionDialog';
 import { ConnectDialog } from './ConnectDialog';
+import { record } from '../../logging/diagnostics';
 import { ConnectionTile } from './ConnectionTile';
 import { McpAccessDialog } from './McpAccessDialog';
 import { TreeActionsMenu } from './TreeActionsMenu';
@@ -85,7 +86,7 @@ export function ConnectionsHome() {
       <div className="toolbar-actions">
         <input ref={fileInput} type="file" accept=".xml,text/xml,application/xml" hidden aria-label="Connections XML file" onChange={onImportFile} />
         <button type="button" className="secondary-button" onClick={() => fileInput.current?.click()} title="Import SqlStudio / Workbench connections.xml"><FileUp size={14} /> Import XML</button>
-        <button type="button" className="run-button" onClick={() => setAdding(true)} disabled={state.status !== 'ready'}><Plus size={14} /> Add connection</button>
+        <button type="button" className="run-button" onClick={() => { record('AddConnectionRequested'); setAdding(true); }} disabled={state.status !== 'ready'}><Plus size={14} /> Add connection</button>
       </div>
     </header>
     {notice && <div className={`home-notice ${notice.kind}`} role="status">{notice.text}</div>}
@@ -117,7 +118,12 @@ export function ConnectionsHome() {
     {menu && menuBounds && <TreeActionsMenu connection={menu.connection} tools={toolsFor(pluginFor(state.plugins, menu.connection))} x={menuBounds.left + 16} y={menuBounds.top + 52}
       onEdit={() => { setEditing(menu.connection); closeMenu(); }}
       onShare={() => { setSharing(menu.connection.id); closeMenu(); }}
-      onClose={closeMenu} onChoose={(tool) => { const connection = menu.connection; closeMenu(); setConnecting({ connection, tool }); }} />}
+      onClose={closeMenu} onChoose={(tool) => {
+        const connection = menu.connection;
+        closeMenu();
+        record('ConnectionDialogOpened');
+        setConnecting({ connection, tool });
+      }} />}
     {sharing && <McpAccessDialog connectionId={sharing} onClose={() => setSharing(null)} />}
     {connecting && <ConnectDialog connection={connecting.connection} destinations={[connecting.tool]}
       onClose={() => setConnecting(null)}

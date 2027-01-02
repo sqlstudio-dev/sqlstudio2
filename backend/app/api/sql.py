@@ -36,6 +36,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.responses import FileResponse
 
 from app.database.session import SqlSession
+from app.diagnostics import Operation
 from app.database.session_manager import ProfileChangedError, SessionManager, UnknownConnectionError, UnsupportedEngineError
 from app.migration.jobs import JobConflict, JobControl, JobRunner
 from app.models.responses import (DesignerCapabilitiesRequest, DesignerPlanRequest, DesignerRenameRequest, DesignerTableRequest, MetadataRequestModel,
@@ -78,19 +79,26 @@ def create_sql_router(session_manager: SessionManager, restore_jobs: JobRunner |
     jobs = restore_jobs if restore_jobs is not None else JobRunner()
 
     @router.post("", response_model=SqlSessionResponse)
-    async def create_session(request: SessionCreateRequest) -> dict[str, object]:
+    async def create_session(request: SessionCreateRequest, http: Request) -> dict[str, object]:
+        operation = Operation(http)
+        operation.record("ConnectionOpening")
         try:
             session = await run_in_threadpool(session_manager.create, request.connectionId, request.password,
                                               request.expectedEndpoint, request.expectedParameters)
         except ProfileChangedError as error:
+            operation.record("ConnectionFailed")
             raise HTTPException(status_code=409, detail=str(error)) from error
         except UnknownConnectionError as error:
+            operation.record("ConnectionFailed")
             raise HTTPException(status_code=404, detail=str(error)) from error
         except UnsupportedEngineError as error:
+            operation.record("ConnectionFailed")
             raise HTTPException(status_code=400, detail=str(error)) from error
         except Exception as error:
+            operation.record("ConnectionFailed")
             details = session_manager.describe_error(request.connectionId, error)
             raise HTTPException(status_code=503, detail=f"Could not open the database session: {details}") from error
+        operation.record("ConnectionOpened")
         profile = session.profile
         return {"sessionId": session.session_id, "connectionId": profile.id, "name": profile.name,
                 "database": profile.database or None, "host": profile.host, "port": profile.port,
@@ -106,14 +114,17 @@ def create_sql_router(session_manager: SessionManager, restore_jobs: JobRunner |
             raise HTTPException(status_code=400, detail=f"{session.plugin.name} connections do not run SQL.")
 
     @router.post("/{session_id}/execute")
-    async def execute(session_id: str, request: SqlExecuteRequest) -> dict[str, object]:
+    async def execute(session_id: str, request: SqlExecuteRequest, http: Request) -> dict[str, object]:
         session = session_manager.get(session_id)
         if session is None:
             raise HTTPException(status_code=404, detail="SQL session not found. Reload to start a new session.")
         require_sql(session)
         if not request.sql.strip():
             raise HTTPException(status_code=400, detail="SQL statement must not be empty.")
-        return await run_in_threadpool(execute_sql, session, request.sql)
+        operation = Operation(http)
+        result = await run_in_threadpool(execute_sql, session, request.sql)
+        operation.record("QueryFailed" if result["type"] == "error" else "QueryExecuted")
+        return result
 
     @router.post("/{session_id}/cancel")
     async def cancel(session_id: str) -> dict[str, object]:

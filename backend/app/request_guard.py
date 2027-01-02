@@ -284,6 +284,8 @@ class _BodyTooLarge(Exception):
 def install_request_guard(app: FastAPI) -> None:
     """Add CORS and the guard with the project's allowlists; the guard is added last, so it runs first."""
     app.add_middleware(CORSMiddleware, allow_origins=list(ALLOWED_ORIGINS),
-                       allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"], allow_headers=["Content-Type", CREDENTIAL_HEADER])
+                       allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"], allow_headers=[
+                           "Content-Type", CREDENTIAL_HEADER, "X-Operation-Id", "X-SQLStudio-Instance",
+                       ])
     app.add_middleware(RequestGuard, allowed_hosts=hosts_from_environment(),
                        default_body_limit=body_limit_from_environment(), body_limits=BODY_LIMITS)

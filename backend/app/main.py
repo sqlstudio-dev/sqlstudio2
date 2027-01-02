@@ -22,6 +22,7 @@
 
 import logging
 import os
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -36,12 +37,13 @@ from app.database.config import DatabaseConnectionConfig
 from app.database.connection_import import discover_connections_xml, parse_connections_xml
 from app.database.connection_store import ConnectionStore, default_connections_file
 from app.database.session_manager import SessionManager
+from app.diagnostics import DiagnosticMiddleware, create_diagnostics_router, diagnostic_session
 from app.migration.execution import ExecutionStore
 from app.migration.jobs import JobRunner
 from app.migration.projects import ProjectStore, default_projects_dir
 from app.modeling.model_library import ModelLibrary, default_models_dir, default_state_file
 from app.plugins.loader import load_plugins
-from app.request_guard import install_request_guard
+from app.request_guard import ALLOWED_ORIGINS, install_request_guard
 from app.user_data import (LEGACY_ITEMS, MIGRATION_MARKER, PREVIOUS_FOLDER_MARKER, claim_data_dir, legacy_data_dir,
                            migrate_legacy_state, previous_user_data_dir, user_data_dir)
 
@@ -70,7 +72,7 @@ def migrate_earlier_state() -> None:
 # as interrupted (ExecutionStore.recover) and overwrite its saved files. Raises DataDirInUse.
 data_dir_lock = claim_data_dir(user_data_dir())
 migrate_earlier_state()
-config =DatabaseConnectionConfig.from_environment()
+config = DatabaseConnectionConfig.from_environment()
 plugins = load_plugins()
 store = ConnectionStore(default_connections_file())
 
@@ -100,15 +102,21 @@ restore_jobs = JobRunner()
 
 
 @asynccontextmanager
-async def lifespan(_: FastAPI):
-    yield
-    migration_jobs.shutdown()
-    restore_jobs.shutdown()
-    session_manager.close_all()
+async def lifespan(application: FastAPI) -> AsyncIterator[None]:
+    async with diagnostic_session(application.version) as logger:
+        application.state.diagnostics = logger
+        try:
+            yield
+        finally:
+            migration_jobs.shutdown()
+            restore_jobs.shutdown()
+            session_manager.close_all()
 
 
 app = FastAPI(title="SQLStudio2 SQL API", version="2.0.0", lifespan=lifespan)
+app.add_middleware(DiagnosticMiddleware)
 install_request_guard(app)
+app.include_router(create_diagnostics_router(list(ALLOWED_ORIGINS)))
 app.include_router(create_connections_router(store, plugins))
 app.include_router(create_sql_router(session_manager, restore_jobs))
 app.include_router(create_models_router(ModelLibrary(default_state_file(), default_models_dir()), plugins))

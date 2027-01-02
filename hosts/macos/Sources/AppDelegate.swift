@@ -247,7 +247,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         webView?.underPageBackgroundColor = surface
     }
 
-    /// The page's notices (web/src/host/bridge.ts): its splash is painted, or its theme changed. Only from the trusted page.
+    /// Only accept notices from the trusted main frame.
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
         guard message.name == "endlessHost", message.frameInfo.isMainFrame, isTrusted(message.frameInfo.request.url),
               let notice = message.body as? String else { return }
@@ -255,21 +255,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         case "splash-shown": hideSplash()
         case "theme-dark": applyTheme(dark: true)
         case "theme-light": applyTheme(dark: false)
+        case let frame where frame.hasPrefix("logging:") && frame.utf8.count <= 520:
+            sendLog(String(frame.dropFirst("logging:".count)))
         default: break
         }
     }
 
-    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { hideSplash() }
-    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { hideSplash() }
+    private final class LocalDiagnostics: NSObject, URLSessionTaskDelegate {
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+            completionHandler(nil)
+        }
+    }
+
+    private let diagnostics = URLSession(configuration: .ephemeral, delegate: LocalDiagnostics(), delegateQueue: nil)
+
+    private func sendLog(_ frame: String) {
+        guard let url = URL(string: "http://127.0.0.1:\(backend?.port ?? 8000)/api/diagnostics/events") else { return }
+        var request = URLRequest(url: url, timeoutInterval: 2)
+        request.httpMethod = "POST"
+        request.setValue("1", forHTTPHeaderField: "X-SQLStudio-Native")
+        if let backend {
+            request.setValue(backend.credential, forHTTPHeaderField: "X-Endless-Credential")
+        }
+        request.httpBody = Data(frame.utf8)
+        diagnostics.dataTask(with: request).resume()
+    }
+
+    private func webKitFailure(_ error: Error? = nil) {
+        if let error = error as NSError?, error.domain == NSURLErrorDomain && error.code == NSURLErrorCancelled { return }
+        sendLog("{\"eventName\":\"WebKitFailed\",\"operationId\":\"\(UUID().uuidString)\"}")
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { webKitFailure(error); hideSplash() }
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { webKitFailure(error); hideSplash() }
     func applicationWillTerminate(_ notification: Notification) {
         assistant?.stop()
         settings.flush()
+        diagnostics.invalidateAndCancel()
         let owned = backend
         backend = nil
         owned?.stop()
     }
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) { assistant?.stop() }
-    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { assistant?.stop() }
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { webKitFailure(); assistant?.stop() }
 
     // --- trusted page and navigation ---
 
